@@ -267,7 +267,9 @@ export function removeChromaBackground(
     const b = data[p + 2]
     const d = colorDist(r, g, b, target.r, target.g, target.b)
     const excess = measureChromaHueExcess(r, g, b, keyKind)
-    if (d <= innerTol || (d <= innerAaMaxDist && excess >= 145)) {
+    const balancedVideoChromaHole =
+      keyKind === 'magenta' && excess >= 116 && Math.abs(r - b) <= 22
+    if (d <= innerTol || (d <= innerAaMaxDist && excess >= 145) || balancedVideoChromaHole) {
       data[p] = 0
       data[p + 1] = 0
       data[p + 2] = 0
@@ -280,9 +282,9 @@ export function removeChromaBackground(
   // Eliminates dark-outline + magenta/green blended purple/green halo blocks along edges!
   const despill = Math.max(0, Math.min(1, despillStrength / 100))
   if (despill > 0) {
-    // High-res AI source (>= 200px) has 2-3px AA transition bands; smaller sprites need 1 pass
-    const peelPasses = Math.min(w, h) >= 200 ? 3 : 1
-    const peelExcessThr = Math.round(52 - despill * 24) // ~28..52 (e.g. ~36 at 65%)
+    // High-res AI/video source (>= 200px) has 3-4px AA / H.264 4:2:0 chroma bands; smaller sprites need 1 pass
+    const peelPasses = Math.min(w, h) >= 200 ? 4 : 1
+    const peelExcessThr = Math.round(46 - despill * 24) // ~22..46 (e.g. ~30 at 65%)
     const frontier = new Uint8Array(w * h)
 
     for (let pass = 0; pass < peelPasses; pass++) {
@@ -322,16 +324,17 @@ export function removeChromaBackground(
       if (!peeledAny) break
     }
 
-    // Final 2-ring inner decontamination: neutralize any faint residual chroma bleed
-    // on surviving dark outline pixels without erasing the outline itself.
+    // Final inner decontamination ring: neutralize any faint residual chroma / H.264 4:2:0 bleed
+    // on surviving dark outline pixels without erasing the outline or interior gems.
+    const ringRadius = Math.min(w, h) >= 200 ? 3 : 2
     const ring = new Uint8Array(w * h)
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const idx = y * w + x
         if (data[idx * 4 + 3] === 0) continue
         let nearBg = false
-        for (let dy = -2; dy <= 2 && !nearBg; dy++) {
-          for (let dx = -2; dx <= 2; dx++) {
+        for (let dy = -ringRadius; dy <= ringRadius && !nearBg; dy++) {
+          for (let dx = -ringRadius; dx <= ringRadius; dx++) {
             const nx = x + dx
             const ny = y + dy
             if (nx >= 0 && ny >= 0 && nx < w && ny < h && data[(ny * w + nx) * 4 + 3] === 0) {
@@ -351,15 +354,16 @@ export function removeChromaBackground(
       let g = data[p + 1]
       let b = data[p + 2]
       const excess = measureChromaHueExcess(r, g, b, keyKind)
-      if (excess > 12) {
+      if (excess > 10) {
+        const strength = Math.min(1, 0.85 + despill * 0.15)
         if (keyKind === 'magenta') {
-          const pull = excess * Math.min(1, 0.75 + despill * 0.25)
+          const pull = excess * strength
           r = Math.max(0, Math.round(r - pull))
           b = Math.max(0, Math.round(b - pull))
         } else if (keyKind === 'green') {
-          g = Math.max(0, Math.round(g - excess * Math.min(1, 0.75 + despill * 0.25)))
+          g = Math.max(0, Math.round(g - excess * strength))
         } else if (keyKind === 'cyan') {
-          const pull = excess * Math.min(1, 0.75 + despill * 0.25)
+          const pull = excess * strength
           g = Math.max(0, Math.round(g - pull))
           b = Math.max(0, Math.round(b - pull))
         }

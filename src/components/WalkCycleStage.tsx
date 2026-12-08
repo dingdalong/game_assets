@@ -293,8 +293,10 @@ export function WalkCycleStage({
 
                   {/* Individual Frames */}
                   <div
-                    className="grid flex-1 gap-2"
-                    style={{ gridTemplateColumns: `repeat(${frameCount}, minmax(64px, 1fr))` }}
+                    className="grid flex-1 gap-1.5"
+                    style={{
+                      gridTemplateColumns: `repeat(${frameCount}, minmax(${frameCount >= 8 ? 54 : 64}px, 1fr))`,
+                    }}
                   >
                     {Array.from({ length: frameCount }).map((_, fIdx) => {
                       const frameBuf = rowFrames[fIdx] ?? null

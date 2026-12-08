@@ -46,7 +46,7 @@ const SUITES: Record<string, SuiteSpec> = {
     id: 'hd-valkyrie',
     tier: 'hd',
     title: '圣焰女武神',
-    badge: 'HD-2D · 96px · 4帧 · AI实测',
+    badge: 'HD-2D · 96px · 8帧 · Omni视频',
     recommendedMaxColors: 48,
     config: {
       prompt:
@@ -55,7 +55,8 @@ const SUITES: Record<string, SuiteSpec> = {
       perspective: 'topdown_34',
       spriteSize: 96,
       directionMode: 'mirror_5',
-      walkFrameCount: 4,
+      walkFrameCount: 8,
+      walkEngine: 'video_omni',
     },
   },
   'retro-knight': {
@@ -137,17 +138,22 @@ function parseArgs(): { suite: string; step: string; dir?: Direction8 } {
   const args = process.argv.slice(2)
   let suite = 'hd-valkyrie'
   let step = 'all'
-  let dir: Direction8 | undefined
+  let dirs: Direction8[] | undefined
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--suite' && args[i + 1]) suite = args[++i]
     if (args[i] === '--step' && args[i + 1]) step = args[++i]
-    if (args[i] === '--dir' && args[i + 1]) dir = args[++i] as Direction8
+    if (args[i] === '--dir' && args[i + 1]) {
+      dirs = args[++i]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean) as Direction8[]
+    }
   }
-  return { suite, step, dir }
+  return { suite, step, dirs, dir: dirs?.[0] }
 }
 
 async function main() {
-  const { suite: suiteKey, step, dir: onlyDir } = parseArgs()
+  const { suite: suiteKey, step, dirs: onlyDirs, dir: onlyDir } = parseArgs()
 
   if (step === 'test') {
     const settings = getModelSettings()
@@ -271,9 +277,11 @@ async function main() {
     const walkConfig: CharacterConfig = {
       ...manifest.config,
       walkFrameCount: spec.config.walkFrameCount,
+      walkEngine: spec.config.walkEngine,
     }
     const masterDataUrl = readPngAsDataUrl(path.join(outDir, manifest.files.master))
-    const canonicalDirs: Direction8[] = onlyDir ? [onlyDir] : ['S', 'SE', 'E', 'NE', 'N']
+    const canonicalDirs: Direction8[] =
+      onlyDirs && onlyDirs.length > 0 ? onlyDirs : ['S', 'SE', 'E', 'NE', 'N']
 
     const anchors: Partial<Record<Direction8, string>> = {}
     for (const d of canonicalDirs) {
@@ -284,20 +292,21 @@ async function main() {
     }
 
     let savedCount = 0
-    if (onlyDir) {
-      console.log(`[${spec.id}] Step 3: Regenerating single walk strip ${onlyDir}...`)
+    if (onlyDirs && onlyDirs.length === 1) {
+      const singleDir = onlyDirs[0]
+      console.log(`[${spec.id}] Step 3: Regenerating single walk strip ${singleDir}...`)
       const res = await generateWalkStrip({
         masterDataUrl,
-        anchorDataUrl: anchors[onlyDir] || masterDataUrl,
-        direction: onlyDir,
+        anchorDataUrl: anchors[singleDir] || masterDataUrl,
+        direction: singleDir,
         config: walkConfig,
         bible: manifest.bible,
         chromaHex: manifest.chromaHex,
         settings,
       })
-      const fname = `walk_${onlyDir}.png`
+      const fname = `walk_${singleDir}.png`
       saveDataUrlPng(res.stripDataUrl, path.join(outDir, fname))
-      manifest.files.walkStrips[onlyDir] = {
+      manifest.files.walkStrips[singleDir] = {
         file: fname,
         cols: res.cols,
         rows: res.rows,
@@ -343,6 +352,7 @@ async function main() {
     }
 
     manifest.config.walkFrameCount = spec.config.walkFrameCount
+    manifest.config.walkEngine = spec.config.walkEngine
     manifest.badge = spec.badge
     manifest.recommendedMaxColors = spec.recommendedMaxColors
     manifest.totalEstimatedCostUsd = Number(totalCost.toFixed(4))

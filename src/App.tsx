@@ -172,6 +172,7 @@ export default function App() {
       targetSize: preset.recommendedSize,
       maxColors: preset.recommendedMaxColors,
     }))
+    setFps(preset.recommendedFrames >= 8 ? 10 : 8)
     // Always load showcase assets on click (0 API cost) so users can compare both suites anytime!
     if (demoMode || preset.hasRealAiAssets) {
       void loadDemoCharacter(preset.id, preset.recommendedFrames, preset.recommendedSize)
@@ -211,6 +212,7 @@ export default function App() {
           targetSize: m.config.spriteSize,
           maxColors: m.recommendedMaxColors,
         }))
+        setFps(m.config.walkFrameCount >= 8 ? 10 : 8)
         setOffsets({})
         setManualOverrides({})
         setQaReport(null)

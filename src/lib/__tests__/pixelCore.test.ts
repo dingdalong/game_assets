@@ -22,6 +22,10 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
+import {
+  padSquareAnchorTo16x9PngBuffer,
+  selectBestWalkCycleIndices,
+} from '../../../server/services/videoWalkPipeline'
 import type { PixelProcessConfig } from '@shared/types'
 
 function fillRect(
@@ -285,5 +289,63 @@ describe('engine exporters & server template renderer', () => {
     // Identical frames yield 0 lower-half diff; opposite-leg step_a vs step_b yields clear diff
     expect(measureLowerHalfDiffRatio(stepAUrl, stepAUrl, '#F5F7FA')).toBe(0)
     expect(measureLowerHalfDiffRatio(stepAUrl, stepBUrl, '#F5F7FA')).toBeGreaterThan(0.35)
+  })
+
+  it('pads 1:1 anchor to 16:9 chroma frame and extracts one seamless walk cycle via SSM', () => {
+    // 1. Verify 1:1 -> 16:9 padding preserves exact chroma corners & dimensions
+    const square = new PNG({ width: 64, height: 64 })
+    for (let i = 0; i < 64 * 64 * 4; i += 4) {
+      square.data[i] = 255
+      square.data[i + 1] = 0
+      square.data[i + 2] = 255
+      square.data[i + 3] = 255
+    }
+    const anchorUrl = `data:image/png;base64,${PNG.sync.write(square).toString('base64')}`
+    const padded = PNG.sync.read(padSquareAnchorTo16x9PngBuffer(anchorUrl, '#FF00FF', 320, 180))
+    expect(padded.width).toBe(320)
+    expect(padded.height).toBe(180)
+    expect(padded.data[0]).toBe(255)
+    expect(padded.data[1]).toBe(0)
+    expect(padded.data[2]).toBe(255)
+
+    // 2. Build a synthetic 60-frame walking oscillator (exact period = 24 frames, opposite legs at +12!)
+    const synthFrames: PNG[] = []
+    for (let t = 0; t < 60; t++) {
+      const p = new PNG({ width: 64, height: 64 })
+      for (let i = 0; i < 64 * 64 * 4; i += 4) {
+        p.data[i] = 255
+        p.data[i + 1] = 0
+        p.data[i + 2] = 255
+        p.data[i + 3] = 255
+      }
+      const phase = ((t - 6) / 24) * Math.PI * 2
+      const active = t >= 6 && t <= 54
+      const lx = active ? Math.round(28 + Math.sin(phase) * 14) : 28
+      const rx = active ? Math.round(28 - Math.sin(phase) * 14) : 28
+      // Torso (upper half) + Left amber leg & Right blue leg (lower half)
+      const paint = (x0: number, y0: number, w: number, h: number, r: number, g: number, b: number) => {
+        for (let y = y0; y < y0 + h; y++) {
+          for (let x = x0; x < x0 + w; x++) {
+            const idx = (y * 64 + x) * 4
+            p.data[idx] = r
+            p.data[idx + 1] = g
+            p.data[idx + 2] = b
+            p.data[idx + 3] = 255
+          }
+        }
+      }
+      paint(24, 14, 16, 20, 120, 130, 150) // torso
+      paint(lx, 36, 7, 20, 240, 170, 30) // left leg
+      paint(rx, 36, 7, 20, 40, 80, 160) // right leg
+      synthFrames.push(p)
+    }
+
+    const meta = selectBestWalkCycleIndices(synthFrames, 8, '#FF00FF')
+    expect(meta.selectedIndices).toHaveLength(8)
+    // Should lock closely onto the true 24-frame full cycle (NOT 12-frame half cycle!)
+    expect(meta.period).toBeGreaterThanOrEqual(21)
+    expect(meta.period).toBeLessThanOrEqual(27)
+    expect(meta.seamError).toBeLessThan(0.08)
+    expect(meta.halfCycleDiff).toBeGreaterThan(meta.seamError * 2)
   })
 })

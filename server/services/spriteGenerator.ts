@@ -27,6 +27,7 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
+import { generateOmniWalkStrip } from './videoWalkPipeline.js'
 
 const CHROMA_NAMES: Record<ChromaKeyColor, string> = {
   '#FF00FF': 'pure flat solid bright magenta (#FF00FF)',
@@ -527,6 +528,33 @@ export async function generateWalkStrip(params: {
   settings: ModelSettings
 }): Promise<WalkStripResult> {
   const { masterDataUrl, anchorDataUrl, direction, config, bible, chromaHex, settings } = params
+
+  // 8-frame silky HD walk cycle (or explicit video_omni engine):
+  // Gemini Omni 1.2 Flash 3s 720p first===last loop -> ffmpeg 24fps decode -> SSM single-cycle extraction!
+  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni') {
+    const cellSize = config.spriteSize >= 96 ? 384 : 256
+    const omni = await generateOmniWalkStrip({
+      anchorDataUrl,
+      direction,
+      bible,
+      chromaHex,
+      targetFrameCount: config.walkFrameCount,
+      settings,
+      durationSec: 3,
+      resolution: '720p',
+      cellSize,
+    })
+    return {
+      direction: omni.direction,
+      interactionId: omni.interactionId,
+      stripDataUrl: omni.stripDataUrl,
+      cols: omni.cols,
+      rows: omni.rows,
+      frameCount: omni.frameCount,
+      chromaHex: omni.chromaHex,
+      estimatedCostUsd: omni.estimatedCostUsd,
+    }
+  }
 
   // 4-frame walk cycle: Contrastive 1:1 Keyframe Synthesis -> [Step A, Anchor, Step B, Anchor]
   if (config.walkFrameCount === 4) {

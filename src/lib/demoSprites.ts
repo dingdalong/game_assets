@@ -71,13 +71,13 @@ export const DEMO_PRESETS: DemoPreset[] = [
     id: 'hd-valkyrie',
     tier: 'hd',
     title: '圣焰女武神',
-    badge: 'HD-2D · 96px · 4帧 · AI实测',
+    badge: 'HD-2D · 96px · 8帧 · Omni视频',
     hasRealAiAssets: true,
     recommendedSize: 96,
-    recommendedFrames: 4,
+    recommendedFrames: 8,
     recommendedMaxColors: 48,
     prompt:
-      'HD-2D 高精像素风女武神圣骑士，银白色雕纹轻甲带鎏金肩甲与高光反光，多层绯红飘逸战披，飘动金色高马尾长发，手持发光金晶圣枪，96x96 细腻光影与流畅 4 帧步态',
+      'HD-2D 高精像素风女武神圣骑士，银白色雕纹轻甲带鎏金肩甲与高光反光，多层绯红飘逸战披，飘动金色高马尾长发，手持发光金晶圣枪，96x96 细腻光影与流畅 8 帧步态',
     style: 'hd_2d',
     archetype: 'hd_valkyrie',
     bible: {
@@ -1094,7 +1094,7 @@ export function generateDemoPack(
       ? drawHdSprite96(preset, dir, idx, frameCount, bg)
       : drawRetroSprite32(preset, dir, idx, frameCount, bg)
 
-  const idleIdx = frameCount === 6 ? 2 : 1
+  const idleIdx = frameCount >= 6 ? 2 : 1
   const rawMaster = upscaleNearest(drawFrame('S', idleIdx), rawSize)
   const rawAnchors = {} as Record<Direction8, PixelBuffer>
   const rawWalkFrames = {} as Record<Direction8, PixelBuffer[]>

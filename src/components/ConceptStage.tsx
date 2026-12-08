@@ -161,7 +161,9 @@ export function ConceptStage({
                             : 'bg-cyan-500/15 text-cyan-300'
                         }`}
                       >
-                        {preset.hasRealAiAssets ? 'AI实测 · 96px' : preset.badge}
+                        {preset.hasRealAiAssets
+                          ? `AI实测 · ${preset.recommendedFrames}帧`
+                          : preset.badge}
                       </span>
                     </div>
                     <div className="text-xs font-semibold">{preset.title}</div>
@@ -344,19 +346,22 @@ export function ConceptStage({
 
           <div className="space-y-1.5">
             <span className="text-xs font-semibold text-slate-200">行走步态帧数</span>
-            <div className="grid grid-cols-2 gap-1.5">
-              {([4, 6] as WalkFrameCount[]).map((cnt) => (
+            <div className="grid grid-cols-3 gap-1.5">
+              {([4, 6, 8] as WalkFrameCount[]).map((cnt) => (
                 <button
                   key={cnt}
                   type="button"
                   onClick={() => onConfigChange({ ...config, walkFrameCount: cnt })}
-                  className={`cursor-pointer rounded-lg border py-1.5 text-xs font-semibold transition ${
+                  className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
                     config.walkFrameCount === cnt
                       ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
                       : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {cnt} 帧循环 {cnt === 6 ? '（HD 推荐）' : '（复古推荐）'}
+                  <div className="text-xs font-semibold">{cnt} 帧</div>
+                  <div className="text-[9px] opacity-75">
+                    {cnt === 8 ? 'Omni 丝滑' : cnt === 6 ? 'HD 流畅' : '复古经典'}
+                  </div>
                 </button>
               ))}
             </div>

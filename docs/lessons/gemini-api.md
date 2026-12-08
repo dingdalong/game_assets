@@ -33,3 +33,11 @@ Verified · Seen: 1× (2026-12-08)
 整张 `4:1` `2K` 一次生成行走条时，自注意力会直接把第 1 帧迈腿复制到第 3 帧（导致单脚跳），超宽画幅还会产生局部糊块与浮空断肢；改用逐帧 `1:1` 合成 `[Step A, Anchor, Step B, Anchor]` 后，正/背面（S/N）传入 Step A 图可精准镜像换脚，但侧面/斜向（E/SE/NE）传入 Step A 图会因剪刀步外轮廓相同而触发像素照抄。4 帧行走应走 `1:1` 关键帧拼接：S/N 传入 Step A 强制反相，E/SE/NE 直接以锚点 + 前橙后蓝景深蓝图驱动 Step B 并用 `measureLowerHalfDiffRatio` 兜底重试，变更后需逐方向目检 5 张行走条。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [templateRenderer.ts](../../server/services/templateRenderer.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-009"></a>
+
+### L-009 Gemini Omni 1.2 Flash 视频走步必须先将 `1:1` 锚点扩边至 `16:9`，并用速度感知 SSM 窗口抽单周期
+
+直接将 `1:1` 锚点传给 `16:9` 视频模型会导致角色横向拉伸或裁切长武器，而仅靠单帧距离 `D[i][i+P]` 找循环周期会命中正弦对称点（`sin(π-x)===sin(x)`，位置相同但运动方向相反）或半步周期导致回弹卡顿；输入视频前必须先用纯色背景将锚点居中留边扩至 `1280×720`（`padSquareAnchorTo16x9PngBuffer`），抽帧时使用 5 帧速度感知接缝误差并限制完整步态周期下限（`minPeriod >= 34%`），修改后需用合成双腿周期单测与实跑 5 方向 8 帧条验证。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts)
+
+Verified · Seen: 1× (2026-12-08)

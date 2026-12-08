@@ -61,7 +61,8 @@ export type PixelArtStyle =
   | 'gameboy_retro'
 
 export type DirectionMode = 'mirror_5' | 'full_8'
-export type WalkFrameCount = 4 | 6
+export type WalkFrameCount = 4 | 6 | 8
+export type WalkEngineMode = 'video_omni' | 'keyframe_image'
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
 
 export type GeminiImageModel =
@@ -91,6 +92,8 @@ export interface CharacterConfig {
   spriteSize: SpriteSize
   directionMode: DirectionMode
   walkFrameCount: WalkFrameCount
+  /** Optional walk generation engine override ('video_omni' uses Gemini Omni 1.2 Flash + SSM loop extractor) */
+  walkEngine?: WalkEngineMode
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
 }
