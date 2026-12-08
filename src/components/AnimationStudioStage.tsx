@@ -4,6 +4,7 @@ import {
   Archive,
   CheckCircle2,
   Code2,
+  Compass,
   Download,
   FileImage,
   Film,
@@ -17,6 +18,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Scissors,
   Search,
   ShieldCheck,
@@ -54,6 +56,7 @@ import {
   type VerticalAlignMode,
   type WalkFrameCount,
 } from '@shared/types'
+import type { SkeletonClip } from '@shared/skeletonCore'
 import { getOpaqueBBox, type PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
@@ -70,6 +73,7 @@ import { PixelCanvas } from './PixelCanvas'
 import { PixelFrameEditorModal } from './PixelFrameEditorModal'
 import { VideoCycleTrimmerModal } from './VideoCycleTrimmerModal'
 import { MotionLibraryModal } from './MotionLibraryModal'
+import { loadCachedSkeletonClip, Puppet3DCanvas } from './Puppet3DCanvas'
 
 export type DirTaskStatus = 'idle' | 'queued' | 'running' | 'done' | 'error'
 
@@ -142,7 +146,7 @@ interface AnimationStudioStageProps {
 }
 
 type ArenaTheme = 'meadow' | 'dungeon' | 'checker' | 'darkgrid'
-type SandboxMode = 'treadmill' | 'free' | 'video'
+type SandboxMode = 'treadmill' | 'free' | 'live3d' | 'video'
 type VideoViewMode = 'ai' | 'template' | 'compare'
 type InspectorTab = 'export' | 'pixel'
 
@@ -315,6 +319,15 @@ export function AnimationStudioStage({
   const [sandboxMode, setSandboxMode] = useState<SandboxMode>('treadmill')
   const [videoViewMode, setVideoViewMode] = useState<VideoViewMode>('ai')
   const [treadmillWalking, setTreadmillWalking] = useState(true)
+  // Live 60fps 3D preset skeleton playback state (direct .glb/.bvh, zero MP4 encoding wait)
+  const [live3dClip, setLive3dClip] = useState<SkeletonClip | null>(null)
+  const [live3dLoading, setLive3dLoading] = useState(false)
+  const [live3dError, setLive3dError] = useState<string | null>(null)
+  const [live3dPlaying, setLive3dPlaying] = useState(true)
+  const [live3dSpeed, setLive3dSpeed] = useState(1)
+  const [live3dTurntable, setLive3dTurntable] = useState(false)
+  const [live3dScrub, setLive3dScrub] = useState<number | null>(null)
+  const [live3dTime, setLive3dTime] = useState<{ t: number; dur: number }>({ t: 0, dur: 1 })
   const [theme, setTheme] = useState<ArenaTheme>('meadow')
   const [scale, setScale] = useState<number>(() =>
     frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
@@ -565,8 +578,36 @@ export function AnimationStudioStage({
     }
   }, [])
 
+  // Load & cache raw 3D .glb/.bvh clip when user opens the direct live 3D preset player
   useEffect(() => {
-    if (sandboxMode === 'video') return
+    if (sandboxMode !== 'live3d' || !activeMotionMeta) return
+    let cancelled = false
+    setLive3dLoading(true)
+    setLive3dError(null)
+    setLive3dScrub(null)
+    void (async () => {
+      try {
+        const clip = await loadCachedSkeletonClip(activeMotionMeta)
+        if (!cancelled) {
+          setLive3dClip(clip)
+          setLive3dTime({ t: 0, dur: clip.durationSec })
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setLive3dClip(null)
+          setLive3dError(err instanceof Error ? err.message : String(err))
+        }
+      } finally {
+        if (!cancelled) setLive3dLoading(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [sandboxMode, activeMotionMeta])
+
+  useEffect(() => {
+    if (sandboxMode === 'video' || sandboxMode === 'live3d') return
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -1004,12 +1045,16 @@ export function AnimationStudioStage({
                 </button>
                 <button
                   type="button"
-                  onClick={() => openVideoViewer(effectiveVideoDir, 'template')}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700/80 bg-[#111622] px-2 py-1 text-[11px] text-slate-300 transition hover:border-cyan-400/50 hover:text-cyan-200"
-                  title="在下方播放此动作的 3D 胶囊木偶参考视频（$0）"
+                  onClick={() => {
+                    setLive3dScrub(null)
+                    setLive3dPlaying(true)
+                    setSandboxMode('live3d')
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/12 px-2 py-1 text-[11px] font-medium text-cyan-200 transition hover:bg-cyan-500/20"
+                  title="在下方直接 60fps 实时播放此 3D 骨骼预设动作（非录屏视频，支持 8 向瞬切、360° 旋转与逐帧拖动）"
                 >
-                  <Play className="h-3 w-3 text-cyan-300" />
-                  <span>看木偶视频</span>
+                  <Compass className="h-3 w-3 text-cyan-300" />
+                  <span>直播 3D 动作</span>
                 </button>
               </div>
               <div className="hidden h-4 w-px bg-slate-800 sm:block" />
@@ -1399,6 +1444,22 @@ export function AnimationStudioStage({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setLive3dScrub(null)
+                      setSandboxMode('live3d')
+                    }}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                      sandboxMode === 'live3d'
+                        ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="直接 60fps 实时播放 .glb/.bvh 3D 预设骨骼动作（非视频录制，0 延迟切 8 向与逐帧拖动）"
+                  >
+                    <Compass className="h-3 w-3" />
+                    <span>3D 预设动作</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openVideoViewer()}
                     className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
                       sandboxMode === 'video'
@@ -1437,13 +1498,66 @@ export function AnimationStudioStage({
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
-                {sandboxMode === 'video' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {sandboxMode === 'live3d' ? (
+                  <>
+                    <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[10px]">
+                      {(
+                        [
+                          { id: 'clay_mannequin', label: '3D 素模' },
+                          { id: 'openpose', label: 'OpenPose' },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => onConfigChange({ ...config, motionRenderStyle: st.id })}
+                          className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition ${
+                            motionRenderStyle === st.id
+                              ? st.id === 'openpose'
+                                ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                                : 'bg-cyan-500/20 text-cyan-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLive3dScrub(null)
+                        setLive3dPlaying((p) => !p)
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                    >
+                      {live3dPlaying && live3dScrub === null ? (
+                        <Pause className="h-3 w-3 text-emerald-300" />
+                      ) : (
+                        <Play className="h-3 w-3 text-emerald-300" />
+                      )}
+                      {live3dPlaying && live3dScrub === null ? '暂停' : '播放'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLive3dTurntable((v) => !v)}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                        live3dTurntable
+                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      自动转 8 向
+                    </button>
+                  </>
+                ) : sandboxMode === 'video' ? (
                   <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[10px]">
                     {(
                       [
                         { id: 'ai', label: 'AI 原视频' },
-                        { id: 'template', label: '3D 木偶参考' },
+                        { id: 'template', label: '录制参考 (MP4)' },
                         { id: 'compare', label: '左右对比' },
                       ] as const
                     ).map((sub) => (
@@ -1489,8 +1603,40 @@ export function AnimationStudioStage({
               </div>
             </div>
 
-            {/* Arena Canvas OR AI Raw / 3D Template Video Stage */}
-            {sandboxMode === 'video' ? (
+            {/* Arena Canvas OR Live 60fps 3D Preset Player OR AI Raw / Recorded Template Video Stage */}
+            {sandboxMode === 'live3d' ? (
+              <div className="relative overflow-hidden rounded-xl border border-emerald-500/35 bg-[#070A10] shadow-inner">
+                {live3dError ? (
+                  <div className="flex aspect-video w-full items-center justify-center p-6 text-center text-xs text-rose-200">
+                    {live3dError}
+                  </div>
+                ) : (
+                  <>
+                    <Puppet3DCanvas
+                      clip={live3dClip}
+                      direction={currentDir}
+                      perspective={config.perspective}
+                      renderStyle={motionRenderStyle}
+                      yawOffsetDeg={activeMotionMeta?.yawOffsetDeg ?? 0}
+                      loopMode={activeLoopMode}
+                      playing={live3dPlaying}
+                      speed={live3dSpeed}
+                      autoTurntable={live3dTurntable}
+                      width={640}
+                      height={360}
+                      scrubNorm={live3dScrub}
+                      onTimeUpdate={(t, dur) => setLive3dTime({ t, dur })}
+                      className="block h-auto w-full"
+                    />
+                    {live3dLoading && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-slate-950/50">
+                        <Loader2 className="h-6 w-6 animate-spin text-emerald-400" />
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : sandboxMode === 'video' ? (
               <div className="overflow-hidden rounded-xl border border-indigo-500/35 bg-[#070A10] shadow-inner">
                 {videoViewMode === 'compare' ? (
                   <div className="grid grid-cols-1 gap-2 p-2 sm:grid-cols-2">
@@ -1649,9 +1795,80 @@ export function AnimationStudioStage({
               </div>
             )}
 
-            {/* Sandbox Controls / Video Controls + Virtual 8-Dir D-Pad */}
+            {/* Sandbox Controls / Live 3D Controls / Video Controls + Virtual 8-Dir D-Pad */}
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-12">
-              {sandboxMode === 'video' ? (
+              {sandboxMode === 'live3d' ? (
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-semibold text-emerald-200">
+                      实时 3D 骨骼播放（直接解析 {activeMotionMeta?.format.toUpperCase() || 'GLB'}，非视频录制）
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {live3dTime.t.toFixed(2)}s / {live3dTime.dur.toFixed(2)}s
+                    </span>
+                  </div>
+
+                  {/* Interactive Frame-by-Frame 3D Timeline Scrubber */}
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>逐帧拖动检查姿势</span>
+                      <span>
+                        {live3dScrub !== null ? '已定格当前帧（点播放恢复）' : '实时 60fps 播放中'}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      value={Math.round(
+                        (live3dScrub !== null
+                          ? live3dScrub
+                          : live3dTime.t / Math.max(0.1, live3dTime.dur)) * 1000
+                      )}
+                      onChange={(e) => {
+                        setLive3dPlaying(false)
+                        setLive3dScrub(Number(e.target.value) / 1000)
+                      }}
+                      className="w-full accent-emerald-400"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[11px] text-slate-400">播放倍速</span>
+                    <input
+                      type="range"
+                      min={0.4}
+                      max={1.6}
+                      step={0.1}
+                      value={live3dSpeed}
+                      onChange={(e) => setLive3dSpeed(Number(e.target.value))}
+                      className="min-w-[100px] flex-1 accent-emerald-400"
+                    />
+                    <span className="w-9 text-right font-mono text-[11px] text-emerald-300">
+                      {live3dSpeed.toFixed(1)}x
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setMotionLibraryOpen(true)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-indigo-400/45 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                    >
+                      <Search className="h-3 w-3" />
+                      搜索 / 换其他 3D 预设
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openVideoViewer(effectiveVideoDir, 'template')}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-amber-400/50 hover:text-amber-200"
+                    >
+                      <Film className="h-3 w-3 text-amber-300" />
+                      看送给 AI 的 3s 录制 MP4
+                    </button>
+                  </div>
+                </div>
+              ) : sandboxMode === 'video' ? (
                 <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="text-[11px] font-semibold text-slate-400">
@@ -1823,11 +2040,13 @@ export function AnimationStudioStage({
                 <div className="mb-1.5 flex items-center gap-1.5 text-[10px] text-slate-400">
                   <Keyboard className="h-3 w-3 text-cyan-400" />
                   <span>
-                    {sandboxMode === 'video'
-                      ? '点击切换 8 方向视频'
-                      : sandboxMode === 'treadmill'
-                        ? '点击切换 8 方向观察'
-                        : '按住方向键走动'}
+                    {sandboxMode === 'live3d'
+                      ? '点击瞬切 8 方向 3D 视角'
+                      : sandboxMode === 'video'
+                        ? '点击切换 8 方向视频'
+                        : sandboxMode === 'treadmill'
+                          ? '点击切换 8 方向观察'
+                          : '按住方向键走动'}
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
@@ -1840,6 +2059,8 @@ export function AnimationStudioStage({
                           onClick={() => {
                             if (sandboxMode === 'treadmill') {
                               setTreadmillWalking((w) => !w)
+                            } else if (sandboxMode === 'live3d') {
+                              setLive3dTurntable((v) => !v)
                             } else if (sandboxMode === 'video') {
                               setVideoViewMode((m) =>
                                 m === 'ai' ? 'template' : m === 'template' ? 'compare' : 'ai'
@@ -1850,14 +2071,22 @@ export function AnimationStudioStage({
                           }}
                           className="flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-900 font-mono text-[10px] text-slate-400 hover:text-white"
                           title={
-                            sandboxMode === 'video'
-                              ? '切换 AI 视频 / 3D 木偶 / 左右对比'
-                              : sandboxMode === 'treadmill'
-                                ? '暂停/恢复原地行走'
-                                : '停止持续行走'
+                            sandboxMode === 'live3d'
+                              ? '开启/关闭 8 方向自动旋转'
+                              : sandboxMode === 'video'
+                                ? '切换 AI 视频 / 录制参考 / 左右对比'
+                                : sandboxMode === 'treadmill'
+                                  ? '暂停/恢复原地行走'
+                                  : '停止持续行走'
                           }
                         >
-                          {sandboxMode === 'video' ? 'MP4' : isMoving ? '●' : 'IDLE'}
+                          {sandboxMode === 'live3d'
+                            ? '360°'
+                            : sandboxMode === 'video'
+                              ? 'MP4'
+                              : isMoving
+                                ? '●'
+                                : 'IDLE'}
                         </button>
                       )
                     }
@@ -1872,7 +2101,12 @@ export function AnimationStudioStage({
                         key={slot}
                         type="button"
                         onClick={() => {
-                          if (sandboxMode === 'treadmill' || sandboxMode === 'video') {
+                          if (
+                            sandboxMode === 'treadmill' ||
+                            sandboxMode === 'video' ||
+                            sandboxMode === 'live3d'
+                          ) {
+                            if (sandboxMode === 'live3d') setLive3dTurntable(false)
                             focusSandboxDirection(slot)
                           }
                         }}
