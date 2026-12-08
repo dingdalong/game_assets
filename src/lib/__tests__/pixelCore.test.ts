@@ -6,6 +6,7 @@ import {
   createPixelBuffer,
   getOpaqueBBox,
   hexToRgb,
+  measureCoreBodySpan,
   mirrorHorizontal,
   processSpriteBatch,
   quantizeGlobalPalette,
@@ -15,8 +16,11 @@ import {
 import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
 import { generateDemoPack } from '../demoSprites'
 import {
+  measureLowerHalfDiffRatio,
+  renderSingleWalkPoseGuideBase64,
   renderTurnaroundGuideBase64,
   renderWalkGaitGuideBase64,
+  stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
 import type { PixelProcessConfig } from '@shared/types'
 
@@ -145,6 +149,80 @@ describe('pixelCore true-pixel post-processing engine', () => {
     expect(sheet.width).toBe(64)
     expect(sheet.height).toBe(128)
   })
+
+  it('peels dark-purple AA fringe and enclosed magenta holes while preserving crimson cape pixels', () => {
+    // Use 240x240 high-res buffer to exercise multi-pass high-res AA fringe peeling
+    const buf = createPixelBuffer(240, 240)
+    fillRect(buf, 0, 0, 240, 240, '#FF00FF') // solid magenta background
+    // 2px anti-aliased dark-purple fringe band surrounding sprite (simulates AI dark outline + magenta AA)
+    fillRect(buf, 58, 58, 124, 124, '#7B2088')
+    fillRect(buf, 60, 60, 120, 120, '#1E1C2A') // crisp dark outline
+    fillRect(buf, 64, 64, 112, 112, '#D82436') // vibrant crimson battle cape (must survive intact!)
+    // Enclosed magenta gap trapped between arm & spear loop (with thin AA rim)
+    fillRect(buf, 100, 100, 24, 24, '#A812B0')
+    fillRect(buf, 102, 102, 20, 20, '#FF00FF')
+
+    const cleaned = removeChromaBackground(buf, '#FF00FF', 58, 65)
+
+    // Outer purple AA fringe band must be completely stripped
+    expect(cleaned.data[(58 * 240 + 100) * 4 + 3]).toBe(0)
+    expect(cleaned.data[(59 * 240 + 100) * 4 + 3]).toBe(0)
+    // Enclosed magenta hole and its purple AA rim must be cleared
+    expect(cleaned.data[(110 * 240 + 110) * 4 + 3]).toBe(0)
+    expect(cleaned.data[(100 * 240 + 110) * 4 + 3]).toBe(0)
+    // Crimson cape pixels must remain 100% opaque and true crimson
+    const capeIdx = (70 * 240 + 70) * 4
+    expect(cleaned.data[capeIdx + 3]).toBe(255)
+    expect(cleaned.data[capeIdx]).toBe(0xd8)
+    expect(cleaned.data[capeIdx + 1]).toBe(0x24)
+    expect(cleaned.data[capeIdx + 2]).toBe(0x36)
+  })
+
+  it('locks cross-direction core head-to-foot body height even when one angle has a tall thin spear and different scale', () => {
+    const makeChar = (bodyTopY: number, bodyH: number, bodyW: number, withTallSpear: boolean) => {
+      const b = createPixelBuffer(256, 256)
+      fillRect(b, 0, 0, 256, 256, '#FF00FF')
+      // Solid torso + legs block
+      fillRect(b, Math.round(128 - bodyW / 2), bodyTopY, bodyW, bodyH, '#446699')
+      if (withTallSpear) {
+        // Thin 4px-wide upright spear rising 36px above head crown
+        fillRect(b, Math.round(128 - bodyW / 2) - 10, bodyTopY - 36, 4, bodyH + 36, '#4DE8FF')
+      }
+      return b
+    }
+
+    // Direction S: tall body (160px) + tall upright spear; Direction N: 15% shorter body (136px)
+    const dirS = makeChar(66, 160, 72, true)
+    const dirN = makeChar(84, 136, 64, false)
+
+    const cfg: PixelProcessConfig = {
+      removeBackground: true,
+      chromaHex: '#FF00FF',
+      chromaTolerance: 58,
+      despillStrength: 65,
+      quantizeToGrid: true,
+      targetSize: 96,
+      sampleMethod: 'majority',
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: true,
+      footMarginPx: 2,
+      addOutline: false,
+      outlineColor: '#1E1C2A',
+    }
+
+    const res = processSpriteBatch([dirS, dirN], cfg, ['S', 'N'])
+    const spanS = measureCoreBodySpan(res.frames[0])!
+    const spanN = measureCoreBodySpan(res.frames[1])!
+
+    // Core body heights across directions must match closely (within +/- 2px)
+    expect(Math.abs(spanS.bodyHeight - spanN.bodyHeight)).toBeLessThanOrEqual(2)
+    // Foot baselines must both lock near y = 93
+    expect(Math.abs(spanS.coreMaxY - spanN.coreMaxY)).toBeLessThanOrEqual(2)
+    // Tall spear tip must remain inside canvas (not clipped off top)
+    expect(spanS.totalBBox.minY).toBeGreaterThanOrEqual(1)
+    expect(spanS.headClearance).toBeGreaterThanOrEqual(8)
+  })
 })
 
 describe('engine exporters & server template renderer', () => {
@@ -189,5 +267,23 @@ describe('engine exporters & server template renderer', () => {
     const walk6Png = PNG.sync.read(Buffer.from(renderWalkGaitGuideBase64('NW', 6), 'base64'))
     expect(walk6Png.width).toBe(768)
     expect(walk6Png.height).toBe(512)
+
+    const stepAB64 = renderSingleWalkPoseGuideBase64('E', 'step_a')
+    const stepBB64 = renderSingleWalkPoseGuideBase64('E', 'step_b')
+    const stepAPng = PNG.sync.read(Buffer.from(stepAB64, 'base64'))
+    const stepBPng = PNG.sync.read(Buffer.from(stepBB64, 'base64'))
+    expect(stepAPng.width).toBe(256)
+    expect(stepBPng.height).toBe(256)
+
+    const stepAUrl = `data:image/png;base64,${stepAB64}`
+    const stepBUrl = `data:image/png;base64,${stepBB64}`
+    const stitched = stitchHorizontalPngsToDataUrl([stepAUrl, stepAUrl, stepBUrl, stepAUrl], 384)
+    const stitchedPng = PNG.sync.read(Buffer.from(stitched.split(',')[1], 'base64'))
+    expect(stitchedPng.width).toBe(1536)
+    expect(stitchedPng.height).toBe(384)
+
+    // Identical frames yield 0 lower-half diff; opposite-leg step_a vs step_b yields clear diff
+    expect(measureLowerHalfDiffRatio(stepAUrl, stepAUrl, '#F5F7FA')).toBe(0)
+    expect(measureLowerHalfDiffRatio(stepAUrl, stepBUrl, '#F5F7FA')).toBeGreaterThan(0.35)
   })
 })

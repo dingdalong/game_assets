@@ -43,17 +43,18 @@ function setPx(png: PNG, x: number, y: number, c: RGBA): void {
 }
 
 function fillRect(png: PNG, x: number, y: number, w: number, h: number, c: RGBA): void {
-  for (let dy = 0; dy < h; dy++) {
-    for (let dx = 0; dx < w; dx++) {
+  for (let dy = 0; dy < Math.round(h); dy++) {
+    for (let dx = 0; dx < Math.round(w); dx++) {
       setPx(png, x + dx, y + dy, c)
     }
   }
 }
 
 function fillCircle(png: PNG, cx: number, cy: number, r: number, c: RGBA): void {
-  const r2 = r * r
-  for (let dy = -r; dy <= r; dy++) {
-    for (let dx = -r; dx <= r; dx++) {
+  const ir = Math.max(1, Math.round(r))
+  const r2 = ir * ir
+  for (let dy = -ir; dy <= ir; dy++) {
+    for (let dx = -ir; dx <= ir; dx++) {
       if (dx * dx + dy * dy <= r2) {
         setPx(png, cx + dx, cy + dy, c)
       }
@@ -61,7 +62,7 @@ function fillCircle(png: PNG, cx: number, cy: number, r: number, c: RGBA): void 
   }
 }
 
-function drawLine(
+function drawCapsule(
   png: PNG,
   x0: number,
   y0: number,
@@ -70,25 +71,29 @@ function drawLine(
   thickness: number,
   c: RGBA
 ): void {
-  const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1)
+  const steps = Math.max(Math.ceil(Math.hypot(x1 - x0, y1 - y0)), 1)
+  const radius = Math.max(1, Math.round(thickness / 2))
   for (let i = 0; i <= steps; i++) {
     const t = i / steps
-    const x = x0 + (x1 - x0) * t
-    const y = y0 + (y1 - y0) * t
-    fillCircle(png, x, y, Math.max(1, Math.floor(thickness / 2)), c)
+    fillCircle(png, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, radius, c)
   }
 }
 
 const GUIDE_BG: RGBA = { r: 245, g: 247, b: 250, a: 255 }
-const GUIDE_GRID: RGBA = { r: 205, g: 213, b: 224, a: 255 }
+const GUIDE_GRID: RGBA = { r: 210, g: 218, b: 228, a: 255 }
 const GUIDE_FLOOR: RGBA = { r: 148, g: 163, b: 184, a: 255 }
-const GUIDE_TORSO: RGBA = { r: 71, g: 85, b: 105, a: 255 }
-const GUIDE_HEAD: RGBA = { r: 51, g: 65, b: 85, a: 255 }
-const GUIDE_FACE_ARROW: RGBA = { r: 14, g: 165, b: 233, a: 255 }
-const GUIDE_LEFT_LIMB: RGBA = { r: 239, g: 68, b: 68, a: 255 } // Red = Left side
-const GUIDE_RIGHT_LIMB: RGBA = { r: 34, g: 197, b: 94, a: 255 } // Green = Right side
+const GUIDE_TORSO: RGBA = { r: 100, g: 116, b: 139, a: 255 }
+const GUIDE_HEAD: RGBA = { r: 71, g: 85, b: 105, a: 255 }
+const GUIDE_FACE_ARROW: RGBA = { r: 6, g: 182, b: 212, a: 255 }
 
-/** Direction angle in radians on top-down ground plane (0 = South/Down, PI/2 = East/Right) */
+// Depth-layered limb colors so the AI clearly sees WHICH leg/arm is foreground vs background:
+// FAR (shadowed background limb) = Dark Blue-Slate; NEAR (lit foreground limb) = Bright Amber-Orange
+const FAR_LIMB: RGBA = { r: 45, g: 62, b: 92, a: 255 }
+const FAR_BOOT: RGBA = { r: 24, g: 36, b: 58, a: 255 }
+const NEAR_LIMB: RGBA = { r: 245, g: 158, b: 11, a: 255 }
+const NEAR_BOOT: RGBA = { r: 194, g: 88, b: 12, a: 255 }
+
+/** Direction angle on top-down ground plane */
 const DIR_VECTOR: Record<Direction8, { vx: number; vy: number }> = {
   S: { vx: 0, vy: 1 },
   SE: { vx: 0.72, vy: 0.68 },
@@ -100,20 +105,28 @@ const DIR_VECTOR: Record<Direction8, { vx: number; vy: number }> = {
   SW: { vx: -0.72, vy: 0.68 },
 }
 
-function drawMannequinCell(
+interface GaitPoseSpec {
+  /** -1 = Left/Near leg far forward, 0 = Passing neutral, +1 = Right/Far leg far forward */
+  stride: number
+  /** Which leg is tucked/lifted while passing through neutral (-1 = left/near lifted, +1 = right/far lifted, 0 = idle) */
+  passingLift: -1 | 0 | 1
+  /** Vertical body bob in 256px reference units (negative = taller upright) */
+  bob: number
+}
+
+function drawLayeredMannequinCell(
   png: PNG,
   cellX: number,
   cellY: number,
   cellSize: number,
   direction: Direction8,
-  stridePhase: number, // -1 (left leg fwd) .. 0 (neutral) .. +1 (right leg fwd)
-  bobY: number
+  pose: GaitPoseSpec
 ): void {
   const cx = cellX + cellSize / 2
-  const floorY = cellY + cellSize * 0.84
-  const scale = cellSize / 256
+  const floorY = cellY + cellSize * 0.85
+  const s = cellSize / 256
 
-  // Cell divider border
+  // Subtle cell boundary
   for (let x = cellX; x < cellX + cellSize; x++) {
     setPx(png, x, cellY, GUIDE_GRID)
     setPx(png, x, cellY + cellSize - 1, GUIDE_GRID)
@@ -123,83 +136,172 @@ function drawMannequinCell(
     setPx(png, cellX + cellSize - 1, y, GUIDE_GRID)
   }
 
-  // Foot baseline dashed guide
-  for (let x = cellX + 20 * scale; x < cellX + cellSize - 20 * scale; x += 6) {
+  // Foot baseline & head-crown reference guide lines (keeps character height 100% locked!)
+  const headLineY = cellY + cellSize * 0.19
+  for (let x = cellX + 18 * s; x < cellX + cellSize - 18 * s; x += 6) {
     fillRect(png, x, floorY, 3, 2, GUIDE_FLOOR)
+    fillRect(png, x, headLineY, 3, 1, GUIDE_GRID)
   }
 
   const { vx, vy } = DIR_VECTOR[direction]
-  // Perpendicular shoulder axis
-  const perpX = vy
+  const isFrontBack = Math.abs(vx) < 0.25
   const isSide = Math.abs(vx) > 0.85
+  const facingDirX = vx === 0 ? 1 : Math.sign(vx)
 
-  const hipY = floorY - 58 * scale + bobY * scale
-  const shoulderY = floorY - 112 * scale + bobY * scale
-  const headY = floorY - 146 * scale + bobY * scale
+  const hipY = floorY - 62 * s + pose.bob * s
+  const shoulderY = floorY - 116 * s + pose.bob * s
+  const headY = floorY - 148 * s + pose.bob * s
 
-  const strideHoriz = stridePhase * 28 * scale * (isSide ? Math.sign(vx) : Math.abs(vx) * 0.85 * Math.sign(vx || 1))
-  const strideVert = stridePhase * 10 * scale * (Math.abs(vy) > 0.3 ? Math.sign(vy) : 0)
-  const liftL = stridePhase < -0.15 ? -10 * scale * Math.abs(stridePhase) : 0
-  const liftR = stridePhase > 0.15 ? -10 * scale * Math.abs(stridePhase) : 0
+  if (isFrontBack) {
+    // FRONT (S) / BACK (N): clear left-vs-right foot elevation & forward plant swap!
+    // Left limb = AMBER (left side of character), Right limb = DARK SLATE (right side of character)
+    const hipHalf = 15 * s
+    const shHalf = 23 * s
+    const lHipX = cx - hipHalf
+    const rHipX = cx + hipHalf
 
-  const hipOffsetX = perpX * 14 * scale
-  const shoulderOffsetX = perpX * 22 * scale
+    let lFootY = floorY
+    let rFootY = floorY
+    let lArmY = hipY + 12 * s
+    let rArmY = hipY + 12 * s
 
-  // Legs (left = red, right = green)
-  const lHipX = cx - hipOffsetX
-  const rHipX = cx + hipOffsetX
-  const lFootX = lHipX + strideHoriz
-  const rFootX = rHipX - strideHoriz
-  const lFootY = floorY + strideVert + liftL
-  const rFootY = floorY - strideVert + liftR
+    if (pose.stride < -0.2) {
+      // Contact A: Left foot planted LOW & forward, Right foot LIFTED HIGH off ground!
+      lFootY = floorY + 3 * s
+      rFootY = floorY - 26 * s * Math.abs(pose.stride)
+      rArmY = hipY + 18 * s // Right arm swings down/forward
+      lArmY = hipY - 4 * s // Left arm swings back/up
+    } else if (pose.stride > 0.2) {
+      // Contact B (STRICT OPPOSITE): Right foot planted LOW & forward, Left foot LIFTED HIGH!
+      rFootY = floorY + 3 * s
+      lFootY = floorY - 26 * s * Math.abs(pose.stride)
+      lArmY = hipY + 18 * s
+      rArmY = hipY - 4 * s
+    } else if (pose.passingLift !== 0) {
+      // Passing: slight lift on swinging foot
+      if (pose.passingLift < 0) lFootY = floorY - 6 * s
+      else rFootY = floorY - 6 * s
+    }
 
-  drawLine(png, lHipX, hipY, lFootX, lFootY, Math.round(10 * scale), GUIDE_LEFT_LIMB)
-  drawLine(png, rHipX, hipY, rFootX, rFootY, Math.round(10 * scale), GUIDE_RIGHT_LIMB)
+    // Draw both legs with distinct left/right colors & boots
+    const drawFrontLeg = (hx: number, fy: number, limbC: RGBA, bootC: RGBA) => {
+      const kneeY = (hipY + fy) / 2
+      drawCapsule(png, hx, hipY, hx, kneeY, 13 * s, limbC)
+      drawCapsule(png, hx, kneeY, hx, fy - 4 * s, 12 * s, limbC)
+      fillRect(png, hx - 9 * s, fy - 7 * s, 18 * s, 9 * s, bootC)
+    }
 
-  // Torso block
-  const torsoW = Math.round((isSide ? 28 : 44) * scale)
-  const torsoH = Math.round(56 * scale)
-  fillRect(png, cx - torsoW / 2, shoulderY, torsoW, torsoH, GUIDE_TORSO)
+    // Paint lifted back leg first, planted forward leg on top
+    if (lFootY < rFootY) {
+      drawFrontLeg(lHipX, lFootY, NEAR_LIMB, NEAR_BOOT)
+      drawFrontLeg(rHipX, rFootY, FAR_LIMB, FAR_BOOT)
+    } else {
+      drawFrontLeg(rHipX, rFootY, FAR_LIMB, FAR_BOOT)
+      drawFrontLeg(lHipX, lFootY, NEAR_LIMB, NEAR_BOOT)
+    }
 
-  // Arms swing opposite to legs
-  const armSwingX = -strideHoriz * 0.9
-  const armSwingY = -strideVert * 0.6
-  const lShX = cx - shoulderOffsetX
-  const rShX = cx + shoulderOffsetX
-  drawLine(
-    png,
-    lShX,
-    shoulderY + 6 * scale,
-    lShX + armSwingX,
-    hipY + 12 * scale + armSwingY,
-    Math.round(8 * scale),
-    GUIDE_LEFT_LIMB
-  )
-  drawLine(
-    png,
-    rShX,
-    shoulderY + 6 * scale,
-    rShX - armSwingX,
-    hipY + 12 * scale - armSwingY,
-    Math.round(8 * scale),
-    GUIDE_RIGHT_LIMB
-  )
+    // Torso
+    fillRect(png, cx - 22 * s, shoulderY, 44 * s, 56 * s, GUIDE_TORSO)
 
-  // Head
-  fillCircle(png, cx, headY, Math.round(24 * scale), GUIDE_HEAD)
+    // Arms (clearly swinging opposite to legs)
+    drawCapsule(png, cx - shHalf, shoulderY + 6 * s, cx - shHalf - 4 * s, lArmY, 11 * s, NEAR_LIMB)
+    drawCapsule(png, cx + shHalf, shoulderY + 6 * s, cx + shHalf + 4 * s, rArmY, 11 * s, FAR_LIMB)
+  } else {
+    // SIDE (E/W) & 3/4 DIAGONAL (SE/SW/NE/NW):
+    // Depth-layered silhouette!
+    // FAR limb (background, DARK BLUE-SLATE) is drawn BEHIND torso;
+    // NEAR limb (foreground, BRIGHT AMBER) is drawn IN FRONT OF torso!
+    const isBackDiag = vy < -0.3
+    const horizScale = isSide ? 1.0 : isBackDiag ? 0.55 : 0.8
+    const strideSpan = 42 * s * horizScale * facingDirX
+    const hipSep = isSide ? 2 * s : 12 * s
 
-  // Facing indicator arrow on head/chest (cyan)
-  const arrowStartX = cx + vx * 10 * scale
-  const arrowStartY = headY + vy * 8 * scale
-  const arrowEndX = cx + vx * 36 * scale
-  const arrowEndY = headY + vy * 24 * scale
-  drawLine(png, arrowStartX, arrowStartY, arrowEndX, arrowEndY, Math.round(6 * scale), GUIDE_FACE_ARROW)
-  fillCircle(png, arrowEndX, arrowEndY, Math.round(6 * scale), GUIDE_FACE_ARROW)
+    // Near leg advances when stride < 0 (Contact A); Far leg advances when stride > 0 (Contact B).
+    // For back-diagonal (NE/NW), invert lift so Step A lifts the near/back boot high (while far/front
+    // leg plants forward) and Step B plants the near/back leg firmly while lifting the far/front boot high!
+    const nearLead = isBackDiag ? pose.stride : -pose.stride
+    const farLead = isBackDiag ? -pose.stride : pose.stride
+
+    const nearHipX = cx - hipSep * 0.4 * facingDirX
+    const farHipX = cx + hipSep * 0.6 * facingDirX
+
+    const nearFootX = nearHipX + nearLead * strideSpan
+    const farFootX = farHipX + farLead * strideSpan
+
+    // Trailing leg lifts its heel cleanly off the floor; make lifted boot extra bold for clear alternation
+    const nearLift =
+      nearLead < -0.2
+        ? (isBackDiag ? 26 : 22) * s * Math.abs(nearLead)
+        : pose.passingLift < 0
+          ? 12 * s
+          : 0
+    const farLift =
+      farLead < -0.2
+        ? (isBackDiag ? 26 : 16) * s * Math.abs(farLead)
+        : pose.passingLift > 0
+          ? 12 * s
+          : 0
+
+    const nearFootY = floorY - nearLift
+    const farFootY = floorY - farLift
+
+    // Knee bends forward in facing direction when lifted/passing
+    const nearKneeX = (nearHipX + nearFootX) / 2 + (nearLift > 4 ? 12 * s * facingDirX : 4 * s * facingDirX)
+    const farKneeX = (farHipX + farFootX) / 2 + (farLift > 4 ? 10 * s * facingDirX : 4 * s * facingDirX)
+    const nearKneeY = (hipY + nearFootY) / 2 - nearLift * 0.25
+    const farKneeY = (hipY + farFootY) / 2 - farLift * 0.25
+
+    // Arms swing strictly OPPOSITE to their own side's leg (bold arm swing for clear visual alternation!)
+    const armSpan = 34 * s * horizScale * facingDirX
+    const nearHandX = cx - nearLead * armSpan
+    const farHandX = cx - farLead * armSpan
+    const nearHandY = hipY + 10 * s - Math.abs(nearLead) * 6 * s
+    const farHandY = hipY + 10 * s - Math.abs(farLead) * 6 * s
+
+    // 1. FAR (Background) Leg & Arm — DARK BLUE-SLATE
+    drawCapsule(png, farHipX, hipY, farKneeX, farKneeY, 13 * s, FAR_LIMB)
+    drawCapsule(png, farKneeX, farKneeY, farFootX, farFootY - 4 * s, 12 * s, FAR_LIMB)
+    fillRect(
+      png,
+      farFootX - (facingDirX > 0 ? 6 : 14) * s,
+      farFootY - 7 * s,
+      20 * s,
+      9 * s,
+      FAR_BOOT
+    )
+    drawCapsule(png, farHipX, shoulderY + 7 * s, farHandX, farHandY, 10 * s, FAR_LIMB)
+
+    // 2. Torso Block
+    const torsoW = Math.round((isSide ? 28 : 38) * s)
+    fillRect(png, cx - torsoW / 2, shoulderY, torsoW, 56 * s, GUIDE_TORSO)
+
+    // 3. NEAR (Foreground) Leg & Arm — BRIGHT AMBER-ORANGE (drawn ON TOP of torso!)
+    drawCapsule(png, nearHipX, hipY, nearKneeX, nearKneeY, 14 * s, NEAR_LIMB)
+    drawCapsule(png, nearKneeX, nearKneeY, nearFootX, nearFootY - 4 * s, 13 * s, NEAR_LIMB)
+    fillRect(
+      png,
+      nearFootX - (facingDirX > 0 ? 6 : 14) * s,
+      nearFootY - 7 * s,
+      20 * s,
+      9 * s,
+      NEAR_BOOT
+    )
+    drawCapsule(png, nearHipX, shoulderY + 7 * s, nearHandX, nearHandY, 11 * s, NEAR_LIMB)
+  }
+
+  // Head + Cyan Facing Arrow
+  fillCircle(png, cx, headY, 23 * s, GUIDE_HEAD)
+  const arrowStartX = cx + vx * 8 * s
+  const arrowStartY = headY + vy * 8 * s
+  const arrowEndX = cx + vx * 36 * s
+  const arrowEndY = headY + vy * 24 * s
+  drawCapsule(png, arrowStartX, arrowStartY, arrowEndX, arrowEndY, 6 * s, GUIDE_FACE_ARROW)
+  fillCircle(png, arrowEndX, arrowEndY, 6 * s, GUIDE_FACE_ARROW)
 }
 
 /**
- * Render a clean horizontal turnaround layout guide (4:1 or 8:1) showing equal cells,
- * foot baseline, and facing direction arrows for Nano Banana 2.1 multi-ref guidance.
+ * Render a clean horizontal turnaround layout guide (1:1, 4:1, or 8:1) showing equal cells,
+ * foot baseline, head crown line, and facing direction arrows for Nano Banana 2.1 guidance.
  */
 export function renderTurnaroundGuideBase64(directions: readonly Direction8[]): string {
   const cellSize = 256
@@ -208,16 +310,20 @@ export function renderTurnaroundGuideBase64(directions: readonly Direction8[]): 
   const png = createCanvas(width, height, GUIDE_BG)
 
   directions.forEach((dir, idx) => {
-    drawMannequinCell(png, idx * cellSize, 0, cellSize, dir, 0, 0)
+    drawLayeredMannequinCell(png, idx * cellSize, 0, cellSize, dir, {
+      stride: 0,
+      passingLift: 0,
+      bob: 0,
+    })
   })
 
   return PNG.sync.write(png).toString('base64')
 }
 
 /**
- * Render a walk-cycle gait phase guide PNG:
- * - 4 frames: 4:1 strip (1024x256)
- * - 6 frames: 3:2 grid (768x512, 3 cols x 2 rows)
+ * Render a depth-layered walk-cycle gait blueprint PNG:
+ * - 4 frames: single-row `4:1` strip (1024x256) with unmistakable opposite-leg alternation (F1 vs F3)
+ * - 6 frames: `3:2` grid (768x512, 3 cols x 2 rows)
  */
 export function renderWalkGaitGuideBase64(
   direction: Direction8,
@@ -228,20 +334,20 @@ export function renderWalkGaitGuideBase64(
   const rows = frameCount === 4 ? 1 : 2
   const png = createCanvas(cols * cellSize, rows * cellSize, GUIDE_BG)
 
-  const phases4: { stride: number; bob: number }[] = [
-    { stride: -1.0, bob: 3 }, // Contact Left foot forward
-    { stride: 0.0, bob: -3 }, // Passing / Neutral upright
-    { stride: 1.0, bob: 3 }, // Contact Right foot forward
-    { stride: 0.0, bob: -3 }, // Passing / Neutral opposite
+  const phases4: GaitPoseSpec[] = [
+    { stride: -1.0, passingLift: 0, bob: 4 }, // F1: Contact A (Left / Near-Amber leg far forward, Far-Slate leg back)
+    { stride: 0.0, passingLift: 1, bob: -6 }, // F2: Passing A (Tall upright, Near leg supporting, Far leg passing)
+    { stride: 1.0, passingLift: 0, bob: 4 }, // F3: Contact B (STRICT OPPOSITE! Far-Slate leg far forward, Near-Amber leg back)
+    { stride: 0.0, passingLift: -1, bob: -6 }, // F4: Passing B (Tall upright, Far leg supporting, Near leg passing)
   ]
 
-  const phases6: { stride: number; bob: number }[] = [
-    { stride: -1.0, bob: 4 }, // Contact L
-    { stride: -0.55, bob: 6 }, // Down L
-    { stride: 0.0, bob: -4 }, // Passing L
-    { stride: 1.0, bob: 4 }, // Contact R
-    { stride: 0.55, bob: 6 }, // Down R
-    { stride: 0.0, bob: -4 }, // Passing R
+  const phases6: GaitPoseSpec[] = [
+    { stride: -1.0, passingLift: 0, bob: 4 },
+    { stride: -0.55, passingLift: 0, bob: 6 },
+    { stride: 0.0, passingLift: 1, bob: -6 },
+    { stride: 1.0, passingLift: 0, bob: 4 },
+    { stride: 0.55, passingLift: 0, bob: 6 },
+    { stride: 0.0, passingLift: -1, bob: -6 },
   ]
 
   const phases = frameCount === 4 ? phases4 : phases6
@@ -249,10 +355,113 @@ export function renderWalkGaitGuideBase64(
   phases.forEach((p, idx) => {
     const col = idx % cols
     const row = Math.floor(idx / cols)
-    drawMannequinCell(png, col * cellSize, row * cellSize, cellSize, direction, p.stride, p.bob)
+    drawLayeredMannequinCell(png, col * cellSize, row * cellSize, cellSize, direction, p)
   })
 
   return PNG.sync.write(png).toString('base64')
+}
+
+/**
+ * Render a single 1:1 (256x256) depth-layered pose blueprint for contrastive keyframe walk synthesis.
+ * - `step_a`: Left / Near-Amber leg forward or planted, Right / Far-Slate leg back or lifted high.
+ * - `step_b`: STRICT OPPOSITE — Right / Far-Slate leg forward or planted, Left / Near-Amber leg back or lifted high.
+ */
+export function renderSingleWalkPoseGuideBase64(
+  direction: Direction8,
+  phase: 'step_a' | 'step_b'
+): string {
+  const cellSize = 256
+  const png = createCanvas(cellSize, cellSize, GUIDE_BG)
+  drawLayeredMannequinCell(png, 0, 0, cellSize, direction, {
+    stride: phase === 'step_a' ? -1.0 : 1.0,
+    passingLift: 0,
+    bob: 4,
+  })
+  return PNG.sync.write(png).toString('base64')
+}
+
+function decodePngDataUrl(dataUrl: string): PNG {
+  const match = dataUrl.match(/^data:[^;]+;base64,(.+)$/)
+  const b64 = match ? match[1] : dataUrl
+  return PNG.sync.read(Buffer.from(b64, 'base64'))
+}
+
+/**
+ * Stitch N square (1:1) PNG data URLs horizontally into one crisp uniform horizontal sprite strip
+ * using exact nearest-neighbor sampling (zero interpolation blur).
+ */
+export function stitchHorizontalPngsToDataUrl(frameDataUrls: string[], cellSize = 384): string {
+  const frames = frameDataUrls.map(decodePngDataUrl)
+  const out = new PNG({ width: frames.length * cellSize, height: cellSize })
+
+  frames.forEach((src, frameIdx) => {
+    const xOffset = frameIdx * cellSize
+    for (let y = 0; y < cellSize; y++) {
+      const sy = Math.min(src.height - 1, Math.floor((y * src.height) / cellSize))
+      for (let x = 0; x < cellSize; x++) {
+        const sx = Math.min(src.width - 1, Math.floor((x * src.width) / cellSize))
+        const sp = (sy * src.width + sx) * 4
+        const dp = (y * out.width + (xOffset + x)) * 4
+        out.data[dp] = src.data[sp]
+        out.data[dp + 1] = src.data[sp + 1]
+        out.data[dp + 2] = src.data[sp + 2]
+        out.data[dp + 3] = src.data[sp + 3]
+      }
+    }
+  })
+
+  return `data:image/png;base64,${PNG.sync.write(out).toString('base64')}`
+}
+
+/**
+ * Measure how strongly the lower half (legs/boots/skirt, y >= 50%) changed between Step A and Step B.
+ * Returns a ratio in [0, 1] over foreground lower-body pixels; low values (< 0.20) indicate
+ * copy-paste hopping instead of genuine left/right foot alternation.
+ */
+export function measureLowerHalfDiffRatio(
+  dataUrlA: string,
+  dataUrlB: string,
+  chromaHex: string
+): number {
+  try {
+    const a = decodePngDataUrl(dataUrlA)
+    const b = decodePngDataUrl(dataUrlB)
+    const bg = hexToRgb(chromaHex)
+    const sampleSize = 96
+    let unionFg = 0
+    let diffFg = 0
+
+    const isFg = (png: PNG, x: number, y: number): { fg: boolean; r: number; g: number; b: number } => {
+      const sx = Math.min(png.width - 1, Math.floor((x * png.width) / sampleSize))
+      const sy = Math.min(png.height - 1, Math.floor((y * png.height) / sampleSize))
+      const p = (sy * png.width + sx) * 4
+      const r = png.data[p]
+      const g = png.data[p + 1]
+      const bl = png.data[p + 2]
+      const al = png.data[p + 3]
+      if (al < 128) return { fg: false, r, g, b: bl }
+      const dist = Math.hypot(r - bg.r, g - bg.g, bl - bg.b)
+      return { fg: dist > 75, r, g, b: bl }
+    }
+
+    for (let y = Math.floor(sampleSize * 0.52); y < sampleSize; y++) {
+      for (let x = 0; x < sampleSize; x++) {
+        const pa = isFg(a, x, y)
+        const pb = isFg(b, x, y)
+        if (!pa.fg && !pb.fg) continue
+        unionFg++
+        if (pa.fg !== pb.fg) {
+          diffFg++
+        } else if (Math.hypot(pa.r - pb.r, pa.g - pb.g, pa.b - pb.b) > 55) {
+          diffFg++
+        }
+      }
+    }
+
+    return unionFg > 0 ? diffFg / unionFg : 0
+  } catch {
+    return 1
+  }
 }
 
 export function getChromaRgb(hex: string): RGBA {

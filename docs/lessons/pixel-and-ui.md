@@ -1,3 +1,35 @@
 # 像素后处理与前端导出
 
 记录 `pixelCore` 算法、Canvas/视频抽帧、Godot/Atlas/GIF 导出以及 Vite + Express 前后端联调中的隐蔽踩坑。
+
+<a id="l-004"></a>
+
+### L-004 `package.json` 必须显式保留 `browserslist` 防止 Vite 开发态 500 白屏
+
+根目录 `package.json` 缺少 `browserslist` 时，`@vitejs/plugin-react` 内的 Babel 编译目标解析会向上级父目录逐层查找配置，在受限或沙盒环境下读取用户主目录触发 `EPERM`，导致首页返回 200 但 `/src/main.tsx` 返回 500 白屏；保留显式 `browserslist` 字段，并在调整依赖或打包配置后用浏览器访问本地开发页回归验证。 [package.json](../../package.json)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-005"></a>
+
+### L-005 非正方形精灵总表 `<canvas>` 预览禁止混用固定 `width` 与 `max-h`
+
+给 8×4 / 8×6 竖长精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 4 步沙盒页核对总表渲染宽高比与原始像素比一致。 [SandboxStage.tsx](../../src/components/SandboxStage.tsx)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-007"></a>
+
+### L-007 去背必须做多轮前沿紫边剥离，且内嵌孔清理需设高色差门槛保护内部宝石
+
+暗色描边与 `#FF00FF` 洋红背景抗锯齿混合会产生深紫边缘块（如 `#6F257E`/`#870E95`），单纯靠 RGB 距离泛洪去不掉；但若直接放宽内部色偏阈值又会误挖角色胸甲内受保护的紫/粉色宝石（如 `#CC44AA`）。去背应结合带 `|R-B|` 绯红保护的多轮前沿剥离，以及仅针对高色键纯度微孔的内嵌清理门槛（`d <= tol * 0.95 || (d <= max(95, tol * 1.5) && excess >= 145)`），修改后必须同时通过受保护内嵌宝石测试与实图 48 色紫边零残留校验。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-008"></a>
+
+### L-008 跨方向身高对齐须按方向组归一化「头顶到脚底」核心身高，避开长武器干扰
+
+全方向共用同一缩放系数且按全图总包围盒测高时，高举的长枪/法杖会把人物拉矮，且各方向 AI 原生 ±10% 的比例漂移会被原样保留；应使用 `measureCoreBodySpan` 按水平行宽阈值跳过细长武器尖端（顶部 `>= 25%`、底部 `>= 7%` 兼顾高抬膝单脚落地与约 3% 细枪尾），并在 `processSpriteBatch(..., groupIds)` 中按方向组中位核心身高独立缩放，同时预留武器顶部余量防止裁切，改动后需校验 5 方向核心身高差在 ±2px 内。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
+
+Verified · Seen: 1× (2026-12-08)

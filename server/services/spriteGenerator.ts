@@ -21,8 +21,11 @@ import {
 } from './geminiClient.js'
 import {
   compactReferencePngBase64,
+  measureLowerHalfDiffRatio,
+  renderSingleWalkPoseGuideBase64,
   renderTurnaroundGuideBase64,
   renderWalkGaitGuideBase64,
+  stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
 
 const CHROMA_NAMES: Record<ChromaKeyColor, string> = {
@@ -333,8 +336,185 @@ CRITICAL CONSISTENCY:
 }
 
 /**
+ * Generate a single 1:1 contrastive walk keyframe (Step A or Step B) from the direction anchor.
+ * Step B receives Step A as a direct visual reference so the model explicitly swaps opposite legs
+ * instead of copy-pasting the same stride (which breaks multi-panel single-shot 4:1 strips).
+ */
+async function generateContrastiveWalkKeyframe(params: {
+  anchorDataUrl: string
+  stepADataUrl?: string
+  direction: Direction8
+  phase: 'step_a' | 'step_b'
+  config: CharacterConfig
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  settings: ModelSettings
+  extraEmphasis?: boolean
+}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+  const ai = createGeminiClient()
+  const {
+    anchorDataUrl,
+    stepADataUrl,
+    direction,
+    phase,
+    config,
+    bible,
+    chromaHex,
+    settings,
+    extraEmphasis = false,
+  } = params
+
+  const rawAnchor = parseDataUrl(anchorDataUrl)
+  const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
+  const poseGuideBase64 = renderSingleWalkPoseGuideBase64(direction, phase)
+  const isFrontOrBack = direction === 'S' || direction === 'N'
+  const isBackDiagonal = direction === 'NE' || direction === 'NW'
+  const isFrontDiagonal = direction === 'SE' || direction === 'SW'
+  const isFacingLeft = direction === 'W' || direction === 'SW' || direction === 'NW'
+  const fwdWord = isFacingLeft ? 'LEFT' : 'RIGHT'
+  const backWord = isFacingLeft ? 'RIGHT' : 'LEFT'
+  const keyframeSize: '1K' | '2K' = '1K'
+
+  const inputParts: Array<
+    | { type: 'image'; data: string; mime_type: string }
+    | { type: 'text'; text: string }
+  > = [{ type: 'image', data: anchor.data, mime_type: anchor.mime_type }]
+
+  let prompt: string
+  if (phase === 'step_a') {
+    inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
+    const poseInstruction = isFrontOrBack
+      ? `POSE — WALK STEP A (VIEWER'S-LEFT LEG PLANTED, VIEWER'S-RIGHT KNEE LIFTED HIGH):
+- Keep the viewer's-LEFT leg straight and firmly planted DOWN on the ground line.
+- Bend the viewer's-RIGHT knee sharply UP so the viewer's-RIGHT boot is lifted clearly HIGH off the ground — leaving a visible, unmistakable empty gap of ${CHROMA_NAMES[chromaHex]} beneath the lifted viewer's-RIGHT boot (clearly higher than the viewer's-LEFT boot!).
+- Swing any free arm naturally in counter-motion and sway the cape/skirt hem slightly.`
+      : isBackDiagonal
+        ? `POSE — WALK STEP A (BACK-DIAGONAL: FAR/${fwdWord} LEG PLANTED FORWARD, NEAR/${backWord} BOOT KICKED BACK WITH SOLE UP):
+- Extend the viewer's-${fwdWord} leg straight and firmly PLANTED DOWN on the ground line toward the ${fwdWord}.
+- Bend the viewer's-${backWord} knee sharply BACK toward the ${backWord} so the viewer's-${backWord} boot is lifted clearly OFF THE GROUND showing its dark sole behind the billowing cape!
+- Keep the weapon/arm steady and let the cape billow toward the ${backWord}.`
+        : `POSE — WALK STEP A (NEAR FOREGROUND LEG STRIDING WIDE FORWARD TOWARD THE ${fwdWord}):
+- Extend the NEAR (foreground, brightly lit) leg (AMBER in Image 2, connected to the foreground hip tasset!) wide FORWARD toward the ${fwdWord}, foot planted firmly ahead.
+- Kick the FAR (background, darker shadowed) leg (DARK SLATE in Image 2) wide BACKWARD toward the ${backWord} behind the body with its heel lifted off the ground.
+- DEPTH SHADING RULE: Shade the FAR background leg noticeably darker/shadowed behind the torso/tabard and keep the NEAR foreground leg bright in front!
+- Swing any free foreground arm WIDE BACKWARD behind the hip and let the cape billow dynamically.`
+
+    prompt = `Edit the standing pixel art sprite in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step A**) facing ${DIRECTION_ANGLES_EN[direction]}.
+
+INPUT IMAGES:
+- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon position/style, viewing angle, character height, pixel block scale, and locked palette (${bible.colorPalette.join(', ')}).
+- Image 2: Single-frame depth-layered pose blueprint (AMBER = foreground/viewer-left limb, DARK SLATE = background/viewer-right limb). Follow ONLY the leg stride and arm swing posture from Image 2 — NEVER draw any mannequin, amber/slate dummy shapes, lines, or arrows!
+
+${poseInstruction}
+
+STRICT RULES:
+1. Keep the character strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same scale and horizontal framing as Image 1 (only legs, hip armor/tassets, boots, arms, and trailing cape move!).
+2. Keep head, hair, face, chestplate, and weapon crisp and razor-sharp — ZERO motion blur, ZERO floating/duplicated limbs.
+3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
+4. ${buildBackgroundRules(chromaHex)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+  } else {
+    // For Front/Back (S/N), showing Step A as Image 2 works brilliantly to trigger exact left/right reversal.
+    // For Side/Diagonal (E/SE/NE/W/SW/NW), DO NOT pass Step A image so the model never copy-pastes Step A's
+    // identical scissor silhouette — instead drive directly from Anchor (Image 1) + bold Step B blueprint (Image 2)!
+    const emphasisBanner = extraEmphasis
+      ? '\nCRITICAL RETRY WARNING: Exaggerate the backward knee-bend, high lifted boot heel, dark-vs-bright leg depth shading, and forward arm swing MUCH MORE BOLDLY!\n'
+      : ''
+
+    if (isFrontOrBack) {
+      if (!stepADataUrl) {
+        throw new Error('Contrastive Step B requires Step A reference image for front/back views.')
+      }
+      const rawStepA = parseDataUrl(stepADataUrl)
+      const stepA = compactReferencePngBase64(rawStepA.data, rawStepA.mime_type, 512)
+      inputParts.push({ type: 'image', data: stepA.data, mime_type: stepA.mime_type })
+      inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
+
+      prompt = `Edit the standing pixel art sprite in Image 1 into **Walk Step B** — the **EXACT OPPOSITE STRIDE** of Image 2 — facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
+
+INPUT IMAGES:
+- Image 1: Neutral Standing Anchor facing ${direction} (lock exact character identity, head, hair, armor, weapon, height, and pixel style).
+- Image 2: Walk Step A (ALREADY GENERATED). Your output MUST be the exact opposite half of the walk cycle from Image 2 so alternating Image 2 and your output shows genuine left-right-left-right stepping!
+- Image 3: Single-frame pose blueprint for Walk Step B (AMBER = viewer-left limb, DARK SLATE = viewer-right limb). Match Image 3's swapped leg/arm pose — NEVER draw any mannequin, lines, or arrows!
+
+REQUIRED OPPOSITE POSE — WALK STEP B (STRICT LEFT-RIGHT REVERSE OF IMAGE 2!):
+- LOOK AT IMAGE 2: In Image 2, the viewer's-LEFT boot is planted LOW on the ground and the viewer's-RIGHT boot is lifted HIGH.
+- YOU MUST COMPLETELY SWAP THEM: Now plant the viewer's-RIGHT leg straight and firmly LOW on the ground baseline, and bend the viewer's-LEFT knee (even if that side holds the weapon/spear!) sharply UP so the **viewer's-LEFT boot is lifted clearly HIGH off the ground**, leaving a big unmistakable empty gap of ${CHROMA_NAMES[chromaHex]} beneath the viewer's-LEFT boot (visibly MUCH higher than the viewer's-RIGHT boot!).
+- Reverse the arm swing and subtle hip/cape sway compared to Image 2. NEVER copy Image 2's leg pose!
+
+STRICT RULES:
+1. Stay strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and crisp pixel-art sharpness as Image 1.
+2. ZERO motion blur, ZERO floating/duplicated limbs, ZERO broken weapon shafts.
+3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}; locked palette: ${bible.colorPalette.join(', ')}.
+4. ${buildBackgroundRules(chromaHex)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+    } else {
+      inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
+
+      const sideStepBDesc = isBackDiagonal
+        ? `POSE — WALK STEP B (BACK-DIAGONAL OPPOSITE STEP: VIEWER'S-${backWord} LEG PLANTED LOW, VIEWER'S-${fwdWord} BOOT LIFTED HIGH SHOWING SOLE!):
+- Plant the viewer's-${backWord} leg straight and firmly DOWN on the ground baseline (supporting all body weight beneath the cape!).
+- Bend the viewer's-${fwdWord} leg (the weapon/spear side!) sharply UP at the knee so the **viewer's-${fwdWord} boot is lifted clearly HIGH off the ground** showing the dark boot sole (leaving a clear empty ${CHROMA_NAMES[chromaHex]} height gap underneath the viewer's-${fwdWord} boot, visibly MUCH higher than the grounded viewer's-${backWord} boot!).
+- Shift the cape hem slightly outward to expose the lifted viewer's-${fwdWord} boot cleanly.`
+        : isFrontDiagonal
+          ? `POSE — WALK STEP B (3/4 FRONT-DIAGONAL: FREE FOREGROUND ARM SWUNG WIDE FORWARD, NEAR/${backWord} LEG KICKED BACK WITH HIGH LIFTED HEEL, FAR/${fwdWord} LEG STEPPING FORWARD!):
+- **FREE FOREGROUND ARM (HUGE VISUAL CUE!)**: Swing the free foreground arm (AMBER arm in Image 2, the arm NOT holding the weapon) **CLEARLY FORWARD across the front of the hip/waist** (bent slightly at the elbow, hand reaching forward in front of the belt/red tabard — DO NOT leave it hanging back!).
+- **NEAR FOREGROUND LEG (viewer's-${backWord} hip, bright foreground armor)**: Kick the NEAR foreground leg **WIDE BACKWARD toward the ${backWord}** with the knee bent and the bright foreground boot lifted clearly HIGH off the floor (heel raised high, leaving a clear gap under the rear boot; sweep the foreground hip tasset plate backward!).
+- **FAR BACKGROUND LEG (viewer's-${fwdWord} hip, weapon side)**: Extend the FAR leg **WIDE FORWARD toward the ${fwdWord}** ahead of the waist tabard, shaded noticeably darker behind the tabard, with the forward boot planted firmly on the ground baseline!`
+          : `POSE — WALK STEP B (PURE SIDE PROFILE: NEAR FOREGROUND LEG KICKED WIDE BACK WITH HIGH LIFTED HEEL, DARK SHADOWED FAR LEG STEPPING WIDE FORWARD!):
+- **NEAR FOREGROUND LEG (AMBER in Image 2 — bright foreground silver greave & foreground hip tasset!)**: Swing the ENTIRE bright foreground leg **WIDE BACKWARD toward the ${backWord}** behind the body! Angle the foreground hip tasset plate BACKWARD, bend the knee, and lift the bright foreground boot **HIGH off the floor behind her** (heel raised high showing a clear vertical gap above the floor!).
+- **FAR BACKGROUND LEG (DARK SLATE in Image 2 — MUST BE CLEARLY SHADED DARKER!)**: Extend the FAR background leg **WIDE FORWARD toward the ${fwdWord}** ahead of the torso/hip, emerging from BEHIND the foreground hip armor and shaded in **visibly darker slate/shadow armor tones** with its boot planted firmly ahead on the ground baseline!
+- **WEAPON / ARM & CAPE COUNTER-SWING**: Push the weapon/foreground hand slightly further FORWARD toward the ${fwdWord} (arm slightly straighter) and whip the crimson cape higher behind the bent foreground leg so the silhouette is unmistakably different from a near-leg-forward stride!`
+
+      prompt = `Edit the standing pixel art sprite in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step B — Opposite Far-Leg Forward Stride**) facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
+
+INPUT IMAGES:
+- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon style, viewing angle, character height, pixel block scale, and locked palette (${bible.colorPalette.join(', ')}).
+- Image 2: Single-frame depth-layered pose blueprint for Walk Step B (**AMBER = BRIGHT FOREGROUND NEAR-SIDE leg & arm**, **DARK BLUE-SLATE = SHADOWED BACKGROUND FAR-SIDE leg & arm**). Look closely at Image 2: the AMBER foreground leg kicks FAR BACK with lifted heel, the AMBER foreground arm swings FORWARD, and the DARK SLATE background leg steps FAR FORWARD! Follow this EXACT posture — NEVER draw any mannequin, amber/slate dummy shapes, lines, or arrows!
+
+${sideStepBDesc}
+
+STRICT RULES:
+1. Keep the character strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and crisp pixel-art sharpness as Image 1.
+2. ZERO motion blur, ZERO floating/duplicated limbs, ZERO broken weapon shafts.
+3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
+4. ${buildBackgroundRules(chromaHex)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+    }
+  }
+
+  inputParts.push({ type: 'text', text: prompt })
+
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: settings.imageModel,
+      input: toUserInput(inputParts) as never,
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: '1:1',
+        image_size: keyframeSize,
+      } as never,
+    })
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`${direction} 方向行走关键帧 (${phase}) 生成失败：模型未返回图像。`)
+  }
+
+  return {
+    interactionId: (interaction as { id?: string }).id || '',
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, keyframeSize),
+  }
+}
+
+/**
  * Generate a seamless walk-cycle sprite strip for ONE direction:
- * - 4 frames: `4:1` strip (4 equal square columns)
+ * - 4 frames: Contrastive 1:1 Keyframe Synthesis (`Step A` -> explicit opposite `Step B` with
+ *   anti-copy lower-body check, stitched with `Anchor` as `[Step A, Anchor, Step B, Anchor]`
+ *   into a razor-sharp 4:1 strip — eliminates 4:1 blur and single-leg hopping!).
  * - 6 frames: `3:2` grid (3 columns x 2 rows)
  */
 export async function generateWalkStrip(params: {
@@ -346,52 +526,111 @@ export async function generateWalkStrip(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
 }): Promise<WalkStripResult> {
-  const ai = createGeminiClient()
   const { masterDataUrl, anchorDataUrl, direction, config, bible, chromaHex, settings } = params
+
+  // 4-frame walk cycle: Contrastive 1:1 Keyframe Synthesis -> [Step A, Anchor, Step B, Anchor]
+  if (config.walkFrameCount === 4) {
+    const stepA = await generateContrastiveWalkKeyframe({
+      anchorDataUrl,
+      direction,
+      phase: 'step_a',
+      config,
+      bible,
+      chromaHex,
+      settings,
+    })
+
+    let stepB = await generateContrastiveWalkKeyframe({
+      anchorDataUrl,
+      stepADataUrl: stepA.imageDataUrl,
+      direction,
+      phase: 'step_b',
+      config,
+      bible,
+      chromaHex,
+      settings,
+    })
+
+    let totalCost = stepA.estimatedCostUsd + stepB.estimatedCostUsd
+    let swapScore = measureLowerHalfDiffRatio(stepA.imageDataUrl, stepB.imageDataUrl, chromaHex)
+
+    // Guard against copy-paste hopping: if lower-body delta between Step A & Step B is too small,
+    // automatically retry Step B once with stronger opposite-leg emphasis and pick the better swap.
+    if (swapScore < 0.22) {
+      const retryB = await generateContrastiveWalkKeyframe({
+        anchorDataUrl,
+        stepADataUrl: stepA.imageDataUrl,
+        direction,
+        phase: 'step_b',
+        config,
+        bible,
+        chromaHex,
+        settings,
+        extraEmphasis: true,
+      })
+      totalCost += retryB.estimatedCostUsd
+      const retryScore = measureLowerHalfDiffRatio(stepA.imageDataUrl, retryB.imageDataUrl, chromaHex)
+      if (retryScore > swapScore) {
+        stepB = retryB
+        swapScore = retryScore
+      }
+    }
+
+    const cellSize = config.spriteSize >= 96 ? 384 : 256
+    const stripDataUrl = stitchHorizontalPngsToDataUrl(
+      [stepA.imageDataUrl, anchorDataUrl, stepB.imageDataUrl, anchorDataUrl],
+      cellSize
+    )
+
+    return {
+      direction,
+      interactionId: stepB.interactionId || stepA.interactionId,
+      stripDataUrl,
+      cols: 4,
+      rows: 1,
+      frameCount: 4,
+      chromaHex,
+      estimatedCostUsd: Number(totalCost.toFixed(4)),
+    }
+  }
+
+  // 6-frame walk cycle: single 3:2 grid
+  const ai = createGeminiClient()
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const rawAnchor = parseDataUrl(anchorDataUrl)
   const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
   const gaitGuideBase64 = renderWalkGaitGuideBase64(direction, config.walkFrameCount)
 
-  const cols = config.walkFrameCount === 4 ? 4 : 3
-  const rows = config.walkFrameCount === 4 ? 1 : 2
-  const aspectRatio = config.walkFrameCount === 4 ? '4:1' : '3:2'
+  const cols = 3
+  const rows = 2
+  const aspectRatio = '3:2'
 
-  const frameDesc =
-    config.walkFrameCount === 4
-      ? `Arrange 4 equal-width square frames left-to-right in a single horizontal row (4 columns x 1 row) for a seamless looping RPG walk cycle:
-- Frame 1 (Far Left): Contact A — left foot stepped forward, right foot back, right arm forward, left arm back, torso slightly lowered 1 pixel.
-- Frame 2 (Middle-Left): Passing A — feet passing near center, legs mostly straight, character upright 1 pixel higher.
-- Frame 3 (Middle-Right): Contact B — right foot stepped forward, left foot back, left arm forward, right arm back, torso slightly lowered 1 pixel.
-- Frame 4 (Far Right): Passing B — feet passing near center completing the loop smoothly back into Frame 1, character upright 1 pixel higher.`
-      : `Arrange 6 equal square frames in a strict 3 columns x 2 rows grid (Row 1: frames 1-3 left to right; Row 2: frames 4-6 left to right) for a smooth 6-frame looping RPG walk cycle:
-- Frame 1 (Top-Left): Left foot forward contact stride.
-- Frame 2 (Top-Center): Weight shift / down recoil on left leg.
-- Frame 3 (Top-Right): Passing upright upright stance, right foot lifting through.
-- Frame 4 (Bottom-Left): Right foot forward contact stride.
-- Frame 5 (Bottom-Center): Weight shift / down recoil on right leg.
-- Frame 6 (Bottom-Right): Passing upright stance, left foot lifting through back into Frame 1.`
+  const frameDesc = `Arrange 6 equal square frames in a strict 3 columns x 2 rows grid (Row 1 = Left/Near step half-cycle; Row 2 = OPPOSITE Right/Far step half-cycle — NEVER duplicate Row 1 onto Row 2!):
+- Frame 1 (Top-Left): Contact A — Near/Left leg strides far forward, Far/Right leg kicks far back.
+- Frame 2 (Top-Center): Down/Recoil A — weight settles onto Near/Left leg.
+- Frame 3 (Top-Right): Passing A — tall upright stance (+2px), legs crossing cleanly.
+- Frame 4 (Bottom-Left): Contact B — STRICT OPPOSITE OF FRAME 1! Far/Right leg strides far forward (shaded clearly distinct from Near/Left leg), Near/Left leg kicks far back, arms swap opposite!
+- Frame 5 (Bottom-Center): Down/Recoil B — weight settles onto Far/Right leg.
+- Frame 6 (Bottom-Right): Passing B — tall upright stance (+2px), legs crossing cleanly back into Frame 1.`
 
-  const prompt = `Create a pixel art WALK CYCLE sprite sheet for the character facing ${DIRECTION_ANGLES_EN[direction]}.
+  const prompt = `Create a crisp pixel art WALK CYCLE sprite sheet for the character facing ${DIRECTION_ANGLES_EN[direction]}.
 
 REFERENCE IMAGES:
-- Image 1: South-facing Master Character reference (locks exact identity, clothing, colors, and pixel style).
-- Image 2: Standing Idle Anchor specifically facing ${direction} (STRICTLY preserve this exact viewing angle, silhouette, character height, and clothing appearance in every frame!).
-- Image 3: Gait-phase pose & cell-spacing blueprint showing the ${cols}x${rows} cell layout, red=left limb / green=right limb stride alternation, subtle vertical walk bob, and foot baseline. Use Image 3 ONLY as pose & spatial timing reference—NEVER draw grey mannequins, grid borders, red/green stick limbs, arrows, or lines in the output!
+- Image 1: South-facing Master Character reference (locks exact identity, armor/outfit, weapon, colors, and pixel style).
+- Image 2: Standing Idle Anchor specifically facing ${direction} (STRICTLY preserve this exact viewing angle, character height, proportions, and weapon appearance!).
+- Image 3: Depth-layered gait blueprint showing the ${cols}x${rows} cell spacing, horizontal head-crown & foot-baseline height guides, and limb depth coding (AMBER = foreground near-side leg & arm, DARK BLUE-SLATE = background far-side shadowed leg & arm). Follow Image 3's EXACT alternating leg stride and arm swing in every cell — NEVER draw grey mannequins, amber/slate dummy limbs, grid lines, or arrows in your output!
 
 ANIMATION LAYOUT:
 ${frameDesc}
 
 STRICT SPRITE SHEET RULES:
-1. EVERY frame MUST stay strictly facing ${DIRECTION_ANGLES_EN[direction]} (do NOT turn the character to other angles!).
-2. Keep the EXACT same character height, head size, pixel block density, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and locked colors (${bible.colorPalette.join(', ')}).
-3. Center each frame inside its equal ${cols}x${rows} grid cell with identical horizontal foot baseline so the animation plays smoothly without sliding or teleporting.
-4. Make the leg stride and arm swing clearly visible and readable at ${config.spriteSize}x${config.spriteSize} pixel resolution!
+1. EVERY frame MUST stay strictly facing ${DIRECTION_ANGLES_EN[direction]} (do NOT rotate to other compass angles!).
+2. ANTI-HOPPING GUARANTEE: Row 1 and Row 2 MUST clearly alternate left vs right legs and opposite arm swings so the character walks smoothly on BOTH feet instead of hopping on one foot!
+3. LOCKED SCALE & BASELINE: Keep the EXACT same head size, body height, pixel block density, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and locked palette (${bible.colorPalette.join(', ')}) matching Image 2 in every single cell.
+4. Center each frame inside its equal ${cols}x${rows} cell with clean margin between sprites.
 5. ${buildBackgroundRules(chromaHex)}
-6. ZERO grid lines, ZERO borders, ZERO numbers, ZERO shadows.`
-
-  const stripImageSize: '1K' | '2K' = settings.imageSize
+6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows, ZERO anti-aliased magenta/purple fringe along the dark outlines.`
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
@@ -406,7 +645,7 @@ STRICT SPRITE SHEET RULES:
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: aspectRatio,
-        image_size: stripImageSize,
+        image_size: settings.imageSize,
       } as never,
     })
   )
@@ -424,7 +663,7 @@ STRICT SPRITE SHEET RULES:
     rows,
     frameCount: config.walkFrameCount,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, stripImageSize),
+    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
   }
 }
 

@@ -46,7 +46,7 @@ const SUITES: Record<string, SuiteSpec> = {
     id: 'hd-valkyrie',
     tier: 'hd',
     title: '圣焰女武神',
-    badge: 'HD-2D · 96px · 6帧',
+    badge: 'HD-2D · 96px · 4帧 · AI实测',
     recommendedMaxColors: 48,
     config: {
       prompt:
@@ -55,7 +55,7 @@ const SUITES: Record<string, SuiteSpec> = {
       perspective: 'topdown_34',
       spriteSize: 96,
       directionMode: 'mirror_5',
-      walkFrameCount: 6,
+      walkFrameCount: 4,
     },
   },
   'retro-knight': {
@@ -267,6 +267,11 @@ async function main() {
   // --- STEP 3: Per-direction Walk Strips ---
   if (step === 'walks' || step === 'all') {
     if (!manifest) throw new Error('Manifest missing; run master & turnaround first.')
+    // Build target config with updated frame-count from spec; only commit to manifest once generation succeeds
+    const walkConfig: CharacterConfig = {
+      ...manifest.config,
+      walkFrameCount: spec.config.walkFrameCount,
+    }
     const masterDataUrl = readPngAsDataUrl(path.join(outDir, manifest.files.master))
     const canonicalDirs: Direction8[] = onlyDir ? [onlyDir] : ['S', 'SE', 'E', 'NE', 'N']
 
@@ -278,13 +283,14 @@ async function main() {
         : masterDataUrl
     }
 
+    let savedCount = 0
     if (onlyDir) {
       console.log(`[${spec.id}] Step 3: Regenerating single walk strip ${onlyDir}...`)
       const res = await generateWalkStrip({
         masterDataUrl,
         anchorDataUrl: anchors[onlyDir] || masterDataUrl,
         direction: onlyDir,
-        config: manifest.config,
+        config: walkConfig,
         bible: manifest.bible,
         chromaHex: manifest.chromaHex,
         settings,
@@ -298,15 +304,16 @@ async function main() {
         frameCount: res.frameCount,
       }
       totalCost += res.estimatedCostUsd
+      savedCount = 1
     } else {
       console.log(
-        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical walk strips (${manifest.config.walkFrameCount} frames each) in parallel...`
+        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical walk strips (${walkConfig.walkFrameCount} frames each) in parallel...`
       )
       const batch = await generateWalkBatch({
         masterDataUrl,
         anchors,
         directions: canonicalDirs,
-        config: manifest.config,
+        config: walkConfig,
         bible: manifest.bible,
         chromaHex: manifest.chromaHex,
         settings,
@@ -323,6 +330,7 @@ async function main() {
           frameCount: item.frameCount,
         }
         totalCost += item.estimatedCostUsd
+        savedCount += 1
         console.log(`[${spec.id}]   ✓ Saved ${fname} (${item.cols}x${item.rows})`)
       }
       if (batch.errors.length > 0) {
@@ -330,9 +338,16 @@ async function main() {
       }
     }
 
+    if (savedCount === 0) {
+      throw new Error(`[${spec.id}] Walk strip generation failed for all requested directions; manifest left untouched.`)
+    }
+
+    manifest.config.walkFrameCount = spec.config.walkFrameCount
+    manifest.badge = spec.badge
+    manifest.recommendedMaxColors = spec.recommendedMaxColors
     manifest.totalEstimatedCostUsd = Number(totalCost.toFixed(4))
     manifest.generatedAt = new Date().toISOString()
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8')
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
     console.log(`[${spec.id}] Complete! Total estimated cost: $${manifest.totalEstimatedCostUsd.toFixed(4)}`)
   }
 }

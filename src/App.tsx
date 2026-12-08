@@ -264,10 +264,14 @@ export default function App() {
     }
     if (rawList.length === 0) return {} as Partial<Record<Direction8, PixelBuffer>>
 
-    const { frames } = processSpriteBatch(rawList, {
-      ...processConfig,
-      chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
-    })
+    const { frames } = processSpriteBatch(
+      rawList,
+      {
+        ...processConfig,
+        chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
+      },
+      dirList
+    )
     const out: Partial<Record<Direction8, PixelBuffer>> = {}
     dirList.forEach((d, idx) => {
       out[d] = frames[idx]

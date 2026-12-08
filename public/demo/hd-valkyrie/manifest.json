@@ -2,9 +2,9 @@
   "id": "hd-valkyrie",
   "tier": "hd",
   "title": "圣焰女武神",
-  "badge": "HD-2D · 96px · 6帧 · AI实测",
+  "badge": "HD-2D · 96px · 4帧 · AI实测",
   "recommendedMaxColors": 48,
-  "generatedAt": "2026-12-08T06:10:03.588Z",
+  "generatedAt": "2026-12-08T07:39:15.085Z",
   "models": {
     "imageModel": "gemini-nano-banana-2.1",
     "textModel": "gemini-4-hydrogen",
@@ -17,7 +17,7 @@
     "perspective": "topdown_34",
     "spriteSize": 96,
     "directionMode": "mirror_5",
-    "walkFrameCount": 6
+    "walkFrameCount": 4
   },
   "bible": {
     "name": "银翼绯羽女武神圣骑士 (Valkyrie Paladin of the Crystal Lance)",
@@ -57,35 +57,35 @@
     "walkStrips": {
       "E": {
         "file": "walk_E.png",
-        "cols": 3,
-        "rows": 2,
-        "frameCount": 6
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
       },
       "SE": {
         "file": "walk_SE.png",
-        "cols": 3,
-        "rows": 2,
-        "frameCount": 6
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
       },
       "S": {
         "file": "walk_S.png",
-        "cols": 3,
-        "rows": 2,
-        "frameCount": 6
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
       },
       "NE": {
         "file": "walk_NE.png",
-        "cols": 3,
-        "rows": 2,
-        "frameCount": 6
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
       },
       "N": {
         "file": "walk_N.png",
-        "cols": 3,
-        "rows": 2,
-        "frameCount": 6
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
       }
     }
   },
-  "totalEstimatedCostUsd": 0.3528
+  "totalEstimatedCostUsd": 1.2768
 }

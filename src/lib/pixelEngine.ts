@@ -95,6 +95,7 @@ export function buildProcessed8DirWalk(params: {
     directionMode === 'mirror_5' ? ['S', 'SE', 'E', 'NE', 'N'] : [...DIRECTIONS_8]
 
   const flatRaw: PixelBuffer[] = []
+  const groupIds: string[] = []
   const indexMap: { dir: Direction8; frameIdx: number }[] = []
 
   for (const dir of canonicalDirs) {
@@ -103,11 +104,12 @@ export function buildProcessed8DirWalk(params: {
     for (let i = 0; i < frameCount; i++) {
       const src = frames[i % frames.length]
       flatRaw.push(src)
+      groupIds.push(dir)
       indexMap.push({ dir, frameIdx: i })
     }
   }
 
-  const { frames: processedFlat, palette } = processSpriteBatch(flatRaw, processConfig)
+  const { frames: processedFlat, palette } = processSpriteBatch(flatRaw, processConfig, groupIds)
 
   const framesByDir = {} as Record<Direction8, PixelBuffer[]>
   const emptyFrame = createPixelBuffer(processConfig.targetSize, processConfig.targetSize)

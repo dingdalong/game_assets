@@ -1,3 +1,35 @@
 # Gemini API 与生成链路
 
 记录 `@google/genai` Interactions API、角色设定/蓝图生成、多轮微调及限流重试中的隐蔽踩坑。
+
+<a id="l-001"></a>
+
+### L-001 生图请求保持 `v1beta`，不要误升级回 `v1` 导致 `image/png` 报错
+
+`@google/genai` 默认 `v1` 的 `response_format.mime_type` 仅支持有损 `image/jpeg`，传入 `image/png` 会直接报 400（而 JPEG 压缩噪点会破坏像素纯色色度键去背边缘）；必须保持 `apiVersion: 'v1beta'` 才能无损直出 PNG，变更客户端版本时需用真实生图接口验证。 [geminiClient.ts](../../server/services/geminiClient.ts)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-002"></a>
+
+### L-002 单方向 1:1 旋转重刷必须随原图一并传入姿态朝向蓝图
+
+仅把正面定妆图和方向文字传给 `gemini-nano-banana-2.1` 时，模型会强锚定原图正面姿态而拒绝转向；单方向重刷必须同时传入 `renderTurnaroundGuideBase64([direction])` 生成的单格朝向蓝图，并在提示词中要求以蓝图朝向为准、禁止绘制蓝图辅助线，修改后用真实 `E`/`SE` 方向出图核验。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [templateRenderer.ts](../../server/services/templateRenderer.ts)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-003"></a>
+
+### L-003 多图参考发往 Gemini 前先把大尺寸 PNG 压小到 512px
+
+2K 无损 PNG 单张体积达 3–5MB，多张参考图以 inline base64 拼进同一 JSON 请求体后会突破 10MB，在普通网络下容易触发 `fetch failed` 超时；发送多图参考前必须先经 `compactReferencePngBase64(..., 512)` 做最近邻轻量化（压至约 250KB 且不影响 96px 逻辑像素还原），并观察真实并发生成耗时与成功率。 [templateRenderer.ts](../../server/services/templateRenderer.ts) · [spriteGenerator.ts](../../server/services/spriteGenerator.ts)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-006"></a>
+
+### L-006 4 帧行走动画应改用 `1:1` 反相关键帧拼接，且侧面迈步 B 不应传入迈步 A 图
+
+整张 `4:1` `2K` 一次生成行走条时，自注意力会直接把第 1 帧迈腿复制到第 3 帧（导致单脚跳），超宽画幅还会产生局部糊块与浮空断肢；改用逐帧 `1:1` 合成 `[Step A, Anchor, Step B, Anchor]` 后，正/背面（S/N）传入 Step A 图可精准镜像换脚，但侧面/斜向（E/SE/NE）传入 Step A 图会因剪刀步外轮廓相同而触发像素照抄。4 帧行走应走 `1:1` 关键帧拼接：S/N 传入 Step A 强制反相，E/SE/NE 直接以锚点 + 前橙后蓝景深蓝图驱动 Step B 并用 `measureLowerHalfDiffRatio` 兜底重试，变更后需逐方向目检 5 张行走条。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [templateRenderer.ts](../../server/services/templateRenderer.ts)
+
+Verified · Seen: 1× (2026-12-08)

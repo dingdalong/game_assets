@@ -33,6 +33,14 @@ export interface BBox {
   height: number
 }
 
+export interface CoreBodySpan {
+  totalBBox: BBox
+  coreMinY: number
+  coreMaxY: number
+  bodyHeight: number
+  headClearance: number
+}
+
 export function createPixelBuffer(width: number, height: number): PixelBuffer {
   return {
     width,
@@ -114,8 +122,39 @@ export function detectBorderChroma(buf: PixelBuffer): RGB {
 }
 
 /**
+ * Compute how strongly a pixel exhibits the background chroma hue (magenta / green / cyan).
+ * Returns 0 when the pixel's hue does not match the chroma family (e.g., pure crimson cape
+ * has high R-B difference so it returns 0 against a magenta chroma key).
+ */
+function measureChromaHueExcess(
+  r: number,
+  g: number,
+  b: number,
+  keyKind: 'magenta' | 'green' | 'cyan' | 'other'
+): number {
+  if (keyKind === 'magenta') {
+    const excess = Math.min(r, b) - g
+    if (excess <= 0) return 0
+    // Reject reds/oranges/blues whose R and B diverge sharply
+    if (Math.abs(r - b) > Math.max(68, excess * 1.45)) return 0
+    return excess
+  }
+  if (keyKind === 'green') {
+    const excess = g - Math.max(r, b)
+    return excess > 0 ? excess : 0
+  }
+  if (keyKind === 'cyan') {
+    const excess = Math.min(g, b) - r
+    if (excess <= 0) return 0
+    if (Math.abs(g - b) > Math.max(68, excess * 1.45)) return 0
+    return excess
+  }
+  return 0
+}
+
+/**
  * Outer BFS Flood-Fill chroma key removal + interior enclosed chroma gap removal +
- * frontier chroma spill decontamination.
+ * multi-pass high-res frontier anti-aliasing fringe peeling & chroma spill decontamination.
  */
 export function removeChromaBackground(
   src: PixelBuffer,
@@ -129,6 +168,15 @@ export function removeChromaBackground(
 
   const target = chromaHex === 'auto' ? detectBorderChroma(out) : hexToRgb(chromaHex)
   const tol = Math.max(8, tolerance)
+
+  const keyKind: 'magenta' | 'green' | 'cyan' | 'other' =
+    target.r > 180 && target.b > 180 && target.g < 90
+      ? 'magenta'
+      : target.g > 180 && target.r < 90 && target.b < 90
+        ? 'green'
+        : target.g > 180 && target.b > 180 && target.r < 90
+          ? 'cyan'
+          : 'other'
 
   // Track pixels cleared as background
   const visited = new Uint8Array(w * h)
@@ -204,14 +252,22 @@ export function removeChromaBackground(
     }
   }
 
-  // Clean enclosed pure-chroma gaps (e.g., space between legs or under bent elbow)
-  const innerTol = tol * 0.62
+  // Clean enclosed pure-chroma gaps (e.g., space between legs, under bent elbow, or between arm & spear).
+  // Require close RGB distance OR extreme chroma hue excess (excess >= 145) so protected interior gems
+  // like #CC44AA (d=120, excess=102) stay 100% opaque while tiny AA-blended magenta pinholes (#D511BB,
+  // d=82, excess=170) are cleanly cleared; multi-pass frontier peeling removes any surrounding halo rim.
+  const innerTol = tol * 0.95
+  const innerAaMaxDist = Math.max(95, tol * 1.5)
   for (let idx = 0; idx < w * h; idx++) {
     if (visited[idx]) continue
     const p = idx * 4
     if (data[p + 3] < 24) continue
-    const d = colorDist(data[p], data[p + 1], data[p + 2], target.r, target.g, target.b)
-    if (d <= innerTol) {
+    const r = data[p]
+    const g = data[p + 1]
+    const b = data[p + 2]
+    const d = colorDist(r, g, b, target.r, target.g, target.b)
+    const excess = measureChromaHueExcess(r, g, b, keyKind)
+    if (d <= innerTol || (d <= innerAaMaxDist && excess >= 145)) {
       data[p] = 0
       data[p + 1] = 0
       data[p + 2] = 0
@@ -220,75 +276,94 @@ export function removeChromaBackground(
     }
   }
 
-  // Frontier chroma despill & anti-halo cleanup (only touches pixels adjacent to transparent bg)
+  // Multi-pass anti-aliasing fringe peeling + chroma spill decontamination.
+  // Eliminates dark-outline + magenta/green blended purple/green halo blocks along edges!
   const despill = Math.max(0, Math.min(1, despillStrength / 100))
   if (despill > 0) {
-    const isMagenta = target.r > 180 && target.b > 180 && target.g < 90
-    const isGreen = target.g > 180 && target.r < 90 && target.b < 90
-    const isCyan = target.g > 180 && target.b > 180 && target.r < 90
+    // High-res AI source (>= 200px) has 2-3px AA transition bands; smaller sprites need 1 pass
+    const peelPasses = Math.min(w, h) >= 200 ? 3 : 1
+    const peelExcessThr = Math.round(52 - despill * 24) // ~28..52 (e.g. ~36 at 65%)
+    const frontier = new Uint8Array(w * h)
 
-    // Identify 2-ring border around cleared pixels
-    const borderMask = new Uint8Array(w * h)
+    for (let pass = 0; pass < peelPasses; pass++) {
+      frontier.fill(0)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x
+          if (data[idx * 4 + 3] === 0) continue
+          const touchesBg =
+            (x > 0 && data[(idx - 1) * 4 + 3] === 0) ||
+            (x < w - 1 && data[(idx + 1) * 4 + 3] === 0) ||
+            (y > 0 && data[(idx - w) * 4 + 3] === 0) ||
+            (y < h - 1 && data[(idx + w) * 4 + 3] === 0)
+          if (touchesBg) frontier[idx] = 1
+        }
+      }
+
+      let peeledAny = false
+      for (let idx = 0; idx < w * h; idx++) {
+        if (!frontier[idx]) continue
+        const p = idx * 4
+        const r = data[p]
+        const g = data[p + 1]
+        const b = data[p + 2]
+        const d = colorDist(r, g, b, target.r, target.g, target.b)
+        const excess = measureChromaHueExcess(r, g, b, keyKind)
+
+        // Erase anti-aliased fringe pixels that are blended with chroma background
+        if (d <= tol * (1.1 + 0.55 * despill) || excess >= peelExcessThr) {
+          data[p] = 0
+          data[p + 1] = 0
+          data[p + 2] = 0
+          data[p + 3] = 0
+          peeledAny = true
+        }
+      }
+      if (!peeledAny) break
+    }
+
+    // Final 2-ring inner decontamination: neutralize any faint residual chroma bleed
+    // on surviving dark outline pixels without erasing the outline itself.
+    const ring = new Uint8Array(w * h)
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const idx = y * w + x
         if (data[idx * 4 + 3] === 0) continue
-        let touchesBg = false
-        for (let dy = -2; dy <= 2 && !touchesBg; dy++) {
+        let nearBg = false
+        for (let dy = -2; dy <= 2 && !nearBg; dy++) {
           for (let dx = -2; dx <= 2; dx++) {
             const nx = x + dx
             const ny = y + dy
-            if (nx >= 0 && ny >= 0 && nx < w && ny < h) {
-              if (data[(ny * w + nx) * 4 + 3] === 0) {
-                touchesBg = true
-                break
-              }
+            if (nx >= 0 && ny >= 0 && nx < w && ny < h && data[(ny * w + nx) * 4 + 3] === 0) {
+              nearBg = true
+              break
             }
           }
         }
-        if (touchesBg) borderMask[idx] = 1
+        if (nearBg) ring[idx] = 1
       }
     }
 
     for (let idx = 0; idx < w * h; idx++) {
-      if (!borderMask[idx]) continue
+      if (!ring[idx]) continue
       const p = idx * 4
       let r = data[p]
       let g = data[p + 1]
       let b = data[p + 2]
-
-      // Remove semi-blended chroma halo fringe
-      const d = colorDist(r, g, b, target.r, target.g, target.b)
-      if (d <= tol * (1.0 + 0.45 * despill)) {
-        data[p] = 0
-        data[p + 1] = 0
-        data[p + 2] = 0
-        data[p + 3] = 0
-        continue
-      }
-
-      // Suppress color bleed along hard edge
-      if (isMagenta) {
-        const rbMin = Math.min(r, b)
-        if (rbMin > g + 24) {
-          const excess = (rbMin - g) * despill * 0.75
-          r = Math.max(0, Math.round(r - excess))
-          b = Math.max(0, Math.round(b - excess))
-        }
-      } else if (isGreen) {
-        const rbMax = Math.max(r, b)
-        if (g > rbMax + 24) {
-          g = Math.max(0, Math.round(g - (g - rbMax) * despill * 0.8))
-        }
-      } else if (isCyan) {
-        const gbMin = Math.min(g, b)
-        if (gbMin > r + 24) {
-          const excess = (gbMin - r) * despill * 0.75
-          g = Math.max(0, Math.round(g - excess))
-          b = Math.max(0, Math.round(b - excess))
+      const excess = measureChromaHueExcess(r, g, b, keyKind)
+      if (excess > 12) {
+        if (keyKind === 'magenta') {
+          const pull = excess * Math.min(1, 0.75 + despill * 0.25)
+          r = Math.max(0, Math.round(r - pull))
+          b = Math.max(0, Math.round(b - pull))
+        } else if (keyKind === 'green') {
+          g = Math.max(0, Math.round(g - excess * Math.min(1, 0.75 + despill * 0.25)))
+        } else if (keyKind === 'cyan') {
+          const pull = excess * Math.min(1, 0.75 + despill * 0.25)
+          g = Math.max(0, Math.round(g - pull))
+          b = Math.max(0, Math.round(b - pull))
         }
       }
-
       data[p] = r
       data[p + 1] = g
       data[p + 2] = b
@@ -376,6 +451,73 @@ export function getOpaqueBBox(buf: PixelBuffer, alphaThreshold = 128): BBox | nu
   }
 }
 
+/**
+ * Measure the character's core head-to-foot body span, ignoring thin protruding weapons
+ * (e.g. tall upright spear tips or thin dangling staff butts) so cross-direction height
+ * normalization locks the actual human head crown and boots to identical height.
+ */
+export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): CoreBodySpan | null {
+  const totalBBox = getOpaqueBBox(buf, alphaThreshold)
+  if (!totalBBox) return null
+
+  const { width: w, data } = buf
+  const rowCounts = new Int32Array(totalBBox.height)
+  let maxRowWidth = 0
+
+  for (let y = totalBBox.minY; y <= totalBBox.maxY; y++) {
+    let cnt = 0
+    for (let x = totalBBox.minX; x <= totalBBox.maxX; x++) {
+      if (data[(y * w + x) * 4 + 3] >= alphaThreshold) cnt++
+    }
+    rowCounts[y - totalBBox.minY] = cnt
+    if (cnt > maxRowWidth) maxRowWidth = cnt
+  }
+
+  if (maxRowWidth <= 0) {
+    return {
+      totalBBox,
+      coreMinY: totalBBox.minY,
+      coreMaxY: totalBBox.maxY,
+      bodyHeight: totalBBox.height,
+      headClearance: 0,
+    }
+  }
+
+  // Top-down: find first sustained row >= 25% of max body width (skips thin spear/staff shafts)
+  const headThr = Math.max(3, Math.floor(maxRowWidth * 0.25))
+  let coreMinY = totalBBox.minY
+  for (let i = 0; i < rowCounts.length - 1; i++) {
+    if (rowCounts[i] >= headThr && rowCounts[i + 1] >= headThr) {
+      coreMinY = totalBBox.minY + i
+      break
+    }
+  }
+
+  // Bottom-up: find last sustained row >= 7% of max body width (skips tiny ~3% dangling weapon tips
+  // below boots while always catching a single planted boot during high-knee front/back strides)
+  const footThr = Math.max(2, Math.floor(maxRowWidth * 0.07))
+  let coreMaxY = totalBBox.maxY
+  for (let i = rowCounts.length - 1; i >= 1; i--) {
+    if (rowCounts[i] >= footThr && rowCounts[i - 1] >= footThr) {
+      coreMaxY = totalBBox.minY + i
+      break
+    }
+  }
+
+  if (coreMaxY <= coreMinY + 4) {
+    coreMinY = totalBBox.minY
+    coreMaxY = totalBBox.maxY
+  }
+
+  return {
+    totalBBox,
+    coreMinY,
+    coreMaxY,
+    bodyHeight: coreMaxY - coreMinY + 1,
+    headClearance: Math.max(0, coreMinY - totalBBox.minY),
+  }
+}
+
 /** Slice a raw sprite sheet buffer into cols * rows equal tiles (left-to-right, top-to-bottom) */
 export function sliceGridBuffer(buf: PixelBuffer, cols: number, rows: number): PixelBuffer[] {
   const tiles: PixelBuffer[] = []
@@ -409,7 +551,7 @@ export function sliceGridBuffer(buf: PixelBuffer, cols: number, rows: number): P
 
 /**
  * Downsample a transparent sprite onto a crisp `targetSize x targetSize` logical pixel canvas
- * using majority/median/center cell sampling, uniform cross-frame scale, and bottom-center foot lock.
+ * using majority/median/center cell sampling, direction-consistent scale, and foot-baseline lock.
  */
 export function quantizeAndAlignFrame(
   src: PixelBuffer,
@@ -418,34 +560,60 @@ export function quantizeAndAlignFrame(
     sampleMethod: 'majority' | 'median' | 'center'
     alignFeetBaseline: boolean
     footMarginPx: number
-    /** Shared reference content height in source pixels to preserve uniform character height */
+    /** Shared reference total height in source pixels (legacy single-group fallback) */
     sharedContentHeight?: number
+    /** Explicit target scale factor (dstPx / srcPx) computed per direction group from core body height */
+    explicitScale?: number
+    /** Pre-computed core body span for foot baseline anchoring */
+    coreSpan?: CoreBodySpan | null
   }
 ): PixelBuffer {
-  const { targetSize, sampleMethod, alignFeetBaseline, footMarginPx, sharedContentHeight } = opts
+  const {
+    targetSize,
+    sampleMethod,
+    alignFeetBaseline,
+    footMarginPx,
+    sharedContentHeight,
+    explicitScale,
+    coreSpan,
+  } = opts
   const out = createPixelBuffer(targetSize, targetSize)
-  const bbox = getOpaqueBBox(src)
-  if (!bbox) return out
+  const span = coreSpan === undefined ? measureCoreBodySpan(src) : coreSpan
+  if (!span) return out
+  const bbox = span.totalBBox
 
-  const topMargin = Math.max(2, Math.round(targetSize * 0.08))
+  const topMargin = Math.max(1, Math.round(targetSize * 0.04))
   const bottomMargin = Math.max(0, Math.min(Math.floor(targetSize / 4), footMarginPx))
   const availH = Math.max(8, targetSize - topMargin - bottomMargin)
-  const availW = Math.max(8, targetSize - 4)
+  const availW = Math.max(8, targetSize - 2)
 
-  const refH = sharedContentHeight && sharedContentHeight > 0 ? sharedContentHeight : bbox.height
-  const scaleFromH = availH / refH
-  const scaleFromW = availW / Math.max(bbox.width, 1)
-  const scale = Math.min(scaleFromH, scaleFromW)
+  let scale: number
+  if (explicitScale && explicitScale > 0) {
+    // Clamp only if weapon/cape would otherwise clip outside canvas bounds
+    scale = Math.min(explicitScale, availW / Math.max(bbox.width, 1), (targetSize - 2) / Math.max(bbox.height, 1))
+  } else {
+    const refH = sharedContentHeight && sharedContentHeight > 0 ? sharedContentHeight : bbox.height
+    scale = Math.min(availH / refH, availW / Math.max(bbox.width, 1))
+  }
 
   const dstW = Math.max(1, Math.round(bbox.width * scale))
   const dstH = Math.max(1, Math.round(bbox.height * scale))
 
   // Horizontal center of bbox maps to exact canvas center
   const dstStartX = Math.round((targetSize - dstW) / 2)
-  // Bottom of bbox locks to foot baseline (or vertical center if alignFeetBaseline is off)
-  const dstStartY = alignFeetBaseline
-    ? targetSize - bottomMargin - dstH
-    : Math.round((targetSize - dstH) / 2)
+
+  // Anchor core boots (coreMaxY) strictly to bottom baseline while allowing weapon tips to extend cleanly
+  let dstStartY: number
+  if (alignFeetBaseline) {
+    const footOffsetInBBoxPx = Math.round((span.coreMaxY - bbox.minY + 1) * scale)
+    const desiredFootY = targetSize - bottomMargin
+    dstStartY = desiredFootY - footOffsetInBBoxPx
+    // Prevent clipping top of spear/hat or bottom of dangling weapon tip
+    if (dstStartY < 0) dstStartY = 0
+    if (dstStartY + dstH > targetSize) dstStartY = Math.max(0, targetSize - dstH)
+  } else {
+    dstStartY = Math.round((targetSize - dstH) / 2)
+  }
 
   for (let ty = 0; ty < targetSize; ty++) {
     const relY = ty - dstStartY
@@ -782,17 +950,20 @@ export function composeSpriteSheet(rows: PixelBuffer[][]): PixelBuffer {
 
 /**
  * Full batch true-pixel pipeline across a collection of raw frames:
- * chroma removal -> uniform reference height detection -> logical grid quantization & foot lock ->
- * optional global palette lock -> optional crisp 1px pixel outline.
+ * chroma removal + AA fringe peel -> per-direction core body-height normalization ->
+ * logical grid quantization & foot lock -> optional global palette lock -> optional crisp 1px outline.
+ *
+ * Passing `groupIds` (e.g. direction name per frame) normalizes EACH direction's median core
+ * body height to the exact same target height while preserving intra-direction walk bob!
  */
 export function processSpriteBatch(
   rawFrames: PixelBuffer[],
-  config: PixelProcessConfig
+  config: PixelProcessConfig,
+  groupIds?: string[]
 ): { frames: PixelBuffer[]; palette: string[] } {
   // 1. Chroma key removal (skipped if user turned off or asset is already transparent)
   const matted = rawFrames.map((frame) => {
     if (!config.removeBackground) return clonePixelBuffer(frame)
-    // If image already has significant transparency (>25% transparent border), respect native alpha!
     if (hasNativeTransparentBorder(frame)) return clonePixelBuffer(frame)
     return removeChromaBackground(
       frame,
@@ -802,27 +973,59 @@ export function processSpriteBatch(
     )
   })
 
-  // 2. Compute shared reference character height (85th percentile across non-empty frames)
-  const heights: number[] = []
-  for (const frame of matted) {
-    const bb = getOpaqueBBox(frame)
-    if (bb) heights.push(bb.height)
+  // 2. Measure core head-to-foot body span per frame (ignores thin protruding spears/staves)
+  const spans = matted.map((frame) => measureCoreBodySpan(frame))
+
+  // Compute global headroom ratio above the head crown (for tall spears/hats) & max width ratio
+  let maxHeadroomRatio = 0.06
+  let maxBelowFootRatio = 0.02
+  let maxWidthToBodyRatio = 0.65
+  for (const sp of spans) {
+    if (!sp || sp.bodyHeight <= 0) continue
+    maxHeadroomRatio = Math.max(maxHeadroomRatio, Math.min(0.36, sp.headClearance / sp.bodyHeight))
+    const belowFoot = Math.max(0, sp.totalBBox.maxY - sp.coreMaxY)
+    maxBelowFootRatio = Math.max(maxBelowFootRatio, Math.min(0.12, belowFoot / sp.bodyHeight))
+    maxWidthToBodyRatio = Math.max(maxWidthToBodyRatio, sp.totalBBox.width / sp.bodyHeight)
   }
-  heights.sort((a, b) => a - b)
-  const sharedHeight =
-    heights.length > 0 ? heights[Math.min(heights.length - 1, Math.floor(heights.length * 0.85))] : undefined
+
+  const usableH = Math.max(8, config.targetSize - config.footMarginPx - 2)
+  const usableW = Math.max(8, config.targetSize - 2)
+  const targetBodyPx = Math.min(
+    usableH / (1 + maxHeadroomRatio + maxBelowFootRatio),
+    usableW / Math.max(0.5, maxWidthToBodyRatio)
+  )
+
+  // Compute per-direction median bodyHeight so all 8 directions lock to identical character height
+  const groupBodyHeights = new Map<string, number[]>()
+  spans.forEach((sp, i) => {
+    if (!sp) return
+    const gid = groupIds?.[i] ?? '__all__'
+    const arr = groupBodyHeights.get(gid)
+    if (arr) arr.push(sp.bodyHeight)
+    else groupBodyHeights.set(gid, [sp.bodyHeight])
+  })
+
+  const groupScaleMap = new Map<string, number>()
+  for (const [gid, arr] of groupBodyHeights.entries()) {
+    arr.sort((a, b) => a - b)
+    const medianBodyH = arr[Math.floor(arr.length / 2)] || 1
+    groupScaleMap.set(gid, targetBodyPx / medianBodyH)
+  }
 
   // 3. Quantize to crisp logical pixel grid + align feet baseline
-  let quantized = matted.map((frame) => {
+  let quantized = matted.map((frame, i) => {
     if (!config.quantizeToGrid && frame.width === config.targetSize && frame.height === config.targetSize) {
       return frame
     }
+    const gid = groupIds?.[i] ?? '__all__'
+    const explicitScale = groupScaleMap.get(gid)
     return quantizeAndAlignFrame(frame, {
       targetSize: config.targetSize,
       sampleMethod: config.sampleMethod,
       alignFeetBaseline: config.alignFeetBaseline,
       footMarginPx: config.footMarginPx,
-      sharedContentHeight: sharedHeight,
+      explicitScale,
+      coreSpan: spans[i],
     })
   })
 

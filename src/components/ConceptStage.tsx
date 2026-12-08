@@ -128,7 +128,7 @@ export function ConceptStage({
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5 text-[10px] font-semibold text-cyan-300">
               <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
-              套系 A · 高清 HD-2D 精细像素（96×96 · 6 帧 · 细腻光影）
+              套系 A · 高清 HD-2D 精细像素（96×96 · 细腻光影）
             </div>
             <div className="grid grid-cols-2 gap-2">
               {hdPresets.map((preset) => {
