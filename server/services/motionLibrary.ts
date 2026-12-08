@@ -43,6 +43,7 @@ interface RawManifestMotion {
   description: string
   promptHint: string
   tags?: string[]
+  preserveVerticalArc?: boolean
   clipName?: string
   yawOffsetDeg?: number
 }
@@ -159,6 +160,7 @@ function toPublicMeta(record: StoredMotionRecord): MotionClipMeta {
     description: record.description,
     promptHint: record.promptHint,
     tags: record.tags,
+    preserveVerticalArc: Boolean(record.preserveVerticalArc),
     durationSec,
     clipName,
     yawOffsetDeg: record.yawOffsetDeg ?? 0,
@@ -202,6 +204,7 @@ export function registerCustomMotion(params: {
   loopMode?: MotionLoopMode
   recommendedFps?: number
   yawOffsetDeg?: number
+  preserveVerticalArc?: boolean
   promptHint?: string
   description?: string
 }): MotionClipMeta {
@@ -213,6 +216,7 @@ export function registerCustomMotion(params: {
     loopMode = 'loop',
     recommendedFps = 10,
     yawOffsetDeg = 0,
+    preserveVerticalArc = false,
     promptHint,
     description,
   } = params
@@ -280,6 +284,7 @@ export function registerCustomMotion(params: {
       `expressive in-place character action "${chosenClip.name}" strictly following the attached 3D puppet motion timing, posture, and silhouette`,
     clipName: chosenClip.name,
     yawOffsetDeg: Math.round(yawOffsetDeg) % 360,
+    preserveVerticalArc: Boolean(preserveVerticalArc),
   }
 
   const nextIndex: RawManifestMotion[] = [

@@ -12,6 +12,7 @@ import {
   type Direction8,
   type ModelSettings,
   type MotionLoopMode,
+  type MotionRenderStyle,
   type PerspectiveMode,
   type SourceRenderMode,
   type WalkFrameCount,
@@ -183,7 +184,8 @@ export function padSquareAnchorTo16x9PngBuffer(
   anchorDataUrl: string,
   chromaHex: ChromaKeyColor,
   outW = 1280,
-  outH = 720
+  outH = 720,
+  options?: { airborneHeadroom?: boolean }
 ): Buffer {
   const src = normalizeOuterChromaToSolid(decodePngDataUrl(anchorDataUrl), chromaHex)
   const bg = getChromaRgb(chromaHex)
@@ -197,10 +199,13 @@ export function padSquareAnchorTo16x9PngBuffer(
     out.data[p + 3] = 255
   }
 
-  // Keep character centered at ~84% of vertical height so head bob, spear tips, and trailing cape stay inside
-  const innerSide = Math.round(outH * 0.84)
+  // Airborne jump actions reserve ~28% clean upper chroma sky above the character's head so Omni can leap without top-edge clipping!
+  const airborne = Boolean(options?.airborneHeadroom)
+  const innerSide = Math.round(outH * (airborne ? 0.62 : 0.84))
   const offsetX = Math.floor((outW - innerSide) / 2)
-  const offsetY = Math.floor((outH - innerSide) / 2)
+  const offsetY = airborne
+    ? Math.max(0, Math.round(outH * 0.9 - innerSide))
+    : Math.floor((outH - innerSide) / 2)
 
   for (let y = 0; y < innerSide; y++) {
     const sy = Math.min(src.height - 1, Math.floor((y * src.height) / innerSide))
@@ -698,6 +703,8 @@ export function buildOmniWalkPrompt(params: {
   identityRefDirs?: Direction8[]
   sourceRenderMode?: SourceRenderMode
   hasMotionTemplateVideo?: boolean
+  motionRenderStyle?: MotionRenderStyle
+  preserveVerticalArc?: boolean
 }): string {
   const {
     direction,
@@ -714,6 +721,8 @@ export function buildOmniWalkPrompt(params: {
     identityRefDirs = [],
     sourceRenderMode = 'native_pixel',
     hasMotionTemplateVideo = false,
+    motionRenderStyle = 'clay_mannequin',
+    preserveVerticalArc = false,
   } = params
   const isFront = direction === 'S'
   const isBack = direction === 'N'
@@ -766,12 +775,16 @@ export function buildOmniWalkPrompt(params: {
         ? ` Use the extra character view (${identityRefDirs[0]} view) STRICTLY as an appearance reference for face, armor, and weapon continuity — NEVER rotate to face that view's angle and NEVER render a second character!`
         : ''
 
+  const isOpenPoseRef = motionRenderStyle === 'openpose'
+  const refForbidden = isOpenPoseRef
+    ? 'NEVER copy the black OpenPose background, neon colored skeleton sticks, or joint dots!'
+    : "NEVER copy the 3D clay mannequin's gray colors, robotic joint spheres, floor turntable ring, ground shadow, or gray studio background!"
   const motionRefLine = hasMotionTemplateVideo
     ? isRun
-      ? " Use the attached reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the energetic sprinting body motion (forward torso lean, wide athletic stride, high knee drive, trailing heel kick, bent-elbow arm pumping, and crisp vertical bounce) to the character from Image 1 — NEVER copy the mannequin's gray/amber colors, stick-figure shapes, or gray background!"
+      ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the energetic sprinting body motion (forward torso lean, wide athletic stride, high knee drive, trailing heel kick, bent-elbow arm pumping, and crisp vertical bounce) to the character from Image 1 — ${refForbidden}`
       : isWalk
-        ? " Use the attached reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the steady bipedal walking cadence, alternating left-right leg stride timing, counter-swinging arms, and subtle vertical bob to the character from Image 1 — NEVER copy the mannequin's gray/amber colors, stick-figure shapes, or gray background!"
-        : " Use the attached reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the mannequin's exact limb trajectories, body lean, weight shift, and timing to the character from Image 1 — NEVER copy the mannequin's gray/amber colors, capsule shapes, floor shadow, or gray background!"
+        ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the steady bipedal walking cadence, alternating left-right leg stride timing, counter-swinging arms, and subtle vertical bob to the character from Image 1 — ${refForbidden}`
+        : ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the exact limb trajectories, body lean, weight shift, ${preserveVerticalArc ? 'airborne vertical jump height, ' : ''}and timing to the character from Image 1 — ${refForbidden}`
     : ''
 
   const craftRule = isHdCel
@@ -802,6 +815,10 @@ export function buildOmniWalkPrompt(params: {
       ? 'FULL-BODY NATURAL RPG WALK CYCLE'
       : `FULL-BODY RPG ACTION (${(motionLabel || actionType).toUpperCase()})`
 
+  const airborneRule = preserveVerticalArc
+    ? `\n- AIRBORNE JUMP ARC: The character MUST physically leave the ground and rise high into the empty upper ${chromaHex} sky above their starting head height at the jump apex, then descend cleanly back onto the starting ground baseline. NEVER pan or tilt the camera upward to follow the jump!`
+    : ''
+
   return `${opener}${identityRefLine}${motionRefLine}
 
 CHARACTER & ANGLE LOCK:
@@ -812,7 +829,7 @@ CHARACTER & ANGLE LOCK:
 MOTION (${motionHeading}):
 - ${cycleCountLine}
 - ${dirMotionCue}
-- ${qualityCue}
+- ${qualityCue}${airborneRule}
 
 STRICT TECHNICAL RULES:
 - Static locked-off orthographic camera: ZERO zoom, ZERO pan, ZERO camera shake, ZERO cuts.
@@ -836,6 +853,7 @@ export async function generateOmniWalkStrip(params: {
   referenceAnchors?: Partial<Record<Direction8, string>>
   useMultiViewRef?: boolean
   useMotionTemplate?: boolean
+  motionRenderStyle?: MotionRenderStyle
   actionType?: ActionType
   perspective?: PerspectiveMode
   sourceRenderMode?: SourceRenderMode
@@ -855,6 +873,7 @@ export async function generateOmniWalkStrip(params: {
     referenceAnchors,
     useMultiViewRef = true,
     useMotionTemplate = true,
+    motionRenderStyle = 'clay_mannequin',
     actionType = 'walk',
     perspective = 'topdown_34',
     sourceRenderMode = 'native_pixel',
@@ -877,9 +896,12 @@ export async function generateOmniWalkStrip(params: {
         ? 'oneshot_return'
         : 'loop')
   const isOneshotHold = loopMode === 'oneshot_hold'
+  const preserveVerticalArc = Boolean(motionEntry?.meta.preserveVerticalArc)
 
   const clampedDuration = Math.max(3, Math.min(10, Math.round(durationSec)))
-  const paddedPngBuf = padSquareAnchorTo16x9PngBuffer(anchorDataUrl, chromaHex, 1280, 720)
+  const paddedPngBuf = padSquareAnchorTo16x9PngBuffer(anchorDataUrl, chromaHex, 1280, 720, {
+    airborneHeadroom: preserveVerticalArc,
+  })
   const paddedB64 = paddedPngBuf.toString('base64')
 
   const identityRef = useMultiViewRef
@@ -904,6 +926,8 @@ export async function generateOmniWalkStrip(params: {
       identityRefDirs: identityRef?.directionsIncluded ?? [],
       sourceRenderMode,
       hasMotionTemplateVideo: Boolean(templateUri),
+      motionRenderStyle,
+      preserveVerticalArc,
     })
 
     const inputParts: Array<Record<string, unknown>> = [
@@ -950,12 +974,15 @@ export async function generateOmniWalkStrip(params: {
 
   if (useMotionTemplate && motionEntry) {
     try {
-      const { mp4Path, cacheKey } = ensureMotionTemplateMp4(actionType, direction, { perspective })
+      const { mp4Path, cacheKey } = ensureMotionTemplateMp4(actionType, direction, {
+        perspective,
+        style: motionRenderStyle,
+      })
       let uploaded = await uploadCachedVideoForGemini({
         ai,
         localPath: mp4Path,
         cacheKey,
-        displayName: `pixelforge-motion-${actionType}-${direction}-${perspective}`,
+        displayName: `pixelforge-motion-${actionType}-${direction}-${perspective}-${motionRenderStyle}`,
       })
       try {
         interaction = await runOmniCall(uploaded.uri)

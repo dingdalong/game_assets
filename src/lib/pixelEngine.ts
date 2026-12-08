@@ -81,6 +81,7 @@ export function buildProcessed8DirWalk(params: {
   directionMode: DirectionMode
   frameCount: number
   processConfig: PixelProcessConfig
+  actionPreserveVerticalArc?: boolean
   offsets?: Partial<Record<Direction8, FrameOffset[]>>
   manualOverrides?: Partial<Record<Direction8, Record<number, PixelBuffer>>>
 }): {
@@ -88,7 +89,15 @@ export function buildProcessed8DirWalk(params: {
   masterSheet: PixelBuffer
   palette: string[]
 } {
-  const { rawFramesByDir, directionMode, frameCount, processConfig, offsets, manualOverrides } = params
+  const {
+    rawFramesByDir,
+    directionMode,
+    frameCount,
+    processConfig,
+    actionPreserveVerticalArc = false,
+    offsets,
+    manualOverrides,
+  } = params
 
   // Collect canonical raw frames first so height & palette lock are globally consistent
   const canonicalDirs: Direction8[] =
@@ -113,7 +122,9 @@ export function buildProcessed8DirWalk(params: {
     }
   }
 
-  const { frames: processedFlat, palette } = processSpriteBatch(flatRaw, processConfig, groupIds)
+  const { frames: processedFlat, palette } = processSpriteBatch(flatRaw, processConfig, groupIds, {
+    actionPreserveVerticalArc,
+  })
 
   const framesByDir = {} as Record<Direction8, PixelBuffer[]>
   const emptyFrame = createPixelBuffer(processConfig.targetSize, processConfig.targetSize)

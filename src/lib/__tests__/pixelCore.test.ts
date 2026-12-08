@@ -560,10 +560,42 @@ describe('engine exporters & server template renderer', () => {
       identityRefDirs: ['S', 'E', 'N'],
       sourceRenderMode: 'hd_cel',
       hasMotionTemplateVideo: true,
+      motionRenderStyle: 'clay_mannequin',
     })
     expect(runPrompt).toContain('RUNNING IN PLACE sprint')
     expect(runPrompt).toContain('transfer ONLY the energetic sprinting body motion')
-    expect(runPrompt).toContain("NEVER copy the mannequin's gray/amber colors")
+    expect(runPrompt).toContain("NEVER copy the 3D clay mannequin's gray colors")
+
+    const openPoseJumpPrompt = buildOmniWalkPrompt({
+      direction: 'E',
+      bible: mockBible,
+      chromaHex: '#00FF00',
+      actionType: 'jump',
+      loopMode: 'oneshot_return',
+      identityRefDirs: ['S', 'E', 'N'],
+      sourceRenderMode: 'hd_cel',
+      hasMotionTemplateVideo: true,
+      motionRenderStyle: 'openpose',
+      preserveVerticalArc: true,
+    })
+    expect(openPoseJumpPrompt).toContain('OpenPose skeleton')
+    expect(openPoseJumpPrompt).toContain('NEVER copy the black OpenPose background')
+    expect(openPoseJumpPrompt).toContain('AIRBORNE JUMP ARC')
+
+    // Verify OpenPose mode renders pure black backdrop & produces valid MP4 alongside Clay Mannequin
+    const opFrame = renderPuppetMotionFrame({
+      action: 'jump',
+      direction: 'E',
+      frameIndex: 28,
+      style: 'openpose',
+    })
+    expect(opFrame.data[0]).toBe(0)
+    expect(opFrame.data[1]).toBe(0)
+    expect(opFrame.data[2]).toBe(0)
+    const opMp4 = ensureMotionTemplateMp4('jump', 'E', { style: 'openpose' })
+    expect(fs.existsSync(opMp4.mp4Path)).toBe(true)
+    expect(fs.statSync(opMp4.mp4Path).size).toBeGreaterThan(4000)
+    expect(opMp4.cacheKey).toContain('jump_E_topdown_34_openpose')
 
     // 4. Multi-action Godot 4 .tres embeds both walk_* and run_* sheets cleanly
     const multiTres = buildGodot4SpriteFramesTres({
@@ -666,9 +698,9 @@ describe('engine exporters & server template renderer', () => {
   })
 
   it('parses built-in CC0 GLB & standard BVH skeletons, locks root XZ, extracts oneshot arcs, and exports loop/oneshot Godot .tres', () => {
-    // 1. All 22 built-in CC0 GLB files parse with zero extensions, bilingual tags, forearms, and consistent normalization
+    // 1. All 25 built-in CC0 GLB files parse with zero extensions, bilingual tags, forearms, and consistent normalization
     const catalog = listMotionLibrary().filter((m) => m.source === 'builtin_cc0')
-    expect(catalog).toHaveLength(22)
+    expect(catalog).toHaveLength(25)
     expect(catalog.map((m) => m.id)).toEqual(
       expect.arrayContaining([
         'idle',
@@ -677,7 +709,10 @@ describe('engine exporters & server template renderer', () => {
         'run',
         'crouch_idle',
         'crouch_walk',
+        'jump',
         'jump_start',
+        'jump_air',
+        'jump_land',
         'roll',
         'swim',
         'sword_idle',
@@ -698,6 +733,60 @@ describe('engine exporters & server template renderer', () => {
     for (const item of catalog) {
       expect((item.tags || []).length).toBeGreaterThanOrEqual(4)
     }
+    const jumpMeta = catalog.find((m) => m.id === 'jump')
+    expect(jumpMeta?.preserveVerticalArc).toBe(true)
+    expect(catalog.find((m) => m.id === 'jump_start')?.preserveVerticalArc).toBe(false)
+
+    // Verify composite airborne jump.glb keeps true standing refHeight (~1.76m) while capturing high maxApexY!
+    const jumpClip = parseGlbSkeleton(new Uint8Array(fs.readFileSync('assets/motions/jump.glb'))).clips[0]
+    expect(jumpClip.autoYawDeg).toBe(0)
+    expect(jumpClip.refHeight).toBeGreaterThan(1.5)
+    expect(jumpClip.refHeight).toBeLessThan(2.0)
+    expect(jumpClip.maxApexY).toBeGreaterThan(jumpClip.refGroundY + jumpClip.refHeight * 1.35)
+
+    // Verify dual-mode vertical alignment: preserve_arc keeps airborne lift while lock_feet pins every frame to ground
+    const synthJumpFrames = [0, 0, 22, 42, 46, 30, 8, 0].map((liftY) => {
+      const b = createPixelBuffer(128, 128)
+      fillRect(b, 0, 0, 128, 128, '#FF00FF')
+      // Standing body occupies y=56..118 (62px tall); lifted frames rise cleanly upward by liftY pixels
+      fillRect(b, 48, 56 - liftY, 32, 62, '#3366CC')
+      return b
+    })
+    const jumpBaseCfg = {
+      removeBackground: true,
+      chromaHex: '#FF00FF' as const,
+      chromaTolerance: 72,
+      despillStrength: 65,
+      quantizeToGrid: true,
+      targetSize: 64 as const,
+      sampleMethod: 'majority' as const,
+      lockGlobalPalette: false,
+      maxColors: 16,
+      alignFeetBaseline: true,
+      footMarginPx: 2,
+      addOutline: false,
+      outlineColor: '#1E1C2A',
+    }
+    const arcOut = processSpriteBatch(
+      synthJumpFrames,
+      { ...jumpBaseCfg, verticalAlignMode: 'auto' },
+      Array(8).fill('E'),
+      { actionPreserveVerticalArc: true }
+    )
+    const groundBBox = getOpaqueBBox(arcOut.frames[0])!
+    const apexBBox = getOpaqueBBox(arcOut.frames[4])!
+    expect(apexBBox.minY).toBeGreaterThanOrEqual(0)
+    expect(groundBBox.maxY - apexBBox.maxY).toBeGreaterThanOrEqual(14)
+
+    const lockedOut = processSpriteBatch(
+      synthJumpFrames,
+      { ...jumpBaseCfg, verticalAlignMode: 'lock_feet' },
+      Array(8).fill('E'),
+      { actionPreserveVerticalArc: true }
+    )
+    const lockedGround = getOpaqueBBox(lockedOut.frames[0])!
+    const lockedApex = getOpaqueBBox(lockedOut.frames[4])!
+    expect(Math.abs(lockedGround.maxY - lockedApex.maxY)).toBeLessThanOrEqual(1)
 
     const attackBytes = fs.readFileSync('assets/motions/attack.glb')
     const parsedAttack = parseGlbSkeleton(new Uint8Array(attackBytes))
@@ -793,9 +882,9 @@ Frame Time: 0.1
       direction: 'S',
       lockRootXZ: true,
     })
-    const head0 = bvhFrame0.commands.find((c) => c.kind === 'circle')!
-    const headEnd = bvhFrameEnd.commands.find((c) => c.kind === 'circle')!
-    if (head0.kind === 'circle' && headEnd.kind === 'circle') {
+    const head0 = bvhFrame0.commands.find((c) => c.kind === 'sphere' && c.role === 'head')!
+    const headEnd = bvhFrameEnd.commands.find((c) => c.kind === 'sphere' && c.role === 'head')!
+    if (head0.kind === 'sphere' && headEnd.kind === 'sphere') {
       expect(Math.abs(headEnd.cx - head0.cx)).toBeLessThan(12)
     }
 

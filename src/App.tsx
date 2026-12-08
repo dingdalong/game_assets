@@ -100,6 +100,7 @@ const DEFAULT_CONFIG: CharacterConfig = {
   sourceRenderMode: 'native_pixel',
   useMultiViewVideoRef: true,
   useMotionTemplate: true,
+  motionRenderStyle: 'clay_mannequin',
   referenceImageDataUrl: null,
 }
 
@@ -114,6 +115,7 @@ const DEFAULT_PROCESS_CONFIG: PixelProcessConfig = {
   lockGlobalPalette: true,
   maxColors: DEMO_PRESETS[0].recommendedMaxColors,
   alignFeetBaseline: true,
+  verticalAlignMode: 'auto',
   footMarginPx: 2,
   addOutline: false,
   outlineColor: '#1A1528',
@@ -771,16 +773,19 @@ export default function App() {
       const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
       return { framesByDir, masterSheet, palette: processedWalk.palette }
     }
+    const activeMeta = motionCatalog.find((m) => m.id === activeAction)
     return buildProcessed8DirWalk({
       rawFramesByDir: rawMap || {},
       directionMode: activeEffectiveMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
+      actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
       offsets: actionOffsets[activeAction],
       manualOverrides: actionManualOverrides[activeAction],
     })
   }, [
     activeAction,
+    motionCatalog,
     processedWalk,
     processedRun,
     rawActionFrames,
@@ -825,6 +830,7 @@ export default function App() {
                 directionMode: resolveEffectiveDirMode(rawMap),
                 frameCount: config.walkFrameCount,
                 processConfig: resolvedProcessConfig,
+                actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
                 offsets: actionOffsets[act],
                 manualOverrides: actionManualOverrides[act],
               })

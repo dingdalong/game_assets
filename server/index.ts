@@ -56,6 +56,7 @@ import type {
   Direction8,
   ModelSettings,
   MotionLoopMode,
+  MotionRenderStyle,
   PerspectiveMode,
   PixelProcessConfig,
   StudioStatusResponse,
@@ -258,7 +259,7 @@ app.get('/api/motions/:id/asset', (req, res) => {
   res.send(bin.bytes)
 })
 
-// Stream the exact 3s 3D capsule puppet reference MP4 used to drive Gemini Omni for any (motion, dir, perspective)
+// Stream or download the exact 3s motion reference MP4 (3D Clay Mannequin or OpenPose-18)
 app.get('/api/motions/:id/template-video', (req, res) => {
   try {
     const rawDir = String(req.query.direction || 'E').toUpperCase()
@@ -269,13 +270,21 @@ app.get('/api/motions/:id/template-video', (req, res) => {
     const perspective = (['topdown_34', 'isometric', 'rpg_classic'].includes(rawPersp)
       ? rawPersp
       : 'topdown_34') as PerspectiveMode
-    const { mp4Path } = ensureMotionTemplateMp4(req.params.id, direction, { perspective })
+    const rawStyle = String(req.query.style || 'clay_mannequin')
+    const style: MotionRenderStyle = rawStyle === 'openpose' ? 'openpose' : 'clay_mannequin'
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true'
+    const { mp4Path } = ensureMotionTemplateMp4(req.params.id, direction, { perspective, style })
+    const headers: Record<string, string> = {
+      'Content-Type': 'video/mp4',
+    }
+    if (wantsDownload) {
+      const safeId = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '_')
+      headers['Content-Disposition'] = `attachment; filename="${safeId}_${direction}_${style}.mp4"`
+    }
     res.sendFile(mp4Path, {
       dotfiles: 'allow',
       maxAge: '1h',
-      headers: {
-        'Content-Type': 'video/mp4',
-      },
+      headers,
     })
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : String(err) })
@@ -293,6 +302,7 @@ app.post('/api/motions/upload', (req, res) => {
       loopMode?: MotionLoopMode
       recommendedFps?: number
       yawOffsetDeg?: number
+      preserveVerticalArc?: boolean
       promptHint?: string
       description?: string
     }

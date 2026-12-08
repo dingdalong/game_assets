@@ -1,12 +1,12 @@
 # 内置 3D 骨骼动作资产许可声明（CC0 1.0 公有领域）
 
-本目录（`assets/motions/`）内置的 22 个常用游戏人形 3D 骨骼动作 `.glb` 文件均提取自以下开源公有领域动作库（仅保留纯骨骼与标准无压缩动画轨道，已剥离网格与贴图）：
+本目录（`assets/motions/`）内置的 25 个常用游戏人形 3D 骨骼动作 `.glb` 文件均提取自以下开源公有领域动作库（仅保留纯骨骼与标准无压缩动画轨道，已剥离网格与贴图）：
 
 - **原始作者与资产包**：Quaternius — *Universal Animation Library (Standard)*
 - **上游镜像仓库**：[J-Ponzo/gltf-universal-animation-library](https://github.com/J-Ponzo/gltf-universal-animation-library)
 - **许可协议**：[CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/)（公有领域献辞，允许个人及商业项目自由复制、修改、重渲染与随工具二次分发，无版权归属限制）
 
-## 包含动作（共 22 套）
+## 包含动作（共 25 套）
 
 | 本地文件 | 分类 | 上游动作名 | 动作说明 | 播放模式 |
 | --- | --- | --- | --- | --- |
@@ -16,7 +16,10 @@
 | `run.glb` | 移动与闪避 | `Sprint_Loop` | 前倾疾跑冲刺 | 循环 |
 | `crouch_idle.glb` | 移动与闪避 | `Crouch_Idle_Loop` | 警戒潜行蹲伏 | 循环 |
 | `crouch_walk.glb` | 移动与闪避 | `Crouch_Fwd_Loop` | 压低重心潜行移动 | 循环 |
-| `jump_start.glb` | 移动与闪避 | `Jump_Start` | 屈膝蓄力起跳 | 单次归位 |
+| `jump.glb` | 移动与闪避 | `Jump_Start + Jump_Loop + Jump_Land` | 含真实腾空抛物线的完整跳跃（默认保留离地高度） | 单次归位 |
+| `jump_start.glb` | 移动与闪避 | `Jump_Start` | 屈膝蓄力起跳蹬地（引擎物理控高） | 单次归位 |
+| `jump_air.glb` | 移动与闪避 | `Jump_Loop` | 空中滞空悬停循环（引擎物理控高） | 循环 |
+| `jump_land.glb` | 移动与闪避 | `Jump_Land` | 着陆屈膝缓冲回正（引擎物理控高） | 单次归位 |
 | `roll.glb` | 移动与闪避 | `Roll` | 低身前滚闪避 | 单次归位 |
 | `swim.glb` | 移动与闪避 | `Swim_Fwd_Loop` | 俯身划水游泳 | 循环 |
 | `sword_idle.glb` | 战斗与施法 | `Sword_Idle` | 持剑备战待机 | 循环 |

@@ -167,6 +167,7 @@ export async function uploadCustomMotion(params: {
   loopMode: MotionLoopMode
   recommendedFps: number
   yawOffsetDeg: number
+  preserveVerticalArc?: boolean
   promptHint?: string
   description?: string
 }): Promise<MotionClipMeta> {

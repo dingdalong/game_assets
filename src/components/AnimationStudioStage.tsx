@@ -34,7 +34,9 @@ import {
   DIRECTION_MODE_LABELS_ZH,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
+  MOTION_RENDER_STYLE_LABELS_ZH,
   SOURCE_RENDER_LABELS_ZH,
+  VERTICAL_ALIGN_LABELS_ZH,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -42,15 +44,17 @@ import {
   type Direction8,
   type FrameOffset,
   type MotionClipMeta,
+  type MotionRenderStyle,
   type PixelProcessConfig,
   type QAFrameReport,
   type SpriteSize,
   type SyncExportConfig,
   type SyncExportPreset,
   type SyncExportResult,
+  type VerticalAlignMode,
   type WalkFrameCount,
 } from '@shared/types'
-import type { PixelBuffer } from '@/lib/pixelCore'
+import { getOpaqueBBox, type PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
   buildAtlasJson,
@@ -421,14 +425,22 @@ export function AnimationStudioStage({
     return bg
   }, [theme])
 
-  // Pre-convert frames to offscreen canvases for 60fps drawing
-  const frameCanvases = useMemo(() => {
+  // Pre-convert frames to offscreen canvases + measure airborne lift ratio for realistic jump shadows
+  const { frameCanvases, frameLiftRatios } = useMemo(() => {
     const map = {} as Record<Direction8, HTMLCanvasElement[]>
+    const lifts = {} as Record<Direction8, number[]>
     for (const dir of DIRECTIONS_8) {
-      map[dir] = (framesByDir[dir] || []).map((b) => pixelBufferToCanvas(b))
+      const bufs = framesByDir[dir] || []
+      map[dir] = bufs.map((b) => pixelBufferToCanvas(b))
+      lifts[dir] = bufs.map((b) => {
+        const bbox = getOpaqueBBox(b)
+        if (!bbox) return 0
+        const floorY = Math.max(1, b.height - 1 - processConfig.footMarginPx)
+        return Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
+      })
     }
-    return map
-  }, [framesByDir])
+    return { frameCanvases: map, frameLiftRatios: lifts }
+  }, [framesByDir, processConfig.footMarginPx])
 
   const runFrameCanvases = useMemo(() => {
     if (!runFramesByDir) return null
@@ -488,6 +500,7 @@ export function AnimationStudioStage({
   }
 
   // Video viewer derived state (maps mirrored directions back to their canonical video source)
+  const motionRenderStyle: MotionRenderStyle = config.motionRenderStyle || 'clay_mannequin'
   const effectiveVideoDir: Direction8 =
     config.directionMode === 'mirror_5' && MIRROR_SOURCE[currentDir]
       ? MIRROR_SOURCE[currentDir]!
@@ -495,7 +508,7 @@ export function AnimationStudioStage({
   const isMirroredVideoDir = effectiveVideoDir !== currentDir
   const activeCachedVideo = cachedVideos[effectiveVideoDir]
   const cachedVideoDirs = canonicalDirs.filter((d) => Boolean(cachedVideos[d]?.videoUrl))
-  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}`
+  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}`
 
   const openVideoViewer = (preferredDir?: Direction8, preferredSubMode?: VideoViewMode) => {
     let targetDir: Direction8 = preferredDir ?? effectiveVideoDir
@@ -656,13 +669,17 @@ export function AnimationStudioStage({
       const drawY = Math.round(posRef.current.y - drawH + 4 * scale)
 
       if (showShadow) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.36)'
+        const liftNorm =
+          activePool === frameCanvases ? (frameLiftRatios[dirRef.current]?.[frameIdx] ?? 0) : 0
+        const shScale = Math.max(0.45, 1 - liftNorm * 0.5)
+        const shAlpha = Math.max(0.14, 0.36 - liftNorm * 0.2)
+        ctx.fillStyle = `rgba(0, 0, 0, ${shAlpha.toFixed(3)})`
         ctx.beginPath()
         ctx.ellipse(
           posRef.current.x,
           posRef.current.y - 2,
-          drawW * 0.27,
-          drawH * 0.09,
+          drawW * 0.27 * shScale,
+          drawH * 0.09 * shScale,
           0,
           0,
           Math.PI * 2
@@ -712,6 +729,7 @@ export function AnimationStudioStage({
   }, [
     sandboxMode,
     frameCanvases,
+    frameLiftRatios,
     runFrameCanvases,
     activeAction,
     activeLoopMode,
@@ -1123,8 +1141,40 @@ export function AnimationStudioStage({
                   }`}
                 >
                   <Film className="h-3 w-3" />
-                  <span>木偶动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
+                  <span>动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
                 </button>
+
+                {(config.useMotionTemplate ?? true) && (
+                  <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#111622] p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: 'clay_mannequin', label: '3D 素模' },
+                        { id: 'openpose', label: 'OpenPose' },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onConfigChange({ ...config, motionRenderStyle: st.id })}
+                        title={
+                          st.id === 'clay_mannequin'
+                            ? '行业标准 3D 素模灰人（带立体定向光照，最推荐 Gemini Omni 使用）'
+                            : '行业标准 OpenPose COCO-18 黑底彩色骨架（适合 ControlNet / 外部工具对比）'
+                        }
+                        className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition disabled:opacity-50 ${
+                          motionRenderStyle === st.id
+                            ? st.id === 'openpose'
+                              ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-400/35'
+                              : 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/35'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -1487,9 +1537,13 @@ export function AnimationStudioStage({
                       )}
                     </div>
 
-                    <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-[#E8ECF2]">
+                    <div
+                      className={`relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 ${
+                        motionRenderStyle === 'openpose' ? 'bg-black' : 'bg-[#E2E8F0]'
+                      }`}
+                    >
                       <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                        3D 木偶参考 · {effectiveVideoDir}
+                        {MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]} · {effectiveVideoDir}
                       </span>
                       <video
                         key={`cmp-tpl-${templateVideoUrl}`}
@@ -1504,9 +1558,13 @@ export function AnimationStudioStage({
                     </div>
                   </div>
                 ) : videoViewMode === 'template' ? (
-                  <div className="relative aspect-video w-full bg-[#E8ECF2]">
+                  <div
+                    className={`relative aspect-video w-full ${
+                      motionRenderStyle === 'openpose' ? 'bg-black' : 'bg-[#E2E8F0]'
+                    }`}
+                  >
                     <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-300">
-                      3D 参考木偶视频 · {actionLabelShort} · DIR:{effectiveVideoDir} ($0)
+                      {MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]}参考 · {actionLabelShort} · DIR:{effectiveVideoDir} ($0)
                     </span>
                     <video
                       key={`tpl-${templateVideoUrl}`}
@@ -1645,7 +1703,7 @@ export function AnimationStudioStage({
                           className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/45 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
                         >
                           <Download className="h-3 w-3" />
-                          下载 AI 原视频 (.MP4)
+                          下载 AI 原视频
                         </a>
                         <button
                           type="button"
@@ -1657,6 +1715,15 @@ export function AnimationStudioStage({
                         </button>
                       </>
                     )}
+                    <a
+                      href={`${templateVideoUrl}&download=1`}
+                      download={`${activeAction}_${effectiveVideoDir}_${motionRenderStyle}.mp4`}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+                      title="下载当前样式（3D 素模 / OpenPose）的标准 3 秒参考 MP4，也可直接用于外部工具"
+                    >
+                      <Download className="h-3 w-3" />
+                      下载{motionRenderStyle === 'openpose' ? ' OpenPose' : ' 3D素模'} MP4
+                    </a>
                     <button
                       type="button"
                       onClick={() => triggerVideoImport(effectiveVideoDir)}
@@ -2425,26 +2492,70 @@ export function AnimationStudioStage({
                   </label>
 
                   {processConfig.alignFeetBaseline && (
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">脚底留边 (px)</span>
-                        <span className="font-mono text-cyan-300">
-                          {processConfig.footMarginPx}px
-                        </span>
+                    <div className="space-y-2.5">
+                      {/* Dual-Mode Vertical Anchoring (Ground Lock vs Airborne Jump Preservation) */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400">垂直高度模式</span>
+                          <span className="text-[10px] text-cyan-300">
+                            {(processConfig.verticalAlignMode ?? 'auto') === 'auto'
+                              ? activeMotionMeta?.preserveVerticalArc
+                                ? '当前自动：保留离地高度'
+                                : '当前自动：每帧锁脚底'
+                              : VERTICAL_ALIGN_LABELS_ZH[processConfig.verticalAlignMode!]}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(['auto', 'preserve_arc', 'lock_feet'] as VerticalAlignMode[]).map(
+                            (mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() =>
+                                  onProcessConfigChange({
+                                    ...processConfig,
+                                    verticalAlignMode: mode,
+                                  })
+                                }
+                                className={`cursor-pointer rounded border py-1 text-[10px] font-medium transition ${
+                                  (processConfig.verticalAlignMode ?? 'auto') === mode
+                                    ? mode === 'preserve_arc'
+                                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                                      : 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                                    : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {VERTICAL_ALIGN_LABELS_ZH[mode]}
+                              </button>
+                            )
+                          )}
+                        </div>
+                        <p className="text-[10px] leading-relaxed text-slate-500">
+                          「保留离地高度」用于完整跳跃精灵图；若由 Godot/Unity 物理代码控制跳跃抛物线，可切「每帧锁脚底」。
+                        </p>
                       </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={8}
-                        value={processConfig.footMarginPx}
-                        onChange={(e) =>
-                          onProcessConfigChange({
-                            ...processConfig,
-                            footMarginPx: Number(e.target.value),
-                          })
-                        }
-                        className="w-full accent-cyan-400"
-                      />
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-400">脚底留边 (px)</span>
+                          <span className="font-mono text-cyan-300">
+                            {processConfig.footMarginPx}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={8}
+                          value={processConfig.footMarginPx}
+                          onChange={(e) =>
+                            onProcessConfigChange({
+                              ...processConfig,
+                              footMarginPx: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-cyan-400"
+                        />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -2576,6 +2687,8 @@ export function AnimationStudioStage({
         pinnedActions={pinnedActions}
         activeAction={activeAction}
         perspective={config.perspective}
+        renderStyle={motionRenderStyle}
+        onRenderStyleChange={(st) => onConfigChange({ ...config, motionRenderStyle: st })}
         onSelectMotion={(motion) => onPinMotion(motion)}
         onMotionsChanged={onMotionsChanged}
       />

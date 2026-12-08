@@ -24,6 +24,8 @@ interface BuiltinMotionSpec {
   clipName: string
   localFile: string
   tags: string[]
+  preserveVerticalArc?: boolean
+  compositeJumpArc?: boolean
   description: string
   promptHint: string
 }
@@ -109,17 +111,61 @@ const CURATED_MOTIONS: BuiltinMotionSpec[] = [
       'careful hunched stealth crouch-walk cycle in place with low center of gravity and quiet deliberate steps',
   },
   {
+    id: 'jump',
+    labelZh: '完整跳跃',
+    category: 'locomotion',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Jump_Full_Arc',
+    localFile: 'jump.glb',
+    tags: ['跳跃', '起跳', '腾空', '落地', '完整跳', 'jump', 'leap', 'hop', 'air'],
+    preserveVerticalArc: true,
+    compositeJumpArc: true,
+    description: '含真实腾空抛物线的完整原地跳跃（蹲伏→离地跃起→收腿滞空→落地回正）',
+    promptHint:
+      'full athletic RPG vertical jump in place with real airborne lift: brief crouch anticipation, explosive push-off rising cleanly into the empty upper chroma space with knees tucking at peak height, then descending and landing smoothly back onto both feet (camera MUST remain 100% locked with ZERO upward pan)',
+  },
+  {
     id: 'jump_start',
-    labelZh: '起跳',
+    labelZh: '起跳蹬地',
     category: 'locomotion',
     loopMode: 'oneshot_return',
     recommendedFps: 12,
     clipName: 'Jump_Start',
     localFile: 'jump_start.glb',
-    tags: ['跳跃', '起跳', '腾空', 'jump', 'leap', 'hop'],
-    description: '蓄力下蹲蹬地向上跃起的经典跳跃动作',
+    tags: ['起跳', '蹬地', '跳跃', '引擎控高', 'jump', 'takeoff', 'launch'],
+    preserveVerticalArc: false,
+    description: '下蹲蓄力蹬地起跳姿态（贴底输出，适合 Godot/Unity 代码控制抛物线高度）',
     promptHint:
-      'crisp RPG jump action in place: quick knee-bend anticipation, energetic upward leap with arms lifting and knees tucking, landing cleanly back on feet',
+      'crisp RPG jump takeoff pose in place: deep crouch anticipation springing upward into extended launch pose (suitable for engine-driven vertical jump physics)',
+  },
+  {
+    id: 'jump_air',
+    labelZh: '空中滞空',
+    category: 'locomotion',
+    loopMode: 'loop',
+    recommendedFps: 10,
+    clipName: 'Jump_Loop',
+    localFile: 'jump_air.glb',
+    tags: ['滞空', '空中', '下落', '跳跃', '引擎控高', 'jump', 'air', 'fall'],
+    preserveVerticalArc: false,
+    description: '角色腾空悬停/下落时的循环姿态（贴底输出，配合游戏引擎重力代码使用）',
+    promptHint:
+      'balanced mid-air jumping/falling pose loop in place with slightly bent knees, poised balance arms, and fluttering hair/cape',
+  },
+  {
+    id: 'jump_land',
+    labelZh: '落地缓冲',
+    category: 'locomotion',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Jump_Land',
+    localFile: 'jump_land.glb',
+    tags: ['落地', '着陆', '缓冲', '跳跃', '引擎控高', 'land', 'jump', 'touchdown'],
+    preserveVerticalArc: false,
+    description: '高处落地瞬间屈膝卸力并稳步起身的缓冲动作（适合引擎物理跳跃衔接）',
+    promptHint:
+      'crisp RPG jump landing impact and recovery in place: touching down onto both feet, deep knee-bend shock absorption with stabilizing arms, and rising cleanly back to standing stance',
   },
   {
     id: 'roll',
@@ -401,6 +447,396 @@ function typeComponentCount(type: string): number {
   }
 }
 
+function readAccessorFloats(gltf: GltfRoot, bin: Buffer, accIdx: number): Float32Array {
+  const acc = gltf.accessors[accIdx]
+  const bv = gltf.bufferViews[acc.bufferView]
+  const comps = typeComponentCount(acc.type)
+  const elemBytes = componentByteSize(acc.componentType) * comps
+  const stride = bv.byteStride || elemBytes
+  const baseOff = (bv.byteOffset || 0) + (acc.byteOffset || 0)
+  const out = new Float32Array(acc.count * comps)
+  for (let i = 0; i < acc.count; i++) {
+    const row = baseOff + i * stride
+    for (let c = 0; c < comps; c++) {
+      out[i * comps + c] = bin.readFloatLE(row + c * 4)
+    }
+  }
+  return out
+}
+
+function slerpQuat4(
+  a: [number, number, number, number],
+  b: [number, number, number, number],
+  t: number
+): [number, number, number, number] {
+  let bx = b[0], by = b[1], bz = b[2], bw = b[3]
+  let dot = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw
+  if (dot < 0) {
+    dot = -dot
+    bx = -bx
+    by = -by
+    bz = -bz
+    bw = -bw
+  }
+  if (dot > 0.9995) {
+    const x = a[0] + (bx - a[0]) * t
+    const y = a[1] + (by - a[1]) * t
+    const z = a[2] + (bz - a[2]) * t
+    const w = a[3] + (bw - a[3]) * t
+    const len = Math.hypot(x, y, z, w) || 1
+    return [x / len, y / len, z / len, w / len]
+  }
+  const theta0 = Math.acos(Math.max(-1, Math.min(1, dot)))
+  const sin0 = Math.sin(theta0)
+  const s0 = Math.sin((1 - t) * theta0) / sin0
+  const s1 = Math.sin(t * theta0) / sin0
+  return [
+    a[0] * s0 + bx * s1,
+    a[1] * s0 + by * s1,
+    a[2] * s0 + bz * s1,
+    a[3] * s0 + bw * s1,
+  ]
+}
+
+interface SampledAnimMap {
+  duration: number
+  translations: Map<number, { times: Float32Array; values: Float32Array }>
+  rotations: Map<number, { times: Float32Array; values: Float32Array }>
+}
+
+function decodeAnimTracks(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation): SampledAnimMap {
+  const translations = new Map<number, { times: Float32Array; values: Float32Array }>()
+  const rotations = new Map<number, { times: Float32Array; values: Float32Array }>()
+  let duration = 0.01
+  for (const ch of anim.channels) {
+    const s = anim.samplers[ch.sampler]
+    const times = readAccessorFloats(gltf, bin, s.input)
+    const values = readAccessorFloats(gltf, bin, s.output)
+    if (times.length > 0 && times[times.length - 1] > duration) {
+      duration = times[times.length - 1]
+    }
+    if (ch.target.path === 'translation') {
+      translations.set(ch.target.node, { times, values })
+    } else if (ch.target.path === 'rotation') {
+      rotations.set(ch.target.node, { times, values })
+    }
+  }
+  return { duration, translations, rotations }
+}
+
+function sampleTrackVec3(
+  track: { times: Float32Array; values: Float32Array } | undefined,
+  fallback: number[] | undefined,
+  t: number
+): [number, number, number] {
+  if (!track || track.times.length === 0) {
+    return [fallback?.[0] ?? 0, fallback?.[1] ?? 0, fallback?.[2] ?? 0]
+  }
+  const times = track.times
+  const vals = track.values
+  if (t <= times[0] || times.length === 1) return [vals[0], vals[1], vals[2]]
+  const last = times.length - 1
+  if (t >= times[last]) return [vals[last * 3], vals[last * 3 + 1], vals[last * 3 + 2]]
+  let lo = 0
+  let hi = last
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (times[mid] <= t) lo = mid
+    else hi = mid
+  }
+  const dt = times[hi] - times[lo]
+  const a = dt > 1e-6 ? (t - times[lo]) / dt : 0
+  return [
+    vals[lo * 3] + (vals[hi * 3] - vals[lo * 3]) * a,
+    vals[lo * 3 + 1] + (vals[hi * 3 + 1] - vals[lo * 3 + 1]) * a,
+    vals[lo * 3 + 2] + (vals[hi * 3 + 2] - vals[lo * 3 + 2]) * a,
+  ]
+}
+
+function sampleTrackQuat(
+  track: { times: Float32Array; values: Float32Array } | undefined,
+  fallback: number[] | undefined,
+  t: number
+): [number, number, number, number] {
+  if (!track || track.times.length === 0) {
+    return [fallback?.[0] ?? 0, fallback?.[1] ?? 0, fallback?.[2] ?? 0, fallback?.[3] ?? 1]
+  }
+  const times = track.times
+  const vals = track.values
+  if (t <= times[0] || times.length === 1) return [vals[0], vals[1], vals[2], vals[3]]
+  const last = times.length - 1
+  if (t >= times[last]) {
+    return [vals[last * 4], vals[last * 4 + 1], vals[last * 4 + 2], vals[last * 4 + 3]]
+  }
+  let lo = 0
+  let hi = last
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (times[mid] <= t) lo = mid
+    else hi = mid
+  }
+  const dt = times[hi] - times[lo]
+  const a = dt > 1e-6 ? (t - times[lo]) / dt : 0
+  return slerpQuat4(
+    [vals[lo * 4], vals[lo * 4 + 1], vals[lo * 4 + 2], vals[lo * 4 + 3]],
+    [vals[hi * 4], vals[hi * 4 + 1], vals[hi * 4 + 2], vals[hi * 4 + 3]],
+    a
+  )
+}
+
+/**
+ * Synthesize one complete airborne RPG jump `.glb` from Quaternius CC0 clips:
+ * Idle(stand) -> Jump_Start(crouch & push-off) -> Jump_Loop(airborne tuck) -> Jump_Land(cushion & recover)
+ * with a clean physical gravity parabola (+0.85m apex ≈ 48% standing height) baked into DEF-hips local +Z.
+ */
+function buildCompositeAirborneJumpGlb(gltf: GltfRoot, bin: Buffer): Buffer {
+  const findAnim = (name: string) => {
+    const a = gltf.animations.find((x) => x.name === name)
+    if (!a) throw new Error(`Composite jump missing source clip "${name}"`)
+    return decodeAnimTracks(gltf, bin, a)
+  }
+
+  const idle = findAnim('Idle_Loop')
+  const start = findAnim('Jump_Start')
+  const air = findAnim('Jump_Loop')
+  const land = findAnim('Jump_Land')
+
+  const hipsIdx = gltf.nodes.findIndex((n) => n.name === 'DEF-hips')
+  if (hipsIdx < 0) throw new Error('Composite jump missing DEF-hips node')
+
+  // Collect all animated node indices across the source clips
+  const transNodes = new Set<number>([hipsIdx])
+  const rotNodes = new Set<number>()
+  for (const m of [idle, start, air, land]) {
+    for (const n of m.translations.keys()) transNodes.add(n)
+    for (const n of m.rotations.keys()) rotNodes.add(n)
+  }
+
+  const fps = 24
+  const totalSec = 1.4
+  const frameCount = Math.round(totalSec * fps) + 1 // 34 frames (0 .. 1.40s)
+  const times = new Float32Array(frameCount)
+  for (let i = 0; i < frameCount; i++) {
+    times[i] = (i * totalSec) / (frameCount - 1)
+  }
+
+  const smoothstep = (x: number) => {
+    const c = Math.max(0, Math.min(1, x))
+    return c * c * (3 - 2 * c)
+  }
+
+  // Timeline segments (total 1.40s):
+  // 0.00 - 0.16s: Idle(0) -> Jump_Start(0) (stand -> quick crouch anticipation)
+  // 0.16 - 0.44s: Jump_Start(0 -> 0.45s) (explosive takeoff launch)
+  // 0.44 - 0.86s: Jump_Loop(0 -> 0.55s) (midair apex tuck)
+  // 0.86 - 1.40s: Jump_Land(0 -> 1.25s) (touchdown cushion -> upright recovery)
+  const sampleCompositeT = (nodeIdx: number, t: number): [number, number, number] => {
+    const fb = gltf.nodes[nodeIdx]?.translation
+    const vIdle = sampleTrackVec3(idle.translations.get(nodeIdx), fb, 0)
+    const vStart0 = sampleTrackVec3(start.translations.get(nodeIdx), fb, 0)
+    let out: [number, number, number]
+
+    if (t < 0.16) {
+      const a = smoothstep(t / 0.16)
+      out = [
+        vIdle[0] + (vStart0[0] - vIdle[0]) * a,
+        vIdle[1] + (vStart0[1] - vIdle[1]) * a,
+        vIdle[2] + (vStart0[2] - vIdle[2]) * a,
+      ]
+    } else if (t < 0.44) {
+      const u = (t - 0.16) / 0.28
+      const vs = sampleTrackVec3(start.translations.get(nodeIdx), fb, u * 0.45)
+      if (u > 0.72) {
+        const b = smoothstep((u - 0.72) / 0.28)
+        const va = sampleTrackVec3(air.translations.get(nodeIdx), fb, 0)
+        out = [vs[0] + (va[0] - vs[0]) * b, vs[1] + (va[1] - vs[1]) * b, vs[2] + (va[2] - vs[2]) * b]
+      } else {
+        out = vs
+      }
+    } else if (t < 0.86) {
+      const u = (t - 0.44) / 0.42
+      const va = sampleTrackVec3(air.translations.get(nodeIdx), fb, u * 0.55)
+      if (u > 0.76) {
+        const b = smoothstep((u - 0.76) / 0.24)
+        const vl = sampleTrackVec3(land.translations.get(nodeIdx), fb, 0)
+        out = [va[0] + (vl[0] - va[0]) * b, va[1] + (vl[1] - va[1]) * b, va[2] + (vl[2] - va[2]) * b]
+      } else {
+        out = va
+      }
+    } else {
+      const u = (t - 0.86) / 0.54
+      out = sampleTrackVec3(land.translations.get(nodeIdx), fb, u * land.duration)
+    }
+
+    // Bake true physical ballistic parabola (+0.85m apex ≈ 48% standing height) into DEF-hips local +Z (= world +Y)
+    if (nodeIdx === hipsIdx && t >= 0.2 && t <= 0.92) {
+      const u = (t - 0.2) / (0.92 - 0.2)
+      const parabola = 4 * u * (1 - u) // 0 at takeoff & landing, 1.0 at apex
+      out = [out[0], out[1], out[2] + 0.85 * parabola]
+    }
+    return out
+  }
+
+  const sampleCompositeR = (nodeIdx: number, t: number): [number, number, number, number] => {
+    const fb = gltf.nodes[nodeIdx]?.rotation
+    const qIdle = sampleTrackQuat(idle.rotations.get(nodeIdx), fb, 0)
+    const qStart0 = sampleTrackQuat(start.rotations.get(nodeIdx), fb, 0)
+
+    if (t < 0.16) {
+      return slerpQuat4(qIdle, qStart0, smoothstep(t / 0.16))
+    }
+    if (t < 0.44) {
+      const u = (t - 0.16) / 0.28
+      const qs = sampleTrackQuat(start.rotations.get(nodeIdx), fb, u * 0.45)
+      if (u > 0.72) {
+        const qa = sampleTrackQuat(air.rotations.get(nodeIdx), fb, 0)
+        return slerpQuat4(qs, qa, smoothstep((u - 0.72) / 0.28))
+      }
+      return qs
+    }
+    if (t < 0.86) {
+      const u = (t - 0.44) / 0.42
+      const qa = sampleTrackQuat(air.rotations.get(nodeIdx), fb, u * 0.55)
+      if (u > 0.76) {
+        const ql = sampleTrackQuat(land.rotations.get(nodeIdx), fb, 0)
+        return slerpQuat4(qa, ql, smoothstep((u - 0.76) / 0.24))
+      }
+      return qa
+    }
+    const u = (t - 0.86) / 0.54
+    return sampleTrackQuat(land.rotations.get(nodeIdx), fb, u * land.duration)
+  }
+
+  const cleanNodes: GltfNode[] = gltf.nodes.map((n) => {
+    const out: GltfNode = {}
+    if (n.name !== undefined) out.name = n.name
+    if (n.children && n.children.length > 0) out.children = [...n.children]
+    if (n.translation) out.translation = [...n.translation]
+    if (n.rotation) out.rotation = [...n.rotation]
+    if (n.scale) out.scale = [...n.scale]
+    return out
+  })
+
+  const outAccessors: GltfAccessor[] = []
+  const outBufferViews: GltfBufferView[] = []
+  const chunks: Buffer[] = []
+  let binCursor = 0
+
+  const appendFloatAccessor = (
+    arr: Float32Array,
+    type: 'SCALAR' | 'VEC3' | 'VEC4',
+    includeMinMax = false
+  ): number => {
+    const pad = (4 - (binCursor % 4)) % 4
+    if (pad > 0) {
+      chunks.push(Buffer.alloc(pad))
+      binCursor += pad
+    }
+    const buf = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength)
+    const bvIdx = outBufferViews.length
+    outBufferViews.push({ buffer: 0, byteOffset: binCursor, byteLength: buf.length })
+    chunks.push(Buffer.from(buf))
+    binCursor += buf.length
+
+    const comps = typeComponentCount(type)
+    const acc: GltfAccessor = {
+      bufferView: bvIdx,
+      componentType: 5126,
+      count: arr.length / comps,
+      type,
+    }
+    if (includeMinMax && comps === 1) {
+      acc.min = [arr[0]]
+      acc.max = [arr[arr.length - 1]]
+    }
+    const idx = outAccessors.length
+    outAccessors.push(acc)
+    return idx
+  }
+
+  const timeAccIdx = appendFloatAccessor(times, 'SCALAR', true)
+  const channels: GltfAnimation['channels'] = []
+  const samplers: GltfAnimation['samplers'] = []
+
+  for (const nodeIdx of Array.from(transNodes).sort((a, b) => a - b)) {
+    const vals = new Float32Array(frameCount * 3)
+    for (let i = 0; i < frameCount; i++) {
+      const v = sampleCompositeT(nodeIdx, times[i])
+      vals[i * 3] = v[0]
+      vals[i * 3 + 1] = v[1]
+      vals[i * 3 + 2] = v[2]
+    }
+    const outIdx = appendFloatAccessor(vals, 'VEC3')
+    const samplerIdx = samplers.length
+    samplers.push({ input: timeAccIdx, interpolation: 'LINEAR', output: outIdx })
+    channels.push({ sampler: samplerIdx, target: { node: nodeIdx, path: 'translation' } })
+  }
+
+  for (const nodeIdx of Array.from(rotNodes).sort((a, b) => a - b)) {
+    const vals = new Float32Array(frameCount * 4)
+    for (let i = 0; i < frameCount; i++) {
+      const q = sampleCompositeR(nodeIdx, times[i])
+      vals[i * 4] = q[0]
+      vals[i * 4 + 1] = q[1]
+      vals[i * 4 + 2] = q[2]
+      vals[i * 4 + 3] = q[3]
+    }
+    const outIdx = appendFloatAccessor(vals, 'VEC4')
+    const samplerIdx = samplers.length
+    samplers.push({ input: timeAccIdx, interpolation: 'LINEAR', output: outIdx })
+    channels.push({ sampler: samplerIdx, target: { node: nodeIdx, path: 'rotation' } })
+  }
+
+  const binPad = (4 - (binCursor % 4)) % 4
+  if (binPad > 0) {
+    chunks.push(Buffer.alloc(binPad))
+    binCursor += binPad
+  }
+  const binChunkData = Buffer.concat(chunks)
+
+  const outJson = {
+    asset: {
+      version: '2.0',
+      generator: 'PixelForge Studio CC0 Composite Jump Builder',
+    },
+    scene: 0,
+    scenes: gltf.scenes || [{ name: 'Scene', nodes: [cleanNodes.length - 1] }],
+    nodes: cleanNodes,
+    animations: [{ name: 'Jump_Full_Arc', channels, samplers }],
+    accessors: outAccessors,
+    bufferViews: outBufferViews,
+    buffers: [{ byteLength: binChunkData.length }],
+  }
+
+  let jsonBuf = Buffer.from(JSON.stringify(outJson), 'utf8')
+  const jsonPad = (4 - (jsonBuf.length % 4)) % 4
+  if (jsonPad > 0) {
+    jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(jsonPad, 0x20)])
+  }
+
+  const totalLength = 12 + 8 + jsonBuf.length + 8 + binChunkData.length
+  const glb = Buffer.alloc(totalLength)
+  let offset = 0
+  glb.write('glTF', offset, 4, 'ascii')
+  offset += 4
+  glb.writeUInt32LE(2, offset)
+  offset += 4
+  glb.writeUInt32LE(totalLength, offset)
+  offset += 4
+  glb.writeUInt32LE(jsonBuf.length, offset)
+  offset += 4
+  glb.writeUInt32LE(0x4e4f534a, offset)
+  offset += 4
+  jsonBuf.copy(glb, offset)
+  offset += jsonBuf.length
+  glb.writeUInt32LE(binChunkData.length, offset)
+  offset += 4
+  glb.writeUInt32LE(0x004e4942, offset)
+  offset += 4
+  binChunkData.copy(glb, offset)
+  return glb
+}
+
 function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation): Buffer {
   const cleanNodes: GltfNode[] = gltf.nodes.map((n) => {
     const out: GltfNode = {}
@@ -564,11 +1000,16 @@ async function main() {
   const manifestEntries: Array<Record<string, unknown>> = []
 
   for (const spec of CURATED_MOTIONS) {
-    const anim = gltf.animations.find((a) => a.name === spec.clipName)
-    if (!anim) {
-      throw new Error(`Animation clip "${spec.clipName}" not found in source glTF`)
+    let glb: Buffer
+    if (spec.compositeJumpArc) {
+      glb = buildCompositeAirborneJumpGlb(gltf, bin)
+    } else {
+      const anim = gltf.animations.find((a) => a.name === spec.clipName)
+      if (!anim) {
+        throw new Error(`Animation clip "${spec.clipName}" not found in source glTF`)
+      }
+      glb = buildSkeletonOnlyGlb(gltf, bin, anim)
     }
-    const glb = buildSkeletonOnlyGlb(gltf, bin, anim)
     const localPath = path.join(outDir, spec.localFile)
     fs.writeFileSync(localPath, glb)
     console.log(
@@ -584,8 +1025,11 @@ async function main() {
       file: spec.localFile,
       source: 'builtin_cc0',
       license: 'CC0-1.0',
-      upstream: `Quaternius Universal Animation Library (${spec.clipName})`,
+      upstream: spec.compositeJumpArc
+        ? 'Quaternius Universal Animation Library (Jump_Start + Jump_Loop + Jump_Land)'
+        : `Quaternius Universal Animation Library (${spec.clipName})`,
       tags: spec.tags,
+      preserveVerticalArc: Boolean(spec.preserveVerticalArc),
       description: spec.description,
       promptHint: spec.promptHint,
       yawOffsetDeg: 0,
@@ -593,7 +1037,7 @@ async function main() {
   }
 
   const manifest = {
-    version: 2,
+    version: 3,
     license: 'CC0-1.0 Universal (Public Domain)',
     upstreamRepo: 'https://github.com/J-Ponzo/gltf-universal-animation-library',
     originalAuthor: 'Quaternius (Universal Animation Library)',

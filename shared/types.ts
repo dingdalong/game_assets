@@ -77,10 +77,23 @@ export const DIRECTION_MODE_LABELS_ZH: Record<DirectionMode, string> = {
 export type WalkFrameCount = 4 | 6 | 8
 export type WalkEngineMode = 'video_omni' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel'
+export type MotionRenderStyle = 'clay_mannequin' | 'openpose'
+export type VerticalAlignMode = 'auto' | 'lock_feet' | 'preserve_arc'
 
 export const SOURCE_RENDER_LABELS_ZH: Record<SourceRenderMode, string> = {
   native_pixel: '原生像素直出',
   hd_cel: '高清平涂转像素',
+}
+
+export const MOTION_RENDER_STYLE_LABELS_ZH: Record<MotionRenderStyle, string> = {
+  clay_mannequin: '3D 素模灰人',
+  openpose: 'OpenPose 骨架',
+}
+
+export const VERTICAL_ALIGN_LABELS_ZH: Record<VerticalAlignMode, string> = {
+  auto: '智能(按动作)',
+  preserve_arc: '保留离地高度',
+  lock_feet: '每帧锁脚底',
 }
 
 export type BuiltinActionType =
@@ -112,6 +125,8 @@ export interface MotionClipMeta {
   description: string
   promptHint: string
   tags?: string[]
+  /** When true (e.g. full airborne jump), pixel processing & 16:9 framing preserve true off-ground lift instead of locking every frame's feet to floor */
+  preserveVerticalArc?: boolean
   durationSec: number
   clipName?: string
   yawOffsetDeg: number
@@ -141,7 +156,10 @@ export const ACTION_LABELS_ZH: Record<string, string> = {
   run: '疾跑 (Run)',
   crouch_idle: '潜行蹲伏 (Crouch Idle)',
   crouch_walk: '潜行移动 (Crouch Walk)',
-  jump_start: '起跳 (Jump)',
+  jump: '完整跳跃 (Jump)',
+  jump_start: '起跳蹬地 (Jump Start)',
+  jump_air: '空中滞空 (Jump Air)',
+  jump_land: '落地缓冲 (Jump Land)',
   roll: '翻滚闪避 (Roll)',
   swim: '游泳 (Swim)',
   sword_idle: '持剑戒备 (Sword Idle)',
@@ -204,6 +222,8 @@ export interface CharacterConfig {
   useMultiViewVideoRef?: boolean
   /** Attach built-in featureless 3s puppet motion template video as choreography reference ($0 extra cost) */
   useMotionTemplate?: boolean
+  /** Visual rendering standard for 3D motion reference videos: 3D shaded clay mannequin (recommended for Omni) vs industry OpenPose COCO-18 skeleton */
+  motionRenderStyle?: MotionRenderStyle
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
 }
@@ -243,6 +263,8 @@ export interface PixelProcessConfig {
   maxColors: number
   /** Align character feet to consistent bottom-center baseline across every frame */
   alignFeetBaseline: boolean
+  /** Vertical anchoring mode: 'auto' follows motion metadata (preserves jump lift), 'preserve_arc' keeps true off-ground height, 'lock_feet' pins every frame to ground */
+  verticalAlignMode?: VerticalAlignMode
   /** Bottom padding in target pixels from canvas bottom edge */
   footMarginPx: number
   /** Optional 1px crisp dark pixel outline around character */

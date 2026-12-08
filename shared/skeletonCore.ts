@@ -8,7 +8,7 @@
  * - Exact 8-compass-direction × 3-game-perspective 3D projection into depth-sorted capsule draw commands
  */
 
-import type { Direction8, PerspectiveMode } from './types.js'
+import type { Direction8, MotionRenderStyle, PerspectiveMode } from './types.js'
 
 export type Vec3 = [number, number, number]
 export type Quat = [number, number, number, number] // [x, y, z, w]
@@ -49,15 +49,20 @@ export interface SkeletonClip {
   hipsNodeIndex: number
   headNodeIndex: number
   tracks: Map<number, NodeTrack>
-  /** Normalized reference height from frame 0 (in world units) */
+  /** Normalized standing reference height (in world units, excluding container roots & jump flight) */
   refHeight: number
-  /** Reference foot ground Y at frame 0 (in world units) */
+  /** Reference foot ground Y across standing/ground contact frames (in world units) */
   refGroundY: number
+  /** Highest vertical apex reached anywhere in the clip including head crown allowance (in world units) */
+  maxApexY: number
   /** Reference horizontal root position at frame 0 */
   refRootX: number
   refRootZ: number
   /** Detected facing yaw correction (degrees) so default forward aligns to +Z (South) */
   autoYawDeg: number
+  /** Head bone local forward & up unit vectors calibrated from bind pose for universal rig gaze tracking */
+  bindHeadLocalFwd: Vec3
+  bindHeadLocalUp: Vec3
 }
 
 export interface ParsedSkeletonFile {
@@ -67,34 +72,60 @@ export interface ParsedSkeletonFile {
 
 export type PuppetDrawCommand =
   | {
-      kind: 'capsule'
+      /** 3D tapered cylindrical limb (Clay Mannequin) or flat elliptical OpenPose bone stick */
+      kind: 'limb'
       x1: number
       y1: number
+      r1: number
       x2: number
       y2: number
-      radius: number
+      r2: number
       depth: number
       color: string
+      highlightColor?: string
+      shadeColor?: string
       outline: string
+      alpha?: number
       role: LimbRole
     }
   | {
-      kind: 'circle'
+      /** 3D lit sphere/ovoid (head, joints, hands) or crisp OpenPose keypoint dot */
+      kind: 'sphere'
       cx: number
       cy: number
-      radius: number
+      rx: number
+      ry: number
+      rotRad?: number
+      depth: number
+      color: string
+      highlightColor?: string
+      shadeColor?: string
+      outline: string
+      alpha?: number
+      role: LimbRole
+    }
+  | {
+      /** 3D depth-sorted shaded polygon facet (chest prism, pelvis block, face visor) */
+      kind: 'poly'
+      points: Array<[number, number]>
       depth: number
       color: string
       outline: string
+      alpha?: number
       role: LimbRole
     }
 
 export interface ProjectedPuppetFrame {
+  style: MotionRenderStyle
+  backgroundTop: string
+  backgroundBottom: string
   commands: PuppetDrawCommand[]
   groundY: number
   centerX: number
   shadowRadiusX: number
   shadowRadiusY: number
+  shadowOpacity: number
+  airHeightNorm: number
 }
 
 // ---------------------------------------------------------------------------
@@ -406,14 +437,58 @@ export function evaluateWorldJoints(clip: SkeletonClip, timeSec: number): Vec3[]
   return evaluateWorldPose(clip, timeSec).positions
 }
 
+function vec3Sub(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+function vec3Add(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+function vec3Scale(a: Vec3, s: number): Vec3 {
+  return [a[0] * s, a[1] * s, a[2] * s]
+}
+
+function vec3Dot(a: Vec3, b: Vec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+function vec3Cross(a: Vec3, b: Vec3): Vec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ]
+}
+
+function vec3Norm(a: Vec3): Vec3 {
+  const len = Math.hypot(a[0], a[1], a[2]) || 1
+  return [a[0] / len, a[1] / len, a[2] / len]
+}
+
+function mat4Dir(m: Float32Array, v: Vec3): Vec3 {
+  const x = m[0] * v[0] + m[4] * v[1] + m[8] * v[2]
+  const y = m[1] * v[0] + m[5] * v[1] + m[9] * v[2]
+  const z = m[2] * v[0] + m[6] * v[1] + m[10] * v[2]
+  return vec3Norm([x, y, z])
+}
+
+/** Transform world direction vector into node local space via transpose of orthonormalized upper 3x3 */
+function mat4DirInverse(m: Float32Array, v: Vec3): Vec3 {
+  const c0 = vec3Norm([m[0], m[1], m[2]])
+  const c1 = vec3Norm([m[4], m[5], m[6]])
+  const c2 = vec3Norm([m[8], m[9], m[10]])
+  return vec3Norm([vec3Dot(c0, v), vec3Dot(c1, v), vec3Dot(c2, v)])
+}
+
 /**
- * Compute clip-wide reference height, ground baseline, root offset, and automatic facing yaw
- * using the bind pose + full clip height envelope so crouching/rolling/falling clips never zoom in
- * and combat-stance twists never skew cardinal facing alignment.
+ * Compute clip-wide reference standing height, ground baseline, maximum airborne apex,
+ * root offset, automatic facing yaw, and rig-independent bind head basis.
  */
 function finalizeSkeletonClip(clip: SkeletonClip): SkeletonClip {
+  const isContainerRoot = (name: string) => /^(rig|armature|root|scene)$/i.test(name.trim())
   const activeNodes = clip.nodes.filter(
-    (n) => !n.isFingerOrLeaf && (n.parent >= 0 || n.children.length > 0)
+    (n) => !n.isFingerOrLeaf && !isContainerRoot(n.name) && (n.parent >= 0 || n.children.length > 0)
   )
   const indices =
     activeNodes.length >= 4 ? activeNodes.map((n) => n.index) : clip.nodes.map((n) => n.index)
@@ -429,25 +504,29 @@ function finalizeSkeletonClip(clip: SkeletonClip): SkeletonClip {
     return { minY, maxY, span: Math.max(0.05, maxY - minY) }
   }
 
-  const bindPts = evaluateWorldPose(clip, null).positions
+  const bindPose = evaluateWorldPose(clip, null)
+  const bindPts = bindPose.positions
   const bindSpan = measureSpan(bindPts)
   const pos0 = evaluateWorldJoints(clip, 0)
   const span0 = measureSpan(pos0)
 
-  // Sample several timestamps so crouching-start actions (like Roll) still use full standing scale
+  // Sample across clip so crouching-start actions use full standing scale AND airborne jumps record true maxApexY
   let maxSpan = Math.max(bindSpan.span, span0.span)
   let minGround = span0.minY
-  const probeSteps = 8
+  let maxApexRaw = Math.max(bindSpan.maxY, span0.maxY)
+  const probeSteps = 12
   for (let k = 1; k <= probeSteps; k++) {
     const pts = evaluateWorldJoints(clip, (clip.durationSec * k) / probeSteps)
     const sp = measureSpan(pts)
     if (sp.span > maxSpan) maxSpan = sp.span
     if (sp.minY < minGround) minGround = sp.minY
+    if (sp.maxY > maxApexRaw) maxApexRaw = sp.maxY
   }
 
   // Head bone usually sits near skull base, so add ~12% head crown allowance
   clip.refHeight = maxSpan * 1.12
   clip.refGroundY = Math.min(span0.minY, minGround)
+  clip.maxApexY = Math.max(clip.refGroundY + clip.refHeight, maxApexRaw + maxSpan * 0.12)
   const hipsPos = pos0[clip.hipsNodeIndex] || [0, clip.refGroundY + maxSpan * 0.5, 0]
   clip.refRootX = hipsPos[0]
   clip.refRootZ = hipsPos[2]
@@ -475,6 +554,18 @@ function finalizeSkeletonClip(clip: SkeletonClip): SkeletonClip {
       if (snapped === -180) snapped = 180
       clip.autoYawDeg = snapped
     }
+  }
+
+  // Calibrate head local forward/up axes in bind pose so head gaze tracks smoothly on ANY rig (.glb/.bvh)
+  const bindFwdRad = (-clip.autoYawDeg * Math.PI) / 180
+  const bindWorldFwd: Vec3 = [Math.sin(bindFwdRad), 0, Math.cos(bindFwdRad)]
+  const bindWorldUp: Vec3 = [0, 1, 0]
+  if (clip.headNodeIndex >= 0 && bindPose.worldMats[clip.headNodeIndex]) {
+    clip.bindHeadLocalFwd = mat4DirInverse(bindPose.worldMats[clip.headNodeIndex], bindWorldFwd)
+    clip.bindHeadLocalUp = mat4DirInverse(bindPose.worldMats[clip.headNodeIndex], bindWorldUp)
+  } else {
+    clip.bindHeadLocalFwd = bindWorldFwd
+    clip.bindHeadLocalUp = bindWorldUp
   }
 
   return clip
@@ -738,9 +829,12 @@ export function parseGlbSkeleton(bytes: Uint8Array): ParsedSkeletonFile {
       tracks,
       refHeight: 1.7,
       refGroundY: 0,
+      maxApexY: 1.7,
       refRootX: 0,
       refRootZ: 0,
       autoYawDeg: 0,
+      bindHeadLocalFwd: [0, 0, 1],
+      bindHeadLocalUp: [0, 1, 0],
     }
     return finalizeSkeletonClip(clip)
   })
@@ -934,9 +1028,12 @@ export function parseBvhSkeleton(text: string, fallbackName = 'BVH_Motion'): Par
     tracks,
     refHeight: 1.7,
     refGroundY: 0,
+    maxApexY: 1.7,
     refRootX: 0,
     refRootZ: 0,
     autoYawDeg: 0,
+    bindHeadLocalFwd: [0, 0, 1],
+    bindHeadLocalUp: [0, 1, 0],
   })
 
   return { format: 'bvh', clips: [clip] }
@@ -956,7 +1053,7 @@ export function parseSkeletonFile(bytes: Uint8Array, filename: string): ParsedSk
 }
 
 // ---------------------------------------------------------------------------
-// 3. 8-Compass × 3-Perspective 3D Projection -> Depth-Sorted Capsule Puppet
+// 3. 8-Compass × 3-Perspective 3D Projection -> Clay Mannequin & OpenPose-18
 // ---------------------------------------------------------------------------
 
 /**
@@ -982,30 +1079,203 @@ export const PERSPECTIVE_PITCH_DEG: Record<PerspectiveMode, number> = {
   rpg_classic: 34,
 }
 
-const ROLE_PALETTE: Record<LimbRole, { fill: string; outline: string; radiusScale: number }> = {
-  torso: { fill: '#64748B', outline: '#334155', radiusScale: 0.056 },
-  head: { fill: '#94A3B8', outline: '#334155', radiusScale: 0.072 },
-  left_arm: { fill: '#D97706', outline: '#78350F', radiusScale: 0.030 },
-  right_arm: { fill: '#334155', outline: '#0F172A', radiusScale: 0.030 },
-  left_leg: { fill: '#F59E0B', outline: '#92400E', radiusScale: 0.036 },
-  right_leg: { fill: '#1E293B', outline: '#0F172A', radiusScale: 0.036 },
-  other: { fill: '#64748B', outline: '#334155', radiusScale: 0.026 },
-}
-
 export interface ProjectPuppetOptions {
   width: number
   height: number
   direction: Direction8
   perspective?: PerspectiveMode
+  style?: MotionRenderStyle
   yawOffsetDeg?: number
   lockRootXZ?: boolean
   /** Fraction of canvas height occupied by standing character (default 0.66) */
   heightFill?: number
 }
 
+interface HumanoidRigMap {
+  hips: number
+  waist: number
+  chest: number
+  neck: number
+  head: number
+  lShoulder: number
+  lUpperArm: number
+  lForearm: number
+  lHand: number
+  rShoulder: number
+  rUpperArm: number
+  rForearm: number
+  rHand: number
+  lThigh: number
+  lShin: number
+  lFoot: number
+  lToe: number
+  rThigh: number
+  rShin: number
+  rFoot: number
+  rToe: number
+}
+
+function findNodeIdx(
+  nodes: SkeletonNode[],
+  predicate: (n: SkeletonNode, lower: string) => boolean
+): number {
+  for (const n of nodes) {
+    if (n.isFingerOrLeaf) continue
+    if (predicate(n, n.name.toLowerCase())) return n.index
+  }
+  return -1
+}
+
+function resolveHumanoidRig(clip: SkeletonClip): HumanoidRigMap {
+  const nodes = clip.nodes
+  const hips = clip.hipsNodeIndex
+  const head = clip.headNodeIndex
+  const neck = findNodeIdx(nodes, (_, l) => /neck/.test(l))
+  const chest =
+    findNodeIdx(nodes, (_, l) => /(spine\.003|spine_03|spine2|upperchest|chest)/.test(l)) >= 0
+      ? findNodeIdx(nodes, (_, l) => /(spine\.003|spine_03|spine2|upperchest|chest)/.test(l))
+      : findNodeIdx(nodes, (_, l) => /(spine\.002|spine_02|spine1)/.test(l))
+  const waist =
+    findNodeIdx(nodes, (_, l) => /(spine\.001|spine_01|spine0|waist|abdomen)/.test(l)) >= 0
+      ? findNodeIdx(nodes, (_, l) => /(spine\.001|spine_01|spine0|waist|abdomen)/.test(l))
+      : findNodeIdx(nodes, (_, l) => /^spine$/.test(l))
+
+  const pickArm = (side: 'left_arm' | 'right_arm') => {
+    const shoulder = findNodeIdx(
+      nodes,
+      (n, l) => n.role === side && /(shoulder|clavicle|collar)/.test(l)
+    )
+    const upper = findNodeIdx(
+      nodes,
+      (n, l) =>
+        n.role === side &&
+        (/(upper_?arm|uparm)/.test(l) ||
+          (/arm/.test(l) && !/(forearm|lower|shoulder|clavicle|hand|wrist)/.test(l)))
+    )
+    const forearm = findNodeIdx(
+      nodes,
+      (n, l) => n.role === side && /(forearm|lower_?arm|lowarm|elbow)/.test(l)
+    )
+    const hand = findNodeIdx(nodes, (n, l) => n.role === side && /(hand|wrist)/.test(l))
+    return {
+      shoulder: shoulder >= 0 ? shoulder : upper,
+      upper: upper >= 0 ? upper : shoulder,
+      forearm,
+      hand,
+    }
+  }
+
+  const pickLeg = (side: 'left_leg' | 'right_leg') => {
+    const thigh = findNodeIdx(
+      nodes,
+      (n, l) => n.role === side && /(thigh|up_?leg|upper_?leg)/.test(l)
+    )
+    const shin = findNodeIdx(
+      nodes,
+      (n, l) =>
+        n.role === side &&
+        (/(shin|calf|low_?leg|lower_?leg|knee)/.test(l) ||
+          (/leg/.test(l) && !/(up|upper|thigh|foot|toe|ankle)/.test(l)))
+    )
+    const foot = findNodeIdx(nodes, (n, l) => n.role === side && /(foot|ankle)/.test(l))
+    const toe = findNodeIdx(nodes, (n, l) => n.role === side && /(toe|ball)/.test(l))
+    return { thigh, shin, foot, toe }
+  }
+
+  const la = pickArm('left_arm')
+  const ra = pickArm('right_arm')
+  const ll = pickLeg('left_leg')
+  const rl = pickLeg('right_leg')
+
+  return {
+    hips,
+    waist: waist >= 0 ? waist : hips,
+    chest: chest >= 0 ? chest : neck >= 0 ? neck : hips,
+    neck: neck >= 0 ? neck : chest >= 0 ? chest : head,
+    head,
+    lShoulder: la.shoulder,
+    lUpperArm: la.upper,
+    lForearm: la.forearm,
+    lHand: la.hand,
+    rShoulder: ra.shoulder,
+    rUpperArm: ra.upper,
+    rForearm: ra.forearm,
+    rHand: ra.hand,
+    lThigh: ll.thigh,
+    lShin: ll.shin,
+    lFoot: ll.foot,
+    lToe: ll.toe,
+    rThigh: rl.thigh,
+    rShin: rl.shin,
+    rFoot: rl.foot,
+    rToe: rl.toe,
+  }
+}
+
+function rgbToHexStr(r: number, g: number, b: number): string {
+  const cl = (v: number) => Math.max(0, Math.min(255, Math.round(v)))
+  return `#${cl(r).toString(16).padStart(2, '0')}${cl(g).toString(16).padStart(2, '0')}${cl(b).toString(16).padStart(2, '0')}`
+}
+
+/** Studio 3-point Lambert + hemisphere lighting shader for neutral matte clay facets */
+const STUDIO_KEY_LIGHT: Vec3 = vec3Norm([-0.36, 0.34, 0.87])
+const STUDIO_RIM_LIGHT: Vec3 = vec3Norm([0.55, 0.25, -0.35])
+
+function shadeClayFacet(normalCam: Vec3, baseRgb: [number, number, number]): string {
+  const n = vec3Norm(normalCam)
+  const key = Math.max(0, vec3Dot(n, STUDIO_KEY_LIGHT))
+  const rim = Math.max(0, vec3Dot(n, STUDIO_RIM_LIGHT)) * 0.14
+  const hemi = 0.5 + 0.1 * n[1]
+  const lum = Math.min(1.16, hemi + key * 0.52 + rim)
+  return rgbToHexStr(baseRgb[0] * lum, baseRgb[1] * lum, baseRgb[2] * lum)
+}
+
+/** Official OpenPose COCO-18 limb connectivity & standard RGB color palette */
+const OPENPOSE_18_LIMBS: ReadonlyArray<{ a: number; b: number; color: string; role: LimbRole }> = [
+  { a: 1, b: 2, color: '#FF0000', role: 'right_arm' },
+  { a: 1, b: 5, color: '#FF5500', role: 'left_arm' },
+  { a: 2, b: 3, color: '#FFAA00', role: 'right_arm' },
+  { a: 3, b: 4, color: '#FFFF00', role: 'right_arm' },
+  { a: 5, b: 6, color: '#AAFF00', role: 'left_arm' },
+  { a: 6, b: 7, color: '#55FF00', role: 'left_arm' },
+  { a: 1, b: 8, color: '#00FF00', role: 'torso' },
+  { a: 8, b: 9, color: '#00FF55', role: 'right_leg' },
+  { a: 9, b: 10, color: '#00FFAA', role: 'right_leg' },
+  { a: 1, b: 11, color: '#00FFFF', role: 'torso' },
+  { a: 11, b: 12, color: '#00AAFF', role: 'left_leg' },
+  { a: 12, b: 13, color: '#0055FF', role: 'left_leg' },
+  { a: 1, b: 0, color: '#0000FF', role: 'head' },
+  { a: 0, b: 14, color: '#5500FF', role: 'head' },
+  { a: 14, b: 16, color: '#AA00FF', role: 'head' },
+  { a: 0, b: 15, color: '#FF00FF', role: 'head' },
+  { a: 15, b: 17, color: '#FF00AA', role: 'head' },
+]
+
+const OPENPOSE_18_KP_COLORS: readonly string[] = [
+  '#FF0000',
+  '#FF5500',
+  '#FFAA00',
+  '#FFFF00',
+  '#AAFF00',
+  '#55FF00',
+  '#00FF00',
+  '#00FF55',
+  '#00FFAA',
+  '#00FFFF',
+  '#00AAFF',
+  '#0055FF',
+  '#0000FF',
+  '#5500FF',
+  '#AA00FF',
+  '#FF00FF',
+  '#FF00AA',
+  '#FF0055',
+]
+
 /**
- * Project one timestamp of a 3D `SkeletonClip` into 2D depth-sorted capsule primitives
- * ready for both browser `<canvas>` preview and Node RGBA MP4 encoding.
+ * Project one timestamp of a 3D `SkeletonClip` into industry-standard 3D Shaded Clay Mannequin
+ * (`clay_mannequin`, default for Gemini Omni) or OpenPose COCO-18 (`openpose`) draw commands,
+ * automatically preserving full airborne headroom for jumping actions.
  */
 export function projectSkeletonFrame(
   clip: SkeletonClip,
@@ -1017,15 +1287,36 @@ export function projectSkeletonFrame(
     height,
     direction,
     perspective = 'topdown_34',
+    style = 'clay_mannequin',
     yawOffsetDeg = 0,
     lockRootXZ = true,
     heightFill = 0.66,
   } = options
 
-  const world = evaluateWorldJoints(clip, timeSec)
-  const hipsCur = world[clip.hipsNodeIndex] || [clip.refRootX, clip.refGroundY + clip.refHeight * 0.5, clip.refRootZ]
+  const pose = evaluateWorldPose(clip, timeSec)
+  const world = pose.positions
+  const worldMats = pose.worldMats
+  const rig = resolveHumanoidRig(clip)
+
+  const hipsCur =
+    world[clip.hipsNodeIndex] || [clip.refRootX, clip.refGroundY + clip.refHeight * 0.5, clip.refRootZ]
   const rootShiftX = lockRootXZ ? hipsCur[0] : clip.refRootX
   const rootShiftZ = lockRootXZ ? hipsCur[2] : clip.refRootZ
+
+  // Measure live foot elevation above ground so shadow dynamically shrinks when jumping
+  const footCandidates = [rig.lFoot, rig.rFoot, rig.lToe, rig.rToe].filter((i) => i >= 0)
+  let curMinFootY = clip.refGroundY
+  if (footCandidates.length > 0) {
+    curMinFootY = Math.min(...footCandidates.map((i) => world[i][1]))
+  }
+  const airHeightNorm = Math.max(0, (curMinFootY - clip.refGroundY) / Math.max(0.05, clip.refHeight))
+
+  // Auto-adapt headroom & ground baseline when a clip jumps significantly above standing height
+  const apexSpan = Math.max(clip.refHeight, (clip.maxApexY ?? clip.refGroundY + clip.refHeight) - clip.refGroundY)
+  const apexRatio = apexSpan / Math.max(0.05, clip.refHeight)
+  const groundRatio = apexRatio > 1.1 ? 0.88 : 0.84
+  const effectiveFill =
+    apexRatio > 1.08 ? Math.min(heightFill, ((groundRatio - 0.08) / apexRatio)) : heightFill
 
   const yawRad = ((DIRECTION_YAW_DEG[direction] + clip.autoYawDeg + yawOffsetDeg) * Math.PI) / 180
   const pitchRad = (PERSPECTIVE_PITCH_DEG[perspective] * Math.PI) / 180
@@ -1034,139 +1325,469 @@ export function projectSkeletonFrame(
   const cosP = Math.cos(pitchRad)
   const sinP = Math.sin(pitchRad)
 
-  const scalePx = (height * heightFill) / Math.max(0.05, clip.refHeight)
+  const unitPx = height * effectiveFill
   const centerX = width * 0.5
-  const groundY = height * 0.84
+  const groundY = height * groundRatio
 
-  // Project a 3D point (already normalized relative to ground & root XZ) into screen (sx, sy, depth)
-  const projectPt = (p: Vec3): { x: number; y: number; depth: number } => {
+  const worldDirToCam = (d: Vec3): Vec3 => {
+    const rx = d[0] * cosY + d[2] * sinY
+    const rz = -d[0] * sinY + d[2] * cosY
+    const ry = d[1]
+    const cy = ry * cosP - rz * sinP
+    const cz = ry * sinP + rz * cosP
+    return vec3Norm([rx, cy, cz])
+  }
+
+  const projectPt = (p: Vec3): { x: number; y: number; depth: number; cam: Vec3 } => {
     const nx = (p[0] - rootShiftX) / clip.refHeight
     const ny = (p[1] - clip.refGroundY) / clip.refHeight
     const nz = (p[2] - rootShiftZ) / clip.refHeight
 
-    // Rotate around Y (compass facing)
     const rx = nx * cosY + nz * sinY
     const rz = -nx * sinY + nz * cosY
     const ry = ny
 
-    // Tilt camera downward by pitchRad around X (orthographic-like slight perspective for sprite clarity)
     const cy = ry * cosP - rz * sinP
-    const cz = ry * sinP + rz * cosP // larger cz = closer to viewer!
-
+    const cz = ry * sinP + rz * cosP // larger cz = closer to camera
     const perspFactor = 1 / (1 - Math.max(-0.35, Math.min(0.35, cz * 0.14)))
     return {
-      x: centerX + rx * height * heightFill * perspFactor,
-      y: groundY - cy * height * heightFill * perspFactor,
+      x: centerX + rx * unitPx * perspFactor,
+      y: groundY - cy * unitPx * perspFactor,
       depth: cz,
+      cam: [rx, cy, cz],
     }
   }
 
-  const projected = world.map(projectPt)
+  // Head 3D basis (calibrated from bind pose so it tracks head turns/nods accurately on ANY rig)
+  const defaultFwdRad = ((-clip.autoYawDeg - yawOffsetDeg) * Math.PI) / 180
+  let headFwdWorld: Vec3 = [Math.sin(defaultFwdRad), 0, Math.cos(defaultFwdRad)]
+  let headUpWorld: Vec3 = [0, 1, 0]
+  if (rig.head >= 0 && worldMats[rig.head]) {
+    headFwdWorld = mat4Dir(worldMats[rig.head], clip.bindHeadLocalFwd || headFwdWorld)
+    headUpWorld = mat4Dir(worldMats[rig.head], clip.bindHeadLocalUp || headUpWorld)
+  }
+  const headRightWorld = vec3Norm(vec3Cross(headUpWorld, headFwdWorld))
+  const headBase3d = rig.head >= 0 ? world[rig.head] : vec3Add(hipsCur, [0, clip.refHeight * 0.42, 0])
+  const headCenter3d = vec3Add(headBase3d, vec3Scale(headUpWorld, clip.refHeight * 0.056))
+
   const commands: PuppetDrawCommand[] = []
+  const shadowScale = Math.max(0.42, 1 - airHeightNorm * 0.65)
+  const shadowRadiusX = Math.max(14, unitPx * 0.17 * shadowScale)
+  const shadowRadiusY = Math.max(4.5, unitPx * 0.05 * shadowScale)
+  const shadowOpacity = style === 'openpose' ? 0 : Math.max(0.11, 0.40 - airHeightNorm * 0.5)
 
-  // Draw clean structural bone capsules (skip finger/accessory leaf clutter & root-to-hips anchor stem)
-  for (const node of clip.nodes) {
-    if (node.isFingerOrLeaf || node.parent < 0) continue
-    const parentNode = clip.nodes[node.parent]
-    if (!parentNode || parentNode.isFingerOrLeaf) continue
-    // Skip structural container root -> hips connector (e.g. Rig -> root -> DEF-hips)
-    if (node.index === clip.hipsNodeIndex) continue
-    if (/^(rig|armature|root|scene)$/i.test(parentNode.name)) continue
+  // --- Mode B: Industry-Standard OpenPose COCO-18 Skeleton on Pure Black ---
+  if (style === 'openpose') {
+    const getPt = (idx: number): Vec3 | null => (idx >= 0 && world[idx] ? world[idx] : null)
+    const lSh = getPt(rig.lUpperArm) || getPt(rig.lShoulder)
+    const rSh = getPt(rig.rUpperArm) || getPt(rig.rShoulder)
+    const neckPos =
+      lSh && rSh
+        ? vec3Scale(vec3Add(lSh, rSh), 0.5)
+        : getPt(rig.neck) || getPt(rig.chest) || vec3Add(headBase3d, [0, -clip.refHeight * 0.04, 0])
 
-    const a = projected[parentNode.index]
-    const b = projected[node.index]
-    const segLen3d = Math.hypot(
-      world[node.index][0] - world[parentNode.index][0],
-      world[node.index][1] - world[parentNode.index][1],
-      world[node.index][2] - world[parentNode.index][2]
+    const rh = clip.refHeight
+    const nosePos = vec3Add(
+      vec3Add(headCenter3d, vec3Scale(headFwdWorld, rh * 0.056)),
+      vec3Scale(headUpWorld, rh * 0.002)
     )
-    if (segLen3d < clip.refHeight * 0.015) continue
+    const rEyePos = vec3Add(
+      vec3Add(vec3Add(headCenter3d, vec3Scale(headFwdWorld, rh * 0.048)), vec3Scale(headUpWorld, rh * 0.018)),
+      vec3Scale(headRightWorld, -rh * 0.022)
+    )
+    const lEyePos = vec3Add(
+      vec3Add(vec3Add(headCenter3d, vec3Scale(headFwdWorld, rh * 0.048)), vec3Scale(headUpWorld, rh * 0.018)),
+      vec3Scale(headRightWorld, rh * 0.022)
+    )
+    const rEarPos = vec3Add(
+      vec3Add(headCenter3d, vec3Scale(headUpWorld, rh * 0.008)),
+      vec3Scale(headRightWorld, -rh * 0.052)
+    )
+    const lEarPos = vec3Add(
+      vec3Add(headCenter3d, vec3Scale(headUpWorld, rh * 0.008)),
+      vec3Scale(headRightWorld, rh * 0.052)
+    )
 
-    const style = ROLE_PALETTE[node.role] || ROLE_PALETTE.other
-    const radius = Math.max(3, style.radiusScale * height * heightFill)
-    commands.push({
-      kind: 'capsule',
-      x1: a.x,
-      y1: a.y,
-      x2: b.x,
-      y2: b.y,
-      radius,
-      depth: (a.depth + b.depth) * 0.5,
-      color: style.fill,
-      outline: style.outline,
-      role: node.role,
-    })
-  }
-
-  // Synthesize solid chest/pelvis core capsule between hips and upper chest/shoulders for clear silhouette
-  const upperSpine =
-    clip.nodes.find((n) => /(spine\.003|spine2|spine_03|chest|upperchest)/i.test(n.name)) ||
-    clip.nodes.find((n) => /neck/i.test(n.name))
-  if (upperSpine && clip.hipsNodeIndex >= 0) {
-    const a = projected[clip.hipsNodeIndex]
-    const b = projected[upperSpine.index]
-    commands.push({
-      kind: 'capsule',
-      x1: a.x,
-      y1: a.y,
-      x2: b.x,
-      y2: b.y,
-      radius: Math.max(8, 0.072 * height * heightFill),
-      depth: (a.depth + b.depth) * 0.5 - 0.01,
-      color: '#64748B',
-      outline: '#334155',
-      role: 'torso',
-    })
-  }
-
-  // Draw unambiguous head sphere + tiny dark visor mark rotating with the character's forward facing
-  if (clip.headNodeIndex >= 0 && world[clip.headNodeIndex]) {
-    const headBase = world[clip.headNodeIndex]
-    const headCenter3d: Vec3 = [headBase[0], headBase[1] + clip.refHeight * 0.055, headBase[2]]
-    const hc = projectPt(headCenter3d)
-    const headR = Math.max(8, 0.078 * height * heightFill)
-    commands.push({
-      kind: 'circle',
-      cx: hc.x,
-      cy: hc.y,
-      radius: headR,
-      depth: hc.depth + 0.02,
-      color: '#94A3B8',
-      outline: '#334155',
-      role: 'head',
-    })
-
-    // Subtle dark visor dot on front of head aligned with character's true forward vector
-    const fwdRad = ((-clip.autoYawDeg - yawOffsetDeg) * Math.PI) / 180
-    const visorDist = clip.refHeight * 0.068
-    const visor3d: Vec3 = [
-      headCenter3d[0] + Math.sin(fwdRad) * visorDist,
-      headCenter3d[1],
-      headCenter3d[2] + Math.cos(fwdRad) * visorDist,
+    const kps3d: Array<Vec3 | null> = [
+      nosePos, // 0 Nose
+      neckPos, // 1 Neck
+      rSh, // 2 RShoulder
+      getPt(rig.rForearm), // 3 RElbow
+      getPt(rig.rHand), // 4 RWrist
+      lSh, // 5 LShoulder
+      getPt(rig.lForearm), // 6 LElbow
+      getPt(rig.lHand), // 7 LWrist
+      getPt(rig.rThigh), // 8 RHip
+      getPt(rig.rShin), // 9 RKnee
+      getPt(rig.rFoot), // 10 RAnkle
+      getPt(rig.lThigh), // 11 LHip
+      getPt(rig.lShin), // 12 LKnee
+      getPt(rig.lFoot), // 13 LAnkle
+      rEyePos, // 14 REye
+      lEyePos, // 15 LEye
+      rEarPos, // 16 REar
+      lEarPos, // 17 LEar
     ]
-    const vc = projectPt(visor3d)
-    if (vc.depth >= hc.depth - 0.01) {
+    const kps2d = kps3d.map((p) => (p ? projectPt(p) : null))
+    const stickR = Math.max(2.6, unitPx * 0.018)
+    const dotR = Math.max(3.0, unitPx * 0.02)
+
+    for (const limb of OPENPOSE_18_LIMBS) {
+      const pA = kps2d[limb.a]
+      const pB = kps2d[limb.b]
+      if (!pA || !pB) continue
+      const isFace = limb.a === 0 || limb.b >= 14
+      const r = isFace ? stickR * 0.65 : stickR
       commands.push({
-        kind: 'circle',
-        cx: vc.x,
-        cy: vc.y,
-        radius: Math.max(2.5, headR * 0.24),
-        depth: vc.depth + 0.03,
-        color: '#1E293B',
-        outline: '#1E293B',
-        role: 'head',
+        kind: 'limb',
+        x1: pA.x,
+        y1: pA.y,
+        r1: r,
+        x2: pB.x,
+        y2: pB.y,
+        r2: r,
+        depth: (pA.depth + pB.depth) * 0.5,
+        color: limb.color,
+        outline: limb.color,
+        alpha: 0.7,
+        role: limb.role,
+      })
+    }
+
+    for (let idx = 0; idx < kps2d.length; idx++) {
+      const kp = kps2d[idx]
+      if (!kp) continue
+      const r = idx >= 14 || idx === 0 ? dotR * 0.72 : dotR
+      const role: LimbRole =
+        idx === 0 || idx >= 14
+          ? 'head'
+          : idx >= 2 && idx <= 4
+            ? 'right_arm'
+            : idx >= 5 && idx <= 7
+              ? 'left_arm'
+              : idx >= 8 && idx <= 10
+                ? 'right_leg'
+                : idx >= 11 && idx <= 13
+                  ? 'left_leg'
+                  : 'torso'
+      commands.push({
+        kind: 'sphere',
+        cx: kp.x,
+        cy: kp.y,
+        rx: r,
+        ry: r,
+        depth: kp.depth + 0.05,
+        color: OPENPOSE_18_KP_COLORS[idx],
+        outline: OPENPOSE_18_KP_COLORS[idx],
+        alpha: 1,
+        role,
+      })
+    }
+
+    commands.sort((u, v) => u.depth - v.depth)
+    return {
+      style: 'openpose',
+      backgroundTop: '#000000',
+      backgroundBottom: '#000000',
+      commands,
+      groundY,
+      centerX,
+      shadowRadiusX,
+      shadowRadiusY,
+      shadowOpacity: 0,
+      airHeightNorm,
+    }
+  }
+
+  // --- Mode A: Industry-Standard 3D Studio Clay Mannequin (Mixamo X-Bot Style) ---
+  const CLAY_BASE: [number, number, number] = [206, 214, 224]
+  const CLAY_HI = '#EEF2F7'
+  const CLAY_MID = '#C2CCD9'
+  const CLAY_SHADE = '#7C8BA1'
+  const CLAY_OUTLINE = '#475569'
+  const JOINT_HI = '#94A3B8'
+  const JOINT_MID = '#5B697D'
+  const JOINT_SHADE = '#334155'
+  const JOINT_OUTLINE = '#1E293B'
+
+  const pushBoxPrism = (
+    topPts: [Vec3, Vec3, Vec3, Vec3], // FL, FR, BR, BL
+    botPts: [Vec3, Vec3, Vec3, Vec3],
+    baseRgb: [number, number, number],
+    role: LimbRole
+  ) => {
+    const tProj = topPts.map(projectPt)
+    const bProj = botPts.map(projectPt)
+    const faces: Array<{ verts3d: [Vec3, Vec3, Vec3, Vec3]; verts2d: Array<{ x: number; y: number; depth: number }> }> = [
+      // Front
+      { verts3d: [topPts[0], topPts[1], botPts[1], botPts[0]], verts2d: [tProj[0], tProj[1], bProj[1], bProj[0]] },
+      // Back
+      { verts3d: [topPts[2], topPts[3], botPts[3], botPts[2]], verts2d: [tProj[2], tProj[3], bProj[3], bProj[2]] },
+      // Left
+      { verts3d: [topPts[3], topPts[0], botPts[0], botPts[3]], verts2d: [tProj[3], tProj[0], bProj[0], bProj[3]] },
+      // Right
+      { verts3d: [topPts[1], topPts[2], botPts[2], botPts[1]], verts2d: [tProj[1], tProj[2], bProj[2], bProj[1]] },
+      // Top cap
+      { verts3d: [topPts[3], topPts[2], topPts[1], topPts[0]], verts2d: [tProj[3], tProj[2], tProj[1], tProj[0]] },
+    ]
+    for (const f of faces) {
+      const e1 = vec3Sub(f.verts3d[1], f.verts3d[0])
+      const e2 = vec3Sub(f.verts3d[3], f.verts3d[0])
+      // Exact right-hand outward normal in world space -> camera space
+      const nWorld = vec3Norm(vec3Cross(e1, e2))
+      const nCam = worldDirToCam(nWorld)
+      if (nCam[2] < -0.15) continue // backface cull hidden rear facets cleanly
+      const avgDepth = (f.verts2d[0].depth + f.verts2d[1].depth + f.verts2d[2].depth + f.verts2d[3].depth) * 0.25
+      commands.push({
+        kind: 'poly',
+        points: f.verts2d.map((p) => [p.x, p.y]),
+        depth: avgDepth,
+        color: shadeClayFacet(nCam, baseRgb),
+        outline: CLAY_OUTLINE,
+        role,
       })
     }
   }
 
-  // Painter's algorithm: draw farthest depth first, closest depth on top!
+  // 1. Sculpted 3D Trapezoidal Ribcage & Pelvis Blocks (clear torso twist & chest/back facing!)
+  const hasTorsoLandmarks =
+    rig.lUpperArm >= 0 && rig.rUpperArm >= 0 && rig.lThigh >= 0 && rig.rThigh >= 0 && rig.hips >= 0
+  if (hasTorsoLandmarks) {
+    const shL = world[rig.lUpperArm]
+    const shR = world[rig.rUpperArm]
+    const hipL = world[rig.lThigh]
+    const hipR = world[rig.rThigh]
+    const shMid = vec3Scale(vec3Add(shL, shR), 0.5)
+    const hipMid = vec3Scale(vec3Add(hipL, hipR), 0.5)
+    const waistPos = rig.waist >= 0 && rig.waist !== rig.hips ? world[rig.waist] : vec3Scale(vec3Add(shMid, hipMid), 0.5)
+
+    const torsoUp = vec3Norm(vec3Sub(shMid, hipMid))
+    const shLeftDir = vec3Norm(vec3Sub(shL, shR))
+    // Right-hand rule: character's left (+X) × up (+Y) = true forward (+Z)!
+    const torsoFwd = vec3Norm(vec3Cross(shLeftDir, torsoUp))
+    const shHalfW = Math.max(clip.refHeight * 0.085, Math.hypot(...vec3Sub(shL, shR)) * 0.44)
+    const waistHalfW = shHalfW * 0.68
+    const hipHalfW = Math.max(clip.refHeight * 0.068, Math.hypot(...vec3Sub(hipL, hipR)) * 0.66)
+    const chestDepth = clip.refHeight * 0.068
+    const waistDepth = clip.refHeight * 0.054
+    const pelvisDepth = clip.refHeight * 0.062
+
+    const quadRing = (center: Vec3, halfW: number, halfD: number): [Vec3, Vec3, Vec3, Vec3] => [
+      vec3Add(vec3Add(center, vec3Scale(shLeftDir, halfW)), vec3Scale(torsoFwd, halfD)), // FL
+      vec3Add(vec3Add(center, vec3Scale(shLeftDir, -halfW)), vec3Scale(torsoFwd, halfD)), // FR
+      vec3Add(vec3Add(center, vec3Scale(shLeftDir, -halfW)), vec3Scale(torsoFwd, -halfD)), // BR
+      vec3Add(vec3Add(center, vec3Scale(shLeftDir, halfW)), vec3Scale(torsoFwd, -halfD)), // BL
+    ]
+
+    const chestTopCenter = vec3Add(shMid, vec3Scale(torsoUp, clip.refHeight * 0.018))
+    const chestTop = quadRing(chestTopCenter, shHalfW, chestDepth)
+    const chestBot = quadRing(waistPos, waistHalfW, waistDepth)
+    pushBoxPrism(chestTop, chestBot, CLAY_BASE, 'torso')
+
+    // Subtle front chest sternum marker (strictly on front face -> unmistakable front vs back!)
+    const chestFwdCam = worldDirToCam(torsoFwd)
+    if (chestFwdCam[2] > 0.05) {
+      const mTopL = vec3Add(vec3Add(chestTopCenter, vec3Scale(shLeftDir, shHalfW * 0.24)), vec3Scale(torsoFwd, chestDepth + 0.008))
+      const mTopR = vec3Add(vec3Add(chestTopCenter, vec3Scale(shLeftDir, -shHalfW * 0.24)), vec3Scale(torsoFwd, chestDepth + 0.008))
+      const mBot = vec3Add(
+        vec3Scale(vec3Add(chestTopCenter, waistPos), 0.5),
+        vec3Scale(torsoFwd, (chestDepth + waistDepth) * 0.5 + 0.008)
+      )
+      const p1 = projectPt(mTopL)
+      const p2 = projectPt(mTopR)
+      const p3 = projectPt(mBot)
+      commands.push({
+        kind: 'poly',
+        points: [[p1.x, p1.y], [p2.x, p2.y], [p3.x, p3.y]],
+        depth: (p1.depth + p2.depth + p3.depth) / 3 + 0.012,
+        color: shadeClayFacet(chestFwdCam, [132, 146, 164]),
+        outline: '#64748B',
+        role: 'torso',
+      })
+    }
+
+    // Sculpted Pelvis / Hip Block
+    const pelvisBotCenter = vec3Add(hipMid, vec3Scale(torsoUp, -clip.refHeight * 0.045))
+    const pelvisTop = quadRing(waistPos, waistHalfW * 0.96, waistDepth * 0.96)
+    const pelvisBot = quadRing(pelvisBotCenter, hipHalfW, pelvisDepth)
+    pushBoxPrism(pelvisTop, pelvisBot, [188, 198, 212], 'torso')
+  }
+
+  // 2. Tapered 3D Cylindrical Limbs + Neck + Oriented Wedge Feet
+  const pushLimb = (
+    idxA: number,
+    idxB: number,
+    r1Scale: number,
+    r2Scale: number,
+    role: LimbRole
+  ) => {
+    if (idxA < 0 || idxB < 0 || !world[idxA] || !world[idxB]) return
+    const segLen = Math.hypot(...vec3Sub(world[idxB], world[idxA]))
+    if (segLen < clip.refHeight * 0.015) return
+    const a = projectPt(world[idxA])
+    const b = projectPt(world[idxB])
+    commands.push({
+      kind: 'limb',
+      x1: a.x,
+      y1: a.y,
+      r1: Math.max(2.6, r1Scale * unitPx),
+      x2: b.x,
+      y2: b.y,
+      r2: Math.max(2.2, r2Scale * unitPx),
+      depth: (a.depth + b.depth) * 0.5,
+      color: CLAY_MID,
+      highlightColor: CLAY_HI,
+      shadeColor: CLAY_SHADE,
+      outline: CLAY_OUTLINE,
+      role,
+    })
+  }
+
+  const pushJoint = (idx: number, rScale: number, role: LimbRole, isClayPart = false) => {
+    if (idx < 0 || !world[idx]) return
+    const p = projectPt(world[idx])
+    const r = Math.max(2.8, rScale * unitPx)
+    commands.push({
+      kind: 'sphere',
+      cx: p.x,
+      cy: p.y,
+      rx: r,
+      ry: r,
+      depth: p.depth + 0.008,
+      color: isClayPart ? CLAY_MID : JOINT_MID,
+      highlightColor: isClayPart ? CLAY_HI : JOINT_HI,
+      shadeColor: isClayPart ? CLAY_SHADE : JOINT_SHADE,
+      outline: isClayPart ? CLAY_OUTLINE : JOINT_OUTLINE,
+      role,
+    })
+  }
+
+  if (hasTorsoLandmarks) {
+    // Neck cylinder
+    pushLimb(rig.chest, rig.head, 0.032, 0.028, 'head')
+
+    // Left Arm (Shoulder sphere -> Upper Arm -> Elbow sphere -> Forearm -> Hand)
+    pushJoint(rig.lUpperArm, 0.036, 'left_arm')
+    pushLimb(rig.lUpperArm, rig.lForearm, 0.031, 0.025, 'left_arm')
+    pushJoint(rig.lForearm, 0.026, 'left_arm')
+    pushLimb(rig.lForearm, rig.lHand, 0.025, 0.018, 'left_arm')
+    pushJoint(rig.lHand, 0.026, 'left_arm', true)
+
+    // Right Arm
+    pushJoint(rig.rUpperArm, 0.036, 'right_arm')
+    pushLimb(rig.rUpperArm, rig.rForearm, 0.031, 0.025, 'right_arm')
+    pushJoint(rig.rForearm, 0.026, 'right_arm')
+    pushLimb(rig.rForearm, rig.rHand, 0.025, 0.018, 'right_arm')
+    pushJoint(rig.rHand, 0.026, 'right_arm', true)
+
+    // Left Leg (Hip sphere -> Thigh -> Knee sphere -> Shin -> Ankle sphere -> Oriented Foot Wedge)
+    pushJoint(rig.lThigh, 0.041, 'left_leg')
+    pushLimb(rig.lThigh, rig.lShin, 0.043, 0.032, 'left_leg')
+    pushJoint(rig.lShin, 0.032, 'left_leg')
+    pushLimb(rig.lShin, rig.lFoot, 0.031, 0.021, 'left_leg')
+    pushJoint(rig.lFoot, 0.022, 'left_leg')
+    if (rig.lToe >= 0) {
+      pushLimb(rig.lFoot, rig.lToe, 0.024, 0.016, 'left_leg')
+    }
+
+    // Right Leg
+    pushJoint(rig.rThigh, 0.041, 'right_leg')
+    pushLimb(rig.rThigh, rig.rShin, 0.043, 0.032, 'right_leg')
+    pushJoint(rig.rShin, 0.032, 'right_leg')
+    pushLimb(rig.rShin, rig.rFoot, 0.031, 0.021, 'right_leg')
+    pushJoint(rig.rFoot, 0.022, 'right_leg')
+    if (rig.rToe >= 0) {
+      pushLimb(rig.rFoot, rig.rToe, 0.024, 0.016, 'right_leg')
+    }
+  } else {
+    // Generic fallback for non-standard uploaded rigs (e.g. minimal BVH)
+    for (const node of clip.nodes) {
+      if (node.isFingerOrLeaf || node.parent < 0) continue
+      const parentNode = clip.nodes[node.parent]
+      if (!parentNode || parentNode.isFingerOrLeaf) continue
+      if (node.index === clip.hipsNodeIndex) continue
+      if (/^(rig|armature|root|scene)$/i.test(parentNode.name)) continue
+      pushLimb(parentNode.index, node.index, 0.034, 0.026, node.role)
+      pushJoint(node.index, 0.026, node.role)
+    }
+  }
+
+  // 3. Sculpted 3D Head Ovoid + Directional Brow/Visor Faceplate (rotates with real 3D head pose)
+  const hc = projectPt(headCenter3d)
+  const headRx = Math.max(7.5, 0.068 * unitPx)
+  const headRy = headRx * 1.16
+  commands.push({
+    kind: 'sphere',
+    cx: hc.x,
+    cy: hc.y,
+    rx: headRx,
+    ry: headRy,
+    depth: hc.depth + 0.02,
+    color: CLAY_MID,
+    highlightColor: CLAY_HI,
+    shadeColor: CLAY_SHADE,
+    outline: CLAY_OUTLINE,
+    role: 'head',
+  })
+
+  // Sculpted dark matte visor bar + vertical nose ridge on front of head ovoid
+  const headFwdCam = worldDirToCam(headFwdWorld)
+  if (headFwdCam[2] > -0.15) {
+    const rh = clip.refHeight
+    const vCenter = vec3Add(
+      vec3Add(headCenter3d, vec3Scale(headFwdWorld, rh * 0.072)),
+      vec3Scale(headUpWorld, rh * 0.01)
+    )
+    const vSpan = rh * 0.044
+    const vThick = rh * 0.015
+    const vPts = [
+      vec3Add(vec3Add(vCenter, vec3Scale(headRightWorld, vSpan)), vec3Scale(headUpWorld, vThick)),
+      vec3Add(vec3Add(vCenter, vec3Scale(headRightWorld, -vSpan)), vec3Scale(headUpWorld, vThick)),
+      vec3Add(vec3Add(vCenter, vec3Scale(headRightWorld, -vSpan)), vec3Scale(headUpWorld, -vThick)),
+      vec3Add(vec3Add(vCenter, vec3Scale(headRightWorld, vSpan)), vec3Scale(headUpWorld, -vThick)),
+    ].map(projectPt)
+    commands.push({
+      kind: 'poly',
+      points: vPts.map((p) => [p.x, p.y]),
+      depth: hc.depth + 0.055,
+      color: shadeClayFacet(headFwdCam, [76, 90, 110]),
+      outline: '#334155',
+      role: 'head',
+    })
+
+    // Subtle nose/jaw centerline vertical bar
+    const nTop = projectPt(vec3Add(vCenter, vec3Scale(headUpWorld, rh * 0.004)))
+    const nBot = projectPt(vec3Add(vCenter, vec3Scale(headUpWorld, -rh * 0.048)))
+    commands.push({
+      kind: 'limb',
+      x1: nTop.x,
+      y1: nTop.y,
+      r1: Math.max(1.5, unitPx * 0.0085),
+      x2: nBot.x,
+      y2: nBot.y,
+      r2: Math.max(1.1, unitPx * 0.006),
+      depth: hc.depth + 0.06,
+      color: '#64748B',
+      highlightColor: '#94A3B8',
+      shadeColor: '#334155',
+      outline: '#334155',
+      role: 'head',
+    })
+  }
+
+  // Painter's algorithm: farthest depth drawn first, closest depth on top!
   commands.sort((u, v) => u.depth - v.depth)
 
   return {
+    style: 'clay_mannequin',
+    backgroundTop: '#EDF1F7',
+    backgroundBottom: '#D6DEE9',
     commands,
     groundY,
     centerX,
-    shadowRadiusX: Math.max(16, scalePx * clip.refHeight * 0.16),
-    shadowRadiusY: Math.max(5, scalePx * clip.refHeight * 0.048),
+    shadowRadiusX,
+    shadowRadiusY,
+    shadowOpacity,
+    airHeightNorm,
   }
 }

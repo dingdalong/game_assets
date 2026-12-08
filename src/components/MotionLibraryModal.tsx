@@ -17,17 +17,20 @@ import {
 import {
   DIRECTIONS_8,
   MOTION_LOOP_LABELS_ZH,
+  MOTION_RENDER_STYLE_LABELS_ZH,
   PERSPECTIVE_LABELS_ZH,
   type ActionType,
   type Direction8,
   type MotionCategory,
   type MotionClipMeta,
   type MotionLoopMode,
+  type MotionRenderStyle,
   type PerspectiveMode,
 } from '@shared/types'
 import {
   parseSkeletonFile,
   projectSkeletonFrame,
+  type PuppetDrawCommand,
   type SkeletonClip,
 } from '@shared/skeletonCore'
 import { deleteCustomMotionApi, uploadCustomMotion } from '@/lib/api'
@@ -39,6 +42,8 @@ interface MotionLibraryModalProps {
   pinnedActions: ActionType[]
   activeAction: ActionType
   perspective: PerspectiveMode
+  renderStyle?: MotionRenderStyle
+  onRenderStyleChange?: (style: MotionRenderStyle) => void
   onSelectMotion: (motion: MotionClipMeta) => void
   onMotionsChanged: () => Promise<void>
 }
@@ -87,36 +92,115 @@ function matchesMotionQuery(motion: MotionClipMeta, query: string): boolean {
 
 const previewClipCache = new Map<string, SkeletonClip>()
 
-function drawCapsule2D(
+function drawTaperedLimb2D(
   ctx: CanvasRenderingContext2D,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  radius: number,
-  fill: string,
-  outline: string
+  cmd: Extract<PuppetDrawCommand, { kind: 'limb' }>,
+  isOpenPose: boolean
 ) {
-  ctx.lineCap = 'round'
-  ctx.beginPath()
-  ctx.moveTo(x1, y1)
-  ctx.lineTo(x2, y2)
-  ctx.strokeStyle = outline
-  ctx.lineWidth = (radius + 1.4) * 2
-  ctx.stroke()
+  const { x1, y1, r1, x2, y2, r2, color, highlightColor, shadeColor, outline, alpha = 1 } = cmd
+  const dx = x2 - x1
+  const dy = y2 - y1
+  const len = Math.hypot(dx, dy)
 
+  ctx.save()
+  ctx.globalAlpha = alpha
+  if (len < 0.5) {
+    const r = Math.max(r1, r2)
+    ctx.beginPath()
+    ctx.arc(x1, y1, r, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+    if (!isOpenPose) {
+      ctx.lineWidth = 1.2
+      ctx.strokeStyle = outline
+      ctx.stroke()
+    }
+    ctx.restore()
+    return
+  }
+
+  let nx = -dy / len
+  let ny = dx / len
+  if (nx * -0.5 + ny * -0.7 < 0) {
+    nx = -nx
+    ny = -ny
+  }
+  const angle = Math.atan2(dy, dx)
+
+  // Build smooth tapered capsule path (two rounded endcaps connected by tangent hull)
   ctx.beginPath()
-  ctx.moveTo(x1, y1)
-  ctx.lineTo(x2, y2)
-  ctx.strokeStyle = fill
-  ctx.lineWidth = radius * 2
-  ctx.stroke()
+  ctx.arc(x1, y1, r1, angle + Math.PI / 2, angle + (3 * Math.PI) / 2)
+  ctx.arc(x2, y2, r2, angle - Math.PI / 2, angle + Math.PI / 2)
+  ctx.closePath()
+
+  if (!isOpenPose && highlightColor && shadeColor) {
+    const midX = (x1 + x2) * 0.5
+    const midY = (y1 + y2) * 0.5
+    const maxR = Math.max(r1, r2)
+    const grad = ctx.createLinearGradient(
+      midX + nx * maxR,
+      midY + ny * maxR,
+      midX - nx * maxR,
+      midY - ny * maxR
+    )
+    grad.addColorStop(0, highlightColor)
+    grad.addColorStop(0.48, color)
+    grad.addColorStop(1, shadeColor)
+    ctx.fillStyle = grad
+  } else {
+    ctx.fillStyle = color
+  }
+  ctx.fill()
+
+  if (!isOpenPose) {
+    ctx.lineWidth = 1.15
+    ctx.strokeStyle = outline
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawShadedSphere2D(
+  ctx: CanvasRenderingContext2D,
+  cmd: Extract<PuppetDrawCommand, { kind: 'sphere' }>,
+  isOpenPose: boolean
+) {
+  const { cx, cy, rx, ry, color, highlightColor, shadeColor, outline, alpha = 1 } = cmd
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.translate(cx, cy)
+  ctx.scale(rx, ry)
+  ctx.beginPath()
+  ctx.arc(0, 0, 1, 0, Math.PI * 2)
+  if (!isOpenPose && highlightColor && shadeColor) {
+    const grad = ctx.createRadialGradient(-0.32, -0.38, 0.08, 0, 0, 1.05)
+    grad.addColorStop(0, highlightColor)
+    grad.addColorStop(0.55, color)
+    grad.addColorStop(1, shadeColor)
+    ctx.fillStyle = grad
+  } else {
+    ctx.fillStyle = color
+  }
+  ctx.fill()
+  ctx.restore()
+
+  if (!isOpenPose) {
+    ctx.save()
+    ctx.globalAlpha = alpha
+    ctx.beginPath()
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+    ctx.lineWidth = 1.15
+    ctx.strokeStyle = outline
+    ctx.stroke()
+    ctx.restore()
+  }
 }
 
 function Puppet3DCanvas({
   clip,
   direction,
   perspective,
+  renderStyle,
   yawOffsetDeg,
   loopMode,
   playing,
@@ -126,6 +210,7 @@ function Puppet3DCanvas({
   clip: SkeletonClip | null
   direction: Direction8
   perspective: PerspectiveMode
+  renderStyle: MotionRenderStyle
   yawOffsetDeg: number
   loopMode: MotionLoopMode
   playing: boolean
@@ -160,27 +245,36 @@ function Puppet3DCanvas({
 
       const w = canvas.width
       const h = canvas.height
-      ctx.fillStyle = '#E8ECF2'
-      ctx.fillRect(0, 0, w, h)
+      const isOpenPose = renderStyle === 'openpose'
 
-      // Subtle studio grid floor lines
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.14)'
-      ctx.lineWidth = 1
-      for (let x = 32; x < w; x += 32) {
-        ctx.beginPath()
-        ctx.moveTo(x + 0.5, 0)
-        ctx.lineTo(x + 0.5, h)
-        ctx.stroke()
-      }
-      for (let y = 32; y < h; y += 32) {
-        ctx.beginPath()
-        ctx.moveTo(0, y + 0.5)
-        ctx.lineTo(w, y + 0.5)
-        ctx.stroke()
+      if (isOpenPose) {
+        ctx.fillStyle = '#000000'
+        ctx.fillRect(0, 0, w, h)
+      } else {
+        const bgGrad = ctx.createLinearGradient(0, 0, 0, h)
+        bgGrad.addColorStop(0, '#EDF1F7')
+        bgGrad.addColorStop(1, '#D6DEE9')
+        ctx.fillStyle = bgGrad
+        ctx.fillRect(0, 0, w, h)
+
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.11)'
+        ctx.lineWidth = 1
+        for (let x = 32; x < w; x += 32) {
+          ctx.beginPath()
+          ctx.moveTo(x + 0.5, 0)
+          ctx.lineTo(x + 0.5, h)
+          ctx.stroke()
+        }
+        for (let y = 32; y < h; y += 32) {
+          ctx.beginPath()
+          ctx.moveTo(0, y + 0.5)
+          ctx.lineTo(w, y + 0.5)
+          ctx.stroke()
+        }
       }
 
       if (!clip) {
-        ctx.fillStyle = '#64748B'
+        ctx.fillStyle = isOpenPose ? '#94A3B8' : '#64748B'
         ctx.font = '500 12px system-ui, sans-serif'
         ctx.textAlign = 'center'
         ctx.fillText('正在载入 3D 骨骼数据...', w / 2, h / 2)
@@ -207,55 +301,76 @@ function Puppet3DCanvas({
         height: h,
         direction: activeDir,
         perspective,
+        style: renderStyle,
         yawOffsetDeg,
         lockRootXZ: true,
         heightFill: 0.66,
       })
 
-      // Ground line & soft shadow
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)'
-      ctx.beginPath()
-      ctx.ellipse(
-        frame.centerX,
-        frame.groundY + 3,
-        frame.shadowRadiusX,
-        frame.shadowRadiusY,
-        0,
-        0,
-        Math.PI * 2
-      )
-      ctx.fill()
+      // Studio floor turntable ring & altitude-responsive soft ground contact shadow
+      if (!isOpenPose) {
+        const floorRx = Math.max(58, h * 0.27)
+        const floorRy = Math.max(12, floorRx * 0.22)
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.48)'
+        ctx.lineWidth = 1.25
+        ctx.beginPath()
+        ctx.ellipse(frame.centerX, frame.groundY + 2, floorRx, floorRy, 0, 0, Math.PI * 2)
+        ctx.stroke()
 
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)'
-      ctx.lineWidth = 1.5
-      ctx.beginPath()
-      ctx.moveTo(frame.centerX - 88, frame.groundY + 2)
-      ctx.lineTo(frame.centerX + 88, frame.groundY + 2)
-      ctx.stroke()
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)'
+        ctx.beginPath()
+        ctx.moveTo(frame.centerX - floorRx, frame.groundY + 2)
+        ctx.lineTo(frame.centerX + floorRx, frame.groundY + 2)
+        ctx.stroke()
 
-      for (const cmd of frame.commands) {
-        if (cmd.kind === 'capsule') {
-          drawCapsule2D(ctx, cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.radius, cmd.color, cmd.outline)
-        } else {
+        if (frame.shadowOpacity > 0.01) {
+          ctx.fillStyle = `rgba(71, 85, 105, ${frame.shadowOpacity.toFixed(3)})`
           ctx.beginPath()
-          ctx.arc(cmd.cx, cmd.cy, cmd.radius + 1.4, 0, Math.PI * 2)
-          ctx.fillStyle = cmd.outline
-          ctx.fill()
-          ctx.beginPath()
-          ctx.arc(cmd.cx, cmd.cy, cmd.radius, 0, Math.PI * 2)
-          ctx.fillStyle = cmd.color
+          ctx.ellipse(
+            frame.centerX,
+            frame.groundY + 3,
+            frame.shadowRadiusX,
+            frame.shadowRadiusY,
+            0,
+            0,
+            Math.PI * 2
+          )
           ctx.fill()
         }
       }
 
+      for (const cmd of frame.commands) {
+        if (cmd.kind === 'poly') {
+          if (cmd.points.length < 3) continue
+          ctx.save()
+          ctx.globalAlpha = cmd.alpha ?? 1
+          ctx.beginPath()
+          ctx.moveTo(cmd.points[0][0], cmd.points[0][1])
+          for (let i = 1; i < cmd.points.length; i++) {
+            ctx.lineTo(cmd.points[i][0], cmd.points[i][1])
+          }
+          ctx.closePath()
+          ctx.fillStyle = cmd.color
+          ctx.fill()
+          ctx.lineWidth = 1
+          ctx.strokeStyle = cmd.outline
+          ctx.stroke()
+          ctx.restore()
+        } else if (cmd.kind === 'limb') {
+          drawTaperedLimb2D(ctx, cmd, isOpenPose)
+        } else {
+          drawShadedSphere2D(ctx, cmd, isOpenPose)
+        }
+      }
+
       // Corner HUD tag
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)'
-      ctx.fillRect(10, 10, 198, 24)
-      ctx.fillStyle = '#38BDF8'
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)'
+      ctx.fillRect(10, 10, 238, 24)
+      ctx.fillStyle = isOpenPose ? '#A78BFA' : '#38BDF8'
       ctx.font = '600 11px "JetBrains Mono", monospace'
       ctx.textAlign = 'left'
       ctx.fillText(
-        `DIR:${activeDir.padEnd(2, ' ')}  ${sampleT.toFixed(2)}s / ${dur.toFixed(2)}s`,
+        `${isOpenPose ? 'OPENPOSE' : 'CLAY-3D'} · ${activeDir.padEnd(2, ' ')}  ${sampleT.toFixed(2)}s/${dur.toFixed(2)}s`,
         18,
         26
       )
@@ -265,7 +380,7 @@ function Puppet3DCanvas({
 
     rafId = requestAnimationFrame(drawFrame)
     return () => cancelAnimationFrame(rafId)
-  }, [clip, direction, perspective, yawOffsetDeg, loopMode, playing, speed, autoTurntable])
+  }, [clip, direction, perspective, renderStyle, yawOffsetDeg, loopMode, playing, speed, autoTurntable])
 
   return (
     <canvas
@@ -294,6 +409,8 @@ export function MotionLibraryModal({
   pinnedActions,
   activeAction,
   perspective,
+  renderStyle: externalRenderStyle,
+  onRenderStyleChange,
   onSelectMotion,
   onMotionsChanged,
 }: MotionLibraryModalProps) {
@@ -304,9 +421,18 @@ export function MotionLibraryModal({
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [selectedId, setSelectedId] = useState<string>(activeAction || 'walk')
   const [previewDir, setPreviewDir] = useState<Direction8>('E')
+  const [localRenderStyle, setLocalRenderStyle] = useState<MotionRenderStyle>(
+    externalRenderStyle || 'clay_mannequin'
+  )
   const [playing, setPlaying] = useState(true)
   const [speed, setSpeed] = useState(1)
   const [autoTurntable, setAutoTurntable] = useState(false)
+
+  const activeRenderStyle: MotionRenderStyle = externalRenderStyle || localRenderStyle
+  const handleChangeRenderStyle = (st: MotionRenderStyle) => {
+    setLocalRenderStyle(st)
+    onRenderStyleChange?.(st)
+  }
 
   // Loaded 3D clip for library preview
   const [loadedClip, setLoadedClip] = useState<SkeletonClip | null>(null)
@@ -324,6 +450,7 @@ export function MotionLibraryModal({
   const [uploadLoopMode, setUploadLoopMode] = useState<MotionLoopMode>('loop')
   const [uploadFps, setUploadFps] = useState(10)
   const [uploadYaw, setUploadYaw] = useState(0)
+  const [uploadPreserveArc, setUploadPreserveArc] = useState(false)
   const [uploadPromptHint, setUploadPromptHint] = useState('')
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
@@ -453,7 +580,8 @@ export function MotionLibraryModal({
       const defaultName = (parsed.clips[0]?.name || file.name.replace(/\.[^.]+$/, '')).slice(0, 18)
       setUploadLabel(defaultName)
       setUploadYaw(0)
-      // Guess sensible loopMode from clip name
+      // Guess sensible loopMode & airborne flag from clip name
+      setUploadPreserveArc(/jump|leap|hop|fly|hover|flip/i.test(defaultName))
       if (/death|die|fall/i.test(defaultName)) {
         setUploadLoopMode('oneshot_hold')
       } else if (/attack|slash|hit|cast|roll|jump|kick|punch|shoot/i.test(defaultName)) {
@@ -483,6 +611,7 @@ export function MotionLibraryModal({
         loopMode: uploadLoopMode,
         recommendedFps: uploadFps,
         yawOffsetDeg: uploadYaw,
+        preserveVerticalArc: uploadPreserveArc,
         promptHint: uploadPromptHint.trim() || undefined,
       })
       previewClipCache.set(`${created.id}::${created.clipName || ''}`, activeClip)
@@ -724,6 +853,11 @@ export function MotionLibraryModal({
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">
                           {MOTION_LOOP_LABELS_ZH[m.loopMode]}
                         </span>
+                        {m.preserveVerticalArc && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+                            含离地腾空
+                          </span>
+                        )}
                         <span className="text-slate-500">
                           {m.durationSec.toFixed(2)}s · {m.recommendedFps}fps
                         </span>
@@ -760,14 +894,39 @@ export function MotionLibraryModal({
             {/* Right 3D Live Preview */}
             <div className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800 bg-[#0B0E14] p-4 lg:col-span-6">
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Compass className="h-4 w-4 text-cyan-400" />
                     <span className="text-xs font-bold text-white">
-                      {selectedMotion ? `${selectedMotion.labelZh} · 实时 3D 木偶参考` : '3D 预览'}
+                      {selectedMotion
+                        ? `${selectedMotion.labelZh} · ${MOTION_RENDER_STYLE_LABELS_ZH[activeRenderStyle]}`
+                        : '3D 预览'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex rounded-lg border border-slate-800 bg-[#111622] p-0.5 text-[10px]">
+                      {(
+                        [
+                          { id: 'clay_mannequin', label: '3D 素模' },
+                          { id: 'openpose', label: 'OpenPose' },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => handleChangeRenderStyle(st.id)}
+                          className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition ${
+                            activeRenderStyle === st.id
+                              ? st.id === 'openpose'
+                                ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                                : 'bg-cyan-500/20 text-cyan-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
                       onClick={() => setPlaying((p) => !p)}
@@ -801,6 +960,7 @@ export function MotionLibraryModal({
                       clip={loadedClip}
                       direction={previewDir}
                       perspective={perspective}
+                      renderStyle={activeRenderStyle}
                       yawOffsetDeg={selectedMotion?.yawOffsetDeg ?? 0}
                       loopMode={selectedMotion?.loopMode ?? 'loop'}
                       playing={playing}
@@ -884,7 +1044,9 @@ export function MotionLibraryModal({
                       </div>
                     )}
                     <p className="text-[10px] leading-relaxed text-slate-400">
-                      仅提取 3D 骨架关节轨迹渲染为无特征灰/琥珀色胶囊木偶，Omni 迁移时只学动作节奏与倾角，不串染任何原模型外观；回到工作台也可在「AI 原始视频」中直接回看木偶参考与 AI 原视频对比。
+                      {activeRenderStyle === 'openpose'
+                        ? '行业标准 OpenPose COCO-18 彩色骨架（纯黑底 18 关节配色），适合对接 ComfyUI / ControlNet / Wan2.1，也支持在工作台直接下载参考 MP4。'
+                        : '行业标准 3D 素模灰人（带立体定向光照、胸廓/骨盆朝向与动态地面接触阴影），最适合驱动 Gemini Omni 迁移姿态且不串染外观。'}
                     </p>
                   </div>
                 )}
@@ -1052,6 +1214,16 @@ export function MotionLibraryModal({
                     </div>
                   </div>
 
+                  <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-[11px] text-slate-200">
+                    <span>保留离地腾空高度（跳跃 / 浮空动作勾选）</span>
+                    <input
+                      type="checkbox"
+                      checked={uploadPreserveArc}
+                      onChange={(e) => setUploadPreserveArc(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-cyan-400"
+                    />
+                  </label>
+
                   <div className="space-y-1">
                     <label htmlFor="custom-motion-hint" className="text-[11px] font-semibold text-slate-300">
                       动作意图补充（可选，中/英文）
@@ -1101,6 +1273,7 @@ export function MotionLibraryModal({
                     clip={activeUploadClip}
                     direction={previewDir}
                     perspective={perspective}
+                    renderStyle={activeRenderStyle}
                     yawOffsetDeg={uploadYaw}
                     loopMode={uploadLoopMode}
                     playing={true}

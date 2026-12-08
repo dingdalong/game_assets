@@ -561,6 +561,7 @@ export async function generateWalkStrip(params: {
       referenceAnchors,
       useMultiViewRef: config.useMultiViewVideoRef ?? true,
       useMotionTemplate: config.useMotionTemplate ?? true,
+      motionRenderStyle: config.motionRenderStyle || 'clay_mannequin',
       actionType,
       perspective: config.perspective,
       sourceRenderMode: config.sourceRenderMode || 'native_pixel',

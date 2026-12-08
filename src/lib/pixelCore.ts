@@ -646,6 +646,8 @@ export function quantizeAndAlignFrame(
     explicitScale?: number
     /** Pre-computed core body span for foot baseline anchoring */
     coreSpan?: CoreBodySpan | null
+    /** Upward airborne lift above group ground baseline in source pixels (0 = planted on ground) */
+    verticalLiftSrcPx?: number
   }
 ): PixelBuffer {
   const {
@@ -656,6 +658,7 @@ export function quantizeAndAlignFrame(
     sharedContentHeight,
     explicitScale,
     coreSpan,
+    verticalLiftSrcPx = 0,
   } = opts
   const out = createPixelBuffer(targetSize, targetSize)
   const span = coreSpan === undefined ? measureCoreBodySpan(src) : coreSpan
@@ -682,11 +685,12 @@ export function quantizeAndAlignFrame(
   // Horizontal center of bbox maps to exact canvas center
   const dstStartX = Math.round((targetSize - dstW) / 2)
 
-  // Anchor core boots (coreMaxY) strictly to bottom baseline while allowing weapon tips to extend cleanly
+  // Anchor core boots (coreMaxY) to bottom baseline OR preserve true airborne lift above ground plane
   let dstStartY: number
   if (alignFeetBaseline) {
     const footOffsetInBBoxPx = Math.round((span.coreMaxY - bbox.minY + 1) * scale)
-    const desiredFootY = targetSize - bottomMargin
+    const liftDstPx = verticalLiftSrcPx > 0 ? Math.round(verticalLiftSrcPx * scale) : 0
+    const desiredFootY = targetSize - bottomMargin - liftDstPx
     dstStartY = desiredFootY - footOffsetInBBoxPx
     // Prevent clipping top of spear/hat or bottom of dangling weapon tip
     if (dstStartY < 0) dstStartY = 0
@@ -1086,7 +1090,8 @@ export function composeSpriteSheet(rows: PixelBuffer[][]): PixelBuffer {
 export function processSpriteBatch(
   rawFrames: PixelBuffer[],
   config: PixelProcessConfig,
-  groupIds?: string[]
+  groupIds?: string[],
+  opts?: { actionPreserveVerticalArc?: boolean }
 ): { frames: PixelBuffer[]; palette: string[] } {
   // 1. Chroma key removal (skipped if user turned off or asset is already transparent)
   const matted = rawFrames.map((frame) => {
@@ -1099,6 +1104,15 @@ export function processSpriteBatch(
       config.despillStrength
     )
   })
+
+  // Resolve effective vertical alignment mode:
+  // 'preserve_arc' keeps true off-ground jump/flight height relative to each group's lowest ground baseline;
+  // 'lock_feet' anchors every frame's boots tightly onto the bottom floor baseline (ideal for walk/run or engine-driven jump).
+  const modeSetting = config.verticalAlignMode ?? 'auto'
+  const preserveVerticalArc =
+    config.alignFeetBaseline &&
+    (modeSetting === 'preserve_arc' ||
+      (modeSetting === 'auto' && Boolean(opts?.actionPreserveVerticalArc)))
 
   // 2. Measure core head-to-foot body span per frame (ignores thin protruding spears/staves)
   const spans = matted.map((frame) => measureCoreBodySpan(frame))
@@ -1122,37 +1136,66 @@ export function processSpriteBatch(
     usableW / Math.max(0.5, maxWidthToBodyRatio)
   )
 
-  // Compute per-direction median bodyHeight so all 8 directions lock to identical character height
+  // Compute per-direction median bodyHeight & (for preserve_arc) full vertical jump envelope [minTopY .. maxGroundY]
   const groupBodyHeights = new Map<string, number[]>()
+  const groupGroundMaxY = new Map<string, number>()
+  const groupTopMinY = new Map<string, number>()
   spans.forEach((sp, i) => {
     if (!sp) return
     const gid = groupIds?.[i] ?? '__all__'
     const arr = groupBodyHeights.get(gid)
     if (arr) arr.push(sp.bodyHeight)
     else groupBodyHeights.set(gid, [sp.bodyHeight])
+
+    const prevG = groupGroundMaxY.get(gid)
+    if (prevG === undefined || sp.coreMaxY > prevG) groupGroundMaxY.set(gid, sp.coreMaxY)
+    const prevT = groupTopMinY.get(gid)
+    if (prevT === undefined || sp.totalBBox.minY < prevT) groupTopMinY.set(gid, sp.totalBBox.minY)
   })
+
+  // For preserve_arc, compute tightest body scale so even the highest jump apex fits cleanly inside usableH!
+  let sharedArcScaleCap = Infinity
+  if (preserveVerticalArc) {
+    for (const [gid, groundY] of groupGroundMaxY.entries()) {
+      const topY = groupTopMinY.get(gid) ?? groundY
+      const envH = Math.max(1, groundY - topY + 1)
+      const cap = usableH / envH
+      if (cap < sharedArcScaleCap) sharedArcScaleCap = cap
+    }
+  }
 
   const groupScaleMap = new Map<string, number>()
   for (const [gid, arr] of groupBodyHeights.entries()) {
     arr.sort((a, b) => a - b)
     const medianBodyH = arr[Math.floor(arr.length / 2)] || 1
-    groupScaleMap.set(gid, targetBodyPx / medianBodyH)
+    let scale = targetBodyPx / medianBodyH
+    if (preserveVerticalArc && Number.isFinite(sharedArcScaleCap)) {
+      scale = Math.min(scale, sharedArcScaleCap)
+    }
+    groupScaleMap.set(gid, scale)
   }
 
-  // 3. Quantize to crisp logical pixel grid + align feet baseline
+  // 3. Quantize to crisp logical pixel grid + align feet baseline (or preserve true airborne height)
   let quantized = matted.map((frame, i) => {
     if (!config.quantizeToGrid && frame.width === config.targetSize && frame.height === config.targetSize) {
       return frame
     }
     const gid = groupIds?.[i] ?? '__all__'
     const explicitScale = groupScaleMap.get(gid)
+    const sp = spans[i]
+    const groupGround = groupGroundMaxY.get(gid)
+    const verticalLiftSrcPx =
+      preserveVerticalArc && sp && groupGround !== undefined
+        ? Math.max(0, groupGround - sp.coreMaxY)
+        : 0
     return quantizeAndAlignFrame(frame, {
       targetSize: config.targetSize,
       sampleMethod: config.sampleMethod,
       alignFeetBaseline: config.alignFeetBaseline,
       footMarginPx: config.footMarginPx,
       explicitScale,
-      coreSpan: spans[i],
+      coreSpan: sp,
+      verticalLiftSrcPx,
     })
   })
 
