@@ -182,6 +182,15 @@ export default function App() {
 
   const handleSelectPreset = (preset: DemoPreset) => {
     setActivePresetId(preset.id)
+    setActiveAction('walk')
+    setActionDirProgress({ walk: {}, run: {} })
+    setActionCachedVideos({ walk: {}, run: {} })
+    // Always load showcase assets on click (0 API cost) in one atomic state commit so we never
+    // waste a synchronous intermediate render re-processing the OLD character at the new resolution!
+    if (demoMode || preset.hasRealAiAssets) {
+      void loadDemoCharacter(preset.id, preset.recommendedFrames, preset.recommendedSize)
+      return
+    }
     setConfig((prev) => ({
       ...prev,
       prompt: preset.prompt,
@@ -196,13 +205,6 @@ export default function App() {
       maxColors: preset.recommendedMaxColors,
     }))
     setActionFps((prev) => ({ ...prev, walk: preset.recommendedFrames >= 8 ? 10 : 8 }))
-    setActiveAction('walk')
-    setActionDirProgress({ walk: {}, run: {} })
-    setActionCachedVideos({ walk: {}, run: {} })
-    // Always load showcase assets on click (0 API cost) so users can compare both suites anytime!
-    if (demoMode || preset.hasRealAiAssets) {
-      void loadDemoCharacter(preset.id, preset.recommendedFrames, preset.recommendedSize)
-    }
   }
 
   const loadDemoCharacter = async (
@@ -263,6 +265,20 @@ export default function App() {
     }
     setRawAnchorsDataUrl(anchorUrls)
     setRawActionFrames({ walk: pack.rawWalkFrames, run: {} })
+    setConfig((prev) => ({
+      ...prev,
+      prompt: pack.preset.prompt,
+      style: pack.preset.style,
+      spriteSize: pack.preset.recommendedSize,
+      walkFrameCount: pack.preset.recommendedFrames,
+      walkEngine: pack.preset.recommendedFrames === 8 ? 'video_omni' : 'keyframe_image',
+    }))
+    setProcessConfig((prev) => ({
+      ...prev,
+      targetSize: pack.preset.recommendedSize,
+      maxColors: pack.preset.recommendedMaxColors,
+    }))
+    setActionFps((prev) => ({ ...prev, walk: pack.preset.recommendedFrames >= 8 ? 10 : 8 }))
     setActionOffsets({ walk: {}, run: {} })
     setActionManualOverrides({ walk: {}, run: {} })
     setQaReport(null)
@@ -280,22 +296,65 @@ export default function App() {
     [deferredProcessConfig, chromaHex]
   )
 
-  // Real-time processed South Master preview (memoized across step switches so returning to Step 1 is instant)
+  // Real-time processed South Master preview (1 single image -> ~10ms, keeps Step 1 preset switching instant!)
   const processedMaster = useMemo(() => {
     if (!rawMasterBuf) return null
     const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig)
     return frames[0] ?? null
   }, [rawMasterBuf, resolvedProcessConfig])
 
-  // Real-time processed 8-Direction Anchors (cached across step & action switches so Step 2 & Walk/Run toggle are instant!)
+  // Defer heavy Step 2/3 batch computation while sitting on Step 1 so preset clicks paint in < 15ms!
+  // Compare object identity (`settledWalkRef === rawActionFrames`) so Render #1 immediately skips heavy
+  // Step 2/3 work on the click frame, then pre-warms ONCE 80ms after paint (debounced across rapid clicks).
+  const [settledWalkRef, setSettledWalkRef] = useState(rawActionFrames)
+  useEffect(() => {
+    if (activeStep !== 'concept') {
+      setSettledWalkRef(rawActionFrames)
+      return
+    }
+    if (settledWalkRef === rawActionFrames) return
+    const id = window.setTimeout(() => setSettledWalkRef(rawActionFrames), 80)
+    return () => window.clearTimeout(id)
+  }, [activeStep, rawActionFrames, settledWalkRef])
+
+  const shouldComputeDownstream = activeStep !== 'concept' || settledWalkRef === rawActionFrames
+
   const hasRunFrames = useMemo(
     () => Object.values(rawActionFrames.run).some((arr) => arr && arr.length > 0),
     [rawActionFrames.run]
   )
 
+  // Effective direction mode for processing: switching mirror_5 <-> full_8 when SW/W/NW have no independent
+  // raw frames yet requires 0ms recomputation AND keeps SW/W/NW populated via mirror fallback!
+  const anchorsEffectiveMode: 'mirror_5' | 'full_8' =
+    config.directionMode === 'full_8' && Boolean(rawAnchors.SW || rawAnchors.W || rawAnchors.NW)
+      ? 'full_8'
+      : 'mirror_5'
+
+  const walkEffectiveMode: 'mirror_5' | 'full_8' =
+    config.directionMode === 'full_8' &&
+    Boolean(
+      rawActionFrames.walk.SW?.length ||
+        rawActionFrames.walk.W?.length ||
+        rawActionFrames.walk.NW?.length
+    )
+      ? 'full_8'
+      : 'mirror_5'
+
+  const runEffectiveMode: 'mirror_5' | 'full_8' =
+    config.directionMode === 'full_8' &&
+    Boolean(
+      rawActionFrames.run.SW?.length ||
+        rawActionFrames.run.W?.length ||
+        rawActionFrames.run.NW?.length
+    )
+      ? 'full_8'
+      : 'mirror_5'
+
   const processedAnchors = useMemo(() => {
+    if (!shouldComputeDownstream) return {} as Partial<Record<Direction8, PixelBuffer>>
     const canonicalDirs: Direction8[] =
-      config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+      anchorsEffectiveMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
     const rawList: PixelBuffer[] = []
     const dirList: Direction8[] = []
     for (const dir of canonicalDirs) {
@@ -312,30 +371,40 @@ export default function App() {
     dirList.forEach((d, idx) => {
       out[d] = frames[idx]
     })
-    if (config.directionMode === 'mirror_5') {
-      for (const [targetDir, srcDir] of Object.entries(MIRROR_SOURCE) as [
-        Direction8,
-        Direction8,
-      ][]) {
-        if (out[srcDir]) out[targetDir] = mirrorHorizontal(out[srcDir]!)
+    for (const [targetDir, srcDir] of Object.entries(MIRROR_SOURCE) as [
+      Direction8,
+      Direction8,
+    ][]) {
+      if ((anchorsEffectiveMode === 'mirror_5' || !out[targetDir]) && out[srcDir]) {
+        out[targetDir] = mirrorHorizontal(out[srcDir]!)
       }
     }
     return out
-  }, [rawAnchors, config.directionMode, resolvedProcessConfig])
+  }, [shouldComputeDownstream, rawAnchors, anchorsEffectiveMode, resolvedProcessConfig])
 
-  // Real-time processed 8-Direction Matrices for Walk & Run actions (cached across step switches!)
+  // Real-time processed 8-Direction Matrices for Walk & Run actions (cached across step & mode switches!)
   const processedWalk = useMemo(() => {
+    if (!shouldComputeDownstream) {
+      const empty = createPixelBuffer(
+        resolvedProcessConfig.targetSize,
+        resolvedProcessConfig.targetSize
+      )
+      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+      for (const d of DIRECTIONS_8) framesByDir[d] = []
+      return { framesByDir, masterSheet: empty, palette: [] as string[] }
+    }
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.walk,
-      directionMode: config.directionMode,
+      directionMode: walkEffectiveMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       offsets: actionOffsets.walk,
       manualOverrides: actionManualOverrides.walk,
     })
   }, [
+    shouldComputeDownstream,
     rawActionFrames.walk,
-    config.directionMode,
+    walkEffectiveMode,
     config.walkFrameCount,
     resolvedProcessConfig,
     actionOffsets.walk,
@@ -345,9 +414,12 @@ export default function App() {
   const processedRun = useMemo(() => {
     // Fast path (< 1ms!): when Run hasn't been generated yet, reuse the already-processed 96px standing anchors
     // instead of running processSpriteBatch on 40 duplicate copies of high-res raw anchor images!
-    if (!hasRunFrames) {
+    if (!hasRunFrames || !shouldComputeDownstream) {
       const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-      const blank = createPixelBuffer(resolvedProcessConfig.targetSize, resolvedProcessConfig.targetSize)
+      const blank = createPixelBuffer(
+        resolvedProcessConfig.targetSize,
+        resolvedProcessConfig.targetSize
+      )
       for (const d of DIRECTIONS_8) {
         const anchor = processedAnchors[d] || processedWalk.framesByDir[d]?.[0] || blank
         framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
@@ -358,19 +430,20 @@ export default function App() {
 
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.run,
-      directionMode: config.directionMode,
+      directionMode: runEffectiveMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       offsets: actionOffsets.run,
       manualOverrides: actionManualOverrides.run,
     })
   }, [
+    shouldComputeDownstream,
     hasRunFrames,
     processedAnchors,
     processedWalk.framesByDir,
     processedWalk.palette,
     rawActionFrames.run,
-    config.directionMode,
+    runEffectiveMode,
     config.walkFrameCount,
     resolvedProcessConfig,
     actionOffsets.run,

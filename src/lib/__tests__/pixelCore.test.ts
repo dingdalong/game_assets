@@ -15,6 +15,7 @@ import {
   sliceGridBuffer,
 } from '../pixelCore'
 import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
+import { buildProcessed8DirWalk } from '../pixelEngine'
 import { generateDemoPack } from '../demoSprites'
 import {
   measureLowerHalfDiffRatio,
@@ -572,5 +573,41 @@ describe('engine exporters & server template renderer', () => {
     expect(multiTres).toContain('"name": &"walk_e"')
     expect(multiTres).toContain('"name": &"run_e"')
     expect(multiTres).toContain('"name": &"idle_e"')
+
+    // 5. full_8 mode must gracefully mirror SW/W/NW when only canonical 5 directions exist (no blank rows!)
+    const tile = createPixelBuffer(32, 32)
+    fillRect(tile, 0, 0, 32, 32, '#FF00FF')
+    fillRect(tile, 10, 6, 12, 22, '#2244AA')
+    const only5Raw: Partial<Record<Direction8, ReturnType<typeof createPixelBuffer>[]>> = {
+      S: [tile, tile, tile, tile],
+      SE: [tile, tile, tile, tile],
+      E: [tile, tile, tile, tile],
+      NE: [tile, tile, tile, tile],
+      N: [tile, tile, tile, tile],
+    }
+    const full8Fallback = buildProcessed8DirWalk({
+      rawFramesByDir: only5Raw,
+      directionMode: 'full_8',
+      frameCount: 4,
+      processConfig: {
+        removeBackground: true,
+        chromaHex: '#FF00FF',
+        chromaTolerance: 72,
+        despillStrength: 65,
+        quantizeToGrid: true,
+        targetSize: 32,
+        sampleMethod: 'majority',
+        lockGlobalPalette: true,
+        maxColors: 16,
+        alignFeetBaseline: true,
+        footMarginPx: 2,
+        addOutline: false,
+        outlineColor: '#1E1C2A',
+      },
+    })
+    for (const dir of ['SW', 'W', 'NW'] as Direction8[]) {
+      expect(full8Fallback.framesByDir[dir]).toHaveLength(4)
+      expect(getOpaqueBBox(full8Fallback.framesByDir[dir][0])).not.toBeNull()
+    }
   })
 })

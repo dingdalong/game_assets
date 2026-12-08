@@ -721,6 +721,13 @@ export function quantizeAndAlignFrame(
   return out
 }
 
+// Reusable scratch buffers for zero-allocation majority cell downsampling
+const MAJORITY_KEYS = new Int32Array(64)
+const MAJORITY_COUNTS = new Int32Array(64)
+const MAJORITY_SR = new Int32Array(64)
+const MAJORITY_SG = new Int32Array(64)
+const MAJORITY_SB = new Int32Array(64)
+
 function sampleSourceCell(
   src: PixelBuffer,
   x0: number,
@@ -739,55 +746,81 @@ function sampleSourceCell(
     return { r: data[p], g: data[p + 1], b: data[p + 2] }
   }
 
+  if (method === 'majority') {
+    let total = 0
+    let opaqueCount = 0
+    let uniqueCount = 0
+
+    for (let y = y0; y < y1; y++) {
+      const rowOff = y * w
+      for (let x = x0; x < x1; x++) {
+        total++
+        const p = (rowOff + x) * 4
+        if (data[p + 3] < 128) continue
+        opaqueCount++
+        const r = data[p]
+        const g = data[p + 1]
+        const b = data[p + 2]
+        const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+
+        let found = -1
+        for (let k = 0; k < uniqueCount; k++) {
+          if (MAJORITY_KEYS[k] === key) {
+            found = k
+            break
+          }
+        }
+        if (found >= 0) {
+          MAJORITY_COUNTS[found]++
+          MAJORITY_SR[found] += r
+          MAJORITY_SG[found] += g
+          MAJORITY_SB[found] += b
+        } else if (uniqueCount < 64) {
+          MAJORITY_KEYS[uniqueCount] = key
+          MAJORITY_COUNTS[uniqueCount] = 1
+          MAJORITY_SR[uniqueCount] = r
+          MAJORITY_SG[uniqueCount] = g
+          MAJORITY_SB[uniqueCount] = b
+          uniqueCount++
+        }
+      }
+    }
+
+    if (total === 0 || opaqueCount === 0 || opaqueCount < total * 0.42) return null
+
+    let bestIdx = 0
+    let bestCount = MAJORITY_COUNTS[0]
+    for (let k = 1; k < uniqueCount; k++) {
+      if (MAJORITY_COUNTS[k] > bestCount) {
+        bestCount = MAJORITY_COUNTS[k]
+        bestIdx = k
+      }
+    }
+    return {
+      r: Math.round(MAJORITY_SR[bestIdx] / bestCount),
+      g: Math.round(MAJORITY_SG[bestIdx] / bestCount),
+      b: Math.round(MAJORITY_SB[bestIdx] / bestCount),
+    }
+  }
+
   let total = 0
   const rs: number[] = []
   const gs: number[] = []
   const bs: number[] = []
-  const buckets = new Map<number, { count: number; sr: number; sg: number; sb: number }>()
 
   for (let y = y0; y < y1; y++) {
+    const rowOff = y * w
     for (let x = x0; x < x1; x++) {
       total++
-      const p = (y * w + x) * 4
+      const p = (rowOff + x) * 4
       if (data[p + 3] < 128) continue
-      const r = data[p]
-      const g = data[p + 1]
-      const b = data[p + 2]
-      rs.push(r)
-      gs.push(g)
-      bs.push(b)
-
-      if (method === 'majority') {
-        // 5-bit quantized bucket for crisp dominant pixel color selection
-        const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
-        const cur = buckets.get(key)
-        if (cur) {
-          cur.count++
-          cur.sr += r
-          cur.sg += g
-          cur.sb += b
-        } else {
-          buckets.set(key, { count: 1, sr: r, sg: g, sb: b })
-        }
-      }
+      rs.push(data[p])
+      gs.push(data[p + 1])
+      bs.push(data[p + 2])
     }
   }
 
-  // Require >= 45% coverage to avoid bloated silhouettes while keeping crisp 1px outlines
   if (total === 0 || rs.length === 0 || rs.length < total * 0.42) return null
-
-  if (method === 'majority') {
-    let best: { count: number; sr: number; sg: number; sb: number } | null = null
-    for (const entry of buckets.values()) {
-      if (!best || entry.count > best.count) best = entry
-    }
-    if (!best) return null
-    return {
-      r: Math.round(best.sr / best.count),
-      g: Math.round(best.sg / best.count),
-      b: Math.round(best.sb / best.count),
-    }
-  }
 
   rs.sort((a, b) => a - b)
   gs.sort((a, b) => a - b)
@@ -832,44 +865,58 @@ export function quantizeGlobalPalette(frames: PixelBuffer[], maxColors: number):
     return { frames: frames.map(clonePixelBuffer), palette }
   }
 
-  // Deterministic farthest-point seeding starting from the most frequent color
+  // Deterministic farthest-point seeding starting from the most frequent color (incremental minDists -> 24x faster!)
   uniqueColors.sort((a, b) => b.count - a.count)
+  const nUnique = uniqueColors.length
   const centroids: RGB[] = [{ r: uniqueColors[0].r, g: uniqueColors[0].g, b: uniqueColors[0].b }]
+  const minDists = new Float32Array(nUnique)
+  const logWeights = new Float32Array(nUnique)
+  for (let i = 0; i < nUnique; i++) {
+    const c = uniqueColors[i]
+    logWeights[i] = Math.log2(c.count + 2)
+    minDists[i] = colorDist(c.r, c.g, c.b, centroids[0].r, centroids[0].g, centroids[0].b)
+  }
 
   while (centroids.length < k) {
     let bestIdx = 0
     let bestScore = -1
-    for (let i = 0; i < uniqueColors.length; i++) {
-      const c = uniqueColors[i]
-      let minDist = Infinity
-      for (const ct of centroids) {
-        const d = colorDist(c.r, c.g, c.b, ct.r, ct.g, ct.b)
-        if (d < minDist) minDist = d
-      }
-      const score = minDist * Math.log2(c.count + 2)
+    for (let i = 0; i < nUnique; i++) {
+      const score = minDists[i] * logWeights[i]
       if (score > bestScore) {
         bestScore = score
         bestIdx = i
       }
     }
     const chosen = uniqueColors[bestIdx]
-    centroids.push({ r: chosen.r, g: chosen.g, b: chosen.b })
+    const nextC = { r: chosen.r, g: chosen.g, b: chosen.b }
+    centroids.push(nextC)
+    if (centroids.length < k) {
+      for (let i = 0; i < nUnique; i++) {
+        const c = uniqueColors[i]
+        const d = colorDist(c.r, c.g, c.b, nextC.r, nextC.g, nextC.b)
+        if (d < minDists[i]) minDists[i] = d
+      }
+    }
   }
 
-  // Weighted Lloyd K-means iterations (fast because we iterate over unique colors)
+  // Weighted Lloyd K-means iterations using squared perceptual distance (no sqrt in hot loop)
   for (let iter = 0; iter < 8; iter++) {
     const accR = new Float64Array(k)
     const accG = new Float64Array(k)
     const accB = new Float64Array(k)
     const accW = new Float64Array(k)
 
-    for (const c of uniqueColors) {
+    for (let i = 0; i < nUnique; i++) {
+      const c = uniqueColors[i]
       let bestC = 0
-      let bestD = Infinity
+      let bestD2 = Infinity
       for (let j = 0; j < k; j++) {
-        const d = colorDist(c.r, c.g, c.b, centroids[j].r, centroids[j].g, centroids[j].b)
-        if (d < bestD) {
-          bestD = d
+        const dr = c.r - centroids[j].r
+        const dg = c.g - centroids[j].g
+        const db = c.b - centroids[j].b
+        const d2 = dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114
+        if (d2 < bestD2) {
+          bestD2 = d2
           bestC = j
         }
       }

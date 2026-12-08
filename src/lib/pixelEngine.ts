@@ -122,15 +122,15 @@ export function buildProcessed8DirWalk(params: {
     framesByDir[dir][frameIdx] = processedFlat[flatIdx]
   })
 
-  // Fill mirrored directions in 5+Mirror mode
-  if (directionMode === 'mirror_5') {
-    for (const [targetDir, sourceDir] of Object.entries(MIRROR_SOURCE) as [
-      Direction8,
-      Direction8,
-    ][]) {
-      if (framesByDir[sourceDir]) {
-        framesByDir[targetDir] = framesByDir[sourceDir].map((f) => mirrorHorizontal(f))
-      }
+  // Fill mirrored directions in 5+Mirror mode AND as a live fallback in full_8 mode
+  // whenever SW/W/NW haven't been independently generated yet (prevents blank rows on mode switch!).
+  for (const [targetDir, sourceDir] of Object.entries(MIRROR_SOURCE) as [
+    Direction8,
+    Direction8,
+  ][]) {
+    const hasIndependentRaw = Boolean(rawFramesByDir[targetDir] && rawFramesByDir[targetDir]!.length > 0)
+    if ((directionMode === 'mirror_5' || !hasIndependentRaw) && framesByDir[sourceDir]) {
+      framesByDir[targetDir] = framesByDir[sourceDir].map((f) => mirrorHorizontal(f))
     }
   }
 
