@@ -30,12 +30,19 @@ import {
   normalizeOuterChromaDataUrl,
   padSquareAnchorTo16x9PngBuffer,
   selectBestWalkCycleIndices,
+  selectOneshotActionIndices,
 } from '../../../server/services/videoWalkPipeline'
 import {
   ensureMotionTemplateMp4,
   listAvailableMotionTemplates,
   renderPuppetMotionFrame,
 } from '../../../server/services/motionTemplates'
+import { listMotionLibrary } from '../../../server/services/motionLibrary'
+import {
+  parseBvhSkeleton,
+  parseGlbSkeleton,
+  projectSkeletonFrame,
+} from '../../../shared/skeletonCore'
 import type { CharacterBible, Direction8, PixelProcessConfig } from '@shared/types'
 
 function fillRect(
@@ -436,7 +443,7 @@ describe('engine exporters & server template renderer', () => {
       identityRefDirs: ['S', 'E', 'N'],
       sourceRenderMode: 'native_pixel',
     })
-    expect(promptMulti).toContain('Image 3 is a multi-view character turnaround reference strip (S / E / N)')
+    expect(promptMulti).toContain('multi-view turnaround reference strip (S / E / N)')
     expect(promptMulti).toContain('NEVER render multiple characters')
     expect(promptMulti).toContain('HD-2D pixel art')
 
@@ -449,7 +456,7 @@ describe('engine exporters & server template renderer', () => {
     })
     expect(promptCel).toContain('cel-shaded anime')
     expect(promptCel).toContain('ZERO motion blur')
-    expect(promptCel).toContain('Use the third image (S view) STRICTLY as an appearance reference')
+    expect(promptCel).toContain('extra character view (S view) STRICTLY as an appearance reference')
 
     // 5. Pastel-drifted magenta backdrop (#FF9BF8) must be normalized to exact #FF00FF before 16:9 padding
     //    AND cleanly stripped by removeChromaBackground without harming the character body
@@ -519,11 +526,15 @@ describe('engine exporters & server template renderer', () => {
       expect(rf.height).toBe(360)
     }
 
-    // 2. Real ffmpeg-static MP4 encoding & caching for run_E
-    const mp4Path = ensureMotionTemplateMp4('run', 'E')
+    // 2. Real ffmpeg-static 3D CC0 MP4 encoding & caching for run_E and attack_E
+    const { mp4Path, cacheKey } = ensureMotionTemplateMp4('run', 'E')
     expect(fs.existsSync(mp4Path)).toBe(true)
     expect(fs.statSync(mp4Path).size).toBeGreaterThan(8000)
-    expect(listAvailableMotionTemplates().map((t) => t.action)).toEqual(['walk', 'run'])
+    expect(cacheKey).toContain('run_E_topdown_34')
+    const catalogIds = listAvailableMotionTemplates().map((t) => t.action)
+    expect(catalogIds).toEqual(
+      expect.arrayContaining(['idle', 'walk', 'run', 'attack', 'cast', 'roll', 'hit', 'death'])
+    )
 
     // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed
     const mockBible: CharacterBible = {
@@ -649,5 +660,182 @@ describe('engine exporters & server template renderer', () => {
     expect(countRed(sub4.framesByDir.S[0])).toBe(0)
     expect(countRed(sub4.framesByDir.S[2])).toBeGreaterThan(20)
     expect(countRed(sub4.framesByDir.S[3])).toBeGreaterThan(20)
+  })
+
+  it('parses built-in CC0 GLB & standard BVH skeletons, locks root XZ, extracts oneshot arcs, and exports loop/oneshot Godot .tres', () => {
+    // 1. All 8 built-in CC0 GLB files parse with zero extensions, include forearms, and normalize consistently
+    const catalog = listMotionLibrary().filter((m) => m.source === 'builtin_cc0')
+    expect(catalog.map((m) => m.id)).toEqual([
+      'idle',
+      'walk',
+      'run',
+      'attack',
+      'cast',
+      'roll',
+      'hit',
+      'death',
+    ])
+
+    const attackBytes = fs.readFileSync('assets/motions/attack.glb')
+    const parsedAttack = parseGlbSkeleton(new Uint8Array(attackBytes))
+    expect(parsedAttack.clips).toHaveLength(1)
+    const attackClip = parsedAttack.clips[0]
+    expect(attackClip.autoYawDeg).toBe(0)
+    expect(attackClip.refHeight).toBeGreaterThan(1.5)
+    // Forearms must NOT be filtered out as accessory/ear bones!
+    const forearmNode = attackClip.nodes.find((n) => /forearm/i.test(n.name))
+    expect(forearmNode).toBeDefined()
+    expect(forearmNode!.isFingerOrLeaf).toBe(false)
+
+    const projIso = projectSkeletonFrame(attackClip, attackClip.durationSec * 0.4, {
+      width: 640,
+      height: 360,
+      direction: 'E',
+      perspective: 'isometric',
+    })
+    expect(projIso.commands.length).toBeGreaterThanOrEqual(16)
+    expect(projIso.commands.some((c) => c.role === 'left_arm')).toBe(true)
+    expect(projIso.commands.some((c) => c.role === 'right_arm')).toBe(true)
+
+    // 2. Standard BVH text parsing + automatic in-place root XZ locking
+    const sampleBvh = `HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 90.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0.0 30.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT Head
+    {
+      OFFSET 0.0 40.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 0.0 20.0 0.0
+      }
+    }
+  }
+  JOINT LeftUpLeg
+  {
+    OFFSET 15.0 0.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftFoot
+    {
+      OFFSET 0.0 -85.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 0.0 -5.0 10.0
+      }
+    }
+  }
+  JOINT RightUpLeg
+  {
+    OFFSET -15.0 0.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT RightFoot
+    {
+      OFFSET 0.0 -85.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 0.0 -5.0 10.0
+      }
+    }
+  }
+}
+MOTION
+Frames: 4
+Frame Time: 0.1
+0.0 90.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+50.0 95.0 80.0 0.0 10.0 0.0 0.0 5.0 0.0 0.0 0.0 0.0 0.0 20.0 0.0 0.0 0.0 0.0 0.0 -20.0 0.0 0.0 0.0 0.0
+100.0 90.0 160.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -15.0 0.0 0.0 0.0 0.0 0.0 15.0 0.0 0.0 0.0 0.0
+150.0 92.0 240.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+`
+    const parsedBvh = parseBvhSkeleton(sampleBvh, 'TestJump')
+    expect(parsedBvh.format).toBe('bvh')
+    expect(parsedBvh.clips[0].durationSec).toBeCloseTo(0.3, 2)
+    // Despite root moving +150cm in X and +240cm in Z, in-place root lock keeps puppet centered!
+    const bvhFrame0 = projectSkeletonFrame(parsedBvh.clips[0], 0, {
+      width: 320,
+      height: 180,
+      direction: 'S',
+      lockRootXZ: true,
+    })
+    const bvhFrameEnd = projectSkeletonFrame(parsedBvh.clips[0], 0.3, {
+      width: 320,
+      height: 180,
+      direction: 'S',
+      lockRootXZ: true,
+    })
+    const head0 = bvhFrame0.commands.find((c) => c.kind === 'circle')!
+    const headEnd = bvhFrameEnd.commands.find((c) => c.kind === 'circle')!
+    if (head0.kind === 'circle' && headEnd.kind === 'circle') {
+      expect(Math.abs(headEnd.cx - head0.cx)).toBeLessThan(12)
+    }
+
+    // 3. Oneshot arc extractor skips static lead-in/tail-out padding and captures peak + end pose
+    const oneshotFrames: PNG[] = []
+    for (let t = 0; t < 40; t++) {
+      const p = new PNG({ width: 48, height: 48 })
+      for (let i = 0; i < 48 * 48 * 4; i += 4) {
+        p.data[i] = 255
+        p.data[i + 1] = 0
+        p.data[i + 2] = 255
+        p.data[i + 3] = 255
+      }
+      // Static for t < 8 and t > 30; sweeping horizontally during t = 8..30
+      const u = t <= 8 ? 0 : t >= 30 ? 1 : (t - 8) / 22
+      const x0 = Math.round(10 + u * 22)
+      for (let y = 12; y < 38; y++) {
+        for (let x = x0; x < x0 + 10; x++) {
+          const idx = (y * 48 + x) * 4
+          p.data[idx] = 40
+          p.data[idx + 1] = 180
+          p.data[idx + 2] = 240
+          p.data[idx + 3] = 255
+        }
+      }
+      oneshotFrames.push(p)
+    }
+    const oneshotMeta = selectOneshotActionIndices(oneshotFrames, 8, '#FF00FF', 'oneshot_hold')
+    expect(oneshotMeta.selectedIndices).toHaveLength(8)
+    expect(oneshotMeta.startIdx).toBeGreaterThanOrEqual(6)
+    expect(oneshotMeta.selectedIndices[7]).toBeLessThanOrEqual(33)
+    expect(oneshotMeta.selectedIndices[7]).toBeGreaterThanOrEqual(28)
+
+    // 4. Godot 4 .tres respects loop:false for oneshot actions and avoids duplicate idle when explicit idle exists
+    const multiTres = buildGodot4SpriteFramesTres({
+      sheetFilename: 'hero_walk_8dir_96px.png',
+      frameSize: 96,
+      frameCount: 8,
+      fps: 10,
+      actionType: 'walk',
+      loop: true,
+      extraActions: [
+        {
+          actionType: 'idle',
+          sheetFilename: 'hero_idle_8dir_96px.png',
+          frameSize: 96,
+          frameCount: 8,
+          fps: 8,
+          loop: true,
+        },
+        {
+          actionType: 'attack',
+          sheetFilename: 'hero_attack_8dir_96px.png',
+          frameSize: 96,
+          frameCount: 8,
+          fps: 12,
+          loop: false,
+        },
+      ],
+    })
+    expect(multiTres).toContain('"loop": false,\n"name": &"attack_e"')
+    expect(multiTres).toContain('"loop": true,\n"name": &"walk_e"')
+    // Explicit idle_e should appear only once (no duplicate synthetic 1-frame idle_e!)
+    expect(multiTres.match(/"name": &"idle_e"/g)).toHaveLength(1)
   })
 })

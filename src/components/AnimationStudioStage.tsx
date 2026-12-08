@@ -14,6 +14,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Scissors,
@@ -21,16 +22,17 @@ import {
   SlidersHorizontal,
   Sparkles,
   Upload,
+  X,
   Zap,
 } from 'lucide-react'
 import {
   ACTION_LABELS_ZH,
-  ACTION_TYPES,
   CANONICAL_5,
   DIRECTIONS_8,
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
   MIRROR_SOURCE,
+  MOTION_LOOP_LABELS_ZH,
   SOURCE_RENDER_LABELS_ZH,
   type ActionType,
   type CharacterBible,
@@ -38,6 +40,7 @@ import {
   type ChromaKeyColor,
   type Direction8,
   type FrameOffset,
+  type MotionClipMeta,
   type PixelProcessConfig,
   type QAFrameReport,
   type SpriteSize,
@@ -58,6 +61,7 @@ import {
 import { PixelCanvas } from './PixelCanvas'
 import { PixelFrameEditorModal } from './PixelFrameEditorModal'
 import { VideoCycleTrimmerModal } from './VideoCycleTrimmerModal'
+import { MotionLibraryModal } from './MotionLibraryModal'
 
 export type DirTaskStatus = 'idle' | 'queued' | 'running' | 'done' | 'error'
 
@@ -77,9 +81,15 @@ interface AnimationStudioStageProps {
   config: CharacterConfig
   onConfigChange: (next: CharacterConfig) => void
   onJumpToTurnaround: () => void
+  motionCatalog: MotionClipMeta[]
+  pinnedActions: ActionType[]
+  onPinMotion: (motion: MotionClipMeta) => void
+  onUnpinAction: (action: ActionType) => void
+  onMotionsChanged: () => Promise<void>
   activeAction: ActionType
+  activeActionHasFrames: boolean
   onActionChange: (action: ActionType) => void
-  actionReadyCounts: Record<ActionType, number>
+  actionReadyCounts: Record<string, number>
   hasRunFrames: boolean
   runFramesByDir?: Record<Direction8, PixelBuffer[]>
   runFps?: number
@@ -209,7 +219,13 @@ export function AnimationStudioStage({
   config,
   onConfigChange,
   onJumpToTurnaround,
+  motionCatalog,
+  pinnedActions,
+  onPinMotion,
+  onUnpinAction,
+  onMotionsChanged,
   activeAction,
+  activeActionHasFrames,
   onActionChange,
   actionReadyCounts,
   hasRunFrames,
@@ -242,11 +258,22 @@ export function AnimationStudioStage({
 }: AnimationStudioStageProps) {
   const frameCount = config.walkFrameCount
   const frameSize = processConfig.targetSize
+  const activeMotionMeta = useMemo(
+    () => motionCatalog.find((m) => m.id === activeAction) || null,
+    [motionCatalog, activeAction]
+  )
+  const activeLoopMode = activeMotionMeta?.loopMode ?? (activeAction === 'death' ? 'oneshot_hold' : 'loop')
+  const isActiveLooping = activeLoopMode === 'loop'
   const isOmniEngine =
-    config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction === 'run'
+    config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction !== 'walk'
   const canonicalDirs: Direction8[] =
     config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
-  const actionLabelShort = activeAction === 'run' ? '跑步' : '行走'
+  const actionLabelShort =
+    activeMotionMeta?.labelZh ||
+    (ACTION_LABELS_ZH[activeAction] ? ACTION_LABELS_ZH[activeAction].split(' ')[0] : activeAction)
+  const actionLabelFull = activeMotionMeta
+    ? `${activeMotionMeta.labelZh} (${activeMotionMeta.id})`
+    : ACTION_LABELS_ZH[activeAction] || activeAction
 
   const perDirCostUsd = isOmniEngine
     ? (config.videoResolution || '720p') === '360p'
@@ -287,6 +314,7 @@ export function AnimationStudioStage({
   const [exporting, setExporting] = useState<string | null>(null)
 
   // Modals
+  const [motionLibraryOpen, setMotionLibraryOpen] = useState(false)
   const [editingTarget, setEditingTarget] = useState<{ dir: Direction8; frameIdx: number } | null>(
     null
   )
@@ -558,9 +586,18 @@ export function AnimationStudioStage({
           ? runFrameCanvases
           : frameCanvases
       const dirFrames = activePool[dirRef.current] || []
-      const frameIdx = moving
-        ? Math.floor(animTimeRef.current) % Math.max(1, dirFrames.length)
-        : Math.min(1, Math.max(0, dirFrames.length - 1))
+      const frameLen = Math.max(1, dirFrames.length)
+      let frameIdx = Math.min(1, frameLen - 1)
+      if (moving) {
+        if (sandboxModeRef.current === 'treadmill' && !isActiveLooping) {
+          // One-shot actions pause briefly at the end frame (especially crisp for death/attack) before replaying
+          const holdExtra = activeLoopMode === 'oneshot_hold' ? 6 : 3
+          const rawStep = Math.floor(animTimeRef.current) % (frameLen + holdExtra)
+          frameIdx = Math.min(frameLen - 1, rawStep)
+        } else {
+          frameIdx = Math.floor(animTimeRef.current) % frameLen
+        }
+      }
       const sprite = dirFrames[frameIdx]
 
       const drawW = frameSize * scale
@@ -601,7 +638,9 @@ export function AnimationStudioStage({
         sandboxModeRef.current === 'treadmill'
           ? activeAction === 'run'
             ? '原地跑'
-            : '原地走'
+            : activeAction === 'walk'
+              ? '原地走'
+              : `原地${actionLabelShort}`
           : sprinting
             ? '冲刺跑'
             : '自由走'
@@ -624,6 +663,9 @@ export function AnimationStudioStage({
     frameCanvases,
     runFrameCanvases,
     activeAction,
+    activeLoopMode,
+    isActiveLooping,
+    actionLabelShort,
     runFps,
     frameSize,
     frameCount,
@@ -669,12 +711,14 @@ export function AnimationStudioStage({
       frameCount,
       fps,
       actionType: activeAction,
+      loop: isActiveLooping,
       extraActions: extraExportActions.map((a) => ({
         actionType: a.actionType,
         sheetFilename: `${slug}_${a.actionType}_8dir_${frameSize}px.png`,
         frameSize,
         frameCount: a.frameCount,
         fps: a.fps,
+        loop: a.loop,
       })),
     })
     triggerDownloadBlob(
@@ -705,6 +749,7 @@ export function AnimationStudioStage({
         frameCount,
         fps,
         actionType: activeAction,
+        loop: isActiveLooping,
         extraActions: extraExportActions,
       })
       triggerDownloadBlob(blob, `${slug}_8dir_bundle.zip`)
@@ -772,41 +817,75 @@ export function AnimationStudioStage({
             </div>
             <p className="text-xs text-slate-400">
               {isOmniEngine
-                ? `当前动作「${ACTION_LABELS_ZH[activeAction]}」：每个方向由 Gemini Omni 生成 3 秒原地循环视频并自动 SSM 截取单周期；建议先试跑侧面 E 满意再补齐全部。`
+                ? `当前动作「${actionLabelFull} · ${MOTION_LOOP_LABELS_ZH[activeLoopMode]}」：基于 3D 骨骼胶囊木偶参考驱动 Gemini Omni 生成视频并自动${isActiveLooping ? ' SSM 截取单周期' : '截取完整动作弧线'}；建议先试跑侧面 E 满意再补齐全部。`
                 : '复古关键帧模式：1:1 反相关键帧拼接，低成本快速出图；上方直接试走看效果，右侧同屏调参或一键导出游戏引擎包。'}
             </p>
           </div>
 
-          {/* Action Selector (Walk / Run) */}
+          {/* Dynamic Multi-Action Selector + 3D Motion Library / Upload Trigger */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center rounded-xl border border-slate-800 bg-[#0B0E14] p-1">
-              {ACTION_TYPES.map((act) => {
+            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-1">
+              {pinnedActions.map((act) => {
                 const active = activeAction === act
+                const meta = motionCatalog.find((m) => m.id === act)
+                const label =
+                  meta?.labelZh ||
+                  (ACTION_LABELS_ZH[act] ? ACTION_LABELS_ZH[act].split(' ')[0] : act)
                 const readyCnt = actionReadyCounts[act] || 0
                 const totalCnt = canonicalDirs.length
                 return (
-                  <button
-                    key={act}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onActionChange(act)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
-                      active
-                        ? act === 'run'
-                          ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
-                          : 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {act === 'run' ? <Zap className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                    <span>{act === 'run' ? '跑步' : '行走'}</span>
-                    <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
-                      {readyCnt > 0 ? `${readyCnt}/${totalCnt}` : '待生成'}
-                    </span>
-                  </button>
+                  <div key={act} className="inline-flex items-center">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onActionChange(act)}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                        active
+                          ? act === 'run'
+                            ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
+                            : act === 'walk'
+                              ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+                              : 'bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-400/40'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {act === 'run' ? (
+                        <Zap className="h-3.5 w-3.5" />
+                      ) : act === 'walk' ? (
+                        <Play className="h-3.5 w-3.5" />
+                      ) : (
+                        <Film className="h-3.5 w-3.5" />
+                      )}
+                      <span>{label}</span>
+                      <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                        {readyCnt > 0 ? `${readyCnt}/${totalCnt}` : '待生成'}
+                      </span>
+                    </button>
+                    {act !== 'walk' && pinnedActions.length > 2 && !busy && (
+                      <button
+                        type="button"
+                        onClick={() => onUnpinAction(act)}
+                        title={`从动作栏隐藏「${label}」（已生成帧不会丢失）`}
+                        className="-ml-1 mr-0.5 cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 )
               })}
             </div>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setMotionLibraryOpen(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/45 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+              title="浏览内置 8 大 CC0 3D 骨骼动作，或上传自备 .glb / .bvh 动作文件"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>3D 动作库 / 上传</span>
+            </button>
           </div>
         </div>
 
@@ -849,9 +928,9 @@ export function AnimationStudioStage({
                 )
               })}
             </div>
-            {activeAction === 'run' && config.walkFrameCount !== 8 && (
+            {activeAction !== 'walk' && config.walkFrameCount !== 8 && (
               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                跑步固定走 Omni 视频并抽 {frameCount} 帧
+                「{actionLabelShort}」走 Omni 3D 木偶视频并抽 {frameCount} 帧
               </span>
             )}
           </div>
@@ -948,17 +1027,17 @@ export function AnimationStudioStage({
         {/* Action-level Buttons Row */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-3">
           <div className="text-[11px] text-slate-400">
-            {activeAction === 'run' && !hasRunFrames ? (
+            {!activeActionHasFrames ? (
               <span className="text-amber-300">
-                跑步动作尚未生成（当前以站立锚点占位）：点右侧「试跑跑步 E (~${perDirCostUsd.toFixed(2)})」即可用木偶冲刺模板一键试看！
+                「{actionLabelShort}」动作尚未生成（当前以站立锚点占位）：点右侧「试跑{actionLabelShort} E (~${perDirCostUsd.toFixed(2)})」即可用 CC0 3D 骨骼模板一键试看！
               </span>
-            ) : hasRunFrames ? (
+            ) : extraExportActions.length > 0 ? (
               <span className="text-emerald-300">
-                已同时具备行走 + 跑步：在「WASD 自由跑图」中按住 Shift 可实时切换冲刺跑，导出 .ZIP 将自动合并两套动作！
+                已就绪 {extraExportActions.length + 1} 套动作{hasRunFrames ? '（WASD 按住 Shift 可切换冲刺跑）' : ''}：导出 Godot .tres 与 .ZIP 将自动合并全部已生成动作！
               </span>
             ) : (
               <span>
-                支持导入外部 MP4 零费用抽帧，或切到上方「跑步」标签生成第二套疾跑动作。
+                支持点击「+ 3D 动作库 / 上传」添加待机、挥砍、施法、翻滚、倒地或自传 .glb/.bvh 动作，也支持导入外部 MP4 零费用抽帧。
               </span>
             )}
           </div>
@@ -1604,7 +1683,7 @@ export function AnimationStudioStage({
                         <div className="text-xs font-extrabold">下载完整游戏资产包 (.ZIP)</div>
                         <div className="text-[10px] font-medium text-slate-900/80">
                           {extraExportActions.length > 0
-                            ? `含行走 + 跑步双动作 8×${frameCount} 总表 + GIF + Godot .tres + Unity JSON`
+                            ? `含 ${extraExportActions.length + 1} 套动作 8×${frameCount} 总表 + GIF + Godot .tres + Unity JSON`
                             : `8×${frameCount} 总表 + 单帧 PNG + 8 向 GIF + Godot .tres + Unity JSON`}
                         </div>
                       </div>
@@ -1636,7 +1715,7 @@ export function AnimationStudioStage({
                         <div className="font-semibold">Godot 4 (.tres)</div>
                         <div className="text-[10px] text-slate-400">
                           {extraExportActions.length > 0
-                            ? 'walk_* + run_* + idle_*'
+                            ? `含全部 ${extraExportActions.length + 1} 套动作（自动区分循环/单次）`
                             : `${activeAction}_* / idle_* 动画`}
                         </div>
                       </div>
@@ -1991,6 +2070,17 @@ export function AnimationStudioStage({
           onApply={onApplyVideoTrim}
         />
       )}
+      {/* 3D Motion Library & Custom .glb/.bvh Upload Modal */}
+      <MotionLibraryModal
+        open={motionLibraryOpen}
+        onClose={() => setMotionLibraryOpen(false)}
+        motions={motionCatalog}
+        pinnedActions={pinnedActions}
+        activeAction={activeAction}
+        perspective={config.perspective}
+        onSelectMotion={(motion) => onPinMotion(motion)}
+        onMotionsChanged={onMotionsChanged}
+      />
     </div>
   )
 }

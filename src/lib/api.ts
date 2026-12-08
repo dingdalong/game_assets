@@ -6,6 +6,8 @@ import type {
   Direction8,
   MasterConceptResult,
   ModelSettings,
+  MotionClipMeta,
+  MotionLoopMode,
   OmniVideoResult,
   QAFrameReport,
   StudioStatusResponse,
@@ -136,4 +138,35 @@ export async function apiGenerateOmniVideo(params: {
   models?: Partial<ModelSettings>
 }): Promise<OmniVideoResult> {
   return postJson<OmniVideoResult>('/api/generate/omni-video', params)
+}
+
+export async function fetchMotionLibrary(): Promise<MotionClipMeta[]> {
+  const resp = await fetch('/api/motions')
+  if (!resp.ok) throw new Error(`加载 3D 动作库失败 (${resp.status})`)
+  const data = (await resp.json()) as { motions?: MotionClipMeta[] }
+  return Array.isArray(data.motions) ? data.motions : []
+}
+
+export async function uploadCustomMotion(params: {
+  id?: string
+  labelZh: string
+  filename: string
+  fileBase64: string
+  clipName?: string
+  loopMode: MotionLoopMode
+  recommendedFps: number
+  yawOffsetDeg: number
+  promptHint?: string
+  description?: string
+}): Promise<MotionClipMeta> {
+  const data = await postJson<{ motion: MotionClipMeta }>('/api/motions/upload', params)
+  return data.motion
+}
+
+export async function deleteCustomMotionApi(id: string): Promise<void> {
+  const resp = await fetch(`/api/motions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  if (!resp.ok) {
+    const data = (await resp.json().catch(() => ({}))) as { error?: string }
+    throw new Error(data.error || `删除自定义动作失败 (${resp.status})`)
+  }
 }

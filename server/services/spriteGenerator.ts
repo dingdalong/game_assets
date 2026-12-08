@@ -551,9 +551,9 @@ export async function generateWalkStrip(params: {
     settings,
   } = params
 
-  // 8-frame silky HD walk/run cycle (or explicit video_omni engine, or 'run' action):
-  // Gemini Omni 1.2 Flash 3s first===last loop + optional multi-view ref + optional puppet motion template!
-  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType === 'run') {
+  // All non-walk actions (run / idle / attack / cast / roll / hit / death / custom 3D motions)
+  // as well as 8-frame / explicit video_omni walk cycles use the Gemini Omni 1.2 Flash 3D puppet pipeline!
+  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType !== 'walk') {
     const cellSize = config.spriteSize >= 96 ? 384 : 256
     const omni = await generateOmniWalkStrip({
       anchorDataUrl,
@@ -562,6 +562,7 @@ export async function generateWalkStrip(params: {
       useMultiViewRef: config.useMultiViewVideoRef ?? true,
       useMotionTemplate: config.useMotionTemplate ?? true,
       actionType,
+      perspective: config.perspective,
       sourceRenderMode: config.sourceRenderMode || 'native_pixel',
       direction,
       bible,

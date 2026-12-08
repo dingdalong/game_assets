@@ -83,13 +83,71 @@ export const SOURCE_RENDER_LABELS_ZH: Record<SourceRenderMode, string> = {
   hd_cel: '高清平涂转像素',
 }
 
-export type ActionType = 'walk' | 'run'
+export type BuiltinActionType =
+  | 'idle'
+  | 'walk'
+  | 'run'
+  | 'attack'
+  | 'cast'
+  | 'roll'
+  | 'hit'
+  | 'death'
 
-export const ACTION_TYPES: readonly ActionType[] = ['walk', 'run'] as const
+/** Dynamic action identifier (built-in CC0 actions or user-uploaded custom actions) */
+export type ActionType = string
 
-export const ACTION_LABELS_ZH: Record<ActionType, string> = {
+export type MotionLoopMode = 'loop' | 'oneshot_return' | 'oneshot_hold'
+export type MotionCategory = 'locomotion' | 'combat' | 'reaction' | 'custom'
+
+export interface MotionClipMeta {
+  id: string
+  labelZh: string
+  category: MotionCategory
+  loopMode: MotionLoopMode
+  recommendedFps: number
+  source: 'builtin_cc0' | 'user_upload'
+  format: 'glb' | 'bvh'
+  license: string
+  upstream?: string
+  description: string
+  promptHint: string
+  durationSec: number
+  clipName?: string
+  yawOffsetDeg: number
+  /** Server URL to fetch raw binary (.glb/.bvh) for frontend real-time 3D preview */
+  assetUrl: string
+}
+
+export const DEFAULT_STUDIO_ACTIONS: readonly BuiltinActionType[] = ['walk', 'run'] as const
+
+export const BUILTIN_ACTION_TYPES: readonly BuiltinActionType[] = [
+  'idle',
+  'walk',
+  'run',
+  'attack',
+  'cast',
+  'roll',
+  'hit',
+  'death',
+] as const
+
+export const ACTION_TYPES: readonly BuiltinActionType[] = DEFAULT_STUDIO_ACTIONS
+
+export const ACTION_LABELS_ZH: Record<string, string> = {
+  idle: '待机 (Idle)',
   walk: '行走 (Walk)',
   run: '跑步 (Run)',
+  attack: '挥砍 (Attack)',
+  cast: '施法 (Cast)',
+  roll: '翻滚 (Roll)',
+  hit: '受击 (Hit)',
+  death: '倒地 (Death)',
+}
+
+export const MOTION_LOOP_LABELS_ZH: Record<MotionLoopMode, string> = {
+  loop: '无缝循环',
+  oneshot_return: '单次归位',
+  oneshot_hold: '单次定格',
 }
 
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'

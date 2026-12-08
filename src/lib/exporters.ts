@@ -113,6 +113,8 @@ export interface MultiActionSheetSpec {
   frameSize: number
   frameCount: number
   fps: number
+  /** Whether the animation loops in Godot (defaults to true for locomotion/idle, false for oneshot) */
+  loop?: boolean
 }
 
 /**
@@ -125,6 +127,7 @@ export function buildGodot4SpriteFramesTres(params: {
   frameCount: number
   fps: number
   actionType?: ActionType
+  loop?: boolean
   extraActions?: MultiActionSheetSpec[]
 }): string {
   const {
@@ -133,13 +136,15 @@ export function buildGodot4SpriteFramesTres(params: {
     frameCount,
     fps,
     actionType = 'walk',
+    loop = true,
     extraActions = [],
   } = params
 
   const sheets: MultiActionSheetSpec[] = [
-    { actionType, sheetFilename, frameSize, frameCount, fps },
+    { actionType, sheetFilename, frameSize, frameCount, fps, loop },
     ...extraActions.filter((a) => a.actionType !== actionType),
   ]
+  const hasExplicitIdle = sheets.some((s) => s.actionType === 'idle')
 
   const extResources: string[] = []
   const subResources: string[] = []
@@ -166,6 +171,7 @@ export function buildGodot4SpriteFramesTres(params: {
       }
     })
 
+    const shouldLoop = sheet.loop ?? true
     for (const dir of DIRECTIONS_8) {
       const dirKey = dir.toLowerCase()
       const animFrames = atlasIds[dir]
@@ -173,11 +179,11 @@ export function buildGodot4SpriteFramesTres(params: {
         .join(', ')
 
       animBlocks.push(
-        `{\n"frames": [${animFrames}],\n"loop": true,\n"name": &"${sheet.actionType}_${dirKey}",\n"speed": ${sheet.fps.toFixed(1)}\n}`
+        `{\n"frames": [${animFrames}],\n"loop": ${shouldLoop ? 'true' : 'false'},\n"name": &"${sheet.actionType}_${dirKey}",\n"speed": ${sheet.fps.toFixed(1)}\n}`
       )
 
-      // Emit idle_<dir> once from the first/primary action sheet
-      if (sIdx === 0) {
+      // Emit fallback single-frame idle_<dir> only when user hasn't explicitly generated an `idle` sheet
+      if (sIdx === 0 && !hasExplicitIdle) {
         const idleId = atlasIds[dir][1] || atlasIds[dir][0]
         animBlocks.push(
           `{\n"frames": [{\n"duration": 1.0,\n"texture": SubResource("${idleId}")\n}],\n"loop": true,\n"name": &"idle_${dirKey}",\n"speed": 4.0\n}`
@@ -268,9 +274,10 @@ export interface ExportActionPayload {
   framesByDir: Record<Direction8, PixelBuffer[]>
   frameCount: number
   fps: number
+  loop?: boolean
 }
 
-/** Package complete game-ready bundle (supporting single or multi-action walk + run) into a single ZIP file */
+/** Package complete game-ready bundle (supporting single or multi-action sets) into a single ZIP file */
 export async function exportFullAssetBundleZip(params: {
   characterName: string
   bible: CharacterBible | null
@@ -280,6 +287,7 @@ export async function exportFullAssetBundleZip(params: {
   frameCount: number
   fps: number
   actionType?: ActionType
+  loop?: boolean
   extraActions?: ExportActionPayload[]
 }): Promise<Blob> {
   const {
@@ -291,12 +299,13 @@ export async function exportFullAssetBundleZip(params: {
     frameCount,
     fps,
     actionType = 'walk',
+    loop = true,
     extraActions = [],
   } = params
   const slug = slugifyName(characterName)
 
   const allActions: ExportActionPayload[] = [
-    { actionType, masterSheet, framesByDir, frameCount, fps },
+    { actionType, masterSheet, framesByDir, frameCount, fps, loop },
     ...extraActions.filter((a) => a.actionType !== actionType),
   ]
   const multiAction = allActions.length > 1
@@ -314,6 +323,7 @@ export async function exportFullAssetBundleZip(params: {
       frameSize,
       frameCount: act.frameCount,
       fps: act.fps,
+      loop: act.loop ?? true,
     })
 
     // 1. Master Sprite Sheet PNG per action
@@ -340,6 +350,7 @@ export async function exportFullAssetBundleZip(params: {
     frameCount: primarySpec.frameCount,
     fps: primarySpec.fps,
     actionType: primarySpec.actionType,
+    loop: primarySpec.loop,
     extraActions: otherSpecs,
   })
   zip.file(`${slug}_godot4.tres`, tres)

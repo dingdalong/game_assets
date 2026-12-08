@@ -22,6 +22,12 @@ import {
 } from './services/spriteGenerator.js'
 import { generateOmniWalkLoopVideo } from './services/videoGenerator.js'
 import { listAvailableMotionTemplates } from './services/motionTemplates.js'
+import {
+  deleteCustomMotion,
+  getMotionBinary,
+  listMotionLibrary,
+  registerCustomMotion,
+} from './services/motionLibrary.js'
 import { deleteProject, listProjects, loadProject, saveProject } from './storage/projectStore.js'
 import type {
   ActionType,
@@ -30,6 +36,7 @@ import type {
   ChromaKeyColor,
   Direction8,
   ModelSettings,
+  MotionLoopMode,
   StudioStatusResponse,
 } from '../shared/types.js'
 
@@ -210,6 +217,52 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
 
 app.get('/api/motion-templates', (_req, res) => {
   res.json({ templates: listAvailableMotionTemplates() })
+})
+
+// Unified CC0 + User-Uploaded 3D Skeletal Motion Library API
+app.get('/api/motions', (_req, res) => {
+  res.json({ motions: listMotionLibrary() })
+})
+
+app.get('/api/motions/:id/asset', (req, res) => {
+  const bin = getMotionBinary(req.params.id)
+  if (!bin) {
+    res.status(404).json({ error: '未找到对应的 3D 动作文件。' })
+    return
+  }
+  res.setHeader('Content-Type', bin.mimeType)
+  res.setHeader('Cache-Control', 'public, max-age=3600')
+  res.send(bin.bytes)
+})
+
+app.post('/api/motions/upload', (req, res) => {
+  try {
+    const body = req.body as {
+      id?: string
+      labelZh: string
+      filename: string
+      fileBase64: string
+      clipName?: string
+      loopMode?: MotionLoopMode
+      recommendedFps?: number
+      yawOffsetDeg?: number
+      promptHint?: string
+      description?: string
+    }
+    const motion = registerCustomMotion(body)
+    res.json({ motion })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.delete('/api/motions/:id', (req, res) => {
+  const ok = deleteCustomMotion(req.params.id)
+  if (!ok) {
+    res.status(404).json({ error: '仅支持删除用户本地上传的自定义动作（内置 CC0 动作不可删除）。' })
+    return
+  }
+  res.json({ ok: true })
 })
 
 app.post('/api/generate/walk-strip', async (req, res) => {
