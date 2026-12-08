@@ -41,3 +41,11 @@ Verified · Seen: 1× (2026-12-08)
 Gemini 生成锚点图（尤其 `hd_cel` 或单向重绘）偶发底色漂浅（如 `#FF00FF` 飘成 `#FF8AF7`/`#FF9BF8`，或 `#00FF00` 飘成 `#D0FAD9` 浅薄荷绿）；若直接把漂浅锚点贴进纯色 16:9 画布喂给 Omni，视频全程会保留一块双色内框导致标准容差去背残留大片底色。应在 `generateSingleDirectionAnchor`、`padSquareAnchorTo16x9PngBuffer` 与 `composeIdentityRefSheetPngBuffer` 拼接前先执行 `normalizeOuterChromaToSolid`（结合外框均匀度 `>= 72%` 与同色系色差 `>= 18`）统一归回纯色键，并在 `removeChromaBackground` 中同步支持均匀同色系浅漂移边界泛洪，改动后需通过浅粉/浅绿漂移归一化与双色框去背单测。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-012"></a>
+
+### L-012 Express `res.sendFile` 读取 `.cache/` 隐藏目录须显式传 `dotfiles: 'allow'` 且勿在之前预写 `Cache-Control`
+
+Express `res.sendFile()` 默认 `dotfiles: 'ignore'`，任何位于 `.cache/` 等点号开头的本地缓存目录内的静态文件（如 3D 木偶参考 MP4）都会被 `send` 模块直接拒绝并返回 `404 Not Found`；更隐蔽的是，若在调用 `res.sendFile()` 之前先 `res.setHeader('Cache-Control', 'public, max-age=3600')`，浏览器还会把这次 404 响应按 1 小时写进磁盘缓存，导致后端修好后前端继续命中 404。应将缓存头和类型一并放进 `res.sendFile(filePath, { dotfiles: 'allow', maxAge: '1h', headers: { 'Content-Type': ... } })` 选项中（仅在成功响应时下发），并在浏览器实测验证冷门未缓存动作也能返回 `200`/`206` 正常起播。 [server/index.ts](../../server/index.ts)
+
+Verified · Seen: 1× (2026-12-08)

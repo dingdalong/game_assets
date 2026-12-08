@@ -666,18 +666,38 @@ describe('engine exporters & server template renderer', () => {
   })
 
   it('parses built-in CC0 GLB & standard BVH skeletons, locks root XZ, extracts oneshot arcs, and exports loop/oneshot Godot .tres', () => {
-    // 1. All 8 built-in CC0 GLB files parse with zero extensions, include forearms, and normalize consistently
+    // 1. All 22 built-in CC0 GLB files parse with zero extensions, bilingual tags, forearms, and consistent normalization
     const catalog = listMotionLibrary().filter((m) => m.source === 'builtin_cc0')
-    expect(catalog.map((m) => m.id)).toEqual([
-      'idle',
-      'walk',
-      'run',
-      'attack',
-      'cast',
-      'roll',
-      'hit',
-      'death',
-    ])
+    expect(catalog).toHaveLength(22)
+    expect(catalog.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        'idle',
+        'walk',
+        'jog',
+        'run',
+        'crouch_idle',
+        'crouch_walk',
+        'jump_start',
+        'roll',
+        'swim',
+        'sword_idle',
+        'attack',
+        'punch_jab',
+        'punch_cross',
+        'cast',
+        'spell_idle',
+        'shoot',
+        'hit',
+        'hit_head',
+        'death',
+        'interact',
+        'sit',
+        'dance',
+      ])
+    )
+    for (const item of catalog) {
+      expect((item.tags || []).length).toBeGreaterThanOrEqual(4)
+    }
 
     const attackBytes = fs.readFileSync('assets/motions/attack.glb')
     const parsedAttack = parseGlbSkeleton(new Uint8Array(attackBytes))

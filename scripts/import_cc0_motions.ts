@@ -1,10 +1,10 @@
 /**
  * Reproducible CC0 1.0 motion library importer.
  * Downloads Quaternius Universal Animation Library (standard uncompressed glTF 2.0, CC0 1.0)
- * and extracts curated standalone skeleton-only `.glb` files into `assets/motions/`,
+ * and extracts 22 curated standalone skeleton-only `.glb` presets into `assets/motions/`,
  * generating `assets/motions/manifest.json`.
  *
- * Usage: npx tsx scripts/import_cc0_motions.ts
+ * Usage: npx tsx scripts/import_cc0_motions.ts [--local-dir <dir>]
  */
 
 import fs from 'node:fs'
@@ -18,16 +18,18 @@ const BIN_URL = `${SOURCE_BASE_URL}/AnimationLibrary_Godot_Standard.bin`
 interface BuiltinMotionSpec {
   id: string
   labelZh: string
-  category: 'locomotion' | 'combat' | 'reaction'
+  category: 'locomotion' | 'combat' | 'reaction' | 'emote'
   loopMode: 'loop' | 'oneshot_return' | 'oneshot_hold'
   recommendedFps: number
   clipName: string
   localFile: string
+  tags: string[]
   description: string
   promptHint: string
 }
 
 const CURATED_MOTIONS: BuiltinMotionSpec[] = [
+  // --- Locomotion & Agility ---
   {
     id: 'idle',
     labelZh: '待机',
@@ -36,6 +38,7 @@ const CURATED_MOTIONS: BuiltinMotionSpec[] = [
     recommendedFps: 8,
     clipName: 'Idle_Loop',
     localFile: 'idle.glb',
+    tags: ['待机', '呼吸', '站立', 'idle', 'stand', 'breathe'],
     description: '自然站立呼吸、重心微幅起伏与手臂放松摆动',
     promptHint:
       'calm standing breathing idle loop in place with subtle chest rise, gentle hair/cape sway, and relaxed posture',
@@ -48,81 +51,276 @@ const CURATED_MOTIONS: BuiltinMotionSpec[] = [
     recommendedFps: 10,
     clipName: 'Walk_Loop',
     localFile: 'walk.glb',
+    tags: ['行走', '走路', '移动', '步态', 'walk', 'move'],
     description: '自然游戏行走步态，双腿交替迈步与摆臂',
     promptHint:
       'smooth natural steady walking cycle in place with clear left-right alternating leg strides and counter-swinging arms',
   },
   {
+    id: 'jog',
+    labelZh: '慢跑',
+    category: 'locomotion',
+    loopMode: 'loop',
+    recommendedFps: 12,
+    clipName: 'Jog_Fwd_Loop',
+    localFile: 'jog.glb',
+    tags: ['慢跑', '小跑', '巡逻', 'jog', 'trot', 'run'],
+    description: '轻快匀速慢跑，节奏介于行走与冲刺之间',
+    promptHint:
+      'steady energetic RPG jogging loop in place with light bouncy strides and rhythmic bent-elbow arm swings',
+  },
+  {
     id: 'run',
-    labelZh: '跑步',
+    labelZh: '疾跑',
     category: 'locomotion',
     loopMode: 'loop',
     recommendedFps: 14,
     clipName: 'Sprint_Loop',
     localFile: 'run.glb',
+    tags: ['跑步', '疾跑', '冲刺', '狂奔', 'run', 'sprint', 'dash'],
     description: '高能量前倾冲刺疾跑，大跨步与有力摆臂',
     promptHint:
       'energetic forward-leaning sprint running cycle in place with wide bounding strides, high knee drive, pumping elbows, and dramatic hair/cloak trail',
   },
   {
-    id: 'attack',
-    labelZh: '挥砍',
-    category: 'combat',
-    loopMode: 'oneshot_return',
-    recommendedFps: 12,
-    clipName: 'Sword_Attack',
-    localFile: 'attack.glb',
-    description: '蓄力、向前挥砍斩击并收招回防的单次连贯动作',
+    id: 'crouch_idle',
+    labelZh: '潜行蹲伏',
+    category: 'locomotion',
+    loopMode: 'loop',
+    recommendedFps: 8,
+    clipName: 'Crouch_Idle_Loop',
+    localFile: 'crouch_idle.glb',
+    tags: ['潜行', '下蹲', '隐蔽', '刺客', 'crouch', 'stealth', 'sneak'],
+    description: '压低重心的警戒蹲伏待机，适合潜行与刺客角色',
     promptHint:
-      'crisp melee weapon slash attack in place: brief wind-up, fast decisive forward strike swing with torso twist, and clean recovery back to standing stance',
+      'low-profile stealth crouch idle loop in place with bent knees, vigilant lowered torso, and subtle breathing',
   },
   {
-    id: 'cast',
-    labelZh: '施法',
-    category: 'combat',
-    loopMode: 'oneshot_return',
+    id: 'crouch_walk',
+    labelZh: '潜行移动',
+    category: 'locomotion',
+    loopMode: 'loop',
     recommendedFps: 10,
-    clipName: 'Spell_Simple_Shoot',
-    localFile: 'cast.glb',
-    description: '抬手聚能、前推释放法术并恢复站姿',
+    clipName: 'Crouch_Fwd_Loop',
+    localFile: 'crouch_walk.glb',
+    tags: ['潜行', '猫腰', '潜伏', '移动', 'crouch', 'sneak', 'stealth'],
+    description: '压低身姿轻步前移的潜行步态循环',
     promptHint:
-      'fantasy spellcasting gesture in place: raising hands/staff to channel energy, thrusting forward to release magic, and returning cleanly to standing stance (no background glow or particles bleeding into chroma backdrop)',
+      'careful hunched stealth crouch-walk cycle in place with low center of gravity and quiet deliberate steps',
+  },
+  {
+    id: 'jump_start',
+    labelZh: '起跳',
+    category: 'locomotion',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Jump_Start',
+    localFile: 'jump_start.glb',
+    tags: ['跳跃', '起跳', '腾空', 'jump', 'leap', 'hop'],
+    description: '蓄力下蹲蹬地向上跃起的经典跳跃动作',
+    promptHint:
+      'crisp RPG jump action in place: quick knee-bend anticipation, energetic upward leap with arms lifting and knees tucking, landing cleanly back on feet',
   },
   {
     id: 'roll',
-    labelZh: '翻滚',
+    labelZh: '翻滚闪避',
     category: 'locomotion',
     loopMode: 'oneshot_return',
     recommendedFps: 14,
     clipName: 'Roll',
     localFile: 'roll.glb',
+    tags: ['翻滚', '闪避', '前滚', '魂系', 'roll', 'dodge', 'evade'],
     description: 'ARPG 经典低身前滚闪避并迅速起身',
     promptHint:
       'agile tactical dodge roll in place: crouching tuck, compact forward somersault tucking limbs tightly, and springing back cleanly onto both feet',
   },
   {
+    id: 'swim',
+    labelZh: '游泳',
+    category: 'locomotion',
+    loopMode: 'loop',
+    recommendedFps: 10,
+    clipName: 'Swim_Fwd_Loop',
+    localFile: 'swim.glb',
+    tags: ['游泳', '水中', '划水', 'swim', 'water'],
+    description: '向前划水打腿的俯身游泳循环',
+    promptHint:
+      'smooth horizontal swimming cycle in place with alternating arm strokes and fluttering leg kicks',
+  },
+
+  // --- Combat & Magic ---
+  {
+    id: 'sword_idle',
+    labelZh: '持剑戒备',
+    category: 'combat',
+    loopMode: 'loop',
+    recommendedFps: 8,
+    clipName: 'Sword_Idle',
+    localFile: 'sword_idle.glb',
+    tags: ['持剑', '战斗待机', '戒备', '剑', 'sword', 'guard', 'combat'],
+    description: '进入战斗状态的持械微屈膝戒备循环',
+    promptHint:
+      'alert combat-ready weapon stance idle loop in place with slightly bent knees, poised weapon grip, and steady breathing',
+  },
+  {
+    id: 'attack',
+    labelZh: '近战挥砍',
+    category: 'combat',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Sword_Attack',
+    localFile: 'attack.glb',
+    tags: ['攻击', '挥砍', '斩击', '剑', '枪', '武器', 'attack', 'slash', 'sword', 'melee'],
+    description: '蓄力、向前挥砍斩击并收招回防的单次连贯动作',
+    promptHint:
+      'crisp melee weapon slash attack in place: brief wind-up, fast decisive forward strike swing with torso twist, and clean recovery back to standing stance',
+  },
+  {
+    id: 'punch_jab',
+    labelZh: '直拳出击',
+    category: 'combat',
+    loopMode: 'oneshot_return',
+    recommendedFps: 14,
+    clipName: 'Punch_Jab',
+    localFile: 'punch_jab.glb',
+    tags: ['格斗', '拳击', '直拳', '徒手', '攻击', 'punch', 'jab', 'fist'],
+    description: '快速前手直拳出击并迅速收回架势',
+    promptHint:
+      'snappy martial-arts lead jab punch in place: fast crisp forward fist extension with shoulder rotation and immediate guard recovery',
+  },
+  {
+    id: 'punch_cross',
+    labelZh: '重拳勾击',
+    category: 'combat',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Punch_Cross',
+    localFile: 'punch_cross.glb',
+    tags: ['重拳', '格斗', '强攻', '徒手', 'punch', 'cross', 'heavy'],
+    description: '带动腰胯转体的重击后手拳',
+    promptHint:
+      'powerful heavy cross punch in place: deep hip-and-shoulder torque driving a decisive forward strike and returning smoothly to combat stance',
+  },
+  {
+    id: 'cast',
+    labelZh: '施法释放',
+    category: 'combat',
+    loopMode: 'oneshot_return',
+    recommendedFps: 10,
+    clipName: 'Spell_Simple_Shoot',
+    localFile: 'cast.glb',
+    tags: ['施法', '魔法', '法术', '法师', '释放', 'cast', 'spell', 'magic'],
+    description: '抬手聚能、前推释放法术并恢复站姿',
+    promptHint:
+      'fantasy spellcasting gesture in place: raising hands/staff to channel energy, thrusting forward to release magic, and returning cleanly to standing stance (no background glow or particles bleeding into chroma backdrop)',
+  },
+  {
+    id: 'spell_idle',
+    labelZh: '聚能蓄力',
+    category: 'combat',
+    loopMode: 'loop',
+    recommendedFps: 10,
+    clipName: 'Spell_Simple_Idle_Loop',
+    localFile: 'spell_idle.glb',
+    tags: ['咏唱', '蓄力', '魔法', '法师', '引导', 'spell', 'channel', 'magic'],
+    description: '持续引导吟唱法术的蓄力循环姿态',
+    promptHint:
+      'focused arcane spell-channeling loop in place with raised poised hands, gentle energy tension in shoulders, and floating hair/cloak motion',
+  },
+  {
+    id: 'shoot',
+    labelZh: '远程射击',
+    category: 'combat',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Pistol_Shoot',
+    localFile: 'shoot.glb',
+    tags: ['射击', '开火', '枪手', '远程', '枪', 'shoot', 'fire', 'gun', 'ranged'],
+    description: '举械瞄准开火并带后坐力回正的远程攻击',
+    promptHint:
+      'crisp ranged weapon firing action in place: steady forward aim, sharp recoil kick on shot release, and smooth recovery back to aim',
+  },
+
+  // --- Reactions & Defeat ---
+  {
     id: 'hit',
-    labelZh: '受击',
+    labelZh: '胸口受击',
     category: 'reaction',
     loopMode: 'oneshot_return',
     recommendedFps: 12,
     clipName: 'Hit_Chest',
     localFile: 'hit.glb',
+    tags: ['受击', '受伤', '硬直', '格挡', 'hit', 'hurt', 'damage', 'flinch'],
     description: '胸口受击后仰硬直并稳住重心回正',
     promptHint:
       'sharp recoil hit-reaction in place: flinching backward from an impact with raised guard arms, absorbing knockback, and steadying back upright',
   },
   {
+    id: 'hit_head',
+    labelZh: '头部受击',
+    category: 'reaction',
+    loopMode: 'oneshot_return',
+    recommendedFps: 12,
+    clipName: 'Hit_Head',
+    localFile: 'hit_head.glb',
+    tags: ['爆头', '受击', '眩晕', '后仰', 'hit', 'head', 'stun'],
+    description: '头部受冲击剧烈后仰晃动并恢复平衡',
+    promptHint:
+      'sharp upper-body stagger reaction in place: head snapping back on impact, staggered recovery step, and regaining upright balance',
+  },
+  {
     id: 'death',
-    labelZh: '倒地',
+    labelZh: '战败倒地',
     category: 'reaction',
     loopMode: 'oneshot_hold',
     recommendedFps: 10,
     clipName: 'Death01',
     localFile: 'death.glb',
+    tags: ['死亡', '倒地', '战败', '阵亡', 'death', 'die', 'ko', 'defeat'],
     description: '战败失衡跪倒并平躺定格（不循环起身）',
     promptHint:
       'dramatic defeat fall animation in place: staggering backward, buckling knees, collapsing cleanly onto the ground and staying motionless at the end',
+  },
+
+  // --- Emotes & RPG Life ---
+  {
+    id: 'interact',
+    labelZh: '交互拾取',
+    category: 'emote',
+    loopMode: 'oneshot_return',
+    recommendedFps: 10,
+    clipName: 'Interact',
+    localFile: 'interact.glb',
+    tags: ['交互', '开箱', '拾取', '采集', 'NPC', 'interact', 'pickup', 'open'],
+    description: '伸手操作开关、开启宝箱或调查物件',
+    promptHint:
+      'natural RPG interaction gesture in place: leaning slightly forward, reaching hands out to open/activate an object, and returning to standing',
+  },
+  {
+    id: 'sit',
+    labelZh: '坐下休息',
+    category: 'emote',
+    loopMode: 'loop',
+    recommendedFps: 8,
+    clipName: 'Sitting_Idle_Loop',
+    localFile: 'sit.glb',
+    tags: ['坐下', '休息', '营地', '酒馆', 'NPC', 'sit', 'rest'],
+    description: '城镇/营地通用的悠闲坐姿呼吸循环',
+    promptHint:
+      'relaxed seated idle loop in place with gentle breathing and subtle torso sway (character stays cleanly on chroma backdrop)',
+  },
+  {
+    id: 'dance',
+    labelZh: '庆祝跳舞',
+    category: 'emote',
+    loopMode: 'loop',
+    recommendedFps: 12,
+    clipName: 'Dance_Loop',
+    localFile: 'dance.glb',
+    tags: ['跳舞', '庆祝', '胜利', '表情', 'dance', 'victory', 'celebrate', 'emote'],
+    description: '战斗胜利或城镇节庆用的欢快律动舞步',
+    promptHint:
+      'upbeat rhythmic RPG victory dance loop in place with energetic bouncing steps and playful swinging arms',
   },
 ]
 
@@ -203,12 +401,7 @@ function typeComponentCount(type: string): number {
   }
 }
 
-/**
- * Repackage ONE animation clip + pure skeleton node hierarchy (no meshes/textures)
- * into a compact, 100% standard uncompressed glTF 2.0 `.glb` binary buffer.
- */
 function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation): Buffer {
-  // Strip mesh/skin references from nodes so the output is a pure skeleton-only animation GLB
   const cleanNodes: GltfNode[] = gltf.nodes.map((n) => {
     const out: GltfNode = {}
     if (n.name !== undefined) out.name = n.name
@@ -219,7 +412,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
     return out
   })
 
-  // Gather only the accessors actually referenced by this animation
   const accessorRemap = new Map<number, number>()
   const outAccessors: GltfAccessor[] = []
   const outBufferViews: GltfBufferView[] = []
@@ -245,7 +437,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
       }
     }
 
-    // 4-byte align inside BIN chunk per glTF 2.0 spec
     const pad = (4 - (binCursor % 4)) % 4
     if (pad > 0) {
       chunks.push(Buffer.alloc(pad))
@@ -321,7 +512,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
   const glb = Buffer.alloc(totalLength)
   let offset = 0
 
-  // GLB Header
   glb.write('glTF', offset, 4, 'ascii')
   offset += 4
   glb.writeUInt32LE(2, offset)
@@ -329,7 +519,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
   glb.writeUInt32LE(totalLength, offset)
   offset += 4
 
-  // JSON Chunk (0x4E4F534A)
   glb.writeUInt32LE(jsonBuf.length, offset)
   offset += 4
   glb.writeUInt32LE(0x4e4f534a, offset)
@@ -337,7 +526,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
   jsonBuf.copy(glb, offset)
   offset += jsonBuf.length
 
-  // BIN Chunk (0x004E4942)
   glb.writeUInt32LE(binChunkData.length, offset)
   offset += 4
   glb.writeUInt32LE(0x004e4942, offset)
@@ -348,7 +536,6 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
 }
 
 async function loadSource(): Promise<{ gltf: GltfRoot; bin: Buffer }> {
-  // Prefer local cached download if passed via --local-dir, otherwise fetch from official CC0 mirror
   const localIdx = process.argv.indexOf('--local-dir')
   if (localIdx >= 0 && process.argv[localIdx + 1]) {
     const dir = path.resolve(process.argv[localIdx + 1])
@@ -398,6 +585,7 @@ async function main() {
       source: 'builtin_cc0',
       license: 'CC0-1.0',
       upstream: `Quaternius Universal Animation Library (${spec.clipName})`,
+      tags: spec.tags,
       description: spec.description,
       promptHint: spec.promptHint,
       yawOffsetDeg: 0,
@@ -405,7 +593,7 @@ async function main() {
   }
 
   const manifest = {
-    version: 1,
+    version: 2,
     license: 'CC0-1.0 Universal (Public Domain)',
     upstreamRepo: 'https://github.com/J-Ponzo/gltf-universal-animation-library',
     originalAuthor: 'Quaternius (Universal Animation Library)',

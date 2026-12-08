@@ -8,6 +8,7 @@ import {
   Play,
   Plus,
   RotateCw,
+  Search,
   ShieldCheck,
   Trash2,
   Upload,
@@ -44,13 +45,44 @@ interface MotionLibraryModalProps {
 
 type ModalTab = 'library' | 'upload'
 type CategoryFilter = 'all' | MotionCategory
+type LoopFilter = 'all' | 'loop' | 'oneshot'
+
+const CATEGORY_ORDER: CategoryFilter[] = [
+  'all',
+  'locomotion',
+  'combat',
+  'reaction',
+  'emote',
+  'custom',
+]
 
 const CATEGORY_LABELS: Record<CategoryFilter, string> = {
   all: '全部动作',
   locomotion: '移动与闪避',
   combat: '战斗与施法',
   reaction: '受击与倒地',
+  emote: '交互与日常',
   custom: '本地自传',
+}
+
+function matchesMotionQuery(motion: MotionClipMeta, query: string): boolean {
+  const trimmed = query.trim().toLowerCase()
+  if (!trimmed) return true
+  const tokens = trimmed.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  const haystack = [
+    motion.labelZh,
+    motion.id,
+    motion.clipName || '',
+    motion.description || '',
+    motion.upstream || '',
+    ...(motion.tags || []),
+    CATEGORY_LABELS[motion.category] || '',
+    MOTION_LOOP_LABELS_ZH[motion.loopMode] || '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  return tokens.every((tok) => haystack.includes(tok))
 }
 
 const previewClipCache = new Map<string, SkeletonClip>()
@@ -267,6 +299,9 @@ export function MotionLibraryModal({
 }: MotionLibraryModalProps) {
   const [tab, setTab] = useState<ModalTab>('library')
   const [filter, setFilter] = useState<CategoryFilter>('all')
+  const [loopFilter, setLoopFilter] = useState<LoopFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const [selectedId, setSelectedId] = useState<string>(activeAction || 'walk')
   const [previewDir, setPreviewDir] = useState<Direction8>('E')
   const [playing, setPlaying] = useState(true)
@@ -295,6 +330,9 @@ export function MotionLibraryModal({
 
   useEffect(() => {
     if (!open) return
+    setSearchQuery('')
+    setFilter('all')
+    setLoopFilter('all')
     if (motions.some((m) => m.id === activeAction)) {
       setSelectedId(activeAction)
     } else if (motions[0]) {
@@ -302,14 +340,55 @@ export function MotionLibraryModal({
     }
   }, [open, activeAction, motions])
 
-  const filteredMotions = useMemo(
-    () => (filter === 'all' ? motions : motions.filter((m) => m.category === filter)),
-    [motions, filter]
-  )
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, onClose])
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<CategoryFilter, number> = {
+      all: motions.length,
+      locomotion: 0,
+      combat: 0,
+      reaction: 0,
+      emote: 0,
+      custom: 0,
+    }
+    for (const m of motions) {
+      counts[m.category] = (counts[m.category] || 0) + 1
+    }
+    return counts
+  }, [motions])
+
+  const filteredMotions = useMemo(() => {
+    return motions.filter((m) => {
+      if (filter !== 'all' && m.category !== filter) return false
+      if (loopFilter === 'loop' && m.loopMode !== 'loop') return false
+      if (loopFilter === 'oneshot' && m.loopMode === 'loop') return false
+      return matchesMotionQuery(m, searchQuery)
+    })
+  }, [motions, filter, loopFilter, searchQuery])
+
+  // Keep right-hand 3D preview synced when search/filter hides previous selection
+  useEffect(() => {
+    if (!open || tab !== 'library') return
+    if (filteredMotions.length > 0 && !filteredMotions.some((m) => m.id === selectedId)) {
+      setSelectedId(filteredMotions[0].id)
+    }
+  }, [open, tab, filteredMotions, selectedId])
 
   const selectedMotion = useMemo(
-    () => motions.find((m) => m.id === selectedId) || motions[0] || null,
-    [motions, selectedId]
+    () =>
+      filteredMotions.find((m) => m.id === selectedId) ||
+      motions.find((m) => m.id === selectedId) ||
+      filteredMotions[0] ||
+      motions[0] ||
+      null,
+    [filteredMotions, motions, selectedId]
   )
 
   // Fetch & parse selected motion's raw .glb/.bvh for 60fps 3D preview
@@ -497,28 +576,84 @@ export function MotionLibraryModal({
           <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 lg:grid-cols-12">
             {/* Left List */}
             <div className="flex flex-col gap-3 lg:col-span-6">
-              {/* Category Pills */}
-              <div className="flex flex-wrap gap-1.5">
-                {(['all', 'locomotion', 'combat', 'reaction', 'custom'] as CategoryFilter[]).map(
-                  (cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setFilter(cat)}
-                      className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        filter === cat
-                          ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
-                          : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {CATEGORY_LABELS[cat]}
-                    </button>
-                  )
+              {/* Real-time Search Box */}
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  aria-label="搜索 3D 动作预设"
+                  placeholder="搜索动作（中/英文或标签，如：挥砍、冲刺、jump、潜行、跳舞）"
+                  className="w-full rounded-xl border border-slate-700/90 bg-[#0B0E14] py-2 pr-8 pl-9 text-xs text-white placeholder-slate-500 transition focus:border-cyan-400/70 focus:outline-none focus:ring-1 focus:ring-cyan-400/30"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('')
+                      searchInputRef.current?.focus()
+                    }}
+                    aria-label="清空搜索词"
+                    className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 )}
               </div>
 
+              {/* Category Pills */}
+              <div className="flex flex-wrap gap-1.5">
+                {CATEGORY_ORDER.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setFilter(cat)}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      filter === cat
+                        ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                        : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>{CATEGORY_LABELS[cat]}</span>
+                    <span className="font-mono text-[10px] opacity-70">{categoryCounts[cat]}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* Loop Filter + Match Counter */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-400">
+                  显示 <strong className="font-mono text-cyan-300">{filteredMotions.length}</strong> /{' '}
+                  <span className="font-mono">{motions.length}</span> 个预设 · 单击预览，双击选用
+                </span>
+                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[10px]">
+                  {(
+                    [
+                      { id: 'all', label: '全部' },
+                      { id: 'loop', label: '循环' },
+                      { id: 'oneshot', label: '单次' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLoopFilter(opt.id)}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-medium transition ${
+                        loopFilter === opt.id
+                          ? 'bg-cyan-500/20 text-cyan-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Motions Grid */}
-              <div className="grid max-h-[430px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+              <div className="grid max-h-[370px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
                 {filteredMotions.map((m) => {
                   const isSelected = selectedMotion?.id === m.id
                   const isPinned = pinnedActions.includes(m.id)
@@ -526,6 +661,10 @@ export function MotionLibraryModal({
                     <div
                       key={m.id}
                       onClick={() => setSelectedId(m.id)}
+                      onDoubleClick={() => {
+                        onSelectMotion(m)
+                        onClose()
+                      }}
                       role="button"
                       tabIndex={0}
                       onKeyDown={(e) => {
@@ -594,8 +733,25 @@ export function MotionLibraryModal({
                 })}
 
                 {filteredMotions.length === 0 && (
-                  <div className="col-span-2 rounded-xl border border-dashed border-slate-800 bg-[#0B0E14]/60 p-6 text-center text-xs text-slate-500">
-                    该分类暂无动作；可点击右上角「上传 .glb / .bvh」导入你自己的 3D 骨骼动作。
+                  <div className="col-span-2 space-y-2 rounded-xl border border-dashed border-slate-800 bg-[#0B0E14]/60 p-6 text-center text-xs text-slate-400">
+                    <p>
+                      {searchQuery
+                        ? `没有找到包含「${searchQuery}」的 3D 动作预设`
+                        : '该分类暂无动作；可点击右上角「上传 .glb / .bvh」导入自己的 3D 骨骼动作。'}
+                    </p>
+                    {(searchQuery || filter !== 'all' || loopFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('')
+                          setFilter('all')
+                          setLoopFilter('all')
+                        }}
+                        className="cursor-pointer rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-3 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                      >
+                        重置搜索与筛选
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -702,16 +858,33 @@ export function MotionLibraryModal({
                 </div>
 
                 {selectedMotion && (
-                  <div className="rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-[11px] text-slate-400">
-                    <div className="flex items-center gap-1.5 text-slate-200">
-                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                      <span className="font-semibold">
-                        {selectedMotion.license}
-                        {selectedMotion.upstream ? ` · ${selectedMotion.upstream}` : ''}
+                  <div className="space-y-2 rounded-lg border border-slate-800 bg-[#111622] px-3 py-2.5 text-[11px] text-slate-400">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-200">
+                      <div className="flex items-center gap-1.5">
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span className="font-semibold">
+                          {selectedMotion.license}
+                          {selectedMotion.upstream ? ` · ${selectedMotion.upstream}` : ''}
+                        </span>
+                      </div>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                        {MOTION_LOOP_LABELS_ZH[selectedMotion.loopMode]} · {selectedMotion.recommendedFps}fps
                       </span>
                     </div>
-                    <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
-                      仅提取 3D 骨架关节轨迹渲染为无特征灰/琥珀色胶囊木偶，Omni 迁移时只学动作节奏与倾角，不串染任何原模型外观。
+                    {selectedMotion.tags && selectedMotion.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {selectedMotion.tags.slice(0, 8).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded border border-slate-800 bg-[#0B0E14] px-1.5 py-0.5 text-[10px] text-slate-400"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-[10px] leading-relaxed text-slate-400">
+                      仅提取 3D 骨架关节轨迹渲染为无特征灰/琥珀色胶囊木偶，Omni 迁移时只学动作节奏与倾角，不串染任何原模型外观；回到工作台也可在「AI 原始视频」中直接回看木偶参考与 AI 原视频对比。
                     </p>
                   </div>
                 )}

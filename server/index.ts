@@ -21,7 +21,7 @@ import {
   generateWalkStrip,
 } from './services/spriteGenerator.js'
 import { generateOmniWalkLoopVideo } from './services/videoGenerator.js'
-import { listAvailableMotionTemplates } from './services/motionTemplates.js'
+import { ensureMotionTemplateMp4, listAvailableMotionTemplates } from './services/motionTemplates.js'
 import {
   deleteCustomMotion,
   getMotionBinary,
@@ -56,6 +56,7 @@ import type {
   Direction8,
   ModelSettings,
   MotionLoopMode,
+  PerspectiveMode,
   PixelProcessConfig,
   StudioStatusResponse,
   StudioWorkspaceConfig,
@@ -255,6 +256,30 @@ app.get('/api/motions/:id/asset', (req, res) => {
   res.setHeader('Content-Type', bin.mimeType)
   res.setHeader('Cache-Control', 'public, max-age=3600')
   res.send(bin.bytes)
+})
+
+// Stream the exact 3s 3D capsule puppet reference MP4 used to drive Gemini Omni for any (motion, dir, perspective)
+app.get('/api/motions/:id/template-video', (req, res) => {
+  try {
+    const rawDir = String(req.query.direction || 'E').toUpperCase()
+    const direction = (['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'].includes(rawDir)
+      ? rawDir
+      : 'E') as Direction8
+    const rawPersp = String(req.query.perspective || 'topdown_34')
+    const perspective = (['topdown_34', 'isometric', 'rpg_classic'].includes(rawPersp)
+      ? rawPersp
+      : 'topdown_34') as PerspectiveMode
+    const { mp4Path } = ensureMotionTemplateMp4(req.params.id, direction, { perspective })
+    res.sendFile(mp4Path, {
+      dotfiles: 'allow',
+      maxAge: '1h',
+      headers: {
+        'Content-Type': 'video/mp4',
+      },
+    })
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : String(err) })
+  }
 })
 
 app.post('/api/motions/upload', (req, res) => {

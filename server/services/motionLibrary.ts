@@ -42,6 +42,7 @@ interface RawManifestMotion {
   upstream?: string
   description: string
   promptHint: string
+  tags?: string[]
   clipName?: string
   yawOffsetDeg?: number
 }
@@ -157,6 +158,7 @@ function toPublicMeta(record: StoredMotionRecord): MotionClipMeta {
     upstream: record.upstream,
     description: record.description,
     promptHint: record.promptHint,
+    tags: record.tags,
     durationSec,
     clipName,
     yawOffsetDeg: record.yawOffsetDeg ?? 0,

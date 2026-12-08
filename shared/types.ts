@@ -97,7 +97,7 @@ export type BuiltinActionType =
 export type ActionType = string
 
 export type MotionLoopMode = 'loop' | 'oneshot_return' | 'oneshot_hold'
-export type MotionCategory = 'locomotion' | 'combat' | 'reaction' | 'custom'
+export type MotionCategory = 'locomotion' | 'combat' | 'reaction' | 'emote' | 'custom'
 
 export interface MotionClipMeta {
   id: string
@@ -111,6 +111,7 @@ export interface MotionClipMeta {
   upstream?: string
   description: string
   promptHint: string
+  tags?: string[]
   durationSec: number
   clipName?: string
   yawOffsetDeg: number
@@ -136,12 +137,26 @@ export const ACTION_TYPES: readonly BuiltinActionType[] = DEFAULT_STUDIO_ACTIONS
 export const ACTION_LABELS_ZH: Record<string, string> = {
   idle: '待机 (Idle)',
   walk: '行走 (Walk)',
-  run: '跑步 (Run)',
-  attack: '挥砍 (Attack)',
-  cast: '施法 (Cast)',
-  roll: '翻滚 (Roll)',
-  hit: '受击 (Hit)',
-  death: '倒地 (Death)',
+  jog: '慢跑 (Jog)',
+  run: '疾跑 (Run)',
+  crouch_idle: '潜行蹲伏 (Crouch Idle)',
+  crouch_walk: '潜行移动 (Crouch Walk)',
+  jump_start: '起跳 (Jump)',
+  roll: '翻滚闪避 (Roll)',
+  swim: '游泳 (Swim)',
+  sword_idle: '持剑戒备 (Sword Idle)',
+  attack: '近战挥砍 (Attack)',
+  punch_jab: '直拳出击 (Jab)',
+  punch_cross: '重拳勾击 (Cross)',
+  cast: '施法释放 (Cast)',
+  spell_idle: '聚能蓄力 (Spell Idle)',
+  shoot: '远程射击 (Shoot)',
+  hit: '胸口受击 (Hit)',
+  hit_head: '头部受击 (Hit Head)',
+  death: '战败倒地 (Death)',
+  interact: '交互拾取 (Interact)',
+  sit: '坐下休息 (Sit)',
+  dance: '庆祝跳舞 (Dance)',
 }
 
 export const MOTION_LOOP_LABELS_ZH: Record<MotionLoopMode, string> = {

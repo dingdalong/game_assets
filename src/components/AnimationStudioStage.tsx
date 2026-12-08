@@ -15,10 +15,10 @@ import {
   Pause,
   Pencil,
   Play,
-  Plus,
   RefreshCw,
   RotateCcw,
   Scissors,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -138,7 +138,8 @@ interface AnimationStudioStageProps {
 }
 
 type ArenaTheme = 'meadow' | 'dungeon' | 'checker' | 'darkgrid'
-type SandboxMode = 'treadmill' | 'free'
+type SandboxMode = 'treadmill' | 'free' | 'video'
+type VideoViewMode = 'ai' | 'template' | 'compare'
 type InspectorTab = 'export' | 'pixel'
 
 const VECTOR_TO_DIR = (dx: number, dy: number): Direction8 | null => {
@@ -308,6 +309,7 @@ export function AnimationStudioStage({
 
   // Sandbox state
   const [sandboxMode, setSandboxMode] = useState<SandboxMode>('treadmill')
+  const [videoViewMode, setVideoViewMode] = useState<VideoViewMode>('ai')
   const [treadmillWalking, setTreadmillWalking] = useState(true)
   const [theme, setTheme] = useState<ArenaTheme>('meadow')
   const [scale, setScale] = useState<number>(() =>
@@ -485,6 +487,38 @@ export function AnimationStudioStage({
     }
   }
 
+  // Video viewer derived state (maps mirrored directions back to their canonical video source)
+  const effectiveVideoDir: Direction8 =
+    config.directionMode === 'mirror_5' && MIRROR_SOURCE[currentDir]
+      ? MIRROR_SOURCE[currentDir]!
+      : currentDir
+  const isMirroredVideoDir = effectiveVideoDir !== currentDir
+  const activeCachedVideo = cachedVideos[effectiveVideoDir]
+  const cachedVideoDirs = canonicalDirs.filter((d) => Boolean(cachedVideos[d]?.videoUrl))
+  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}`
+
+  const openVideoViewer = (preferredDir?: Direction8, preferredSubMode?: VideoViewMode) => {
+    let targetDir: Direction8 = preferredDir ?? effectiveVideoDir
+    if (preferredDir) {
+      dirRef.current = preferredDir
+      setCurrentDir(preferredDir)
+      targetDir =
+        config.directionMode === 'mirror_5' && MIRROR_SOURCE[preferredDir]
+          ? MIRROR_SOURCE[preferredDir]!
+          : preferredDir
+    } else if (!cachedVideos[targetDir]?.videoUrl && cachedVideoDirs.length > 0) {
+      targetDir = cachedVideoDirs[0]
+      dirRef.current = targetDir
+      setCurrentDir(targetDir)
+    }
+    setSandboxMode('video')
+    if (preferredSubMode) {
+      setVideoViewMode(preferredSubMode)
+    } else {
+      setVideoViewMode(cachedVideos[targetDir]?.videoUrl ? 'ai' : 'template')
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
@@ -519,6 +553,7 @@ export function AnimationStudioStage({
   }, [])
 
   useEffect(() => {
+    if (sandboxMode === 'video') return
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -675,6 +710,7 @@ export function AnimationStudioStage({
     rafId = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(rafId)
   }, [
+    sandboxMode,
     frameCanvases,
     runFrameCanvases,
     activeAction,
@@ -918,17 +954,49 @@ export function AnimationStudioStage({
               type="button"
               disabled={busy}
               onClick={() => setMotionLibraryOpen(true)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/45 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
-              title="浏览内置 8 大 CC0 3D 骨骼动作，或上传自备 .glb / .bvh 动作文件"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/50 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 shadow-[0_0_16px_rgba(99,102,241,0.14)] transition hover:bg-indigo-500/25 disabled:opacity-50"
+              title="打开 3D 骨骼动作库：支持搜索、分类筛选、8 方向实时木偶预览，或上传 .glb / .bvh"
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span>3D 动作库 / 上传</span>
+              <Search className="h-3.5 w-3.5" />
+              <span>选 3D 动作预设 ({motionCatalog.length})</span>
             </button>
           </div>
         </div>
 
         {/* Dedicated Action & Video Generation Parameters Bar (Step 3 exclusive) */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-800/80 bg-[#0B0E14]/90 px-3 py-2.5">
+          {/* Active 3D Motion Preset Quick Switch & Preview */}
+          {activeMotionMeta && (
+            <>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-400">3D 动作模板</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setMotionLibraryOpen(true)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-500/12 px-2.5 py-1 text-[11px] font-semibold text-indigo-100 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                  title="点击搜索、筛选并实时预览内置 22+ 套 CC0 3D 动作预设"
+                >
+                  <Film className="h-3 w-3 text-indigo-300" />
+                  <span>{activeMotionMeta.labelZh}</span>
+                  <span className="font-mono text-[10px] text-indigo-300/80">
+                    {MOTION_LOOP_LABELS_ZH[activeMotionMeta.loopMode]}
+                  </span>
+                  <span className="text-[10px] text-cyan-300">· 搜索/更换</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openVideoViewer(effectiveVideoDir, 'template')}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700/80 bg-[#111622] px-2 py-1 text-[11px] text-slate-300 transition hover:border-cyan-400/50 hover:text-cyan-200"
+                  title="在下方播放此动作的 3D 胶囊木偶参考视频（$0）"
+                >
+                  <Play className="h-3 w-3 text-cyan-300" />
+                  <span>看木偶视频</span>
+                </button>
+              </div>
+              <div className="hidden h-4 w-px bg-slate-800 sm:block" />
+            </>
+          )}
           {/* Frame Count & Engine */}
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] font-semibold text-slate-400">步态帧数与引擎</span>
@@ -1075,7 +1143,7 @@ export function AnimationStudioStage({
               </span>
             ) : (
               <span>
-                支持点击「+ 3D 动作库 / 上传」添加待机、挥砍、施法、翻滚、倒地或自传 .glb/.bvh 动作，也支持导入外部 MP4 零费用抽帧。
+                点右上角「选 3D 动作预设 ({motionCatalog.length})」可搜索并预览待机、挥砍、施法、起跳、潜行、跳舞等动作；生成后的 AI 原视频可在下方「AI 原始视频」直接回看与对比。
               </span>
             )}
           </div>
@@ -1248,11 +1316,11 @@ export function AnimationStudioStage({
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* LEFT COLUMN */}
         <div className="space-y-5 xl:col-span-7">
-          {/* 1. Interactive 8-Direction Live Sandbox */}
+          {/* 1. Interactive 8-Direction Live Sandbox & AI Raw Video Viewer */}
           <section className="space-y-3.5 rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {/* Mode Toggle: Treadmill vs Free WASD */}
-              <div className="flex items-center gap-2">
+              {/* Mode Toggle: Treadmill vs Free WASD vs AI Raw Video */}
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[11px]">
                   <button
                     type="button"
@@ -1279,6 +1347,23 @@ export function AnimationStudioStage({
                   >
                     WASD 自由跑图
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => openVideoViewer()}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                      sandboxMode === 'video'
+                        ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/35'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Film className="h-3 w-3" />
+                    <span>AI 原始视频</span>
+                    {cachedVideoDirs.length > 0 && (
+                      <span className="rounded bg-emerald-500/20 px-1 py-0.2 font-mono text-[9px] text-emerald-300">
+                        {cachedVideoDirs.length}/{canonicalDirs.length}
+                      </span>
+                    )}
+                  </button>
                 </div>
 
                 {sandboxMode === 'treadmill' && (
@@ -1303,125 +1388,380 @@ export function AnimationStudioStage({
               </div>
 
               <div className="flex items-center gap-2">
-                <span className="hidden text-[11px] text-slate-400 sm:inline">
-                  按 <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-cyan-200">WASD</kbd> 可随时切自由跑
-                </span>
-                {sandboxMode === 'free' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      posRef.current = { x: 320, y: 215 }
-                      dirRef.current = 'S'
-                      setCurrentDir('S')
-                    }}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    复位
-                  </button>
+                {sandboxMode === 'video' ? (
+                  <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: 'ai', label: 'AI 原视频' },
+                        { id: 'template', label: '3D 木偶参考' },
+                        { id: 'compare', label: '左右对比' },
+                      ] as const
+                    ).map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setVideoViewMode(sub.id)}
+                        className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition ${
+                          videoViewMode === sub.id
+                            ? 'bg-indigo-500/25 text-indigo-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {sub.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    <span className="hidden text-[11px] text-slate-400 sm:inline">
+                      按{' '}
+                      <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-cyan-200">
+                        WASD
+                      </kbd>{' '}
+                      可随时切自由跑
+                    </span>
+                    {sandboxMode === 'free' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          posRef.current = { x: 320, y: 215 }
+                          dirRef.current = 'S'
+                          setCurrentDir('S')
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        复位
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>
 
-            {/* Arena Canvas */}
-            <div className="overflow-hidden rounded-xl border border-slate-700/80 bg-black shadow-inner">
-              <canvas
-                ref={canvasRef}
-                width={640}
-                height={360}
-                className="pixel-crisp block h-auto w-full"
-              />
-            </div>
+            {/* Arena Canvas OR AI Raw / 3D Template Video Stage */}
+            {sandboxMode === 'video' ? (
+              <div className="overflow-hidden rounded-xl border border-indigo-500/35 bg-[#070A10] shadow-inner">
+                {videoViewMode === 'compare' ? (
+                  <div className="grid grid-cols-1 gap-2 p-2 sm:grid-cols-2">
+                    <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-black">
+                      <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                        AI 原视频 · {effectiveVideoDir}
+                      </span>
+                      {activeCachedVideo?.videoUrl ? (
+                        <video
+                          key={`cmp-ai-${activeCachedVideo.videoUrl}`}
+                          src={activeCachedVideo.videoUrl}
+                          controls
+                          loop
+                          autoPlay
+                          muted
+                          playsInline
+                          className="h-full w-full object-contain"
+                        />
+                      ) : (
+                        <div className="space-y-2 p-4 text-center text-[11px] text-slate-400">
+                          <p>
+                            {actionLabelShort} ({effectiveVideoDir}) 尚未生成 AI 原视频
+                          </p>
+                          <div className="flex flex-wrap justify-center gap-1.5">
+                            {!demoMode && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void onGenerateDirections([effectiveVideoDir])}
+                                className="cursor-pointer rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-45"
+                              >
+                                生成 {effectiveVideoDir} 向 (~${perDirCostUsd.toFixed(2)})
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => triggerVideoImport(effectiveVideoDir)}
+                              className="cursor-pointer rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-indigo-400/50"
+                            >
+                              导入本地 MP4
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
 
-            {/* Sandbox Controls + Virtual 8-Dir D-Pad */}
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-12">
-              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="text-[11px] font-semibold text-slate-400">场景背景</span>
-                  <div className="flex flex-wrap gap-1">
-                    {(
-                      [
-                        { id: 'meadow', label: '草地' },
-                        { id: 'dungeon', label: '石砖' },
-                        { id: 'checker', label: '透明棋盘' },
-                        { id: 'darkgrid', label: '网格' },
-                      ] as const
-                    ).map((t) => (
+                    <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-[#E8ECF2]">
+                      <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                        3D 木偶参考 · {effectiveVideoDir}
+                      </span>
+                      <video
+                        key={`cmp-tpl-${templateVideoUrl}`}
+                        src={templateVideoUrl}
+                        controls
+                        loop
+                        autoPlay
+                        muted
+                        playsInline
+                        className="h-full w-full object-contain"
+                      />
+                    </div>
+                  </div>
+                ) : videoViewMode === 'template' ? (
+                  <div className="relative aspect-video w-full bg-[#E8ECF2]">
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-300">
+                      3D 参考木偶视频 · {actionLabelShort} · DIR:{effectiveVideoDir} ($0)
+                    </span>
+                    <video
+                      key={`tpl-${templateVideoUrl}`}
+                      src={templateVideoUrl}
+                      controls
+                      loop
+                      autoPlay
+                      muted
+                      playsInline
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                ) : activeCachedVideo?.videoUrl ? (
+                  <div className="relative aspect-video w-full bg-black">
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-cyan-300">
+                      AI 原始生成视频 · {actionLabelShort} · DIR:{effectiveVideoDir}
+                    </span>
+                    <video
+                      key={`ai-${activeCachedVideo.videoUrl}`}
+                      src={activeCachedVideo.videoUrl}
+                      controls
+                      loop
+                      autoPlay
+                      muted
+                      playsInline
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#090D16] p-6 text-center">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-indigo-400/30 bg-indigo-500/15">
+                      <Film className="h-5 w-5 text-indigo-300" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-xs font-semibold text-white">
+                        当前方向「{effectiveVideoDir} · {actionLabelShort}」尚未缓存 AI 原始视频
+                      </p>
+                      <p className="max-w-md text-[11px] text-slate-400">
+                        用 Gemini Omni 生成动作视频或导入本地 MP4 后，可在这里直接完整播放原视频、下载 MP4，或与 3D 木偶参考左右对比。
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
                       <button
-                        key={t.id}
                         type="button"
-                        onClick={() => setTheme(t.id)}
-                        className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] transition ${
-                          theme === t.id
-                            ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
-                            : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
-                        }`}
+                        onClick={() => setVideoViewMode('template')}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
                       >
-                        {t.label}
+                        <Play className="h-3.5 w-3.5" />
+                        先看 3D 参考木偶视频 ($0)
                       </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-slate-400">帧率 (FPS)</span>
-                      <span className="font-mono text-cyan-300">{fps}</span>
+                      {!demoMode && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void onGenerateDirections([effectiveVideoDir])}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-400/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-45"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          生成 {effectiveVideoDir} 向 AI 视频 (~${perDirCostUsd.toFixed(2)})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => triggerVideoImport(effectiveVideoDir)}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-400/50"
+                      >
+                        <Upload className="h-3.5 w-3.5 text-indigo-300" />
+                        导入本地 MP4
+                      </button>
                     </div>
-                    <input
-                      type="range"
-                      min={4}
-                      max={16}
-                      value={fps}
-                      onChange={(e) => onFpsChange(Number(e.target.value))}
-                      className="w-full accent-cyan-400"
-                    />
                   </div>
-
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-slate-400">放大倍数</span>
-                      <span className="font-mono text-cyan-300">{scale}x</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={5}
-                      value={scale}
-                      onChange={(e) => setScale(Number(e.target.value))}
-                      className="w-full accent-cyan-400"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-4 text-[11px] text-slate-300">
-                  <label className="flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={showShadow}
-                      onChange={(e) => setShowShadow(e.target.checked)}
-                      className="accent-cyan-400"
-                    />
-                    脚底阴影
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={showHitbox}
-                      onChange={(e) => setShowHitbox(e.target.checked)}
-                      className="accent-cyan-400"
-                    />
-                    边框与脚底锚点
-                  </label>
-                </div>
+                )}
               </div>
+            ) : (
+              <div className="overflow-hidden rounded-xl border border-slate-700/80 bg-black shadow-inner">
+                <canvas
+                  ref={canvasRef}
+                  width={640}
+                  height={360}
+                  className="pixel-crisp block h-auto w-full"
+                />
+              </div>
+            )}
+
+            {/* Sandbox Controls / Video Controls + Virtual 8-Dir D-Pad */}
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-12">
+              {sandboxMode === 'video' ? (
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-400">
+                      按方向回看视频（绿点 = 已有 AI 原视频）
+                    </span>
+                    <span className="font-mono text-[10px] text-indigo-300">
+                      {cachedVideoDirs.length}/{canonicalDirs.length} 已缓存
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {canonicalDirs.map((dir) => {
+                      const hasAi = Boolean(cachedVideos[dir]?.videoUrl)
+                      const isSel = effectiveVideoDir === dir
+                      return (
+                        <button
+                          key={dir}
+                          type="button"
+                          onClick={() => focusSandboxDirection(dir)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-bold transition ${
+                            isSel
+                              ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100'
+                              : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              hasAi ? 'bg-emerald-400' : 'bg-slate-600'
+                            }`}
+                          />
+                          <span>{dir}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {isMirroredVideoDir && (
+                    <p className="text-[10px] text-indigo-300">
+                      当前为 5 向镜像模式：{currentDir} 由 {effectiveVideoDir} 水平镜像生成，已自动对应展示 {effectiveVideoDir} 方向视频。
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {activeCachedVideo?.videoUrl && (
+                      <>
+                        <a
+                          href={activeCachedVideo.videoUrl}
+                          download={`${slug}_${activeAction}_${effectiveVideoDir.toLowerCase()}.mp4`}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/45 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                        >
+                          <Download className="h-3 w-3" />
+                          下载 AI 原视频 (.MP4)
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => setTrimmingDir(effectiveVideoDir)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-indigo-400/45 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                        >
+                          <Scissors className="h-3 w-3" />
+                          时间轴重抽 ($0)
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => triggerVideoImport(effectiveVideoDir)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-indigo-400/50 hover:text-white"
+                    >
+                      <Upload className="h-3 w-3 text-indigo-300" />
+                      {activeCachedVideo?.videoUrl ? '替换 MP4' : '导入本地 MP4'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-400">场景背景</span>
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          { id: 'meadow', label: '草地' },
+                          { id: 'dungeon', label: '石砖' },
+                          { id: 'checker', label: '透明棋盘' },
+                          { id: 'darkgrid', label: '网格' },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setTheme(t.id)}
+                          className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] transition ${
+                            theme === t.id
+                              ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                              : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-400">帧率 (FPS)</span>
+                        <span className="font-mono text-cyan-300">{fps}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={4}
+                        max={16}
+                        value={fps}
+                        onChange={(e) => onFpsChange(Number(e.target.value))}
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-400">放大倍数</span>
+                        <span className="font-mono text-cyan-300">{scale}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={5}
+                        value={scale}
+                        onChange={(e) => setScale(Number(e.target.value))}
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-4 text-[11px] text-slate-300">
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={showShadow}
+                        onChange={(e) => setShowShadow(e.target.checked)}
+                        className="accent-cyan-400"
+                      />
+                      脚底阴影
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={showHitbox}
+                        onChange={(e) => setShowHitbox(e.target.checked)}
+                        className="accent-cyan-400"
+                      />
+                      边框与脚底锚点
+                    </label>
+                  </div>
+                </div>
+              )}
 
               {/* 8-Dir Quick Switch / Virtual Pad */}
               <div className="flex flex-col items-center justify-center rounded-xl border border-slate-800 bg-[#0B0E14] p-2.5 sm:col-span-5">
                 <div className="mb-1.5 flex items-center gap-1.5 text-[10px] text-slate-400">
                   <Keyboard className="h-3 w-3 text-cyan-400" />
-                  <span>{sandboxMode === 'treadmill' ? '点击切换 8 方向观察' : '按住方向键走动'}</span>
+                  <span>
+                    {sandboxMode === 'video'
+                      ? '点击切换 8 方向视频'
+                      : sandboxMode === 'treadmill'
+                        ? '点击切换 8 方向观察'
+                        : '按住方向键走动'}
+                  </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   {PAD_LAYOUT.map((slot) => {
@@ -1433,24 +1773,39 @@ export function AnimationStudioStage({
                           onClick={() => {
                             if (sandboxMode === 'treadmill') {
                               setTreadmillWalking((w) => !w)
+                            } else if (sandboxMode === 'video') {
+                              setVideoViewMode((m) =>
+                                m === 'ai' ? 'template' : m === 'template' ? 'compare' : 'ai'
+                              )
                             } else {
                               setPadDir(null)
                             }
                           }}
                           className="flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-900 font-mono text-[10px] text-slate-400 hover:text-white"
-                          title={sandboxMode === 'treadmill' ? '暂停/恢复原地行走' : '停止持续行走'}
+                          title={
+                            sandboxMode === 'video'
+                              ? '切换 AI 视频 / 3D 木偶 / 左右对比'
+                              : sandboxMode === 'treadmill'
+                                ? '暂停/恢复原地行走'
+                                : '停止持续行走'
+                          }
                         >
-                          {isMoving ? '●' : 'IDLE'}
+                          {sandboxMode === 'video' ? 'MP4' : isMoving ? '●' : 'IDLE'}
                         </button>
                       )
                     }
                     const active = currentDir === slot
+                    const slotEffectiveDir =
+                      config.directionMode === 'mirror_5' && MIRROR_SOURCE[slot]
+                        ? MIRROR_SOURCE[slot]!
+                        : slot
+                    const slotHasVideo = Boolean(cachedVideos[slotEffectiveDir]?.videoUrl)
                     return (
                       <button
                         key={slot}
                         type="button"
                         onClick={() => {
-                          if (sandboxMode === 'treadmill') {
+                          if (sandboxMode === 'treadmill' || sandboxMode === 'video') {
                             focusSandboxDirection(slot)
                           }
                         }}
@@ -1461,13 +1816,16 @@ export function AnimationStudioStage({
                         onPointerLeave={() => {
                           if (padDir === slot) setPadDir(null)
                         }}
-                        className={`flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border font-mono text-[11px] font-bold transition ${
+                        className={`relative flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border font-mono text-[11px] font-bold transition ${
                           active
                             ? 'border-cyan-400 bg-cyan-500/25 text-cyan-100'
                             : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/40 hover:text-white'
                         }`}
                       >
                         {slot}
+                        {sandboxMode === 'video' && slotHasVideo && (
+                          <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                        )}
                       </button>
                     )
                   })}
@@ -1519,7 +1877,7 @@ export function AnimationStudioStage({
                     }`}
                   >
                     {/* Animated Preview + Row Actions */}
-                    <div className="flex w-44 shrink-0 items-center gap-2">
+                    <div className="flex w-48 shrink-0 items-center gap-2">
                       <button
                         type="button"
                         onClick={() => focusSandboxDirection(dir)}
@@ -1570,15 +1928,26 @@ export function AnimationStudioStage({
                             </button>
 
                             {hasCachedVideo ? (
-                              <button
-                                type="button"
-                                onClick={() => setTrimmingDir(dir)}
-                                className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
-                                title="基于已缓存原视频零费用重新截取循环区间"
-                              >
-                                <Scissors className="h-2.5 w-2.5" />
-                                重抽
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openVideoViewer(dir, 'ai')}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+                                  title={`在上方播放 ${dir} 方向的 AI 原始生成视频`}
+                                >
+                                  <Film className="h-2.5 w-2.5" />
+                                  原视频
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setTrimmingDir(dir)}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                                  title="基于已缓存原视频零费用重新截取循环区间"
+                                >
+                                  <Scissors className="h-2.5 w-2.5" />
+                                  重抽
+                                </button>
+                              </>
                             ) : (
                               <button
                                 type="button"
