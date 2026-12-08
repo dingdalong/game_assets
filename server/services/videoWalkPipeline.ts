@@ -18,6 +18,7 @@ import {
   type WalkFrameCount,
   type WalkStripResult,
 } from '../../shared/types.js'
+import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { estimateVideoCostUsd } from '../config.js'
 import {
   createGeminiClient,
@@ -448,18 +449,28 @@ export function selectBestWalkCycleIndices(
     stepMotion[i] = dist(i, i + 1)
   }
 
-  const skipStart = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  const skipEnd = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  // Slow loops (>=1.8s like idle/crouch_idle) play 1.25 cycles across 3s -> period spans ~55%-86% of video;
-  // regular walks span ~34%-68%; brisk sprints span ~28%-60%.
-  const isSlowLoop = clipDurationSec !== undefined && clipDurationSec >= 1.8
-  const minRatio = isSlowLoop ? 0.52 : actionType === 'run' ? 0.28 : 0.34
-  const maxRatio = isSlowLoop ? 0.86 : actionType === 'run' ? 0.6 : 0.68
-  const minPeriod = Math.max(safeTarget, Math.round(n * minRatio))
-  const maxPeriod = Math.max(
-    minPeriod + 1,
-    Math.min(n - 1 - skipStart - skipEnd, Math.round(n * maxRatio))
-  )
+  // Align SSM search period directly with the exact integer loop cycles rendered in the 3s reference video:
+  // e.g. idle (2.5s -> 1 cycle: 72%-96%), walk (1.33s -> 2 cycles: 36%-68%), run (0.67s -> 4 cycles: 18%-34%).
+  const expectedCycles =
+    clipDurationSec !== undefined ? computeTemplateLoopCycles(clipDurationSec) : undefined
+  const isFullClipLoop = expectedCycles === 1
+  const skipStart = isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
+  const skipEnd = isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
+  const minRatio =
+    expectedCycles !== undefined
+      ? Math.max(0.18, (1 / expectedCycles) * 0.72)
+      : actionType === 'run'
+        ? 0.18
+        : 0.34
+  const maxRatio =
+    expectedCycles !== undefined
+      ? Math.min(0.96, (1 / expectedCycles) * 1.35)
+      : actionType === 'run'
+        ? 0.6
+        : 0.68
+  const maxSpan = Math.max(safeTarget, n - 1 - skipStart - skipEnd)
+  const minPeriod = Math.min(maxSpan, Math.max(safeTarget, Math.round(n * minRatio)))
+  const maxPeriod = Math.max(minPeriod, Math.min(maxSpan, Math.round(n * maxRatio)))
 
   // Velocity-aware 5-frame windowed seam error (SIGGRAPH Video Textures principle):
   // prevents matching opposite-velocity reflections (e.g. sin(pi-x) === sin(x)) that cause ping-pong hitches!
@@ -708,6 +719,7 @@ export function buildOmniWalkPrompt(params: {
   hasMotionTemplateVideo?: boolean
   motionRenderStyle?: MotionRenderStyle
   preserveVerticalArc?: boolean
+  clipDurationSec?: number
 }): string {
   const {
     direction,
@@ -726,6 +738,7 @@ export function buildOmniWalkPrompt(params: {
     hasMotionTemplateVideo = false,
     motionRenderStyle = 'clay_mannequin',
     preserveVerticalArc = false,
+    clipDurationSec,
   } = params
   const isFront = direction === 'S'
   const isBack = direction === 'N'
@@ -798,12 +811,15 @@ export function buildOmniWalkPrompt(params: {
     ? `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.`
     : `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).`
 
+  const loopCycles = clipDurationSec !== undefined ? computeTemplateLoopCycles(clipDurationSec) : isRun ? 4 : 2
   const cycleCountLine = isRun
-    ? 'Perform 2.5 complete, brisk, athletic alternating sprint cycles from start to end (Left sprint stride -> Flight -> Right sprint stride -> Flight -> smooth loop back into the final frame).'
+    ? `Perform ${loopCycles} complete, brisk, athletic alternating sprint cycles from start to end (Left sprint stride -> Flight -> Right sprint stride -> Flight -> smooth loop back into the final frame).`
     : isWalk
-      ? 'Perform 2 complete, steady, rhythmic alternating walk cycles from start to end (Left stride -> Passing -> Right stride -> Passing -> smooth loop back into the final frame).'
+      ? `Perform ${loopCycles} complete, steady, rhythmic alternating walk cycles from start to end (Left stride -> Passing -> Right stride -> Passing -> smooth loop back into the final frame).`
       : isLoop
-        ? 'Perform 2 complete, smooth, rhythmic looping cycles from start to end so the motion flows seamlessly back into the final frame.'
+        ? loopCycles === 1
+          ? 'Perform 1 complete, unhurried, smooth looping cycle across the full 3 seconds so the motion flows seamlessly back into the final frame.'
+          : `Perform ${loopCycles} complete, smooth, rhythmic looping cycles from start to end so the motion flows seamlessly back into the final frame.`
         : isOneshotHold
           ? 'Perform ONE complete action from the starting standing frame through collapse onto the ground, then hold the final fallen pose completely still until the end of the clip — DO NOT stand back up.'
           : 'Perform ONE complete, well-timed action arc: brief starting stance -> clear wind-up -> decisive peak action -> clean recovery returning smoothly back to the final standing stance.'
@@ -931,6 +947,7 @@ export async function generateOmniWalkStrip(params: {
       hasMotionTemplateVideo: Boolean(templateUri),
       motionRenderStyle,
       preserveVerticalArc,
+      clipDurationSec: motionEntry?.clip.durationSec,
     })
 
     const inputParts: Array<Record<string, unknown>> = [

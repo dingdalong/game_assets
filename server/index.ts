@@ -20,8 +20,8 @@ import {
   generateWalkBatch,
   generateWalkStrip,
 } from './services/spriteGenerator.js'
-import { generateOmniWalkLoopVideo } from './services/videoGenerator.js'
-import { ensureMotionTemplateMp4, listAvailableMotionTemplates } from './services/motionTemplates.js'
+import { SHARED_MANNEQUIN_MESH_PATH } from './services/mannequinRasterizer.js'
+import { ensureMotionTemplateMp4 } from './services/motionTemplates.js'
 import {
   deleteCustomMotion,
   getMotionBinary,
@@ -239,13 +239,20 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
   }
 })
 
-app.get('/api/motion-templates', (_req, res) => {
-  res.json({ templates: listAvailableMotionTemplates() })
-})
-
 // Unified CC0 + User-Uploaded 3D Skeletal Motion Library API
 app.get('/api/motions', (_req, res) => {
   res.json({ motions: listMotionLibrary() })
+})
+
+app.get('/api/motions/mannequin-mesh', (_req, res) => {
+  if (!fs.existsSync(SHARED_MANNEQUIN_MESH_PATH)) {
+    res.status(404).json({ error: '未找到共享 3D 素模网格文件。' })
+    return
+  }
+  res.sendFile(SHARED_MANNEQUIN_MESH_PATH, {
+    maxAge: '1d',
+    headers: { 'Content-Type': 'model/gltf-binary' },
+  })
 })
 
 app.get('/api/motions/:id/asset', (req, res) => {
@@ -408,44 +415,6 @@ app.post('/api/generate/qa', async (req, res) => {
     const settings = { ...getModelSettings(), ...(models || {}) }
     const report = await evaluateSpriteSheetQA(sheetDataUrl, bible, settings)
     res.json(report)
-  } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
-  }
-})
-
-app.post('/api/generate/omni-video', async (req, res) => {
-  try {
-    const {
-      anchorDataUrl,
-      direction,
-      actionPrompt,
-      bible,
-      chromaHex,
-      durationSec,
-      resolution,
-      models,
-    } = req.body as {
-      anchorDataUrl: string
-      direction: Direction8
-      actionPrompt: string
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      durationSec: number
-      resolution: '360p' | '720p' | '1080p'
-      models?: Partial<ModelSettings>
-    }
-    const settings = { ...getModelSettings(), ...(models || {}) }
-    const result = await generateOmniWalkLoopVideo({
-      anchorDataUrl,
-      direction,
-      actionPrompt,
-      bible,
-      chromaHex,
-      durationSec: durationSec || 3,
-      resolution: resolution || '360p',
-      settings,
-    })
-    res.json(result)
   } catch (err) {
     res.status(500).json({ error: formatGeminiError(err) })
   }

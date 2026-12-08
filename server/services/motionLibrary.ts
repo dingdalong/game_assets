@@ -13,21 +13,7 @@ const BUILTIN_DIR = path.join(process.cwd(), 'assets', 'motions')
 const BUILTIN_MANIFEST_PATH = path.join(BUILTIN_DIR, 'manifest.json')
 const CUSTOM_DIR = path.join(process.cwd(), 'library', 'motions')
 const CUSTOM_INDEX_PATH = path.join(CUSTOM_DIR, 'index.json')
-const LEGACY_CUSTOM_DIR = path.join(process.cwd(), '.cache', 'custom-motions')
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024 // 25 MB
-
-let legacyMigrated = false
-function migrateLegacyCustomMotionsIfNeeded(): void {
-  if (legacyMigrated) return
-  legacyMigrated = true
-  if (fs.existsSync(CUSTOM_INDEX_PATH) || !fs.existsSync(LEGACY_CUSTOM_DIR)) return
-  try {
-    fs.mkdirSync(CUSTOM_DIR, { recursive: true })
-    fs.cpSync(LEGACY_CUSTOM_DIR, CUSTOM_DIR, { recursive: true })
-  } catch {
-    // Non-fatal if legacy cache is empty or unreadable
-  }
-}
 
 interface RawManifestMotion {
   id: string
@@ -90,7 +76,6 @@ function loadBuiltinRecords(): StoredMotionRecord[] {
 }
 
 function loadCustomRecords(): StoredMotionRecord[] {
-  migrateLegacyCustomMotionsIfNeeded()
   if (!fs.existsSync(CUSTOM_INDEX_PATH)) return []
   try {
     const list = JSON.parse(fs.readFileSync(CUSTOM_INDEX_PATH, 'utf8')) as RawManifestMotion[]

@@ -652,7 +652,7 @@ export function AnimationStudioStage({
   const isMirroredVideoDir = effectiveVideoDir !== currentDir
   const activeCachedVideo = cachedVideos[effectiveVideoDir]
   const cachedVideoDirs = canonicalDirs.filter((d) => Boolean(cachedVideos[d]?.videoUrl))
-  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}&v=4`
+  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}&v=5`
 
   const openVideoViewer = (preferredDir?: Direction8, preferredSubMode?: VideoViewMode) => {
     let targetDir: Direction8 = preferredDir ?? effectiveVideoDir
@@ -1753,8 +1753,8 @@ export function AnimationStudioStage({
                       playing={live3dPlaying}
                       speed={live3dSpeed}
                       autoTurntable={live3dTurntable}
-                      width={640}
-                      height={360}
+                      width={960}
+                      height={540}
                       scrubNorm={live3dScrub}
                       onTimeUpdate={(t, dur) => setLive3dTime({ t, dur })}
                       className="block h-auto w-full"

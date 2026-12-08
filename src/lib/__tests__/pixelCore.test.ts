@@ -36,10 +36,14 @@ import {
 } from '../../../server/services/videoWalkPipeline'
 import {
   ensureMotionTemplateMp4,
-  listAvailableMotionTemplates,
   mapTemplateFrameToClipTime,
   renderPuppetMotionFrame,
 } from '../../../server/services/motionTemplates'
+import {
+  computeTemplateLoopCycles,
+  matchClipToMannequinRig,
+  skinMannequinFrame,
+} from '../../../shared/mannequinMesh'
 import {
   loadSharedMannequinMesh,
   renderSkinnedMannequinFrame,
@@ -372,6 +376,46 @@ describe('engine exporters & server template renderer', () => {
     expect(meta.period).toBeLessThanOrEqual(27)
     expect(meta.seamError).toBeLessThan(0.08)
     expect(meta.halfCycleDiff).toBeGreaterThan(meta.seamError * 2)
+
+    // 3. Verify SSM aligns cleanly with 4-cycle fast sprint (18 frames/cycle) & 1-cycle slow idle (~68 frames/cycle)
+    const makeOscFrames = (total: number, period: number) => {
+      const out: PNG[] = []
+      for (let t = 0; t < total; t++) {
+        const p = new PNG({ width: 64, height: 64 })
+        for (let i = 0; i < 64 * 64 * 4; i += 4) {
+          p.data[i] = 255
+          p.data[i + 1] = 0
+          p.data[i + 2] = 255
+          p.data[i + 3] = 255
+        }
+        const phase = (t / period) * Math.PI * 2
+        const lx = Math.round(28 + Math.sin(phase) * 14)
+        const rx = Math.round(28 - Math.sin(phase) * 14)
+        const paint = (x0: number, y0: number, w: number, h: number, r: number, g: number, b: number) => {
+          for (let y = y0; y < y0 + h; y++) {
+            for (let x = x0; x < x0 + w; x++) {
+              const idx = (y * 64 + x) * 4
+              p.data[idx] = r
+              p.data[idx + 1] = g
+              p.data[idx + 2] = b
+              p.data[idx + 3] = 255
+            }
+          }
+        }
+        paint(24, 14, 16, 20, 120, 130, 150)
+        paint(lx, 36, 7, 20, 240, 170, 30)
+        paint(rx, 36, 7, 20, 40, 80, 160)
+        out.push(p)
+      }
+      return out
+    }
+    const fastRunMeta = selectBestWalkCycleIndices(makeOscFrames(72, 18), 8, '#FF00FF', 'run', 0.667)
+    expect(fastRunMeta.period).toBeGreaterThanOrEqual(16)
+    expect(fastRunMeta.period).toBeLessThanOrEqual(20)
+
+    const slowIdleMeta = selectBestWalkCycleIndices(makeOscFrames(72, 68), 8, '#FF00FF', 'idle', 2.5)
+    expect(slowIdleMeta.period).toBeGreaterThanOrEqual(64)
+    expect(slowIdleMeta.period).toBeLessThanOrEqual(69)
   })
 
   it('composes S/E/N multi-view identity ref sheets and builds Phase 1 & Phase 2 HD-Cel Omni prompts', () => {
@@ -530,15 +574,47 @@ describe('engine exporters & server template renderer', () => {
     expect(sharedMesh!.totalTriangles).toBe(13743)
     expect(sharedMesh!.jointNames).toHaveLength(53)
 
-    // Slow loops (>=1.8s like idle 2.5s) play 1.25 cycles (~1.04x real speed) instead of frantic 1.67x
+    // Integer seamless loop cycles: idle (2.5s -> 1), walk (1.333s -> 2), jog (0.917s -> 3), run (0.667s -> 4)
+    expect(computeTemplateLoopCycles(2.5)).toBe(1)
+    expect(computeTemplateLoopCycles(1.333)).toBe(2)
+    expect(computeTemplateLoopCycles(0.917)).toBe(3)
+    expect(computeTemplateLoopCycles(0.667)).toBe(4)
+
+    // Seamless integer wrap on 72-frame loop: frame 0 = 0s, frame 36 = exact midpoint, frame 71 approaches dur
     const idleMidT = mapTemplateFrameToClipTime({
       frameIndex: 36,
       totalFrames: 72,
       clipDurationSec: 2.5,
       loopMode: 'loop',
     })
-    expect(idleMidT).toBeGreaterThan(1.4)
-    expect(idleMidT).toBeLessThan(1.7)
+    const idleLastT = mapTemplateFrameToClipTime({
+      frameIndex: 71,
+      totalFrames: 72,
+      clipDurationSec: 2.5,
+      loopMode: 'loop',
+    })
+    expect(idleMidT).toBeCloseTo(1.25, 4)
+    expect(idleLastT).toBeCloseTo((71 / 72) * 2.5, 4)
+
+    // Verify shared skinning core directly (used by both Node rasterizer and Browser WebGL)
+    const walkGlbBytes = new Uint8Array(
+      fs.readFileSync(path.join(process.cwd(), 'assets', 'motions', 'walk.glb'))
+    )
+    const walkClip = parseGlbSkeleton(walkGlbBytes).clips[0]
+    const jointMatch = matchClipToMannequinRig(sharedMesh!, walkClip)
+    expect(jointMatch).not.toBeNull()
+    const skinnedFrame = skinMannequinFrame({
+      mesh: sharedMesh!,
+      clip: walkClip,
+      jointToNode: jointMatch!,
+      timeSec: 0.4,
+      width: 960,
+      height: 540,
+      direction: 'E',
+    })
+    expect(skinnedFrame.primitives.length).toBeGreaterThan(0)
+    expect(skinnedFrame.primitives[0].sx[0]).toBeGreaterThan(0)
+    expect(skinnedFrame.primitives[0].sx[0]).toBeLessThan(960)
 
     // 1. Offline 720p skinned mannequin frames across canonical directions for walk & run
     for (const dir of ['S', 'SE', 'E', 'NE', 'N'] as Direction8[]) {
@@ -554,15 +630,15 @@ describe('engine exporters & server template renderer', () => {
     const first = ensureMotionTemplateMp4('run', 'E')
     expect(fs.existsSync(first.mp4Path)).toBe(true)
     expect(fs.statSync(first.mp4Path).size).toBeGreaterThan(10000)
-    expect(first.cacheKey).toContain('run_E_topdown_34_clay_mannequin_y0_v4_mesh')
+    expect(first.cacheKey).toContain('run_E_topdown_34_clay_mannequin_y0_v5_mesh')
     const second = ensureMotionTemplateMp4('run', 'E')
     expect(second.fromCache).toBe(true)
-    const catalogIds = listAvailableMotionTemplates().map((t) => t.action)
+    const catalogIds = listMotionLibrary().map((m) => m.id)
     expect(catalogIds).toEqual(
       expect.arrayContaining(['idle', 'walk', 'run', 'jump', 'attack', 'cast', 'roll', 'hit', 'death'])
     )
 
-    // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed
+    // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed & matches integer cycles
     const mockBible: CharacterBible = {
       name: 'Cyber Ronin',
       englishPrompt: 'Cyberpunk samurai with cyan katana',
@@ -584,10 +660,23 @@ describe('engine exporters & server template renderer', () => {
       sourceRenderMode: 'hd_cel',
       hasMotionTemplateVideo: true,
       motionRenderStyle: 'clay_mannequin',
+      clipDurationSec: 0.667,
     })
     expect(runPrompt).toContain('RUNNING IN PLACE sprint')
+    expect(runPrompt).toContain('Perform 4 complete, brisk, athletic alternating sprint cycles')
     expect(runPrompt).toContain('transfer ONLY the energetic sprinting body motion')
     expect(runPrompt).toContain("NEVER copy the 3D clay mannequin's gray colors")
+
+    const idlePrompt = buildOmniWalkPrompt({
+      direction: 'S',
+      bible: mockBible,
+      chromaHex: '#00FF00',
+      actionType: 'idle',
+      loopMode: 'loop',
+      hasMotionTemplateVideo: true,
+      clipDurationSec: 2.5,
+    })
+    expect(idlePrompt).toContain('Perform 1 complete, unhurried, smooth looping cycle')
 
     const openPoseJumpPrompt = buildOmniWalkPrompt({
       direction: 'E',

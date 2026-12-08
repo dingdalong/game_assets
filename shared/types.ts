@@ -342,14 +342,6 @@ export interface WalkStripResult {
   motionTemplateFallbackNote?: string
 }
 
-export interface OmniVideoResult {
-  interactionId: string
-  videoDataUrl: string
-  durationSec: number
-  resolution: '360p' | '720p' | '1080p'
-  estimatedCostUsd: number
-}
-
 export interface QAFrameReport {
   overallScore: number
   consistencyScore: number

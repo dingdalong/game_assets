@@ -9,7 +9,6 @@ import type {
   ModelSettings,
   MotionClipMeta,
   MotionLoopMode,
-  OmniVideoResult,
   PixelProcessConfig,
   ProjectManifest,
   QAFrameReport,
@@ -136,19 +135,6 @@ export async function apiEvaluateQA(params: {
   models?: Partial<ModelSettings>
 }): Promise<QAFrameReport> {
   return postJson<QAFrameReport>('/api/generate/qa', params)
-}
-
-export async function apiGenerateOmniVideo(params: {
-  anchorDataUrl: string
-  direction: Direction8
-  actionPrompt: string
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  durationSec: number
-  resolution: '360p' | '720p' | '1080p'
-  models?: Partial<ModelSettings>
-}): Promise<OmniVideoResult> {
-  return postJson<OmniVideoResult>('/api/generate/omni-video', params)
 }
 
 export async function fetchMotionLibrary(): Promise<MotionClipMeta[]> {

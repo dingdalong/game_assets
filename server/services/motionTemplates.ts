@@ -1,7 +1,8 @@
 /**
- * Renders 3-second (`72` frames @ `24fps`, `640x360`) industry-standard motion reference videos
- * from the unified CC0 / user-uploaded `.glb` & `.bvh` skeleton library via `shared/skeletonCore.ts`:
- * - `clay_mannequin`: 3D studio-lit neutral matte clay mannequin (Mixamo X-Bot style, optimal for Gemini Omni)
+ * Renders 3-second (`72` frames @ `24fps`, `1280x720` 720p HD) industry-standard motion reference videos
+ * from the unified CC0 / user-uploaded `.glb` & `.bvh` skeleton library via `shared/skeletonCore.ts`
+ * and `shared/mannequinMesh.ts`:
+ * - `clay_mannequin`: 13,743-triangle studio-lit neutral matte clay mannequin (falls back to parametric clay for custom rigs)
  * - `openpose`: Official OpenPose COCO-18 colored skeleton on pure black (industry ControlNet / DWPose standard)
  */
 
@@ -24,24 +25,22 @@ import {
   type PuppetDrawCommand,
   type SkeletonClip,
 } from '../../shared/skeletonCore.js'
-import { getMotionEntry, listMotionLibrary } from './motionLibrary.js'
+import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
+import { getMotionEntry } from './motionLibrary.js'
 import { renderSkinnedMannequinFrame } from './mannequinRasterizer.js'
 
 const TEMPLATE_CACHE_DIR = path.join(process.cwd(), '.cache', 'motion-templates')
-const TEMPLATE_VERSION = 'v4_mesh'
+const TEMPLATE_VERSION = 'v5_mesh'
 
-let legacyCacheCleaned = false
-function cleanupLegacyTemplateCachesOnce(): void {
-  if (legacyCacheCleaned) return
-  legacyCacheCleaned = true
+let staleCacheCleaned = false
+function cleanupStaleTemplateCachesOnce(): void {
+  if (staleCacheCleaned) return
+  staleCacheCleaned = true
   try {
     if (!fs.existsSync(TEMPLATE_CACHE_DIR)) return
+    const currentSuffix = `_${TEMPLATE_VERSION}.mp4`
     for (const file of fs.readdirSync(TEMPLATE_CACHE_DIR)) {
-      if (
-        file.endsWith('_v1.mp4') ||
-        file.endsWith('_v2_3d.mp4') ||
-        file.endsWith('_v3_std.mp4')
-      ) {
+      if (file.endsWith('.mp4') && !file.endsWith(currentSuffix)) {
         fs.unlinkSync(path.join(TEMPLATE_CACHE_DIR, file))
       }
     }
@@ -335,8 +334,9 @@ function drawFloorEllipseAlpha(
 
 /**
  * Map a video frame index (`0 .. totalFrames-1`) to the appropriate timestamp inside a 3D clip:
- * - `loop`: fits `2` or `3` full seamless cycles into the 3s clip so SSM always detects a clean full period.
- * - `oneshot_return`: 6-frame standing lead-in -> full single action arc -> 8-frame standing recovery hold.
+ * - `loop`: fits an integer number of complete seamless cycles (`computeTemplateLoopCycles`) into the 3s clip
+ *   so browser `<video loop>` playback never jumps at 3.0s and pace stays close to real time.
+ * - `oneshot_return`: 6-frame standing lead-in -> full single action arc -> 10-frame standing recovery hold.
  * - `oneshot_hold`: 6-frame standing lead-in -> full single action arc -> final pose hold (e.g. Death).
  */
 export function mapTemplateFrameToClipTime(params: {
@@ -349,9 +349,7 @@ export function mapTemplateFrameToClipTime(params: {
   const dur = Math.max(0.1, clipDurationSec)
 
   if (loopMode === 'loop') {
-    // Slow loops (>=1.8s like idle/crouch_idle/spell_idle) play 1.25 cycles (~0.83x-1.04x real speed + overlap seam)
-    // instead of rushing 2x; normal loops play 2 cycles; fast sprints play 3 cycles.
-    const cycles = dur >= 1.8 ? 1.25 : dur <= 0.95 ? 3 : 2
+    const cycles = computeTemplateLoopCycles(dur)
     const norm = (frameIndex / Math.max(1, totalFrames)) * cycles
     return (norm % 1) * dur
   }
@@ -547,7 +545,7 @@ export function ensureMotionTemplateMp4(
   direction: Direction8,
   options?: { perspective?: PerspectiveMode; style?: MotionRenderStyle; yawOffsetDeg?: number }
 ): { mp4Path: string; cacheKey: string; fromCache: boolean } {
-  cleanupLegacyTemplateCachesOnce()
+  cleanupStaleTemplateCachesOnce()
   const perspective = options?.perspective || 'topdown_34'
   const style: MotionRenderStyle = options?.style === 'openpose' ? 'openpose' : 'clay_mannequin'
   const entry = getMotionEntry(action)
@@ -623,18 +621,4 @@ export function ensureMotionTemplateMp4(
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
-}
-
-export function listAvailableMotionTemplates(): Array<{
-  action: ActionType
-  label: string
-  description: string
-  recommendedFps: number
-}> {
-  return listMotionLibrary().map((m) => ({
-    action: m.id,
-    label: `${m.labelZh} (${m.id})`,
-    description: m.description,
-    recommendedFps: m.recommendedFps,
-  }))
 }
