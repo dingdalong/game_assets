@@ -9,9 +9,14 @@ import {
 } from 'lucide-react'
 import {
   DIRECTION_LABELS_ZH,
+  DIRECTION_MODE_LABELS_ZH,
   MIRROR_SOURCE,
+  PERSPECTIVE_LABELS_ZH,
+  SOURCE_RENDER_LABELS_ZH,
   type Direction8,
   type DirectionMode,
+  type PerspectiveMode,
+  type SourceRenderMode,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { PixelCanvas } from './PixelCanvas'
@@ -19,6 +24,9 @@ import { PixelCanvas } from './PixelCanvas'
 interface TurnaroundStageProps {
   directionMode: DirectionMode
   onDirectionModeChange: (mode: DirectionMode) => void
+  perspective: PerspectiveMode
+  sourceRenderMode: SourceRenderMode
+  isAsymmetrical?: boolean
   rawTurnaroundSheetUrl: string | null
   processedAnchors: Partial<Record<Direction8, PixelBuffer>>
   spriteSize: number
@@ -48,6 +56,9 @@ const COMPASS_GRID: (Direction8 | 'CENTER')[] = [
 export function TurnaroundStage({
   directionMode,
   onDirectionModeChange,
+  perspective,
+  sourceRenderMode,
+  isAsymmetrical = false,
   rawTurnaroundSheetUrl,
   processedAnchors,
   spriteSize,
@@ -67,87 +78,110 @@ export function TurnaroundStage({
   return (
     <div className="space-y-6">
       {/* Control Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Compass className="h-5 w-5 text-cyan-400" />
-            <h2 className="text-sm font-semibold text-white">2. 8 方位站立定妆锚点（Turnaround Sheet）</h2>
+      <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Compass className="h-5 w-5 text-cyan-400" />
+              <h2 className="text-sm font-semibold text-white">2. 8 方位站立定妆锚点（Turnaround Sheet）</h2>
+              <span className="rounded-md border border-slate-800 bg-[#0B0E14] px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                沿用定妆：{spriteSize}px · {PERSPECTIVE_LABELS_ZH[perspective].split(' ')[0]} ·{' '}
+                {SOURCE_RENDER_LABELS_ZH[sourceRenderMode]}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              {directionMode === 'mirror_5'
+                ? '当前策略：保留南向 (S) 定妆图，并行生成 4 张独立 1:1 高清方图（SE / E / NE / N），再水平镜像出 SW / W / NW（省 37% 额度）。'
+                : '当前策略：保留南向 (S) 定妆图，并行生成其余 7 张独立 1:1 高清方图，严格区分非对称左右手装备。'}
+            </p>
           </div>
-          <p className="text-xs text-slate-400">
-            {directionMode === 'mirror_5'
-              ? '当前模式：保留南向 (S) 定妆图，并行生成 4 张独立 1:1 高清方图（SE / E / NE / N，彻底消除宽图重影与串色），再镜像出 SW / W / NW。'
-              : '当前模式：保留南向 (S) 定妆图，并行生成其余 7 张独立 1:1 高清方图，保持非对称装备准确无重影。'}
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Switch 5+Mirror vs Full 8 */}
-          <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Single Authoritative 8-Direction Strategy Switch */}
+            <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => onDirectionModeChange('mirror_5')}
+                title="生成 5 个主方向并水平镜像出其余 3 向，省 37% 生图与视频额度"
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+                  directionMode === 'mirror_5'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {DIRECTION_MODE_LABELS_ZH.mirror_5}
+              </button>
+              <button
+                type="button"
+                onClick={() => onDirectionModeChange('full_8')}
+                title="8 个方向全部独立生成，适合非对称武器或肩甲"
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+                  directionMode === 'full_8'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {DIRECTION_MODE_LABELS_ZH.full_8}
+              </button>
+            </div>
+
+            {/* Import external turnaround sheet (e.g., from Google Flow / Gemini Web) */}
+            <input
+              ref={importRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) void onImportExternalTurnaround(f, directionMode === 'mirror_5' ? 4 : 8)
+                e.target.value = ''
+              }}
+            />
             <button
               type="button"
-              onClick={() => onDirectionModeChange('mirror_5')}
-              className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
-                directionMode === 'mirror_5'
-                  ? 'bg-cyan-500/20 text-cyan-200'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
+              onClick={() => importRef.current?.click()}
+              className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-white"
+              title="支持直接导入 Google Flow 或 Gemini 网页版生成的 4:1 / 8:1 横排转向图"
             >
-              5 方向 + 镜像
+              <Upload className="h-3.5 w-3.5" />
+              导入外部转向图
             </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onGenerateTurnaround()}
+              className="flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:brightness-110 disabled:opacity-50"
+            >
+              {busy ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>{busyLabel || '生成转向表中...'}</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{hasAllAnchors ? '重新生成 8 方位转向表' : '一键生成 8 方位转向表'}</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {isAsymmetrical && directionMode === 'mirror_5' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+            <span>
+              设定卡检测到角色含非对称装备（如单手持武器）：若需严格区分左右手持，建议切换为「{DIRECTION_MODE_LABELS_ZH.full_8}」。
+            </span>
             <button
               type="button"
               onClick={() => onDirectionModeChange('full_8')}
-              className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
-                directionMode === 'full_8'
-                  ? 'bg-cyan-500/20 text-cyan-200'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
+              className="cursor-pointer rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
             >
-              独立 8 方向
+              切为{DIRECTION_MODE_LABELS_ZH.full_8}
             </button>
           </div>
-
-          {/* Import external turnaround sheet (e.g., from Google Flow / Gemini Web) */}
-          <input
-            ref={importRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) void onImportExternalTurnaround(f, directionMode === 'mirror_5' ? 4 : 8)
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => importRef.current?.click()}
-            className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-white"
-            title="支持直接导入 Google Flow 或 Gemini 网页版生成的 4:1 / 8:1 横排转向图"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            导入外部转向图
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void onGenerateTurnaround()}
-            className="flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:brightness-110 disabled:opacity-50"
-          >
-            {busy ? (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>{busyLabel || '生成转向表中...'}</span>
-              </>
-            ) : (
-              <>
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{hasAllAnchors ? '重新生成 8 方位转向表' : '一键生成 8 方位转向表'}</span>
-              </>
-            )}
-          </button>
-        </div>
+        )}
       </div>
 
       {/* Compass 3x3 Layout */}

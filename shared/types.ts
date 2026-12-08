@@ -51,6 +51,13 @@ export const DIRECTION_ANGLES_EN: Record<Direction8, string> = {
 export type SpriteSize = 32 | 48 | 64 | 96 | 128
 export type PixelTier = 'retro' | 'hd'
 export type PerspectiveMode = 'topdown_34' | 'isometric' | 'rpg_classic'
+
+export const PERSPECTIVE_LABELS_ZH: Record<PerspectiveMode, string> = {
+  topdown_34: '俯视 3/4 (ARPG)',
+  isometric: '等距斜视角 (2:1)',
+  rpg_classic: '经典 JRPG 俯视',
+}
+
 export type PixelArtStyle =
   | 'snes_16bit'
   | 'gba_modern'
@@ -61,9 +68,21 @@ export type PixelArtStyle =
   | 'gameboy_retro'
 
 export type DirectionMode = 'mirror_5' | 'full_8'
+
+export const DIRECTION_MODE_LABELS_ZH: Record<DirectionMode, string> = {
+  mirror_5: '5 方向 + 镜像',
+  full_8: '独立 8 方向',
+}
+
 export type WalkFrameCount = 4 | 6 | 8
 export type WalkEngineMode = 'video_omni' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel'
+
+export const SOURCE_RENDER_LABELS_ZH: Record<SourceRenderMode, string> = {
+  native_pixel: '原生像素直出',
+  hd_cel: '高清平涂转像素',
+}
+
 export type ActionType = 'walk' | 'run'
 
 export const ACTION_TYPES: readonly ActionType[] = ['walk', 'run'] as const

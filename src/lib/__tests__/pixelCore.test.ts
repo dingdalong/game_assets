@@ -609,5 +609,45 @@ describe('engine exporters & server template renderer', () => {
       expect(full8Fallback.framesByDir[dir]).toHaveLength(4)
       expect(getOpaqueBBox(full8Fallback.framesByDir[dir][0])).not.toBeNull()
     }
+
+    // 6. Down-stepping 8 raw frames to 4 frames evenly subsamples [0, 2, 4, 6] across the full cycle
+    const eightDistinct = Array.from({ length: 8 }, (_, idx) => {
+      const b = createPixelBuffer(32, 32)
+      fillRect(b, 0, 0, 32, 32, '#FF00FF')
+      // Distinct bar width/position per frame index to identify which source frame was picked
+      fillRect(b, 6 + idx * 2, 8, 8, 18, idx >= 4 ? '#DD4444' : '#2266CC')
+      return b
+    })
+    const sub4 = buildProcessed8DirWalk({
+      rawFramesByDir: { S: eightDistinct, SE: eightDistinct, E: eightDistinct, NE: eightDistinct, N: eightDistinct },
+      directionMode: 'mirror_5',
+      frameCount: 4,
+      processConfig: {
+        removeBackground: true,
+        chromaHex: '#FF00FF',
+        chromaTolerance: 72,
+        despillStrength: 65,
+        quantizeToGrid: true,
+        targetSize: 32,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 16,
+        alignFeetBaseline: false,
+        footMarginPx: 2,
+        addOutline: false,
+        outlineColor: '#1E1C2A',
+      },
+    })
+    // Frame 2 & 3 of 4-frame output must come from second half of 8-frame cycle (indices 4 & 6 -> reddish #DD4444)
+    const countRed = (buf: ReturnType<typeof createPixelBuffer>) => {
+      let n = 0
+      for (let i = 0; i < buf.data.length; i += 4) {
+        if (buf.data[i + 3] > 128 && buf.data[i] > 180 && buf.data[i + 2] < 120) n++
+      }
+      return n
+    }
+    expect(countRed(sub4.framesByDir.S[0])).toBe(0)
+    expect(countRed(sub4.framesByDir.S[2])).toBeGreaterThan(20)
+    expect(countRed(sub4.framesByDir.S[3])).toBeGreaterThan(20)
   })
 })

@@ -102,8 +102,12 @@ export function buildProcessed8DirWalk(params: {
     const frames = rawFramesByDir[dir]
     if (!frames || frames.length === 0) continue
     for (let i = 0; i < frameCount; i++) {
-      const src = frames[i % frames.length]
-      flatRaw.push(src)
+      // Subsample evenly across the full cycle when displaying fewer frames (e.g. 8 -> 4 picks 0,2,4,6)
+      const srcIdx =
+        frames.length >= frameCount
+          ? Math.floor((i * frames.length) / frameCount)
+          : i % frames.length
+      flatRaw.push(frames[srcIdx])
       groupIds.push(dir)
       indexMap.push({ dir, frameIdx: i })
     }

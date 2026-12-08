@@ -3,7 +3,6 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
-  Film,
   ImagePlus,
   Loader2,
   MessageSquarePlus,
@@ -14,15 +13,15 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react'
-import type {
-  CharacterBible,
-  CharacterConfig,
-  ChromaKeyColor,
-  DirectionMode,
-  PerspectiveMode,
-  PixelArtStyle,
-  SpriteSize,
-  WalkFrameCount,
+import {
+  PERSPECTIVE_LABELS_ZH,
+  SOURCE_RENDER_LABELS_ZH,
+  type CharacterBible,
+  type CharacterConfig,
+  type ChromaKeyColor,
+  type PerspectiveMode,
+  type PixelArtStyle,
+  type SpriteSize,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
@@ -56,11 +55,7 @@ const STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
   { id: 'gameboy_retro', label: '复古掌机', desc: '极简限色像素' },
 ]
 
-const PERSPECTIVE_OPTIONS: { id: PerspectiveMode; label: string }[] = [
-  { id: 'topdown_34', label: '俯视 3/4 (ARPG)' },
-  { id: 'isometric', label: '等距斜视角 (2:1)' },
-  { id: 'rpg_classic', label: '经典 JRPG 俯视' },
-]
+const PERSPECTIVE_OPTIONS: PerspectiveMode[] = ['topdown_34', 'isometric', 'rpg_classic']
 
 export function ConceptStage({
   config,
@@ -86,10 +81,11 @@ export function ConceptStage({
 
   const hdPresets = DEMO_PRESETS.filter((p) => p.tier === 'hd')
   const retroPresets = DEMO_PRESETS.filter((p) => p.tier === 'retro')
-  const isOmniMode = config.walkFrameCount === 8 || config.walkEngine === 'video_omni'
+  const isHdTier = config.spriteSize >= 64
   const currentStyleLabel = STYLE_OPTIONS.find((s) => s.id === config.style)?.label || config.style
-  const currentPerspLabel =
-    PERSPECTIVE_OPTIONS.find((p) => p.id === config.perspective)?.label.split(' ')[0] || '俯视'
+  const currentPerspLabel = PERSPECTIVE_LABELS_ZH[config.perspective].split(' ')[0]
+  const currentRenderModeLabel =
+    SOURCE_RENDER_LABELS_ZH[config.sourceRenderMode || 'native_pixel']
 
   const handleUploadRef = (file: File | undefined) => {
     if (!file) return
@@ -300,11 +296,11 @@ export function ConceptStage({
           )}
         </div>
 
-        {/* Simplified 2-Card Animation Quality Mode */}
+        {/* Simplified 2-Card Character Quality Tier (Appearance & Pixel Density only) */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-200">动画生成档位</span>
-            <span className="text-[10px] text-slate-500">一键配齐分辨率、帧数与引擎</span>
+            <span className="text-xs font-semibold text-slate-200">定妆画质档位</span>
+            <span className="text-[10px] text-slate-500">仅管外观精度；方位与动作参数在后续步骤设置</span>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -314,28 +310,25 @@ export function ConceptStage({
                   ...config,
                   style: 'hd_2d',
                   spriteSize: 96,
-                  walkFrameCount: 8,
-                  walkEngine: 'video_omni',
-                  videoResolution: config.videoResolution || '720p',
                 })
               }
               className={`cursor-pointer rounded-xl border p-3 text-left transition ${
-                isOmniMode
+                isHdTier
                   ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-100 ring-1 ring-cyan-400/25'
                   : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
               }`}
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="inline-flex items-center gap-1 text-xs font-bold">
-                  <Film className="h-3.5 w-3.5 text-cyan-400" />
-                  HD-2D 丝滑
+                  <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                  HD-2D 精细
                 </span>
                 <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
-                  推荐
+                  96px 推荐
                 </span>
               </div>
               <p className="mt-1 text-[10px] leading-snug text-slate-400">
-                96px · 8 帧 Omni 视频，全身起伏与头发披风自然飘动
+                96×96 高细节像素立绘，层次光影与五官装备最清晰
               </p>
             </button>
 
@@ -346,33 +339,31 @@ export function ConceptStage({
                   ...config,
                   style: config.style === 'hd_2d' ? 'snes_16bit' : config.style,
                   spriteSize: config.spriteSize >= 64 ? 48 : config.spriteSize,
-                  walkFrameCount: 4,
-                  walkEngine: 'keyframe_image',
                 })
               }
               className={`cursor-pointer rounded-xl border p-3 text-left transition ${
-                !isOmniMode
+                !isHdTier
                   ? 'border-amber-400/70 bg-amber-500/15 text-amber-100 ring-1 ring-amber-400/25'
                   : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
               }`}
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="inline-flex items-center gap-1 text-xs font-bold">
-                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  <Palette className="h-3.5 w-3.5 text-amber-400" />
                   经典复古
                 </span>
                 <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
-                  省额度
+                  32/48px
                 </span>
               </div>
               <p className="mt-1 text-[10px] leading-snug text-slate-400">
-                32/48px · 4 帧纯生图，快速低成本出复古块状像素
+                紧凑 16-bit 复古块状像素，配色克制、轮廓利落
               </p>
             </button>
           </div>
         </div>
 
-        {/* Collapsible Advanced Specs Accordion */}
+        {/* Collapsible Advanced Concept Specs Accordion (Concept-Only Params) */}
         <div className="rounded-xl border border-slate-800/90 bg-[#0B0E14]">
           <button
             type="button"
@@ -381,13 +372,10 @@ export function ConceptStage({
           >
             <div className="flex items-center gap-2 min-w-0">
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              <span className="font-semibold text-slate-300">高级规格参数</span>
+              <span className="font-semibold text-slate-300">定妆规格细调</span>
               <span className="truncate font-mono text-[10px] text-slate-500">
-                {config.spriteSize}px · {config.walkFrameCount}帧
-                {isOmniMode ? ` Omni ${config.videoResolution || '720p'}` : ''}
-                {config.sourceRenderMode === 'hd_cel' ? ' · 平涂转像素' : ''} ·{' '}
-                {config.directionMode === 'mirror_5' ? '5向镜像' : '8向独立'} · {currentStyleLabel} ·{' '}
-                {currentPerspLabel}
+                {config.spriteSize}px · {currentStyleLabel} · {currentPerspLabel} ·{' '}
+                {currentRenderModeLabel}
               </span>
             </div>
             {advancedOpen ? (
@@ -426,7 +414,10 @@ export function ConceptStage({
 
               {/* Grid Size */}
               <div className="space-y-1.5">
-                <span className="text-[11px] font-semibold text-slate-300">逻辑像素分辨率</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-300">逻辑像素分辨率</span>
+                  <span className="text-[10px] text-slate-500">决定立绘头身比与细节密度</span>
+                </div>
                 <div className="grid grid-cols-5 gap-1.5">
                   {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
                     <button
@@ -446,99 +437,38 @@ export function ConceptStage({
                 </div>
               </div>
 
-              {/* Frame Count & Video Resolution */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <span className="text-[11px] font-semibold text-slate-300">行走步态帧数</span>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {([4, 6, 8] as WalkFrameCount[]).map((cnt) => (
-                      <button
-                        key={cnt}
-                        type="button"
-                        onClick={() =>
-                          onConfigChange({
-                            ...config,
-                            walkFrameCount: cnt,
-                            walkEngine: cnt === 8 ? 'video_omni' : 'keyframe_image',
-                          })
-                        }
-                        className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
-                          config.walkFrameCount === cnt
-                            ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <div className="text-xs font-semibold">{cnt} 帧</div>
-                        <div className="text-[9px] opacity-75">
-                          {cnt === 8 ? 'Omni 视频' : cnt === 6 ? 'HD 流畅' : '复古'}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="text-[11px] font-semibold text-slate-300">Omni 视频画质</span>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {(
-                      [
-                        { id: '720p', label: '720p 高清', sub: '~$0.21/向' },
-                        { id: '360p', label: '360p 省流', sub: '~$0.07/向' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() =>
-                          onConfigChange({
-                            ...config,
-                            videoResolution: opt.id,
-                            walkEngine: 'video_omni',
-                          })
-                        }
-                        className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
-                          (config.videoResolution || '720p') === opt.id
-                            ? 'border-indigo-400/60 bg-indigo-500/15 text-indigo-200'
-                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <div className="text-xs font-semibold">{opt.label}</div>
-                        <div className="font-mono text-[9px] opacity-75">{opt.sub}</div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
               {/* Perspective */}
               <div className="space-y-1.5">
-                <span className="text-[11px] font-semibold text-slate-300">游戏视角</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-300">游戏镜头视角</span>
+                  <span className="text-[10px] text-slate-500">影响正面立绘俯拍透视，需定妆前选定</span>
+                </div>
                 <div className="grid grid-cols-3 gap-1.5">
-                  {PERSPECTIVE_OPTIONS.map((opt) => (
+                  {PERSPECTIVE_OPTIONS.map((persp) => (
                     <button
-                      key={opt.id}
+                      key={persp}
                       type="button"
-                      onClick={() => onConfigChange({ ...config, perspective: opt.id })}
+                      onClick={() => onConfigChange({ ...config, perspective: persp })}
                       className={`cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
-                        config.perspective === opt.id
+                        config.perspective === persp
                           ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
                           : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {opt.label}
+                      {PERSPECTIVE_LABELS_ZH[persp]}
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Source Render Mode (Native Pixel vs HD-Cel -> Pixel) & Multi-View Video Ref */}
-              <div className="space-y-2 rounded-xl border border-slate-800/90 bg-[#111622]/70 p-3">
+              {/* Source Render Mode (Native Pixel vs HD-Cel -> Pixel) */}
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-slate-200">
-                    视频源画风与人设锁定
-                  </span>
-                  {config.sourceRenderMode === 'hd_cel' && config.spriteSize < 64 && (
+                  <span className="text-[11px] font-semibold text-slate-300">源图绘制方式</span>
+                  {config.sourceRenderMode === 'hd_cel' && config.spriteSize < 64 ? (
                     <span className="text-[10px] text-amber-300">建议搭配 96px/128px 使用</span>
+                  ) : (
+                    <span className="text-[10px] text-slate-500">贯穿定妆、转向与动作的统一画法</span>
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -546,13 +476,13 @@ export function ConceptStage({
                     [
                       {
                         id: 'native_pixel',
-                        title: '原生像素直出（推荐）',
+                        title: `${SOURCE_RENDER_LABELS_ZH.native_pixel}（推荐）`,
                         sub: 'AI 直接按像素格绘色块，缩小时五官最清晰',
                       },
                       {
                         id: 'hd_cel',
-                        title: '高清平涂转像素（实验）',
-                        sub: '先出粗描边赛璐璐动画再量化，适合 96px+ 大动作',
+                        title: `${SOURCE_RENDER_LABELS_ZH.hd_cel}（实验）`,
+                        sub: '先出粗描边赛璐璐立绘与动作再量化，适合 96px+',
                       },
                     ] as const
                   ).map((opt) => {
@@ -567,7 +497,7 @@ export function ConceptStage({
                             ? opt.id === 'hd_cel'
                               ? 'border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-100'
                               : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                            : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
+                            : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
                         }`}
                       >
                         <div className="text-[11px] font-semibold">{opt.title}</div>
@@ -575,60 +505,6 @@ export function ConceptStage({
                       </button>
                     )
                   })}
-                </div>
-
-                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0B0E14] px-2.5 py-2 text-[11px] text-slate-300">
-                  <div>
-                    <div className="font-semibold text-slate-200">
-                      Omni 多图人设参考（S/E/N 三视图锁人设）
-                    </div>
-                    <div className="text-[9px] text-slate-400">
-                      生成动作视频时附加正面/侧面/背面定妆参考，减少细节漂移（$0 额外费用）
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={config.useMultiViewVideoRef ?? true}
-                    onChange={(e) =>
-                      onConfigChange({ ...config, useMultiViewVideoRef: e.target.checked })
-                    }
-                    className="h-4 w-4 accent-cyan-400"
-                  />
-                </label>
-              </div>
-
-              {/* Direction Strategy */}
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-semibold text-slate-300">8 方位生成策略</span>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      {
-                        id: 'mirror_5' as DirectionMode,
-                        title: '5 方向 + 镜像（推荐）',
-                        sub: '省 37% 视频与生图额度',
-                      },
-                      {
-                        id: 'full_8' as DirectionMode,
-                        title: '完整 8 方向独立生成',
-                        sub: '适合非对称左右手持武器',
-                      },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onConfigChange({ ...config, directionMode: opt.id })}
-                      className={`cursor-pointer rounded-xl border p-2 text-left transition ${
-                        config.directionMode === opt.id
-                          ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                          : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="text-[11px] font-semibold">{opt.title}</div>
-                      <div className="mt-0.5 text-[9px] text-slate-400">{opt.sub}</div>
-                    </button>
-                  ))}
                 </div>
               </div>
             </div>
@@ -831,9 +707,9 @@ export function ConceptStage({
                   {bible.accessoriesAndWeapons}
                 </p>
                 <p className="mt-1.5 leading-relaxed text-slate-400">{bible.proportionsNote}</p>
-                {bible.isAsymmetrical && config.directionMode === 'mirror_5' && (
+                {bible.isAsymmetrical && (
                   <p className="mt-2 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
-                    检测到角色含非对称装备，如需严格区分左右手，可切换为「完整 8 方向独立生成」。
+                    检测到角色含非对称装备，进入第 2 步后可选择「独立 8 方向」保留左右手持区别。
                   </p>
                 )}
               </div>
@@ -846,7 +722,7 @@ export function ConceptStage({
                 onClick={onNextStage}
                 className="flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(16,185,129,0.25)] transition hover:bg-emerald-400 disabled:opacity-50"
               >
-                <span>确认定妆，进入第 2 步：生成 8 方位转向锚点</span>
+                <span>确认定妆，进入第 2 步：选择方位策略并生成锚点</span>
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>

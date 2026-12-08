@@ -26,7 +26,7 @@ import {
   fetchStudioStatus,
 } from '@/lib/api'
 import { DEMO_PRESETS, generateDemoPack, type DemoPreset } from '@/lib/demoSprites'
-import { loadRealAiDemoSuite } from '@/lib/demoAssetLoader'
+import { loadRealAiDemoSuite, REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
 import {
   composeSpriteSheet,
   createPixelBuffer,
@@ -165,7 +165,7 @@ export default function App() {
     )
   }, [])
 
-  // Keep targetSize synced when user changes spriteSize in Step 1
+  // Keep targetSize & default playback FPS synced when config changes across steps
   const handleConfigChange = (next: CharacterConfig) => {
     setConfig(next)
     if (next.spriteSize !== processConfig.targetSize) {
@@ -175,8 +175,12 @@ export default function App() {
         maxColors: next.spriteSize >= 64 ? Math.max(p.maxColors, 40) : Math.min(p.maxColors, 24),
       }))
     }
-    if (demoMode && next.walkFrameCount !== config.walkFrameCount) {
-      void loadDemoCharacter(activePresetId, next.walkFrameCount, next.spriteSize)
+    if (next.walkFrameCount !== config.walkFrameCount) {
+      setActionFps((prev) => ({ ...prev, walk: next.walkFrameCount >= 8 ? 10 : 8 }))
+      // Procedural demos regenerate exact frame counts; real AI demo suites subsample evenly in-place
+      if (demoMode && !REAL_AI_DEMO_IDS.has(activePresetId)) {
+        void loadDemoCharacter(activePresetId, next.walkFrameCount, next.spriteSize)
+      }
     }
   }
 
@@ -964,12 +968,7 @@ export default function App() {
             busyLabel={busyLabel}
             onGenerateMaster={handleGenerateMaster}
             onEditMaster={handleEditMaster}
-            onNextStage={() => {
-              setActiveStep('turnaround')
-              if (!demoMode && !rawAnchors.N) {
-                void handleGenerateTurnaround()
-              }
-            }}
+            onNextStage={() => setActiveStep('turnaround')}
           />
         )}
 
@@ -977,6 +976,9 @@ export default function App() {
           <TurnaroundStage
             directionMode={config.directionMode}
             onDirectionModeChange={(mode) => setConfig((c) => ({ ...c, directionMode: mode }))}
+            perspective={config.perspective}
+            sourceRenderMode={config.sourceRenderMode || 'native_pixel'}
+            isAsymmetrical={Boolean(bible?.isAsymmetrical)}
             rawTurnaroundSheetUrl={rawTurnaroundSheetUrl}
             processedAnchors={processedAnchors}
             spriteSize={processConfig.targetSize}
@@ -994,9 +996,8 @@ export default function App() {
         {activeStep === 'studio' && (
           <AnimationStudioStage
             config={config}
-            onToggleMotionTemplate={(enabled) =>
-              setConfig((c) => ({ ...c, useMotionTemplate: enabled }))
-            }
+            onConfigChange={handleConfigChange}
+            onJumpToTurnaround={() => setActiveStep('turnaround')}
             activeAction={activeAction}
             onActionChange={setActiveAction}
             actionReadyCounts={actionReadyCounts}

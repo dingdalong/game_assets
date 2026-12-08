@@ -29,7 +29,9 @@ import {
   CANONICAL_5,
   DIRECTIONS_8,
   DIRECTION_LABELS_ZH,
+  DIRECTION_MODE_LABELS_ZH,
   MIRROR_SOURCE,
+  SOURCE_RENDER_LABELS_ZH,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -73,7 +75,8 @@ export interface CachedDirVideo {
 
 interface AnimationStudioStageProps {
   config: CharacterConfig
-  onToggleMotionTemplate: (enabled: boolean) => void
+  onConfigChange: (next: CharacterConfig) => void
+  onJumpToTurnaround: () => void
   activeAction: ActionType
   onActionChange: (action: ActionType) => void
   actionReadyCounts: Record<ActionType, number>
@@ -204,7 +207,8 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
 
 export function AnimationStudioStage({
   config,
-  onToggleMotionTemplate,
+  onConfigChange,
+  onJumpToTurnaround,
   activeAction,
   onActionChange,
   actionReadyCounts,
@@ -751,44 +755,29 @@ export function AnimationStudioStage({
             <div className="flex flex-wrap items-center gap-2">
               <Gamepad2 className="h-5 w-5 text-cyan-400" />
               <h2 className="text-sm font-semibold text-white">3. 动画工坊 · 实机试玩与导出</h2>
-              <span
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                  isOmniEngine
-                    ? 'border border-indigo-400/35 bg-indigo-500/15 text-indigo-200'
-                    : 'border border-amber-400/35 bg-amber-500/15 text-amber-200'
-                }`}
+              <button
+                type="button"
+                onClick={onJumpToTurnaround}
+                title="方位策略在第 2 步「8向锚点」设置，点击可跳转修改"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#0B0E14] px-2 py-0.5 font-mono text-[10px] font-medium text-slate-300 transition hover:border-cyan-400/50 hover:text-cyan-200"
               >
-                {isOmniEngine ? (
-                  <>
-                    <Film className="h-3 w-3" />
-                    Omni 视频 · {frameCount} 帧 ({config.videoResolution || '720p'})
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3 w-3" />
-                    关键帧生图 · {frameCount} 帧
-                  </>
-                )}
-              </span>
+                <span>{DIRECTION_MODE_LABELS_ZH[config.directionMode]}</span>
+                <span className="text-slate-500">· 改方位</span>
+              </button>
               {config.sourceRenderMode === 'hd_cel' && (
                 <span className="inline-flex items-center rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200">
-                  平涂转像素
-                </span>
-              )}
-              {isOmniEngine && (config.useMultiViewVideoRef ?? true) && (
-                <span className="inline-flex items-center rounded-md border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
-                  多图锁人设
+                  {SOURCE_RENDER_LABELS_ZH.hd_cel}
                 </span>
               )}
             </div>
             <p className="text-xs text-slate-400">
               {isOmniEngine
                 ? `当前动作「${ACTION_LABELS_ZH[activeAction]}」：每个方向由 Gemini Omni 生成 3 秒原地循环视频并自动 SSM 截取单周期；建议先试跑侧面 E 满意再补齐全部。`
-                : '复古模式采用 1:1 反相关键帧拼接；上方直接试走看效果，右侧同屏调参或一键导出游戏引擎包。'}
+                : '复古关键帧模式：1:1 反相关键帧拼接，低成本快速出图；上方直接试走看效果，右侧同屏调参或一键导出游戏引擎包。'}
             </p>
           </div>
 
-          {/* Action Selector (Walk / Run) + Built-in Motion Template Toggle */}
+          {/* Action Selector (Walk / Run) */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center rounded-xl border border-slate-800 bg-[#0B0E14] p-1">
               {ACTION_TYPES.map((act) => {
@@ -818,23 +807,142 @@ export function AnimationStudioStage({
                 )
               })}
             </div>
+          </div>
+        </div>
 
-            {isOmniEngine && (
-              <button
-                type="button"
-                onClick={() => onToggleMotionTemplate(!(config.useMotionTemplate ?? true))}
-                title="开启后将自动附加内置 3 秒无特征木偶动作模板视频（$0 额外费用），统一 8 向步频与前倾冲刺姿态"
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                  (config.useMotionTemplate ?? true)
-                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                    : 'border-slate-700 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Film className="h-3.5 w-3.5" />
-                <span>木偶动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
-              </button>
+        {/* Dedicated Action & Video Generation Parameters Bar (Step 3 exclusive) */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-800/80 bg-[#0B0E14]/90 px-3 py-2.5">
+          {/* Frame Count & Engine */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-semibold text-slate-400">步态帧数与引擎</span>
+            <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#111622] p-0.5">
+              {(
+                [
+                  { count: 8 as WalkFrameCount, label: '8帧 · Omni视频' },
+                  { count: 6 as WalkFrameCount, label: '6帧 · 关键帧' },
+                  { count: 4 as WalkFrameCount, label: '4帧 · 复古帧' },
+                ] as const
+              ).map((opt) => {
+                const active = config.walkFrameCount === opt.count
+                return (
+                  <button
+                    key={opt.count}
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      onConfigChange({
+                        ...config,
+                        walkFrameCount: opt.count,
+                        walkEngine: opt.count === 8 ? 'video_omni' : 'keyframe_image',
+                      })
+                    }
+                    className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                      active
+                        ? opt.count === 8
+                          ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/35'
+                          : 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+            {activeAction === 'run' && config.walkFrameCount !== 8 && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                跑步固定走 Omni 视频并抽 {frameCount} 帧
+              </span>
             )}
           </div>
+
+          {/* Omni Video Quality (only relevant when Omni video engine is active) */}
+          {isOmniEngine && (
+            <>
+              <div className="hidden h-4 w-px bg-slate-800 sm:block" />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-400">Omni 画质</span>
+                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#111622] p-0.5">
+                  {(
+                    [
+                      { id: '720p', label: '720p 高清', sub: '~$0.21' },
+                      { id: '360p', label: '360p 省流', sub: '~$0.07' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (config.videoResolution || '720p') === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          onConfigChange({
+                            ...config,
+                            videoResolution: opt.id,
+                            walkEngine: 'video_omni',
+                          })
+                        }
+                        className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                          active
+                            ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/35'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}{' '}
+                        <span className="font-mono text-[9px] opacity-75">{opt.sub}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="hidden h-4 w-px bg-slate-800 sm:block" />
+
+              {/* Zero-cost Omni Constraints: Multi-view Identity Ref + Motion Template */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-400">视频辅助 ($0)</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    onConfigChange({
+                      ...config,
+                      useMultiViewVideoRef: !(config.useMultiViewVideoRef ?? true),
+                    })
+                  }
+                  title="生成动作视频时自动附加 S/E/N 三视图定妆锚点锁人设，减少细节漂移（$0 额外费用）"
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                    (config.useMultiViewVideoRef ?? true)
+                      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                      : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>多图锁人设 {(config.useMultiViewVideoRef ?? true) ? '开' : '关'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    onConfigChange({
+                      ...config,
+                      useMotionTemplate: !(config.useMotionTemplate ?? true),
+                    })
+                  }
+                  title="开启后将自动附加内置 3 秒无特征木偶动作模板视频（$0 额外费用），统一 8 向步频与前倾冲刺姿态"
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                    (config.useMotionTemplate ?? true)
+                      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                      : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Film className="h-3 w-3" />
+                  <span>木偶动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Action-level Buttons Row */}
@@ -1672,7 +1780,10 @@ export function AnimationStudioStage({
                 {/* Logical Grid Size & Foot Alignment */}
                 <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
                   <div className="space-y-1.5">
-                    <span className="text-xs font-semibold text-slate-200">逻辑像素网格尺寸</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-200">逻辑像素网格尺寸</span>
+                      <span className="text-[10px] text-slate-500">本地实时重采样 · $0</span>
+                    </div>
                     <div className="grid grid-cols-5 gap-1">
                       {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
                         <button
