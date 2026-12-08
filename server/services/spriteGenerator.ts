@@ -1,5 +1,6 @@
 import {
   DIRECTION_ANGLES_EN,
+  type ActionType,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -532,6 +533,7 @@ export async function generateWalkStrip(params: {
   anchorDataUrl: string
   referenceAnchors?: Partial<Record<Direction8, string>>
   direction: Direction8
+  actionType?: ActionType
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
@@ -542,21 +544,24 @@ export async function generateWalkStrip(params: {
     anchorDataUrl,
     referenceAnchors,
     direction,
+    actionType = 'walk',
     config,
     bible,
     chromaHex,
     settings,
   } = params
 
-  // 8-frame silky HD walk cycle (or explicit video_omni engine):
-  // Gemini Omni 1.2 Flash 3s first===last loop + optional multi-view identity ref -> ffmpeg 24fps decode -> SSM single-cycle extraction!
-  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni') {
+  // 8-frame silky HD walk/run cycle (or explicit video_omni engine, or 'run' action):
+  // Gemini Omni 1.2 Flash 3s first===last loop + optional multi-view ref + optional puppet motion template!
+  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType === 'run') {
     const cellSize = config.spriteSize >= 96 ? 384 : 256
     const omni = await generateOmniWalkStrip({
       anchorDataUrl,
       masterDataUrl,
       referenceAnchors,
       useMultiViewRef: config.useMultiViewVideoRef ?? true,
+      useMotionTemplate: config.useMotionTemplate ?? true,
+      actionType,
       sourceRenderMode: config.sourceRenderMode || 'native_pixel',
       direction,
       bible,
@@ -569,11 +574,14 @@ export async function generateWalkStrip(params: {
     })
     return {
       direction: omni.direction,
+      actionType,
       interactionId: omni.interactionId,
       stripDataUrl: omni.stripDataUrl,
       videoDataUrl: omni.videoDataUrl,
       cycleMeta: omni.cycleMeta,
       usedIdentityRef: omni.usedIdentityRef,
+      usedMotionTemplate: omni.usedMotionTemplate,
+      motionTemplateFallbackNote: omni.motionTemplateFallbackNote,
       cols: omni.cols,
       rows: omni.rows,
       frameCount: omni.frameCount,
@@ -728,6 +736,7 @@ export async function generateWalkBatch(params: {
   masterDataUrl: string
   anchors: Partial<Record<Direction8, string>>
   directions: Direction8[]
+  actionType?: ActionType
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
@@ -738,6 +747,7 @@ export async function generateWalkBatch(params: {
     masterDataUrl,
     anchors,
     directions,
+    actionType = 'walk',
     config,
     bible,
     chromaHex,
@@ -760,6 +770,7 @@ export async function generateWalkBatch(params: {
           anchorDataUrl,
           referenceAnchors: anchors,
           direction: dir,
+          actionType,
           config,
           bible,
           chromaHex,

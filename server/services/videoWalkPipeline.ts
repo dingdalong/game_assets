@@ -6,6 +6,7 @@ import ffmpegPath from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import {
   DIRECTION_ANGLES_EN,
+  type ActionType,
   type CharacterBible,
   type ChromaKeyColor,
   type Direction8,
@@ -23,6 +24,8 @@ import {
   toUserInput,
   withGeminiRetry,
 } from './geminiClient.js'
+import { invalidateCachedGeminiFile, uploadCachedVideoForGemini } from './geminiFiles.js'
+import { ensureMotionTemplateMp4 } from './motionTemplates.js'
 import { getChromaRgb } from './templateRenderer.js'
 
 export interface CycleExtractionMeta {
@@ -396,7 +399,8 @@ function framePoseDistance(a: CompactFrameDesc, b: CompactFrameDesc, grid = 64):
 export function selectBestWalkCycleIndices(
   frames: PNG[],
   targetCount: number,
-  chromaHex: string
+  chromaHex: string,
+  actionType: ActionType = 'walk'
 ): CycleExtractionMeta {
   const n = frames.length
   const safeTarget = Math.max(2, targetCount)
@@ -437,11 +441,13 @@ export function selectBestWalkCycleIndices(
 
   const skipStart = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
   const skipEnd = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  // A complete bipedal Left+Right stride in a 3s 24fps clip spans ~1.0s-2.0s (34%-68% of clip)
-  const minPeriod = Math.max(safeTarget, Math.round(n * 0.34))
+  // A complete bipedal Left+Right cycle in a 3s 24fps clip spans ~34%-68% for walk, ~28%-60% for faster sprint run
+  const minRatio = actionType === 'run' ? 0.28 : 0.34
+  const maxRatio = actionType === 'run' ? 0.6 : 0.68
+  const minPeriod = Math.max(safeTarget, Math.round(n * minRatio))
   const maxPeriod = Math.max(
     minPeriod + 1,
-    Math.min(n - 1 - skipStart - skipEnd, Math.round(n * 0.68))
+    Math.min(n - 1 - skipStart - skipEnd, Math.round(n * maxRatio))
   )
 
   // Velocity-aware 5-frame windowed seam error (SIGGRAPH Video Textures principle):
@@ -592,32 +598,46 @@ export function buildOmniWalkPrompt(params: {
   direction: Direction8
   bible: CharacterBible
   chromaHex: ChromaKeyColor
+  actionType?: ActionType
   identityRefDirs?: Direction8[]
   sourceRenderMode?: SourceRenderMode
+  hasMotionTemplateVideo?: boolean
 }): string {
   const {
     direction,
     bible,
     chromaHex,
+    actionType = 'walk',
     identityRefDirs = [],
     sourceRenderMode = 'native_pixel',
+    hasMotionTemplateVideo = false,
   } = params
   const isFront = direction === 'S'
   const isBack = direction === 'N'
   const isSide = direction === 'E' || direction === 'W'
   const isHdCel = sourceRenderMode === 'hd_cel'
+  const isRun = actionType === 'run'
 
-  const dirMotionCue = isFront
-    ? 'The character walks straight toward the viewer IN PLACE (facing directly forward/south): left leg and right leg clearly alternate stepping forward and lifting high at the knee, shoulders and arms counter-swing gently, cape and ponytail bounce naturally in rhythm.'
-    : isBack
-      ? 'The character walks straight away from the viewer IN PLACE (facing directly away/north): left boot and right boot clearly alternate lifting high behind showing the dark boot soles, cape hem sways left and right with each step, ponytail bounces gently.'
-      : isSide
-        ? `The character walks strictly in side profile IN PLACE (${DIRECTION_ANGLES_EN[direction]}): full natural rhythmic left-and-right alternating strides with clear knee bend, trailing heel lift, subtle vertical head and torso bob on every step, counter-swinging shoulders/arms, rhythmic slight vertical bob of the weapon, and flowing secondary wave motion on the hair and cape.`
-        : `The character walks strictly at a 3/4 diagonal angle IN PLACE (${DIRECTION_ANGLES_EN[direction]}): natural rhythmic alternating left and right leg strides with knee bends and heel lifts, subtle vertical head and torso bobbing, natural counter-swinging arms, and flowing secondary motion on the hair and cape.`
+  const dirMotionCue = isRun
+    ? isFront
+      ? 'The character RUNS / SPRINTS energetically straight toward the viewer IN PLACE (facing directly forward/south): slight athletic forward crouch, left and right knees drive HIGH alternately with energetic vertical flight bounce, bent elbows pump vigorously opposite to the legs, hair and clothing stream dramatically.'
+      : isBack
+        ? 'The character RUNS / SPRINTS energetically straight away from the viewer IN PLACE (facing directly away/north): athletic forward lean, left and right boots kick HIGH behind alternately showing dark boot soles, bent elbows pump opposite to the legs, cloak and hair flutter vigorously.'
+        : isSide
+          ? `The character RUNS / SPRINTS energetically strictly in side profile IN PLACE (${DIRECTION_ANGLES_EN[direction]}): unmistakable forward torso sprint lean, wide athletic left-and-right strides with high front knee drive and high trailing heel kick, brief dynamic flight bounce, sharp ~90-degree bent elbows pumping vigorously, weapon swinging naturally in hand, and dramatic flowing trail on hair and cloth.`
+          : `The character RUNS / SPRINTS energetically strictly at a 3/4 diagonal angle IN PLACE (${DIRECTION_ANGLES_EN[direction]}): clear forward sprint lean, wide alternating strides with high knee drive and trailing heel kick, dynamic vertical bounce, bent pumping arms, and briskly streaming hair/cloak.`
+    : isFront
+      ? 'The character walks straight toward the viewer IN PLACE (facing directly forward/south): left leg and right leg clearly alternate stepping forward and lifting high at the knee, shoulders and arms counter-swing gently, cape and ponytail bounce naturally in rhythm.'
+      : isBack
+        ? 'The character walks straight away from the viewer IN PLACE (facing directly away/north): left boot and right boot clearly alternate lifting high behind showing the dark boot soles, cape hem sways left and right with each step, ponytail bounces gently.'
+        : isSide
+          ? `The character walks strictly in side profile IN PLACE (${DIRECTION_ANGLES_EN[direction]}): full natural rhythmic left-and-right alternating strides with clear knee bend, trailing heel lift, subtle vertical head and torso bob on every step, counter-swinging shoulders/arms, rhythmic slight vertical bob of the weapon, and flowing secondary wave motion on the hair and cape.`
+          : `The character walks strictly at a 3/4 diagonal angle IN PLACE (${DIRECTION_ANGLES_EN[direction]}): natural rhythmic alternating left and right leg strides with knee bends and heel lifts, subtle vertical head and torso bobbing, natural counter-swinging arms, and flowing secondary motion on the hair and cape.`
 
+  const actionNoun = isRun ? 'RUNNING IN PLACE sprint' : 'walk-in-place'
   const styleHeader = isHdCel
-    ? 'seamless looping 2D hand-drawn cel-shaded anime game sprite walk-in-place animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)'
-    : 'seamless looping 2D HD-2D pixel art RPG walk-in-place sprite animation'
+    ? `seamless looping 2D hand-drawn cel-shaded anime game sprite ${actionNoun} animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)`
+    : `seamless looping 2D HD-2D pixel art RPG ${actionNoun} sprite animation`
 
   const identityRefLine =
     identityRefDirs.length > 1
@@ -626,40 +646,50 @@ export function buildOmniWalkPrompt(params: {
         ? ` Use the third image (${identityRefDirs[0]} view) STRICTLY as an appearance reference for face, armor, and weapon continuity — NEVER rotate to face the third image's angle and NEVER render a second character!`
         : ''
 
+  const motionRefLine = hasMotionTemplateVideo
+    ? isRun
+      ? " Use the attached reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the energetic sprinting body motion (forward torso lean, wide athletic stride, high knee drive, trailing heel kick, bent-elbow arm pumping, and crisp vertical bounce) to the character from Image 1 — NEVER copy the mannequin's gray/amber colors, stick-figure shapes, or gray background!"
+      : " Use the attached reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the steady bipedal walking cadence, alternating left-right leg stride timing, counter-swinging arms, and subtle vertical bob to the character from Image 1 — NEVER copy the mannequin's gray/amber colors, stick-figure shapes, or gray background!"
+    : ''
+
   const craftRule = isHdCel
     ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from the first and last frames.`
     : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from the first and last frames.`
 
   const qualityCue = isHdCel
-    ? 'Keep footsteps crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.'
-    : 'Keep footsteps steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).'
+    ? `Keep ${isRun ? 'sprinting strides' : 'footsteps'} crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.`
+    : `Keep ${isRun ? 'sprinting strides' : 'footsteps'} steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).`
 
-  return `Use the first image as the starting frame and the second image as the final frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.${identityRefLine}
+  const cycleCountLine = isRun
+    ? 'Perform 2.5 complete, brisk, athletic alternating sprint cycles from start to end (Left sprint stride -> Flight -> Right sprint stride -> Flight -> smooth loop back into the final frame).'
+    : 'Perform 2 complete, steady, rhythmic alternating walk cycles from start to end (Left stride -> Passing -> Right stride -> Passing -> smooth loop back into the final frame).'
+
+  return `Use the first image as the starting frame and the second image as the final frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.${identityRefLine}${motionRefLine}
 
 CHARACTER & ANGLE LOCK:
 - Exact character: "${bible.name}" (${bible.englishPrompt}).
-- Keep ONLY ONE single character in the center of the frame, STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER walk across the screen!
-- The character stays centered at the exact same horizontal screen position (like walking on an invisible treadmill) at the exact same scale.
+- Keep ONLY ONE single character in the center of the frame, STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER move across the screen!
+- The character stays centered at the exact same horizontal screen position (like ${isRun ? 'sprinting' : 'walking'} on an invisible treadmill) at the exact same scale.
 
-MOTION (FULL-BODY NATURAL RPG WALK CYCLE):
-- Perform 2 complete, steady, rhythmic alternating walk cycles from start to end (Left stride -> Passing -> Right stride -> Passing -> smooth loop back into the final frame).
+MOTION (${isRun ? 'FULL-BODY ATHLETIC RPG SPRINT / RUN CYCLE' : 'FULL-BODY NATURAL RPG WALK CYCLE'}):
+- ${cycleCountLine}
 - ${dirMotionCue}
 - ${qualityCue}
 
 STRICT TECHNICAL RULES:
 - Static locked-off orthographic camera: ZERO zoom, ZERO pan, ZERO camera shake, ZERO cuts.
-- Background MUST remain 100% pure flat solid ${chromaHex} across every frame — ZERO floor tiles, ZERO ground shadow, ZERO dust clouds, ZERO lighting gradients, ZERO glow bloom into the background.
+- Background MUST remain 100% pure flat solid ${chromaHex} across every frame — ZERO gray backdrop, ZERO floor tiles, ZERO ground shadow, ZERO dust clouds, ZERO lighting gradients, ZERO glow bloom into the background.
 - ${craftRule}
 - Completely silent video: no dialogue, no music, no sound effects.`
 }
 
 /**
- * End-to-end Plan A Video-to-Sprite Walk Generator:
+ * End-to-end Video-to-Sprite Action Generator (`walk` / `run`):
  * 1. Pads the square direction anchor to exact 16:9 solid chroma canvas (1280x720)
  * 2. Optionally composes a compact S/E/N identity reference strip (Image 3, $0 extra cost)
- * 3. Generates a 3s 720p seamless walk-in-place loop via Gemini Omni 1.2 Flash (first === last frame)
- * 4. Decodes 24fps center-square frames via bundled ffmpeg-static
- * 5. Automatically extracts ONE complete seamless left+right stride cycle via Self-Similarity Matrix (SSM)
+ * 3. Optionally attaches a cached 3s featureless puppet motion template video (Video 1, $0 extra cost)
+ * 4. Generates a 3s 720p seamless loop via Gemini Omni 1.2 Flash (with automatic fallback if video-ref is region-blocked)
+ * 5. Decodes 24fps center-square frames via bundled ffmpeg-static & extracts ONE complete seamless cycle via SSM
  * 6. Stitches exact `targetFrameCount` (6 or 8) crisp frames into a horizontal PNG strip ready for pixelCore!
  */
 export async function generateOmniWalkStrip(params: {
@@ -667,6 +697,8 @@ export async function generateOmniWalkStrip(params: {
   masterDataUrl?: string
   referenceAnchors?: Partial<Record<Direction8, string>>
   useMultiViewRef?: boolean
+  useMotionTemplate?: boolean
+  actionType?: ActionType
   sourceRenderMode?: SourceRenderMode
   direction: Direction8
   bible: CharacterBible
@@ -683,6 +715,8 @@ export async function generateOmniWalkStrip(params: {
     masterDataUrl,
     referenceAnchors,
     useMultiViewRef = true,
+    useMotionTemplate = true,
+    actionType = 'walk',
     sourceRenderMode = 'native_pixel',
     direction,
     bible,
@@ -708,43 +742,102 @@ export async function generateOmniWalkStrip(params: {
       })
     : null
 
-  const prompt = buildOmniWalkPrompt({
-    direction,
-    bible,
-    chromaHex,
-    identityRefDirs: identityRef?.directionsIncluded ?? [],
-    sourceRenderMode,
-  })
-
-  const inputParts: Array<Record<string, unknown>> = [
-    { type: 'image', data: paddedB64, mime_type: 'image/png' },
-    { type: 'image', data: paddedB64, mime_type: 'image/png' },
-  ]
-  if (identityRef) {
-    inputParts.push({
-      type: 'image',
-      data: identityRef.buffer.toString('base64'),
-      mime_type: 'image/png',
+  const runOmniCall = async (templateUri: string | null) => {
+    const prompt = buildOmniWalkPrompt({
+      direction,
+      bible,
+      chromaHex,
+      actionType,
+      identityRefDirs: identityRef?.directionsIncluded ?? [],
+      sourceRenderMode,
+      hasMotionTemplateVideo: Boolean(templateUri),
     })
-  }
-  inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
-      model: settings.videoModel,
-      input: toUserInput(inputParts) as never,
-      response_format: {
+    const inputParts: Array<Record<string, unknown>> = [
+      { type: 'image', data: paddedB64, mime_type: 'image/png' },
+      { type: 'image', data: paddedB64, mime_type: 'image/png' },
+    ]
+    if (identityRef) {
+      inputParts.push({
+        type: 'image',
+        data: identityRef.buffer.toString('base64'),
+        mime_type: 'image/png',
+      })
+    }
+    if (templateUri) {
+      inputParts.push({
         type: 'video',
-        aspect_ratio: '16:9',
-        resolution,
-        duration: `${clampedDuration}s`,
-      } as never,
-    })
-  )
+        uri: templateUri,
+        mime_type: 'video/mp4',
+      })
+    }
+    inputParts.push({ type: 'text', text: prompt })
 
-  const video = extractVideoFromInteraction(interaction)
+    return withGeminiRetry(() =>
+      ai.interactions.create({
+        model: settings.videoModel,
+        input: toUserInput(inputParts) as never,
+        response_format: {
+          type: 'video',
+          aspect_ratio: '16:9',
+          resolution,
+          duration: `${clampedDuration}s`,
+        } as never,
+      })
+    )
+  }
+
+  let interaction: unknown
+  let video: { data: string; mimeType: string } | null = null
+  let usedMotionTemplate = false
+  let motionTemplateFallbackNote: string | undefined
+
+  if (useMotionTemplate) {
+    const cacheKey = `${actionType}_${direction}_v1`
+    try {
+      const localMp4 = ensureMotionTemplateMp4(actionType, direction)
+      let uploaded = await uploadCachedVideoForGemini({
+        ai,
+        localPath: localMp4,
+        cacheKey,
+        displayName: `pixelforge-motion-${actionType}-${direction}`,
+      })
+      try {
+        interaction = await runOmniCall(uploaded.uri)
+      } catch (err) {
+        if (uploaded.fromCache) {
+          invalidateCachedGeminiFile(cacheKey)
+          uploaded = await uploadCachedVideoForGemini({
+            ai,
+            localPath: localMp4,
+            cacheKey,
+            displayName: `pixelforge-motion-${actionType}-${direction}`,
+          })
+          interaction = await runOmniCall(uploaded.uri)
+        } else {
+          throw err
+        }
+      }
+      video = extractVideoFromInteraction(interaction)
+      if (video) {
+        usedMotionTemplate = true
+      } else {
+        motionTemplateFallbackNote =
+          '当前 API 区域不支持参考视频输入（或返回空视频），已自动降级为纯首尾帧 + 多图人设模式生成。'
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      motionTemplateFallbackNote = `动作模板参考已自动降级为纯首尾帧模式（${reason.slice(0, 80)}）`
+    }
+  }
+
   if (!video) {
-    throw new Error(`Gemini Omni 1.2 Flash 未返回 ${direction} 方向视频数据。`)
+    interaction = await runOmniCall(null)
+    video = extractVideoFromInteraction(interaction)
+  }
+
+  if (!video) {
+    throw new Error(`Gemini Omni 1.2 Flash 未返回 ${direction} 方向（${actionType}）视频数据。`)
   }
 
   const mp4Buffer = Buffer.from(video.data, 'base64')
@@ -753,12 +846,13 @@ export async function generateOmniWalkStrip(params: {
     throw new Error(`解码 ${direction} 方向视频失败：有效帧数不足（${decodedFrames.length}）。`)
   }
 
-  const cycleMeta = selectBestWalkCycleIndices(decodedFrames, targetFrameCount, chromaHex)
+  const cycleMeta = selectBestWalkCycleIndices(decodedFrames, targetFrameCount, chromaHex, actionType)
   const chosenFrames = cycleMeta.selectedIndices.map((idx) => decodedFrames[idx])
   const stripBuf = stitchPngFramesHorizontal(chosenFrames, cellSize)
 
   return {
     direction,
+    actionType,
     interactionId: (interaction as { id?: string }).id || '',
     stripDataUrl: toDataUrl(stripBuf.toString('base64'), 'image/png'),
     videoDataUrl: toDataUrl(video.data, video.mimeType || 'video/mp4'),
@@ -768,6 +862,8 @@ export async function generateOmniWalkStrip(params: {
     chromaHex,
     cycleMeta,
     usedIdentityRef: Boolean(identityRef),
+    usedMotionTemplate,
+    motionTemplateFallbackNote,
     estimatedCostUsd: estimateVideoCostUsd(resolution, clampedDuration),
   }
 }

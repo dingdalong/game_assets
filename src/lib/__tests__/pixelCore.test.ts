@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { PNG } from 'pngjs'
 import {
@@ -29,7 +30,12 @@ import {
   padSquareAnchorTo16x9PngBuffer,
   selectBestWalkCycleIndices,
 } from '../../../server/services/videoWalkPipeline'
-import type { CharacterBible, PixelProcessConfig } from '@shared/types'
+import {
+  ensureMotionTemplateMp4,
+  listAvailableMotionTemplates,
+  renderPuppetMotionFrame,
+} from '../../../server/services/motionTemplates'
+import type { CharacterBible, Direction8, PixelProcessConfig } from '@shared/types'
 
 function fillRect(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -499,5 +505,72 @@ describe('engine exporters & server template renderer', () => {
     const greenStripped = removeChromaBackground(paleGreenBuf, '#00FF00', 72, 65)
     expect(greenStripped.data[3]).toBe(0)
     expect(greenStripped.data[(16 * 32 + 16) * 4 + 3]).toBe(255)
+  })
+
+  it('renders offline walk/run puppet motion templates, builds run prompts, and exports multi-action Godot .tres', () => {
+    // 1. Offline puppet motion frames across all 5 canonical directions for walk & run
+    for (const dir of ['S', 'SE', 'E', 'NE', 'N'] as Direction8[]) {
+      const wf = renderPuppetMotionFrame({ action: 'walk', direction: dir, frameIndex: 20 })
+      const rf = renderPuppetMotionFrame({ action: 'run', direction: dir, frameIndex: 20 })
+      expect(wf.width).toBe(640)
+      expect(wf.height).toBe(360)
+      expect(rf.width).toBe(640)
+      expect(rf.height).toBe(360)
+    }
+
+    // 2. Real ffmpeg-static MP4 encoding & caching for run_E
+    const mp4Path = ensureMotionTemplateMp4('run', 'E')
+    expect(fs.existsSync(mp4Path)).toBe(true)
+    expect(fs.statSync(mp4Path).size).toBeGreaterThan(8000)
+    expect(listAvailableMotionTemplates().map((t) => t.action)).toEqual(['walk', 'run'])
+
+    // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed
+    const mockBible: CharacterBible = {
+      name: 'Cyber Ronin',
+      englishPrompt: 'Cyberpunk samurai with cyan katana',
+      silhouetteSummary: 'Navy haori, cyan blade',
+      colorPalette: ['#101828', '#22D3EE', '#F59E0B'],
+      outfitDetails: 'Dark navy haori jacket with orange belt',
+      accessoriesAndWeapons: 'Glowing cyan katana',
+      proportionsNote: '3.5-head RPG proportions',
+      isAsymmetrical: false,
+      recommendedChromaHex: '#00FF00',
+      negativeConstraints: 'blur',
+    }
+    const runPrompt = buildOmniWalkPrompt({
+      direction: 'E',
+      bible: mockBible,
+      chromaHex: '#00FF00',
+      actionType: 'run',
+      identityRefDirs: ['S', 'E', 'N'],
+      sourceRenderMode: 'hd_cel',
+      hasMotionTemplateVideo: true,
+    })
+    expect(runPrompt).toContain('RUNNING IN PLACE sprint')
+    expect(runPrompt).toContain('transfer ONLY the energetic sprinting body motion')
+    expect(runPrompt).toContain("NEVER copy the mannequin's gray/amber colors")
+
+    // 4. Multi-action Godot 4 .tres embeds both walk_* and run_* sheets cleanly
+    const multiTres = buildGodot4SpriteFramesTres({
+      sheetFilename: 'cyber_ronin_walk_8dir_96px.png',
+      frameSize: 96,
+      frameCount: 8,
+      fps: 10,
+      actionType: 'walk',
+      extraActions: [
+        {
+          actionType: 'run',
+          sheetFilename: 'cyber_ronin_run_8dir_96px.png',
+          frameSize: 96,
+          frameCount: 8,
+          fps: 14,
+        },
+      ],
+    })
+    expect(multiTres).toContain('path="res://cyber_ronin_walk_8dir_96px.png" id="1_walk"')
+    expect(multiTres).toContain('path="res://cyber_ronin_run_8dir_96px.png" id="2_run"')
+    expect(multiTres).toContain('"name": &"walk_e"')
+    expect(multiTres).toContain('"name": &"run_e"')
+    expect(multiTres).toContain('"name": &"idle_e"')
   })
 })

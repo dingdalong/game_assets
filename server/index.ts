@@ -21,8 +21,10 @@ import {
   generateWalkStrip,
 } from './services/spriteGenerator.js'
 import { generateOmniWalkLoopVideo } from './services/videoGenerator.js'
+import { listAvailableMotionTemplates } from './services/motionTemplates.js'
 import { deleteProject, listProjects, loadProject, saveProject } from './storage/projectStore.js'
 import type {
+  ActionType,
   CharacterBible,
   CharacterConfig,
   ChromaKeyColor,
@@ -206,6 +208,10 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
   }
 })
 
+app.get('/api/motion-templates', (_req, res) => {
+  res.json({ templates: listAvailableMotionTemplates() })
+})
+
 app.post('/api/generate/walk-strip', async (req, res) => {
   try {
     const {
@@ -213,6 +219,7 @@ app.post('/api/generate/walk-strip', async (req, res) => {
       anchorDataUrl,
       referenceAnchors,
       direction,
+      actionType,
       config,
       bible,
       chromaHex,
@@ -222,6 +229,7 @@ app.post('/api/generate/walk-strip', async (req, res) => {
       anchorDataUrl: string
       referenceAnchors?: Partial<Record<Direction8, string>>
       direction: Direction8
+      actionType?: ActionType
       config: CharacterConfig
       bible: CharacterBible
       chromaHex: ChromaKeyColor
@@ -233,6 +241,7 @@ app.post('/api/generate/walk-strip', async (req, res) => {
       anchorDataUrl,
       referenceAnchors,
       direction,
+      actionType: actionType || 'walk',
       config,
       bible,
       chromaHex,
@@ -246,20 +255,23 @@ app.post('/api/generate/walk-strip', async (req, res) => {
 
 app.post('/api/generate/walk-batch', async (req, res) => {
   try {
-    const { masterDataUrl, anchors, directions, config, bible, chromaHex, models } = req.body as {
-      masterDataUrl: string
-      anchors: Partial<Record<Direction8, string>>
-      directions: Direction8[]
-      config: CharacterConfig
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      models?: Partial<ModelSettings>
-    }
+    const { masterDataUrl, anchors, directions, actionType, config, bible, chromaHex, models } =
+      req.body as {
+        masterDataUrl: string
+        anchors: Partial<Record<Direction8, string>>
+        directions: Direction8[]
+        actionType?: ActionType
+        config: CharacterConfig
+        bible: CharacterBible
+        chromaHex: ChromaKeyColor
+        models?: Partial<ModelSettings>
+      }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const result = await generateWalkBatch({
       masterDataUrl,
       anchors,
       directions,
+      actionType: actionType || 'walk',
       config,
       bible,
       chromaHex,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Archive,
@@ -21,12 +21,16 @@ import {
   SlidersHorizontal,
   Sparkles,
   Upload,
+  Zap,
 } from 'lucide-react'
 import {
+  ACTION_LABELS_ZH,
+  ACTION_TYPES,
   CANONICAL_5,
   DIRECTIONS_8,
   DIRECTION_LABELS_ZH,
   MIRROR_SOURCE,
+  type ActionType,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -47,6 +51,7 @@ import {
   pixelBufferToPngBlob,
   slugifyName,
   triggerDownloadBlob,
+  type ExportActionPayload,
 } from '@/lib/exporters'
 import { PixelCanvas } from './PixelCanvas'
 import { PixelFrameEditorModal } from './PixelFrameEditorModal'
@@ -68,6 +73,14 @@ export interface CachedDirVideo {
 
 interface AnimationStudioStageProps {
   config: CharacterConfig
+  onToggleMotionTemplate: (enabled: boolean) => void
+  activeAction: ActionType
+  onActionChange: (action: ActionType) => void
+  actionReadyCounts: Record<ActionType, number>
+  hasRunFrames: boolean
+  runFramesByDir?: Record<Direction8, PixelBuffer[]>
+  runFps?: number
+  extraExportActions?: ExportActionPayload[]
   characterName: string
   bible: CharacterBible | null
   chromaHex: ChromaKeyColor
@@ -132,8 +145,73 @@ const DIR_TO_VEC: Record<Direction8, { dx: number; dy: number }> = {
 
 const PAD_LAYOUT: (Direction8 | 'STOP')[] = ['NW', 'N', 'NE', 'W', 'STOP', 'E', 'SW', 'S', 'SE']
 
+/**
+ * Lightweight zero-React-re-render animated thumbnail canvas for each row in the 8-direction matrix.
+ * Draws directly from already-rasterized offscreen HTMLCanvasElement frames on a clean timer.
+ */
+const AnimatedRowThumb = memo(function AnimatedRowThumb({
+  canvases,
+  playing,
+  fps,
+  size = 50,
+}: {
+  canvases: HTMLCanvasElement[]
+  playing: boolean
+  fps: number
+  size?: number
+}) {
+  const ref = useRef<HTMLCanvasElement>(null)
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const ctx = el.getContext('2d')
+    if (!ctx) return
+
+    let idx = 0
+    const draw = () => {
+      ctx.clearRect(0, 0, size, size)
+      const src = canvases[idx % Math.max(1, canvases.length)]
+      if (!src || src.width === 0 || src.height === 0) return
+      ctx.imageSmoothingEnabled = false
+      const s = Math.min(size / src.width, size / src.height)
+      const dw = Math.floor(src.width * s)
+      const dh = Math.floor(src.height * s)
+      ctx.drawImage(src, Math.floor((size - dw) / 2), Math.floor((size - dh) / 2), dw, dh)
+    }
+
+    draw()
+    if (!playing || canvases.length <= 1) return
+
+    const ms = Math.max(50, Math.round(1000 / Math.max(1, fps)))
+    const timer = window.setInterval(() => {
+      idx = (idx + 1) % canvases.length
+      draw()
+    }, ms)
+    return () => window.clearInterval(timer)
+  }, [canvases, playing, fps, size])
+
+  return (
+    <canvas
+      ref={ref}
+      width={size}
+      height={size}
+      className="pixel-crisp block"
+      style={{ width: size, height: size }}
+    />
+  )
+})
+
 export function AnimationStudioStage({
   config,
+  onToggleMotionTemplate,
+  activeAction,
+  onActionChange,
+  actionReadyCounts,
+  hasRunFrames,
+  runFramesByDir,
+  runFps = 14,
+  extraExportActions = [],
   characterName,
   bible,
   chromaHex,
@@ -160,9 +238,11 @@ export function AnimationStudioStage({
 }: AnimationStudioStageProps) {
   const frameCount = config.walkFrameCount
   const frameSize = processConfig.targetSize
-  const isOmniEngine = config.walkFrameCount === 8 || config.walkEngine === 'video_omni'
+  const isOmniEngine =
+    config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction === 'run'
   const canonicalDirs: Direction8[] =
     config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+  const actionLabelShort = activeAction === 'run' ? '跑步' : '行走'
 
   const perDirCostUsd = isOmniEngine
     ? (config.videoResolution || '720p') === '360p'
@@ -199,7 +279,6 @@ export function AnimationStudioStage({
   // Matrix & Inspector state
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('export')
   const [matrixPlaying, setMatrixPlaying] = useState(true)
-  const [tickFrame, setTickFrame] = useState(0)
   const [gifDir, setGifDir] = useState<Direction8>('S')
   const [exporting, setExporting] = useState<string | null>(null)
 
@@ -218,15 +297,80 @@ export function AnimationStudioStage({
     setScale(frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4)
   }, [frameSize])
 
-  // Matrix tick timer
-  useEffect(() => {
-    if (!matrixPlaying) return
-    const ms = Math.max(40, Math.round(1000 / Math.max(1, fps)))
-    const id = window.setInterval(() => {
-      setTickFrame((f) => (f + 1) % Math.max(1, frameCount))
-    }, ms)
-    return () => window.clearInterval(id)
-  }, [matrixPlaying, fps, frameCount])
+  // Pre-render static sandbox arena background once per theme (eliminates ~500 fillRects/frame at 60fps!)
+  const arenaBgCanvas = useMemo(() => {
+    const w = 640
+    const h = 360
+    const bg = document.createElement('canvas')
+    bg.width = w
+    bg.height = h
+    const ctx = bg.getContext('2d')!
+    if (theme === 'meadow') {
+      ctx.fillStyle = '#2d4c2b'
+      ctx.fillRect(0, 0, w, h)
+      const tile = 32
+      for (let y = 0; y < h; y += tile) {
+        for (let x = 0; x < w; x += tile) {
+          const checker = (x / tile + y / tile) % 2 === 0
+          ctx.fillStyle = checker ? '#345832' : '#2e4f2c'
+          ctx.fillRect(x, y, tile, tile)
+          if ((x * 7 + y * 13) % 5 === 0) {
+            ctx.fillStyle = '#477640'
+            ctx.fillRect(x + 8, y + 10, 4, 4)
+            ctx.fillRect(x + 12, y + 14, 4, 4)
+          }
+          if ((x * 11 + y * 3) % 17 === 0) {
+            ctx.fillStyle = '#e8c468'
+            ctx.fillRect(x + 20, y + 18, 4, 4)
+          }
+        }
+      }
+      ctx.fillStyle = '#6f6556'
+      ctx.fillRect(w / 2 - 44, 0, 88, h)
+      ctx.fillRect(0, h / 2 - 36, w, 72)
+      ctx.fillStyle = '#857a69'
+      for (let y = 8; y < h; y += 24) {
+        ctx.fillRect(w / 2 - 34, y, 28, 16)
+        ctx.fillRect(w / 2 + 4, y + 8, 28, 14)
+      }
+    } else if (theme === 'dungeon') {
+      ctx.fillStyle = '#1b1d29'
+      ctx.fillRect(0, 0, w, h)
+      const tile = 32
+      for (let y = 0; y < h; y += tile) {
+        for (let x = 0; x < w; x += tile) {
+          ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#232736' : '#1f2331'
+          ctx.fillRect(x + 1, y + 1, tile - 2, tile - 2)
+        }
+      }
+    } else if (theme === 'checker') {
+      const tile = 16
+      for (let y = 0; y < h; y += tile) {
+        for (let x = 0; x < w; x += tile) {
+          ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#1e2432' : '#151a24'
+          ctx.fillRect(x, y, tile, tile)
+        }
+      }
+    } else {
+      ctx.fillStyle = '#0b0f17'
+      ctx.fillRect(0, 0, w, h)
+      ctx.strokeStyle = 'rgba(34,211,238,0.12)'
+      ctx.lineWidth = 1
+      for (let x = 0; x <= w; x += 32) {
+        ctx.beginPath()
+        ctx.moveTo(x + 0.5, 0)
+        ctx.lineTo(x + 0.5, h)
+        ctx.stroke()
+      }
+      for (let y = 0; y <= h; y += 32) {
+        ctx.beginPath()
+        ctx.moveTo(0, y + 0.5)
+        ctx.lineTo(w, y + 0.5)
+        ctx.stroke()
+      }
+    }
+    return bg
+  }, [theme])
 
   // Pre-convert frames to offscreen canvases for 60fps drawing
   const frameCanvases = useMemo(() => {
@@ -236,6 +380,15 @@ export function AnimationStudioStage({
     }
     return map
   }, [framesByDir])
+
+  const runFrameCanvases = useMemo(() => {
+    if (!runFramesByDir) return null
+    const map = {} as Record<Direction8, HTMLCanvasElement[]>
+    for (const dir of DIRECTIONS_8) {
+      map[dir] = (runFramesByDir[dir] || []).map((b) => pixelBufferToCanvas(b))
+    }
+    return map
+  }, [runFramesByDir])
 
   // Render Master Sheet preview canvas whenever tab is 'export' or sheet updates
   useEffect(() => {
@@ -329,73 +482,6 @@ export function AnimationStudioStage({
     let lastMovingState = true
     let lastDirState: Direction8 = dirRef.current
 
-    const drawArenaBg = (w: number, h: number) => {
-      if (theme === 'meadow') {
-        ctx.fillStyle = '#2d4c2b'
-        ctx.fillRect(0, 0, w, h)
-        const tile = 32
-        for (let y = 0; y < h; y += tile) {
-          for (let x = 0; x < w; x += tile) {
-            const checker = (x / tile + y / tile) % 2 === 0
-            ctx.fillStyle = checker ? '#345832' : '#2e4f2c'
-            ctx.fillRect(x, y, tile, tile)
-            if ((x * 7 + y * 13) % 5 === 0) {
-              ctx.fillStyle = '#477640'
-              ctx.fillRect(x + 8, y + 10, 4, 4)
-              ctx.fillRect(x + 12, y + 14, 4, 4)
-            }
-            if ((x * 11 + y * 3) % 17 === 0) {
-              ctx.fillStyle = '#e8c468'
-              ctx.fillRect(x + 20, y + 18, 4, 4)
-            }
-          }
-        }
-        ctx.fillStyle = '#6f6556'
-        ctx.fillRect(w / 2 - 44, 0, 88, h)
-        ctx.fillRect(0, h / 2 - 36, w, 72)
-        ctx.fillStyle = '#857a69'
-        for (let y = 8; y < h; y += 24) {
-          ctx.fillRect(w / 2 - 34, y, 28, 16)
-          ctx.fillRect(w / 2 + 4, y + 8, 28, 14)
-        }
-      } else if (theme === 'dungeon') {
-        ctx.fillStyle = '#1b1d29'
-        ctx.fillRect(0, 0, w, h)
-        const tile = 32
-        for (let y = 0; y < h; y += tile) {
-          for (let x = 0; x < w; x += tile) {
-            ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#232736' : '#1f2331'
-            ctx.fillRect(x + 1, y + 1, tile - 2, tile - 2)
-          }
-        }
-      } else if (theme === 'checker') {
-        const tile = 16
-        for (let y = 0; y < h; y += tile) {
-          for (let x = 0; x < w; x += tile) {
-            ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#1e2432' : '#151a24'
-            ctx.fillRect(x, y, tile, tile)
-          }
-        }
-      } else {
-        ctx.fillStyle = '#0b0f17'
-        ctx.fillRect(0, 0, w, h)
-        ctx.strokeStyle = 'rgba(34,211,238,0.12)'
-        ctx.lineWidth = 1
-        for (let x = 0; x <= w; x += 32) {
-          ctx.beginPath()
-          ctx.moveTo(x + 0.5, 0)
-          ctx.lineTo(x + 0.5, h)
-          ctx.stroke()
-        }
-        for (let y = 0; y <= h; y += 32) {
-          ctx.beginPath()
-          ctx.moveTo(0, y + 0.5)
-          ctx.lineTo(w, y + 0.5)
-          ctx.stroke()
-        }
-      }
-    }
-
     const loop = (ts: number) => {
       const dt = Math.min(0.05, (ts - lastTs) / 1000)
       lastTs = ts
@@ -417,6 +503,7 @@ export function AnimationStudioStage({
       if (nextDir) dirRef.current = nextDir
 
       let moving = false
+      let sprinting = activeAction === 'run'
       if (sandboxModeRef.current === 'treadmill') {
         moving = treadmillWalkingRef.current
         posRef.current.x = canvas.width / 2
@@ -428,12 +515,21 @@ export function AnimationStudioStage({
         }
       } else {
         moving = dx !== 0 || dy !== 0
-        const speed = (k.has('shift') ? 210 : 125) * dt
+        const shiftHeld = k.has('shift')
+        sprinting = activeAction === 'run' || (shiftHeld && Boolean(runFrameCanvases))
+        const speed = (shiftHeld || activeAction === 'run' ? 215 : 125) * dt
         if (moving) {
           const len = Math.hypot(dx, dy) || 1
           posRef.current.x += (dx / len) * speed
           posRef.current.y += (dy / len) * speed
-          animTimeRef.current += dt * (k.has('shift') ? fps * 1.45 : fps)
+          const activeRate = sprinting
+            ? runFrameCanvases && activeAction !== 'run'
+              ? runFps
+              : fps
+            : shiftHeld
+              ? fps * 1.45
+              : fps
+          animTimeRef.current += dt * activeRate
         } else {
           animTimeRef.current = 1
         }
@@ -451,9 +547,13 @@ export function AnimationStudioStage({
         setCurrentDir(dirRef.current)
       }
 
-      drawArenaBg(canvas.width, canvas.height)
+      ctx.drawImage(arenaBgCanvas, 0, 0)
 
-      const dirFrames = frameCanvases[dirRef.current] || []
+      const activePool =
+        sandboxModeRef.current === 'free' && sprinting && runFrameCanvases
+          ? runFrameCanvases
+          : frameCanvases
+      const dirFrames = activePool[dirRef.current] || []
       const frameIdx = moving
         ? Math.floor(animTimeRef.current) % Math.max(1, dirFrames.length)
         : Math.min(1, Math.max(0, dirFrames.length - 1))
@@ -493,12 +593,20 @@ export function AnimationStudioStage({
       }
 
       // Crisp HUD overlay
+      const modeText =
+        sandboxModeRef.current === 'treadmill'
+          ? activeAction === 'run'
+            ? '原地跑'
+            : '原地走'
+          : sprinting
+            ? '冲刺跑'
+            : '自由走'
       ctx.fillStyle = 'rgba(11, 14, 20, 0.74)'
       ctx.fillRect(10, 10, 232, 28)
-      ctx.fillStyle = '#22D3EE'
+      ctx.fillStyle = sprinting ? '#F59E0B' : '#22D3EE'
       ctx.font = '600 12px "JetBrains Mono", monospace'
       ctx.fillText(
-        `DIR:${dirRef.current.padEnd(2, ' ')}  ${sandboxModeRef.current === 'treadmill' ? '原地走' : '自由走'}  F${frameIdx + 1}/${frameCount}`,
+        `DIR:${dirRef.current.padEnd(2, ' ')}  ${modeText}  F${frameIdx + 1}/${frameCount}`,
         18,
         28
       )
@@ -508,7 +616,19 @@ export function AnimationStudioStage({
 
     rafId = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(rafId)
-  }, [frameCanvases, frameSize, frameCount, fps, scale, theme, showShadow, showHitbox])
+  }, [
+    frameCanvases,
+    runFrameCanvases,
+    activeAction,
+    runFps,
+    frameSize,
+    frameCount,
+    fps,
+    scale,
+    arenaBgCanvas,
+    showShadow,
+    showHitbox,
+  ])
 
   // Exporters
   const slug = slugifyName(characterName)
@@ -517,7 +637,7 @@ export function AnimationStudioStage({
     setExporting('png')
     try {
       const blob = await pixelBufferToPngBlob(masterSheet)
-      triggerDownloadBlob(blob, `${slug}_8dir_${frameSize}px.png`)
+      triggerDownloadBlob(blob, `${slug}_${activeAction}_8dir_${frameSize}px.png`)
     } finally {
       setExporting(null)
     }
@@ -526,23 +646,32 @@ export function AnimationStudioStage({
   const handleExportJson = () => {
     const atlas = buildAtlasJson({
       characterName,
-      sheetFilename: `${slug}_8dir_${frameSize}px.png`,
+      sheetFilename: `${slug}_${activeAction}_8dir_${frameSize}px.png`,
       frameSize,
       frameCount,
       fps,
+      actionType: activeAction,
     })
     triggerDownloadBlob(
       new Blob([JSON.stringify(atlas, null, 2)], { type: 'application/json' }),
-      `${slug}_atlas.json`
+      `${slug}_${activeAction}_atlas.json`
     )
   }
 
   const handleExportGodot = () => {
     const tres = buildGodot4SpriteFramesTres({
-      sheetFilename: `${slug}_8dir_${frameSize}px.png`,
+      sheetFilename: `${slug}_${activeAction}_8dir_${frameSize}px.png`,
       frameSize,
       frameCount,
       fps,
+      actionType: activeAction,
+      extraActions: extraExportActions.map((a) => ({
+        actionType: a.actionType,
+        sheetFilename: `${slug}_${a.actionType}_8dir_${frameSize}px.png`,
+        frameSize,
+        frameCount: a.frameCount,
+        fps: a.fps,
+      })),
     })
     triggerDownloadBlob(
       new Blob([tres], { type: 'text/plain;charset=utf-8' }),
@@ -554,7 +683,7 @@ export function AnimationStudioStage({
     setExporting('gif')
     try {
       const blob = encodeAnimatedGifBlob(framesByDir[gifDir] || [], fps, 4)
-      triggerDownloadBlob(blob, `${slug}_walk_${gifDir.toLowerCase()}.gif`)
+      triggerDownloadBlob(blob, `${slug}_${activeAction}_${gifDir.toLowerCase()}.gif`)
     } finally {
       setExporting(null)
     }
@@ -571,6 +700,8 @@ export function AnimationStudioStage({
         frameSize,
         frameCount,
         fps,
+        actionType: activeAction,
+        extraActions: extraExportActions,
       })
       triggerDownloadBlob(blob, `${slug}_8dir_bundle.zip`)
     } finally {
@@ -652,9 +783,76 @@ export function AnimationStudioStage({
             </div>
             <p className="text-xs text-slate-400">
               {isOmniEngine
-                ? '每个方向由 Gemini Omni 生成 3 秒原地循环视频并自动 SSM 截取单周期；建议先试跑 1 个侧面方向满意再补齐全部。'
+                ? `当前动作「${ACTION_LABELS_ZH[activeAction]}」：每个方向由 Gemini Omni 生成 3 秒原地循环视频并自动 SSM 截取单周期；建议先试跑侧面 E 满意再补齐全部。`
                 : '复古模式采用 1:1 反相关键帧拼接；上方直接试走看效果，右侧同屏调参或一键导出游戏引擎包。'}
             </p>
+          </div>
+
+          {/* Action Selector (Walk / Run) + Built-in Motion Template Toggle */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-xl border border-slate-800 bg-[#0B0E14] p-1">
+              {ACTION_TYPES.map((act) => {
+                const active = activeAction === act
+                const readyCnt = actionReadyCounts[act] || 0
+                const totalCnt = canonicalDirs.length
+                return (
+                  <button
+                    key={act}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onActionChange(act)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                      active
+                        ? act === 'run'
+                          ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
+                          : 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {act === 'run' ? <Zap className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                    <span>{act === 'run' ? '跑步' : '行走'}</span>
+                    <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                      {readyCnt > 0 ? `${readyCnt}/${totalCnt}` : '待生成'}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            {isOmniEngine && (
+              <button
+                type="button"
+                onClick={() => onToggleMotionTemplate(!(config.useMotionTemplate ?? true))}
+                title="开启后将自动附加内置 3 秒无特征木偶动作模板视频（$0 额外费用），统一 8 向步频与前倾冲刺姿态"
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                  (config.useMotionTemplate ?? true)
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-700 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+                <span>木偶动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Action-level Buttons Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-3">
+          <div className="text-[11px] text-slate-400">
+            {activeAction === 'run' && !hasRunFrames ? (
+              <span className="text-amber-300">
+                跑步动作尚未生成（当前以站立锚点占位）：点右侧「试跑跑步 E (~${perDirCostUsd.toFixed(2)})」即可用木偶冲刺模板一键试看！
+              </span>
+            ) : hasRunFrames ? (
+              <span className="text-emerald-300">
+                已同时具备行走 + 跑步：在「WASD 自由跑图」中按住 Shift 可实时切换冲刺跑，导出 .ZIP 将自动合并两套动作！
+              </span>
+            ) : (
+              <span>
+                支持导入外部 MP4 零费用抽帧，或切到上方「跑步」标签生成第二套疾跑动作。
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -702,7 +900,7 @@ export function AnimationStudioStage({
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>试跑侧面 E (~${perDirCostUsd.toFixed(2)})</span>
+              <span>试跑{actionLabelShort} E (~${perDirCostUsd.toFixed(2)})</span>
             </button>
 
             {/* Generate All / Remaining Canonical Directions */}
@@ -724,8 +922,8 @@ export function AnimationStudioStage({
                     {demoMode
                       ? '重新加载当前演示'
                       : remainingDirs.length < canonicalDirs.length
-                        ? `补齐其余 ${remainingDirs.length} 向 (~$${(remainingDirs.length * perDirCostUsd).toFixed(2)})`
-                        : `生成全部 ${canonicalDirs.length} 主方向 (~$${(canonicalDirs.length * perDirCostUsd).toFixed(2)})`}
+                        ? `补齐其余 ${remainingDirs.length} 向${actionLabelShort} (~$${(remainingDirs.length * perDirCostUsd).toFixed(2)})`
+                        : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (~$${(canonicalDirs.length * perDirCostUsd).toFixed(2)})`}
                   </span>
                 </>
               )}
@@ -1073,22 +1271,18 @@ export function AnimationStudioStage({
                   {matrixPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
                   {matrixPlaying ? '暂停列表' : '播放列表'}
                 </button>
-                <span className="font-mono text-[11px] text-slate-500">
-                  #{tickFrame + 1}/{frameCount}
-                </span>
               </div>
             </div>
 
             <div className="space-y-1.5 overflow-x-auto">
               {DIRECTIONS_8.map((dir) => {
                 const rowFrames = framesByDir[dir] || []
+                const rowCanvases = frameCanvases[dir] || []
                 const mirroredFrom =
                   config.directionMode === 'mirror_5' ? MIRROR_SOURCE[dir] : undefined
                 const isRunning = dirProgress[dir]?.status === 'running'
                 const hasCachedVideo = Boolean(cachedVideos[dir]?.videoUrl)
                 const isFocused = currentDir === dir
-                const currentAnimFrame =
-                  rowFrames[tickFrame % Math.max(1, rowFrames.length)] ?? null
 
                 return (
                   <div
@@ -1111,7 +1305,12 @@ export function AnimationStudioStage({
                             : 'border-slate-700/80 hover:border-cyan-500/50'
                         }`}
                       >
-                        <PixelCanvas buffer={currentAnimFrame} displaySize={50} />
+                        <AnimatedRowThumb
+                          canvases={rowCanvases}
+                          playing={matrixPlaying}
+                          fps={fps}
+                          size={50}
+                        />
                       </button>
 
                       <div className="min-w-0 flex-1">
@@ -1180,7 +1379,6 @@ export function AnimationStudioStage({
                     >
                       {Array.from({ length: frameCount }).map((_, fIdx) => {
                         const frameBuf = rowFrames[fIdx] ?? null
-                        const isCurrent = matrixPlaying && tickFrame === fIdx
                         const off = offsets[dir]?.[fIdx]
                         const hasOffset = Boolean(off && (off.dx !== 0 || off.dy !== 0))
 
@@ -1189,11 +1387,7 @@ export function AnimationStudioStage({
                             key={fIdx}
                             type="button"
                             onClick={() => setEditingTarget({ dir, frameIdx: fIdx })}
-                            className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-lg border p-1 transition pixel-checker-sm ${
-                              isCurrent
-                                ? 'border-cyan-400/70 ring-1 ring-cyan-400/35'
-                                : 'border-slate-800/90 hover:border-slate-600'
-                            }`}
+                            className="group relative flex cursor-pointer flex-col items-center justify-center rounded-lg border border-slate-800/90 p-1 transition hover:border-cyan-400/60 pixel-checker-sm"
                             title={`点击精修 ${dir} 第 ${fIdx + 1} 帧`}
                           >
                             <PixelCanvas
@@ -1301,7 +1495,9 @@ export function AnimationStudioStage({
                       <div>
                         <div className="text-xs font-extrabold">下载完整游戏资产包 (.ZIP)</div>
                         <div className="text-[10px] font-medium text-slate-900/80">
-                          8×{frameCount} 总表 + 单帧 PNG + 8 向 GIF + Godot .tres + Unity JSON
+                          {extraExportActions.length > 0
+                            ? `含行走 + 跑步双动作 8×${frameCount} 总表 + GIF + Godot .tres + Unity JSON`
+                            : `8×${frameCount} 总表 + 单帧 PNG + 8 向 GIF + Godot .tres + Unity JSON`}
                         </div>
                       </div>
                     </div>
@@ -1330,7 +1526,11 @@ export function AnimationStudioStage({
                       <Code2 className="h-4 w-4 shrink-0 text-indigo-400" />
                       <div>
                         <div className="font-semibold">Godot 4 (.tres)</div>
-                        <div className="text-[10px] text-slate-400">walk_* / idle_* 动画</div>
+                        <div className="text-[10px] text-slate-400">
+                          {extraExportActions.length > 0
+                            ? 'walk_* + run_* + idle_*'
+                            : `${activeAction}_* / idle_* 动画`}
+                        </div>
                       </div>
                     </button>
 

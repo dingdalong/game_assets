@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { memo, useEffect, useRef } from 'react'
 import type { PixelBuffer } from '@/lib/pixelCore'
 
 interface PixelCanvasProps {
@@ -13,8 +13,9 @@ interface PixelCanvasProps {
 /**
  * Razor-sharp pixel-art renderer that draws a PixelBuffer onto a scaled canvas
  * with `imageSmoothingEnabled = false` and optional pixel-grid + foot-baseline overlays.
+ * Memoized and reuses a persistent offscreen canvas to avoid GC churn.
  */
-export function PixelCanvas({
+export const PixelCanvas = memo(function PixelCanvas({
   buffer,
   displaySize = 128,
   className = '',
@@ -23,6 +24,7 @@ export function PixelCanvas({
   footMarginPx = 2,
 }: PixelCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -33,11 +35,18 @@ export function PixelCanvas({
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     if (!buffer || buffer.width === 0 || buffer.height === 0) return
 
-    const off = document.createElement('canvas')
-    off.width = buffer.width
-    off.height = buffer.height
+    if (!offscreenRef.current) {
+      offscreenRef.current = document.createElement('canvas')
+    }
+    const off = offscreenRef.current
+    if (off.width !== buffer.width) off.width = buffer.width
+    if (off.height !== buffer.height) off.height = buffer.height
     const octx = off.getContext('2d')!
-    octx.putImageData(new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height), 0, 0)
+    octx.putImageData(
+      new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height),
+      0,
+      0
+    )
 
     ctx.imageSmoothingEnabled = false
     const scale = Math.min(canvas.width / buffer.width, canvas.height / buffer.height)
@@ -89,4 +98,4 @@ export function PixelCanvas({
       style={{ width: displaySize, height: displaySize }}
     />
   )
-}
+})

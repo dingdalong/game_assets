@@ -64,6 +64,15 @@ export type DirectionMode = 'mirror_5' | 'full_8'
 export type WalkFrameCount = 4 | 6 | 8
 export type WalkEngineMode = 'video_omni' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel'
+export type ActionType = 'walk' | 'run'
+
+export const ACTION_TYPES: readonly ActionType[] = ['walk', 'run'] as const
+
+export const ACTION_LABELS_ZH: Record<ActionType, string> = {
+  walk: '行走 (Walk)',
+  run: '跑步 (Run)',
+}
+
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
 
 export type GeminiImageModel =
@@ -101,6 +110,8 @@ export interface CharacterConfig {
   sourceRenderMode?: SourceRenderMode
   /** Attach S/E/N turnaround sheet as Image 3 identity reference during Omni video generation ($0 extra cost) */
   useMultiViewVideoRef?: boolean
+  /** Attach built-in featureless 3s puppet motion template video as choreography reference ($0 extra cost) */
+  useMotionTemplate?: boolean
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
 }
@@ -197,6 +208,7 @@ export interface WalkCycleMeta {
 
 export interface WalkStripResult {
   direction: Direction8
+  actionType?: ActionType
   interactionId: string
   stripDataUrl: string
   cols: number
@@ -210,6 +222,10 @@ export interface WalkStripResult {
   cycleMeta?: WalkCycleMeta
   /** Whether multi-view turnaround / master identity reference image was attached during video generation */
   usedIdentityRef?: boolean
+  /** Whether a built-in motion reference video template was attached during Omni video generation */
+  usedMotionTemplate?: boolean
+  /** Optional diagnostic note if video-reference fell back to prompt-only mode (e.g. regional restriction) */
+  motionTemplateFallbackNote?: string
 }
 
 export interface OmniVideoResult {

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useState } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import {
   CANONICAL_5,
   DIRECTIONS_8,
   MIRROR_SOURCE,
+  type ActionType,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -27,6 +28,8 @@ import {
 import { DEMO_PRESETS, generateDemoPack, type DemoPreset } from '@/lib/demoSprites'
 import { loadRealAiDemoSuite } from '@/lib/demoAssetLoader'
 import {
+  composeSpriteSheet,
+  createPixelBuffer,
   mirrorHorizontal,
   processSpriteBatch,
   type PixelBuffer,
@@ -56,6 +59,9 @@ const DEFAULT_CONFIG: CharacterConfig = {
   walkFrameCount: DEMO_PRESETS[0].recommendedFrames,
   walkEngine: DEMO_PRESETS[0].recommendedFrames === 8 ? 'video_omni' : 'keyframe_image',
   videoResolution: '720p',
+  sourceRenderMode: 'native_pixel',
+  useMultiViewVideoRef: true,
+  useMotionTemplate: true,
   referenceImageDataUrl: null,
 }
 
@@ -91,8 +97,13 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [busyLabel, setBusyLabel] = useState('')
   const [regeneratingDir, setRegeneratingDir] = useState<Direction8 | null>(null)
-  const [dirProgress, setDirProgress] = useState<Partial<Record<Direction8, DirProgressInfo>>>({})
-  const [cachedVideos, setCachedVideos] = useState<Partial<Record<Direction8, CachedDirVideo>>>({})
+  const [activeAction, setActiveAction] = useState<ActionType>('walk')
+  const [actionDirProgress, setActionDirProgress] = useState<
+    Record<ActionType, Partial<Record<Direction8, DirProgressInfo>>>
+  >({ walk: {}, run: {} })
+  const [actionCachedVideos, setActionCachedVideos] = useState<
+    Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>>
+  >({ walk: {}, run: {} })
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<QAFrameReport | null>(null)
 
@@ -108,15 +119,22 @@ export default function App() {
   const [rawTurnaroundSheetUrl, setRawTurnaroundSheetUrl] = useState<string | null>(null)
   const [rawAnchors, setRawAnchors] = useState<Partial<Record<Direction8, PixelBuffer>>>({})
   const [rawAnchorsDataUrl, setRawAnchorsDataUrl] = useState<Partial<Record<Direction8, string>>>({})
-  const [rawWalkFrames, setRawWalkFrames] = useState<Partial<Record<Direction8, PixelBuffer[]>>>({})
+  const [rawActionFrames, setRawActionFrames] = useState<
+    Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
+  >({ walk: {}, run: {} })
 
   // Real-time Pixel Post-Processing State
   const [processConfig, setProcessConfig] = useState<PixelProcessConfig>(DEFAULT_PROCESS_CONFIG)
-  const [fps, setFps] = useState<number>(DEMO_PRESETS[0].recommendedFrames >= 8 ? 10 : 8)
-  const [offsets, setOffsets] = useState<Partial<Record<Direction8, FrameOffset[]>>>({})
-  const [manualOverrides, setManualOverrides] = useState<
-    Partial<Record<Direction8, Record<number, PixelBuffer>>>
-  >({})
+  const [actionFps, setActionFps] = useState<Record<ActionType, number>>({
+    walk: DEMO_PRESETS[0].recommendedFrames >= 8 ? 10 : 8,
+    run: 14,
+  })
+  const [actionOffsets, setActionOffsets] = useState<
+    Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+  >({ walk: {}, run: {} })
+  const [actionManualOverrides, setActionManualOverrides] = useState<
+    Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
+  >({ walk: {}, run: {} })
 
   const [cost, setCost] = useState<CostMetrics>({
     imageCalls: 0,
@@ -177,9 +195,10 @@ export default function App() {
       targetSize: preset.recommendedSize,
       maxColors: preset.recommendedMaxColors,
     }))
-    setFps(preset.recommendedFrames >= 8 ? 10 : 8)
-    setDirProgress({})
-    setCachedVideos({})
+    setActionFps((prev) => ({ ...prev, walk: preset.recommendedFrames >= 8 ? 10 : 8 }))
+    setActiveAction('walk')
+    setActionDirProgress({ walk: {}, run: {} })
+    setActionCachedVideos({ walk: {}, run: {} })
     // Always load showcase assets on click (0 API cost) so users can compare both suites anytime!
     if (demoMode || preset.hasRealAiAssets) {
       void loadDemoCharacter(preset.id, preset.recommendedFrames, preset.recommendedSize)
@@ -204,7 +223,7 @@ export default function App() {
         setRawTurnaroundSheetUrl(realSuite.rawTurnaroundSheetUrl)
         setRawAnchors(realSuite.rawAnchors)
         setRawAnchorsDataUrl(realSuite.rawAnchorsDataUrl)
-        setRawWalkFrames(realSuite.rawWalkFrames)
+        setRawActionFrames({ walk: realSuite.rawWalkFrames, run: {} })
         setConfig((prev) => ({
           ...prev,
           prompt: m.config.prompt,
@@ -220,9 +239,9 @@ export default function App() {
           targetSize: m.config.spriteSize,
           maxColors: m.recommendedMaxColors,
         }))
-        setFps(m.config.walkFrameCount >= 8 ? 10 : 8)
-        setOffsets({})
-        setManualOverrides({})
+        setActionFps((prev) => ({ ...prev, walk: m.config.walkFrameCount >= 8 ? 10 : 8 }))
+        setActionOffsets({ walk: {}, run: {} })
+        setActionManualOverrides({ walk: {}, run: {} })
         setQaReport(null)
         return
       }
@@ -243,23 +262,37 @@ export default function App() {
       anchorUrls[d] = pixelBufferToDataUrl(pack.rawAnchors[d])
     }
     setRawAnchorsDataUrl(anchorUrls)
-    setRawWalkFrames(pack.rawWalkFrames)
-    setOffsets({})
-    setManualOverrides({})
+    setRawActionFrames({ walk: pack.rawWalkFrames, run: {} })
+    setActionOffsets({ walk: {}, run: {} })
+    setActionManualOverrides({ walk: {}, run: {} })
     setQaReport(null)
   }
 
-  // Real-time processed South Master preview
+  // Defer heavy pixel post-processing slightly so slider drags stay buttery 60fps
+  const deferredProcessConfig = useDeferredValue(processConfig)
+
+  const resolvedProcessConfig = useMemo(
+    () => ({
+      ...deferredProcessConfig,
+      chromaHex:
+        deferredProcessConfig.chromaHex === 'auto' ? chromaHex : deferredProcessConfig.chromaHex,
+    }),
+    [deferredProcessConfig, chromaHex]
+  )
+
+  // Real-time processed South Master preview (memoized across step switches so returning to Step 1 is instant)
   const processedMaster = useMemo(() => {
     if (!rawMasterBuf) return null
-    const { frames } = processSpriteBatch([rawMasterBuf], {
-      ...processConfig,
-      chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
-    })
+    const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig)
     return frames[0] ?? null
-  }, [rawMasterBuf, processConfig, chromaHex])
+  }, [rawMasterBuf, resolvedProcessConfig])
 
-  // Real-time processed 8-Direction Anchors
+  // Real-time processed 8-Direction Anchors (cached across step & action switches so Step 2 & Walk/Run toggle are instant!)
+  const hasRunFrames = useMemo(
+    () => Object.values(rawActionFrames.run).some((arr) => arr && arr.length > 0),
+    [rawActionFrames.run]
+  )
+
   const processedAnchors = useMemo(() => {
     const canonicalDirs: Direction8[] =
       config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
@@ -274,14 +307,7 @@ export default function App() {
     }
     if (rawList.length === 0) return {} as Partial<Record<Direction8, PixelBuffer>>
 
-    const { frames } = processSpriteBatch(
-      rawList,
-      {
-        ...processConfig,
-        chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
-      },
-      dirList
-    )
+    const { frames } = processSpriteBatch(rawList, resolvedProcessConfig, dirList)
     const out: Partial<Record<Direction8, PixelBuffer>> = {}
     dirList.forEach((d, idx) => {
       out[d] = frames[idx]
@@ -295,30 +321,68 @@ export default function App() {
       }
     }
     return out
-  }, [rawAnchors, config.directionMode, processConfig, chromaHex])
+  }, [rawAnchors, config.directionMode, resolvedProcessConfig])
 
-  // Real-time processed 8-Direction Walk Matrix + Master Sprite Sheet
+  // Real-time processed 8-Direction Matrices for Walk & Run actions (cached across step switches!)
   const processedWalk = useMemo(() => {
     return buildProcessed8DirWalk({
-      rawFramesByDir: rawWalkFrames,
+      rawFramesByDir: rawActionFrames.walk,
       directionMode: config.directionMode,
       frameCount: config.walkFrameCount,
-      processConfig: {
-        ...processConfig,
-        chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
-      },
-      offsets,
-      manualOverrides,
+      processConfig: resolvedProcessConfig,
+      offsets: actionOffsets.walk,
+      manualOverrides: actionManualOverrides.walk,
     })
   }, [
-    rawWalkFrames,
+    rawActionFrames.walk,
     config.directionMode,
     config.walkFrameCount,
-    processConfig,
-    chromaHex,
-    offsets,
-    manualOverrides,
+    resolvedProcessConfig,
+    actionOffsets.walk,
+    actionManualOverrides.walk,
   ])
+
+  const processedRun = useMemo(() => {
+    // Fast path (< 1ms!): when Run hasn't been generated yet, reuse the already-processed 96px standing anchors
+    // instead of running processSpriteBatch on 40 duplicate copies of high-res raw anchor images!
+    if (!hasRunFrames) {
+      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+      const blank = createPixelBuffer(resolvedProcessConfig.targetSize, resolvedProcessConfig.targetSize)
+      for (const d of DIRECTIONS_8) {
+        const anchor = processedAnchors[d] || processedWalk.framesByDir[d]?.[0] || blank
+        framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
+      }
+      const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
+      return { framesByDir, masterSheet, palette: processedWalk.palette }
+    }
+
+    return buildProcessed8DirWalk({
+      rawFramesByDir: rawActionFrames.run,
+      directionMode: config.directionMode,
+      frameCount: config.walkFrameCount,
+      processConfig: resolvedProcessConfig,
+      offsets: actionOffsets.run,
+      manualOverrides: actionManualOverrides.run,
+    })
+  }, [
+    hasRunFrames,
+    processedAnchors,
+    processedWalk.framesByDir,
+    processedWalk.palette,
+    rawActionFrames.run,
+    config.directionMode,
+    config.walkFrameCount,
+    resolvedProcessConfig,
+    actionOffsets.run,
+    actionManualOverrides.run,
+  ])
+
+  const activeProcessed = activeAction === 'run' ? processedRun : processedWalk
+  const canonicalDirsForCount = config.directionMode === 'mirror_5' ? CANONICAL_5 : DIRECTIONS_8
+  const actionReadyCounts: Record<ActionType, number> = {
+    walk: canonicalDirsForCount.filter((d) => (rawActionFrames.walk[d]?.length || 0) > 0).length,
+    run: canonicalDirsForCount.filter((d) => (rawActionFrames.run[d]?.length || 0) > 0).length,
+  }
 
   const addCost = (delta: Partial<CostMetrics>) => {
     setCost((prev) => ({
@@ -354,9 +418,11 @@ export default function App() {
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors({ S: buf })
       setRawAnchorsDataUrl({ S: res.imageDataUrl })
-      setRawWalkFrames({})
-      setOffsets({})
-      setManualOverrides({})
+      setRawActionFrames({ walk: {}, run: {} })
+      setActionOffsets({ walk: {}, run: {} })
+      setActionManualOverrides({ walk: {}, run: {} })
+      setActionDirProgress({ walk: {}, run: {} })
+      setActionCachedVideos({ walk: {}, run: {} })
       setQaReport(null)
       addCost({ textCalls: 1, imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
     } catch (err) {
@@ -508,10 +574,14 @@ export default function App() {
     }
   }
 
-  // --- Step 3: Per-Direction Streaming Parallel Walk Generator (Try 1 First or Fill Remaining) ---
+  // --- Step 3: Per-Direction Streaming Parallel Action Generator (Walk / Run) ---
   const handleGenerateDirections = async (targetDirs: Direction8[]) => {
     setErrorBanner(null)
     if (demoMode) {
+      if (activeAction === 'run') {
+        setErrorBanner('当前处于演示模式：切换到右上角「Gemini 实时」模式即可用木偶动作模板生成 8 方向跑步动画。')
+        return
+      }
       const currentPreset = DEMO_PRESETS.find((p) => p.bible.name === bible?.name) || DEMO_PRESETS[0]
       await loadDemoCharacter(currentPreset.id, config.walkFrameCount, config.spriteSize)
       return
@@ -522,17 +592,20 @@ export default function App() {
     }
     if (targetDirs.length === 0) return
 
-    const isOmni = config.walkFrameCount === 8 || config.walkEngine === 'video_omni'
+    const action = activeAction
+    const isOmni =
+      config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || action === 'run'
     setBusy(true)
-    setDirProgress((prev) => {
-      const next = { ...prev }
+    setActionDirProgress((prev) => {
+      const nextAct = { ...prev[action] }
       for (const d of targetDirs) {
-        next[d] = { status: 'queued' }
+        nextAct[d] = { status: 'queued' }
       }
-      return next
+      return { ...prev, [action]: nextAct }
     })
 
     const errors: { dir: Direction8; msg: string }[] = []
+    let fallbackNotice: string | null = null
     const queue = [...targetDirs]
     const concurrency = Math.min(3, queue.length)
 
@@ -541,11 +614,18 @@ export default function App() {
         const dir = queue.shift()
         if (!dir) break
 
-        setDirProgress((prev) => ({
+        setActionDirProgress((prev) => ({
           ...prev,
-          [dir]: {
-            status: 'running',
-            label: isOmni ? 'Omni 生成视频中...' : '生成行走帧...',
+          [action]: {
+            ...prev[action],
+            [dir]: {
+              status: 'running',
+              label: isOmni
+                ? action === 'run'
+                  ? 'Omni 生成跑步视频...'
+                  : 'Omni 生成行走视频...'
+                : '生成行走帧...',
+            },
           },
         }))
 
@@ -562,33 +642,47 @@ export default function App() {
             anchorDataUrl: rawAnchorsDataUrl[dir] || rawMasterDataUrl,
             referenceAnchors,
             direction: dir,
+            actionType: action,
             config,
             bible,
             chromaHex,
             models,
           })
 
+          if (res.motionTemplateFallbackNote) {
+            fallbackNotice = res.motionTemplateFallbackNote
+          }
+
           const tiles = await sliceDataUrlToBuffers(res.stripDataUrl, res.cols, res.rows)
-          setRawWalkFrames((prev) => ({ ...prev, [dir]: tiles.slice(0, res.frameCount) }))
-          setManualOverrides((prev) => {
-            const next = { ...prev }
-            delete next[dir]
-            return next
+          setRawActionFrames((prev) => ({
+            ...prev,
+            [action]: { ...prev[action], [dir]: tiles.slice(0, res.frameCount) },
+          }))
+          setActionManualOverrides((prev) => {
+            const nextAct = { ...prev[action] }
+            delete nextAct[dir]
+            return { ...prev, [action]: nextAct }
           })
 
           if (res.videoDataUrl) {
             const cm = res.cycleMeta
-            setCachedVideos((prev) => ({
+            setActionCachedVideos((prev) => ({
               ...prev,
-              [dir]: {
-                videoUrl: res.videoDataUrl!,
-                startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
-                periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+              [action]: {
+                ...prev[action],
+                [dir]: {
+                  videoUrl: res.videoDataUrl!,
+                  startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
+                  periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+                },
               },
             }))
           }
 
-          setDirProgress((prev) => ({ ...prev, [dir]: { status: 'done' } }))
+          setActionDirProgress((prev) => ({
+            ...prev,
+            [action]: { ...prev[action], [dir]: { status: 'done' } },
+          }))
           addCost(
             isOmni
               ? { videoCalls: 1, estimatedUsd: res.estimatedCostUsd }
@@ -597,7 +691,10 @@ export default function App() {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           errors.push({ dir, msg })
-          setDirProgress((prev) => ({ ...prev, [dir]: { status: 'error', error: msg } }))
+          setActionDirProgress((prev) => ({
+            ...prev,
+            [action]: { ...prev[action], [dir]: { status: 'error', error: msg } },
+          }))
         }
       }
     })
@@ -608,6 +705,8 @@ export default function App() {
         setErrorBanner(
           `部分方向生成失败：${errors.map((e) => `${e.dir}(${e.msg})`).join('；')}，可在顶部进度条或对应行一键重试。`
         )
+      } else if (fallbackNotice) {
+        setErrorBanner(fallbackNotice)
       }
     } finally {
       setBusy(false)
@@ -615,13 +714,13 @@ export default function App() {
     }
   }
 
-  // --- Step 3C: Run Gemini 4 Vision QA on Final 8-Dir Sheet ---
+  // --- Step 3C: Run Gemini 4 Vision QA on Active 8-Dir Sheet ---
   const handleRunQA = async () => {
-    if (!bible || !processedWalk.masterSheet) return
+    if (!bible || !activeProcessed.masterSheet) return
     setQaBusy(true)
     setErrorBanner(null)
     try {
-      const sheetDataUrl = pixelBufferToDataUrl(processedWalk.masterSheet)
+      const sheetDataUrl = pixelBufferToDataUrl(activeProcessed.masterSheet)
       const report = await apiEvaluateQA({ sheetDataUrl, bible, models })
       setQaReport(report)
       addCost({ textCalls: 1, estimatedUsd: 0.002 })
@@ -639,30 +738,35 @@ export default function App() {
     buf: PixelBuffer,
     offset: FrameOffset
   ) => {
-    setManualOverrides((prev) => ({
+    setActionManualOverrides((prev) => ({
       ...prev,
-      [dir]: { ...(prev[dir] || {}), [frameIdx]: buf },
+      [activeAction]: {
+        ...prev[activeAction],
+        [dir]: { ...(prev[activeAction][dir] || {}), [frameIdx]: buf },
+      },
     }))
-    setOffsets((prev) => {
-      const existing = prev[dir]
-        ? [...prev[dir]!]
+    setActionOffsets((prev) => {
+      const actPrev = prev[activeAction]
+      const existing = actPrev[dir]
+        ? [...actPrev[dir]!]
         : Array.from({ length: config.walkFrameCount }, () => ({ dx: 0, dy: 0 }))
       existing[frameIdx] = offset
-      return { ...prev, [dir]: existing }
+      return { ...prev, [activeAction]: { ...actPrev, [dir]: existing } }
     })
   }
 
   const handleResetFrameEdit = (dir: Direction8, frameIdx: number) => {
-    setManualOverrides((prev) => {
-      const copy = { ...(prev[dir] || {}) }
+    setActionManualOverrides((prev) => {
+      const copy = { ...(prev[activeAction][dir] || {}) }
       delete copy[frameIdx]
-      return { ...prev, [dir]: copy }
+      return { ...prev, [activeAction]: { ...prev[activeAction], [dir]: copy } }
     })
-    setOffsets((prev) => {
-      if (!prev[dir]) return prev
-      const arr = [...prev[dir]!]
+    setActionOffsets((prev) => {
+      const actPrev = prev[activeAction]
+      if (!actPrev[dir]) return prev
+      const arr = [...actPrev[dir]!]
       arr[frameIdx] = { dx: 0, dy: 0 }
-      return { ...prev, [dir]: arr }
+      return { ...prev, [activeAction]: { ...actPrev, [dir]: arr } }
     })
   }
 
@@ -670,9 +774,12 @@ export default function App() {
   const handleImportVideoForDirection = (dir: Direction8, file: File) => {
     setErrorBanner(null)
     const objUrl = URL.createObjectURL(file)
-    setCachedVideos((prev) => ({
+    setActionCachedVideos((prev) => ({
       ...prev,
-      [dir]: { videoUrl: objUrl, startNorm: 0.1, periodNorm: 0.5 },
+      [activeAction]: {
+        ...prev[activeAction],
+        [dir]: { videoUrl: objUrl, startNorm: 0.1, periodNorm: 0.5 },
+      },
     }))
   }
 
@@ -682,35 +789,50 @@ export default function App() {
     frameCount: 4 | 6 | 8,
     windowMeta: { startNorm: number; periodNorm: number }
   ) => {
-    setRawWalkFrames((prev) => ({ ...prev, [dir]: rawFrames }))
-    setManualOverrides((prev) => {
-      const next = { ...prev }
-      delete next[dir]
-      return next
+    setRawActionFrames((prev) => ({
+      ...prev,
+      [activeAction]: { ...prev[activeAction], [dir]: rawFrames },
+    }))
+    setActionManualOverrides((prev) => {
+      const nextAct = { ...prev[activeAction] }
+      delete nextAct[dir]
+      return { ...prev, [activeAction]: nextAct }
     })
-    setCachedVideos((prev) =>
-      prev[dir]
-        ? {
-            ...prev,
-            [dir]: {
-              ...prev[dir]!,
-              startNorm: windowMeta.startNorm,
-              periodNorm: windowMeta.periodNorm,
-            },
-          }
-        : prev
-    )
+    setActionCachedVideos((prev) => {
+      const existing = prev[activeAction][dir]
+      if (!existing) return prev
+      return {
+        ...prev,
+        [activeAction]: {
+          ...prev[activeAction],
+          [dir]: {
+            ...existing,
+            startNorm: windowMeta.startNorm,
+            periodNorm: windowMeta.periodNorm,
+          },
+        },
+      }
+    })
     if (frameCount !== config.walkFrameCount) {
       setConfig((c) => ({ ...c, walkFrameCount: frameCount }))
-      setFps(frameCount >= 8 ? 10 : 8)
+      setActionFps((prev) => ({
+        ...prev,
+        [activeAction]: activeAction === 'run' ? 14 : frameCount >= 8 ? 10 : 8,
+      }))
     }
-    setDirProgress((prev) => ({ ...prev, [dir]: { status: 'done' } }))
+    setActionDirProgress((prev) => ({
+      ...prev,
+      [activeAction]: { ...prev[activeAction], [dir]: { status: 'done' } },
+    }))
   }
 
   const completedSteps: Record<StudioStep, boolean> = {
     concept: Boolean(rawMasterBuf && bible),
     turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
-    studio: Boolean(rawWalkFrames.S && rawWalkFrames.S.length > 0),
+    studio: Boolean(
+      (rawActionFrames.walk.S && rawActionFrames.walk.S.length > 0) ||
+        (rawActionFrames.run.E && rawActionFrames.run.E.length > 0)
+    ),
   }
 
   return (
@@ -799,21 +921,55 @@ export default function App() {
         {activeStep === 'studio' && (
           <AnimationStudioStage
             config={config}
+            onToggleMotionTemplate={(enabled) =>
+              setConfig((c) => ({ ...c, useMotionTemplate: enabled }))
+            }
+            activeAction={activeAction}
+            onActionChange={setActiveAction}
+            actionReadyCounts={actionReadyCounts}
+            hasRunFrames={hasRunFrames}
+            runFramesByDir={hasRunFrames ? processedRun.framesByDir : undefined}
+            runFps={actionFps.run}
+            extraExportActions={
+              hasRunFrames && processedRun.masterSheet && processedWalk.masterSheet
+                ? activeAction === 'walk'
+                  ? [
+                      {
+                        actionType: 'run',
+                        masterSheet: processedRun.masterSheet,
+                        framesByDir: processedRun.framesByDir,
+                        frameCount: config.walkFrameCount,
+                        fps: actionFps.run,
+                      },
+                    ]
+                  : [
+                      {
+                        actionType: 'walk',
+                        masterSheet: processedWalk.masterSheet,
+                        framesByDir: processedWalk.framesByDir,
+                        frameCount: config.walkFrameCount,
+                        fps: actionFps.walk,
+                      },
+                    ]
+                : []
+            }
             characterName={bible?.name || 'pixel_hero'}
             bible={bible}
             chromaHex={chromaHex}
-            framesByDir={processedWalk.framesByDir}
-            masterSheet={processedWalk.masterSheet}
-            palette={processedWalk.palette}
+            framesByDir={activeProcessed.framesByDir}
+            masterSheet={activeProcessed.masterSheet}
+            palette={activeProcessed.palette}
             processConfig={processConfig}
             onProcessConfigChange={setProcessConfig}
-            offsets={offsets}
-            fps={fps}
-            onFpsChange={setFps}
+            offsets={actionOffsets[activeAction]}
+            fps={actionFps[activeAction]}
+            onFpsChange={(nextFps) =>
+              setActionFps((prev) => ({ ...prev, [activeAction]: nextFps }))
+            }
             demoMode={demoMode}
             busy={busy}
-            dirProgress={dirProgress}
-            cachedVideos={cachedVideos}
+            dirProgress={actionDirProgress[activeAction]}
+            cachedVideos={actionCachedVideos[activeAction]}
             qaReport={qaReport}
             qaBusy={qaBusy}
             onGenerateDirections={handleGenerateDirections}

@@ -9,7 +9,7 @@
 
 import JSZip from 'jszip'
 import { GIFEncoder, quantize, applyPalette } from 'gifenc'
-import { DIRECTIONS_8, type CharacterBible, type Direction8 } from '@shared/types'
+import { DIRECTIONS_8, type ActionType, type CharacterBible, type Direction8 } from '@shared/types'
 import { type PixelBuffer } from './pixelCore'
 import { pixelBufferToCanvas } from './pixelEngine'
 
@@ -52,8 +52,16 @@ export function buildAtlasJson(params: {
   frameSize: number
   frameCount: number
   fps: number
+  actionType?: ActionType
 }): Record<string, unknown> {
-  const { characterName, sheetFilename, frameSize, frameCount, fps } = params
+  const {
+    characterName,
+    sheetFilename,
+    frameSize,
+    frameCount,
+    fps,
+    actionType = 'walk',
+  } = params
   const frames: Record<string, unknown> = {}
   const animations: Record<string, string[]> = {}
 
@@ -61,7 +69,7 @@ export function buildAtlasJson(params: {
     const dirKey = dir.toLowerCase()
     const animKeys: string[] = []
     for (let colIdx = 0; colIdx < frameCount; colIdx++) {
-      const key = `${dirKey}_walk_${String(colIdx).padStart(2, '0')}`
+      const key = `${dirKey}_${actionType}_${String(colIdx).padStart(2, '0')}`
       animKeys.push(key)
       frames[key] = {
         frame: {
@@ -77,7 +85,7 @@ export function buildAtlasJson(params: {
         pivot: { x: 0.5, y: 0.92 },
       }
     }
-    animations[`walk_${dirKey}`] = animKeys
+    animations[`${actionType}_${dirKey}`] = animKeys
     animations[`idle_${dirKey}`] = [animKeys[1] || animKeys[0]]
   })
 
@@ -85,9 +93,10 @@ export function buildAtlasJson(params: {
     frames,
     animations,
     meta: {
-      app: 'PixelForge Studio (Gemini Nano Banana 2.1)',
-      version: '1.0',
+      app: 'PixelForge Studio (Gemini Omni + Nano Banana 2.1)',
+      version: '2.0',
       character: characterName,
+      action: actionType,
       image: sheetFilename,
       format: 'RGBA8888',
       size: { w: frameCount * frameSize, h: DIRECTIONS_8.length * frameSize },
@@ -98,54 +107,88 @@ export function buildAtlasJson(params: {
   }
 }
 
+export interface MultiActionSheetSpec {
+  actionType: ActionType
+  sheetFilename: string
+  frameSize: number
+  frameCount: number
+  fps: number
+}
+
 /**
- * Build a ready-to-import Godot 4 `SpriteFrames` `.tres` file referencing the 8xN sheet PNG.
- * Drop both `.png` and `.tres` in the same Godot folder and attach directly to AnimatedSprite2D!
+ * Build a ready-to-import Godot 4 `SpriteFrames` `.tres` file referencing one or more 8xN action sheets.
+ * Drop the `.png` sheet(s) and `.tres` in the same Godot folder and attach directly to AnimatedSprite2D!
  */
 export function buildGodot4SpriteFramesTres(params: {
   sheetFilename: string
   frameSize: number
   frameCount: number
   fps: number
+  actionType?: ActionType
+  extraActions?: MultiActionSheetSpec[]
 }): string {
-  const { sheetFilename, frameSize, frameCount, fps } = params
+  const {
+    sheetFilename,
+    frameSize,
+    frameCount,
+    fps,
+    actionType = 'walk',
+    extraActions = [],
+  } = params
+
+  const sheets: MultiActionSheetSpec[] = [
+    { actionType, sheetFilename, frameSize, frameCount, fps },
+    ...extraActions.filter((a) => a.actionType !== actionType),
+  ]
+
+  const extResources: string[] = []
   const subResources: string[] = []
   const animBlocks: string[] = []
+  let loadSteps = 1
 
-  let atlasIdx = 1
-  const atlasIds: Record<Direction8, string[]> = {} as Record<Direction8, string[]>
+  sheets.forEach((sheet, sIdx) => {
+    const extId = `${sIdx + 1}_${sheet.actionType}`
+    extResources.push(
+      `[ext_resource type="Texture2D" path="res://${sheet.sheetFilename}" id="${extId}"]`
+    )
+    loadSteps++
 
-  DIRECTIONS_8.forEach((dir, rowIdx) => {
-    atlasIds[dir] = []
-    for (let colIdx = 0; colIdx < frameCount; colIdx++) {
-      const id = `AtlasTexture_${dir.toLowerCase()}_${colIdx}`
-      atlasIds[dir].push(id)
-      subResources.push(
-        `[sub_resource type="AtlasTexture" id="${id}"]\natlas = ExtResource("1_sheet")\nregion = Rect2(${colIdx * frameSize}, ${rowIdx * frameSize}, ${frameSize}, ${frameSize})`
+    const atlasIds: Record<Direction8, string[]> = {} as Record<Direction8, string[]>
+    DIRECTIONS_8.forEach((dir, rowIdx) => {
+      atlasIds[dir] = []
+      for (let colIdx = 0; colIdx < sheet.frameCount; colIdx++) {
+        const id = `AtlasTexture_${sheet.actionType}_${dir.toLowerCase()}_${colIdx}`
+        atlasIds[dir].push(id)
+        subResources.push(
+          `[sub_resource type="AtlasTexture" id="${id}"]\natlas = ExtResource("${extId}")\nregion = Rect2(${colIdx * sheet.frameSize}, ${rowIdx * sheet.frameSize}, ${sheet.frameSize}, ${sheet.frameSize})`
+        )
+        loadSteps++
+      }
+    })
+
+    for (const dir of DIRECTIONS_8) {
+      const dirKey = dir.toLowerCase()
+      const animFrames = atlasIds[dir]
+        .map((id) => `{\n"duration": 1.0,\n"texture": SubResource("${id}")\n}`)
+        .join(', ')
+
+      animBlocks.push(
+        `{\n"frames": [${animFrames}],\n"loop": true,\n"name": &"${sheet.actionType}_${dirKey}",\n"speed": ${sheet.fps.toFixed(1)}\n}`
       )
-      atlasIdx++
+
+      // Emit idle_<dir> once from the first/primary action sheet
+      if (sIdx === 0) {
+        const idleId = atlasIds[dir][1] || atlasIds[dir][0]
+        animBlocks.push(
+          `{\n"frames": [{\n"duration": 1.0,\n"texture": SubResource("${idleId}")\n}],\n"loop": true,\n"name": &"idle_${dirKey}",\n"speed": 4.0\n}`
+        )
+      }
     }
   })
 
-  for (const dir of DIRECTIONS_8) {
-    const dirKey = dir.toLowerCase()
-    const walkFrames = atlasIds[dir]
-      .map((id) => `{\n"duration": 1.0,\n"texture": SubResource("${id}")\n}`)
-      .join(', ')
+  return `[gd_resource type="SpriteFrames" load_steps=${loadSteps} format=3]
 
-    animBlocks.push(
-      `{\n"frames": [${walkFrames}],\n"loop": true,\n"name": &"walk_${dirKey}",\n"speed": ${fps.toFixed(1)}\n}`
-    )
-
-    const idleId = atlasIds[dir][1] || atlasIds[dir][0]
-    animBlocks.push(
-      `{\n"frames": [{\n"duration": 1.0,\n"texture": SubResource("${idleId}")\n}],\n"loop": true,\n"name": &"idle_${dirKey}",\n"speed": 4.0\n}`
-    )
-  }
-
-  return `[gd_resource type="SpriteFrames" load_steps=${atlasIdx + 1} format=3]
-
-[ext_resource type="Texture2D" path="res://${sheetFilename}" id="1_sheet"]
+${extResources.join('\n')}
 
 ${subResources.join('\n\n')}
 
@@ -219,7 +262,15 @@ export function encodeAnimatedGifBlob(
   return new Blob([new Uint8Array(bytes)], { type: 'image/gif' })
 }
 
-/** Package complete game-ready bundle into a single ZIP file */
+export interface ExportActionPayload {
+  actionType: ActionType
+  masterSheet: PixelBuffer
+  framesByDir: Record<Direction8, PixelBuffer[]>
+  frameCount: number
+  fps: number
+}
+
+/** Package complete game-ready bundle (supporting single or multi-action walk + run) into a single ZIP file */
 export async function exportFullAssetBundleZip(params: {
   characterName: string
   bible: CharacterBible | null
@@ -228,32 +279,68 @@ export async function exportFullAssetBundleZip(params: {
   frameSize: number
   frameCount: number
   fps: number
+  actionType?: ActionType
+  extraActions?: ExportActionPayload[]
 }): Promise<Blob> {
-  const { characterName, bible, masterSheet, framesByDir, frameSize, frameCount, fps } = params
+  const {
+    characterName,
+    bible,
+    masterSheet,
+    framesByDir,
+    frameSize,
+    frameCount,
+    fps,
+    actionType = 'walk',
+    extraActions = [],
+  } = params
   const slug = slugifyName(characterName)
-  const sheetFilename = `${slug}_8dir_${frameSize}px.png`
+
+  const allActions: ExportActionPayload[] = [
+    { actionType, masterSheet, framesByDir, frameCount, fps },
+    ...extraActions.filter((a) => a.actionType !== actionType),
+  ]
+  const multiAction = allActions.length > 1
 
   const zip = new JSZip()
 
-  // 1. Master Sprite Sheet PNG
-  zip.file(sheetFilename, await pixelBufferToPngBlob(masterSheet))
+  const sheetSpecs: MultiActionSheetSpec[] = []
+  for (const act of allActions) {
+    const sheetFilename = multiAction
+      ? `${slug}_${act.actionType}_8dir_${frameSize}px.png`
+      : `${slug}_8dir_${frameSize}px.png`
+    sheetSpecs.push({
+      actionType: act.actionType,
+      sheetFilename,
+      frameSize,
+      frameCount: act.frameCount,
+      fps: act.fps,
+    })
 
-  // 2. Atlas JSON (Unity / Phaser / PixiJS)
-  const atlas = buildAtlasJson({
-    characterName,
-    sheetFilename,
-    frameSize,
-    frameCount,
-    fps,
-  })
-  zip.file(`${slug}_atlas.json`, JSON.stringify(atlas, null, 2))
+    // 1. Master Sprite Sheet PNG per action
+    zip.file(sheetFilename, await pixelBufferToPngBlob(act.masterSheet))
 
-  // 3. Godot 4 SpriteFrames `.tres`
+    // 2. Atlas JSON per action (Unity / Phaser / PixiJS)
+    const atlas = buildAtlasJson({
+      characterName,
+      sheetFilename,
+      frameSize,
+      frameCount: act.frameCount,
+      fps: act.fps,
+      actionType: act.actionType,
+    })
+    const atlasName = multiAction ? `${slug}_${act.actionType}_atlas.json` : `${slug}_atlas.json`
+    zip.file(atlasName, JSON.stringify(atlas, null, 2))
+  }
+
+  // 3. Unified Godot 4 SpriteFrames `.tres` covering all generated actions!
+  const [primarySpec, ...otherSpecs] = sheetSpecs
   const tres = buildGodot4SpriteFramesTres({
-    sheetFilename,
-    frameSize,
-    frameCount,
-    fps,
+    sheetFilename: primarySpec.sheetFilename,
+    frameSize: primarySpec.frameSize,
+    frameCount: primarySpec.frameCount,
+    fps: primarySpec.fps,
+    actionType: primarySpec.actionType,
+    extraActions: otherSpecs,
   })
   zip.file(`${slug}_godot4.tres`, tres)
 
@@ -262,20 +349,26 @@ export async function exportFullAssetBundleZip(params: {
     zip.file(`${slug}_bible.json`, JSON.stringify(bible, null, 2))
   }
 
-  // 5. Individual PNG frames + Per-direction transparent GIFs
+  // 5. Individual PNG frames + Per-direction transparent GIFs per action
   const framesFolder = zip.folder('frames')
   const gifsFolder = zip.folder('gifs')
 
-  for (const dir of DIRECTIONS_8) {
-    const dirFrames = framesByDir[dir] || []
-    const dirFolder = framesFolder?.folder(dir.toLowerCase())
-    for (let i = 0; i < dirFrames.length; i++) {
-      const pngBlob = await pixelBufferToPngBlob(dirFrames[i])
-      dirFolder?.file(`${slug}_${dir.toLowerCase()}_${String(i + 1).padStart(2, '0')}.png`, pngBlob)
-    }
-    if (dirFrames.length > 0) {
-      const gifBlob = encodeAnimatedGifBlob(dirFrames, fps, 4)
-      gifsFolder?.file(`${slug}_walk_${dir.toLowerCase()}.gif`, gifBlob)
+  for (const act of allActions) {
+    const actFramesFolder = multiAction ? framesFolder?.folder(act.actionType) : framesFolder
+    for (const dir of DIRECTIONS_8) {
+      const dirFrames = act.framesByDir[dir] || []
+      const dirFolder = actFramesFolder?.folder(dir.toLowerCase())
+      for (let i = 0; i < dirFrames.length; i++) {
+        const pngBlob = await pixelBufferToPngBlob(dirFrames[i])
+        dirFolder?.file(
+          `${slug}_${act.actionType}_${dir.toLowerCase()}_${String(i + 1).padStart(2, '0')}.png`,
+          pngBlob
+        )
+      }
+      if (dirFrames.length > 0) {
+        const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, 4)
+        gifsFolder?.file(`${slug}_${act.actionType}_${dir.toLowerCase()}.gif`, gifBlob)
+      }
     }
   }
 

@@ -1,4 +1,5 @@
 import type {
+  ActionType,
   CharacterBible,
   CharacterConfig,
   ChromaKeyColor,
@@ -94,6 +95,7 @@ export async function apiGenerateWalkStrip(params: {
   anchorDataUrl: string
   referenceAnchors?: Partial<Record<Direction8, string>>
   direction: Direction8
+  actionType?: ActionType
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
@@ -106,6 +108,7 @@ export async function apiGenerateWalkBatch(params: {
   masterDataUrl: string
   anchors: Partial<Record<Direction8, string>>
   directions: Direction8[]
+  actionType?: ActionType
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
