@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    background-color: #0b0e14;
+    color: #e2e8f0;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+.font-pixel {
+  font-family: 'Silkscreen', 'JetBrains Mono', monospace;
+}
+
+.pixel-crisp {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.pixel-checker {
+  background-color: #161b26;
+  background-image:
+    linear-gradient(45deg, #1f2737 25%, transparent 25%),
+    linear-gradient(-45deg, #1f2737 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1f2737 75%),
+    linear-gradient(-45deg, transparent 75%, #1f2737 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.pixel-checker-sm {
+  background-color: #151a24;
+  background-image:
+    linear-gradient(45deg, #1e2534 25%, transparent 25%),
+    linear-gradient(-45deg, #1e2534 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1e2534 75%),
+    linear-gradient(-45deg, transparent 75%, #1e2534 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+}
+
+/* Subtle custom scrollbars for studio panels */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0d111a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #273247;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4b6b;
+}

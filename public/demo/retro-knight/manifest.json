@@ -1,0 +1,91 @@
+{
+  "id": "retro-knight",
+  "tier": "retro",
+  "title": "苍穹游侠骑士",
+  "badge": "复古 16-bit · 48px · 4帧 · AI实测",
+  "recommendedMaxColors": 24,
+  "generatedAt": "2026-12-08T06:11:53.172Z",
+  "models": {
+    "imageModel": "gemini-nano-banana-2.1",
+    "textModel": "gemini-4-hydrogen",
+    "videoModel": "gemini-omni-1.2-flash",
+    "imageSize": "1K"
+  },
+  "config": {
+    "prompt": "经典 16-bit SNES RPG 复古像素风年轻游侠骑士，2.5头身 Q 版比例，银蓝轻甲、绯红短披风、金色刺猬短发、棕色皮靴、腰挂短剑，简洁鲜明 32x32 经典怀旧像素画风",
+    "style": "snes_16bit",
+    "perspective": "rpg_classic",
+    "spriteSize": 48,
+    "directionMode": "mirror_5",
+    "walkFrameCount": 4
+  },
+  "bible": {
+    "name": "银蓝轻甲游侠骑士 (Silver-Blue Ranger Knight) ",
+    "englishPrompt": "A young ranger knight character in crisp 16-bit SNES Chrono Trigger style pixel art, classic JRPG slight top-down overworld perspective, compact 32x32 logical retro pixel resolution with bold readable forms and dark colored pixel outlines. Chibi 2.5-head proportions featuring spiky golden-yellow hair, bright determined eyes, warm peach skin, silver-blue light chestplate and shoulder pauldrons over a dark tunic, a short crimson-red cape draped down the upper back, a brown leather belt with a short sword scabbard strapped at the left hip, and sturdy brown leather boots.",
+    "silhouetteSummary": "Compact 2.5-head chibi figure with a spiky golden hair crown, broad silver-blue shoulder pauldrons, short crimson cape flaring slightly behind the torso, a diagonal short sword scabbard jutting from the left hip, and chunky brown boots.",
+    "colorPalette": [
+      " #1B1E29",
+      " #F5C29B",
+      " #FFD24A",
+      " #C9821E",
+      " #B8D4E8",
+      " #5A7BA6",
+      " #D9383A",
+      " #8A1C24",
+      " #7A4928",
+      " #3A3F4B"
+    ],
+    "outfitDetails": "Front: spiky golden bangs framing forehead, silver-blue chest armor with dark trim, brown waist belt, cuffed brown boots. Side: spiky golden hair profile, silver-blue pauldron, short crimson cape trailing mid-back, left side displays the angled short sword hilt and scabbard while right side shows unobstructed arm and armor hip. Back: full crown of spiky golden hair covering the nape, crimson-red short cape covering upper back and shoulders down to belt level with dark fold shading, brown belt visible below cape edge, and sturdy brown boot heels.",
+    "accessoriesAndWeapons": "Short sword in a brown-and-steel scabbard mounted diagonally on the left hip; silver-blue rounded pauldrons on both shoulders; no shield or helmet.",
+    "proportionsNote": "2.5-head chibi ratio tailored to 32x32 pixels: large readable head (~12px tall), compact torso and short cape (~10px), short chunky legs and brown boots (~10px), using 1px dark outlines and clean 2-tone cel shading without sub-pixel noise.",
+    "isAsymmetrical": true,
+    "recommendedChromaHex": "#FF00FF",
+    "negativeConstraints": "ground shadow, cast shadow, floor tiles, environment background, gradient background, anti-aliasing blur, sub-pixel noise, text labels, borders, frame boxes, helmet, shield"
+  },
+  "chromaHex": "#FF00FF",
+  "masterInteractionId": "v1_Chdpb1lYYThhWEh0S0ExZThQNEtiZXFBZxIXaW9ZWGE4YVhIdEtBMWU4UDRLYmVxQWc",
+  "files": {
+    "master": "master.png",
+    "turnaround": "turnaround.png",
+    "anchors": {
+      "S": "anchor_S.png",
+      "SE": "anchor_SE.png",
+      "E": "anchor_E.png",
+      "NE": "anchor_NE.png",
+      "N": "anchor_N.png"
+    },
+    "walkStrips": {
+      "S": {
+        "file": "walk_S.png",
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
+      },
+      "SE": {
+        "file": "walk_SE.png",
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
+      },
+      "E": {
+        "file": "walk_E.png",
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
+      },
+      "NE": {
+        "file": "walk_NE.png",
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
+      },
+      "N": {
+        "file": "walk_N.png",
+        "cols": 4,
+        "rows": 1,
+        "frameCount": 4
+      }
+    }
+  },
+  "totalEstimatedCostUsd": 0.2856
+}

@@ -1,0 +1,8 @@
+FrameRonin/
+node_modules/
+dist/
+.env
+.env.local
+projects/
+*.log
+.DS_Store

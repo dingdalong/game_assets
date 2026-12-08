@@ -1,0 +1,208 @@
+/**
+ * Shared types between PixelForge Studio frontend and backend.
+ */
+
+export type Direction8 = 'S' | 'SW' | 'W' | 'NW' | 'N' | 'NE' | 'E' | 'SE'
+
+/** Ordered 8 directions matching standard RPG / Godot compass layout */
+export const DIRECTIONS_8: readonly Direction8[] = [
+  'S',
+  'SW',
+  'W',
+  'NW',
+  'N',
+  'NE',
+  'E',
+  'SE',
+] as const
+
+/** 5 canonical directions used when 5+Mirror symmetry mode is active */
+export const CANONICAL_5: readonly Direction8[] = ['S', 'SE', 'E', 'NE', 'N'] as const
+
+/** Map mirrored directions to their horizontal source */
+export const MIRROR_SOURCE: Partial<Record<Direction8, Direction8>> = {
+  SW: 'SE',
+  W: 'E',
+  NW: 'NE',
+}
+
+export const DIRECTION_LABELS_ZH: Record<Direction8, string> = {
+  S: '南 (正前)',
+  SW: '西南 (左下)',
+  W: '西 (左侧)',
+  NW: '西北 (左上)',
+  N: '北 (正背)',
+  NE: '东北 (右上)',
+  E: '东 (右侧)',
+  SE: '东南 (右下)',
+}
+
+export const DIRECTION_ANGLES_EN: Record<Direction8, string> = {
+  S: 'facing straight forward toward the camera (South / front view)',
+  SW: 'three-quarter front-left view facing down-left (South-West)',
+  W: 'strict side profile facing left (West)',
+  NW: 'three-quarter back-left view facing up-left (North-West)',
+  N: 'facing straight away from the camera showing the back (North / rear view)',
+  NE: 'three-quarter back-right view facing up-right (North-East)',
+  E: 'strict side profile facing right (East)',
+  SE: 'three-quarter front-right view facing down-right (South-East)',
+}
+
+export type SpriteSize = 32 | 48 | 64 | 96 | 128
+export type PixelTier = 'retro' | 'hd'
+export type PerspectiveMode = 'topdown_34' | 'isometric' | 'rpg_classic'
+export type PixelArtStyle =
+  | 'snes_16bit'
+  | 'gba_modern'
+  | 'hd_2d'
+  | 'dark_fantasy'
+  | 'cyberpunk_neon'
+  | 'chibi_cute'
+  | 'gameboy_retro'
+
+export type DirectionMode = 'mirror_5' | 'full_8'
+export type WalkFrameCount = 4 | 6
+export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
+
+export type GeminiImageModel =
+  | 'gemini-nano-banana-2.1'
+  | 'gemini-3-pro-image'
+  | 'gemini-3.1-flash-lite-image'
+
+export type GeminiTextModel =
+  | 'gemini-4-hydrogen'
+  | 'gemini-4-neon'
+  | 'gemini-4-argon'
+  | 'gemini-3.5-flash-lite'
+
+export type GeminiVideoModel = 'gemini-omni-1.2-flash'
+
+export interface ModelSettings {
+  imageModel: GeminiImageModel
+  textModel: GeminiTextModel
+  videoModel: GeminiVideoModel
+  imageSize: '1K' | '2K'
+}
+
+export interface CharacterConfig {
+  prompt: string
+  style: PixelArtStyle
+  perspective: PerspectiveMode
+  spriteSize: SpriteSize
+  directionMode: DirectionMode
+  walkFrameCount: WalkFrameCount
+  /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
+  referenceImageDataUrl?: string | null
+}
+
+/** Structured character sheet locked by Gemini 4 Hydrogen before image generation */
+export interface CharacterBible {
+  name: string
+  englishPrompt: string
+  silhouetteSummary: string
+  colorPalette: string[]
+  outfitDetails: string
+  accessoriesAndWeapons: string
+  proportionsNote: string
+  isAsymmetrical: boolean
+  recommendedChromaHex: ChromaKeyColor
+  negativeConstraints: string
+}
+
+export interface PixelProcessConfig {
+  /** Enable automatic chroma-key floodfill background removal */
+  removeBackground: boolean
+  /** Hex color used for background removal (or 'auto' to sample corners) */
+  chromaHex: ChromaKeyColor | 'auto'
+  /** Color distance tolerance (0-180) */
+  chromaTolerance: number
+  /** Despill strength for removing magenta/green halo on outline edges (0-100) */
+  despillStrength: number
+  /** Downsample high-res AI output into crisp logical pixel grid */
+  quantizeToGrid: boolean
+  /** Target pixel sprite canvas size */
+  targetSize: SpriteSize
+  /** Sampling strategy when collapsing cells to target pixels */
+  sampleMethod: 'majority' | 'median' | 'center'
+  /** Lock all 8 directions to a shared unified color palette */
+  lockGlobalPalette: boolean
+  /** Max colors in unified palette (8-64) */
+  maxColors: number
+  /** Align character feet to consistent bottom-center baseline across every frame */
+  alignFeetBaseline: boolean
+  /** Bottom padding in target pixels from canvas bottom edge */
+  footMarginPx: number
+  /** Optional 1px crisp dark pixel outline around character */
+  addOutline: boolean
+  outlineColor: string
+}
+
+export interface FrameOffset {
+  dx: number
+  dy: number
+}
+
+export interface CostMetrics {
+  imageCalls: number
+  textCalls: number
+  videoCalls: number
+  estimatedUsd: number
+}
+
+export interface StudioStatusResponse {
+  configured: boolean
+  keySource: 'env' | 'local_file' | 'none'
+  maskedKey: string | null
+  models: ModelSettings
+  sdkVersion: string
+}
+
+export interface MasterConceptResult {
+  interactionId: string
+  imageDataUrl: string
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  estimatedCostUsd: number
+}
+
+export interface TurnaroundResult {
+  interactionId: string
+  sheetDataUrl: string
+  /** Number of columns in the returned turnaround strip */
+  columns: number
+  /** Which directions are laid out left-to-right in sheetDataUrl */
+  sheetDirections: Direction8[]
+  chromaHex: ChromaKeyColor
+  estimatedCostUsd: number
+}
+
+export interface WalkStripResult {
+  direction: Direction8
+  interactionId: string
+  stripDataUrl: string
+  cols: number
+  rows: number
+  frameCount: WalkFrameCount
+  chromaHex: ChromaKeyColor
+  estimatedCostUsd: number
+}
+
+export interface OmniVideoResult {
+  interactionId: string
+  videoDataUrl: string
+  durationSec: number
+  resolution: '360p' | '720p' | '1080p'
+  estimatedCostUsd: number
+}
+
+export interface QAFrameReport {
+  overallScore: number
+  consistencyScore: number
+  silhouetteScore: number
+  issues: {
+    direction: Direction8 | 'ALL'
+    severity: 'info' | 'warn' | 'error'
+    message: string
+  }[]
+  suggestion: string
+}

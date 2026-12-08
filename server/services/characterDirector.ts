@@ -1,0 +1,239 @@
+import type {
+  CharacterBible,
+  CharacterConfig,
+  ChromaKeyColor,
+  ModelSettings,
+  QAFrameReport,
+} from '../../shared/types.js'
+import {
+  createGeminiClient,
+  extractTextFromInteraction,
+  parseDataUrl,
+  toUserInput,
+} from './geminiClient.js'
+
+const STYLE_LABELS: Record<CharacterConfig['style'], string> = {
+  snes_16bit: '16-bit SNES/Chrono Trigger crisp pixel art with vibrant shading and dark colored outlines',
+  gba_modern: 'modern indie GBA-era pixel art (like Celeste / Eastward / Sea of Stars) with rich hue-shifted shading',
+  hd_2d: 'Octopath Traveler HD-2D retro sprite pixel art with clear silhouette and detailed pixel texture',
+  dark_fantasy: 'dark fantasy grim pixel art (like Blasphemous / Hyper Light Drifter) with moody contrast',
+  cyberpunk_neon: 'cyberpunk sci-fi pixel art with sharp neon accent pixels and sleek silhouettes',
+  chibi_cute: 'cute 2.5-head chibi JRPG pixel art (like Stardew Valley / MapleStory classic) with readable charm',
+  gameboy_retro: 'authentic 8-bit/16-bit retro handheld pixel art with tight limited color palette and bold forms',
+}
+
+const PERSPECTIVE_LABELS: Record<CharacterConfig['perspective'], string> = {
+  topdown_34: 'top-down 3/4 RPG game camera angle (~35-degree downward tilt, classic action-RPG perspective)',
+  isometric: 'true 2:1 isometric tactical RPG camera perspective (~30-degree dimetric view)',
+  rpg_classic: 'classic JRPG top-down overworld sprite angle (slight overhead view, clear head and feet)',
+}
+
+const CHARACTER_BIBLE_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: 'Short catchy character title in Chinese or English' },
+    englishPrompt: {
+      type: 'string',
+      description:
+        'Detailed English visual description of the character appearance, clothing, hair, gear, and pixel art style. Must NOT mention any background scene, ground, shadows, or text.',
+    },
+    silhouetteSummary: {
+      type: 'string',
+      description: 'Key silhouette landmarks that must remain identical across all 8 angles',
+    },
+    colorPalette: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '6 to 10 exact hex color codes (e.g. #2B3A67) defining the locked character palette',
+    },
+    outfitDetails: {
+      type: 'string',
+      description: 'Exact front, side, and back outfit details (cloak, belt, boots, hair back) so 360 views stay consistent',
+    },
+    accessoriesAndWeapons: {
+      type: 'string',
+      description: 'Held items/weapons/gear with explicit left-hand/right-hand or back placement, or "None"',
+    },
+    proportionsNote: {
+      type: 'string',
+      description: 'Head-to-body ratio and pixel proportions suited to the target sprite resolution',
+    },
+    isAsymmetrical: {
+      type: 'boolean',
+      description: 'True if the character has clearly different left vs right elements (e.g. sword in right hand, shield in left)',
+    },
+    recommendedChromaHex: {
+      type: 'string',
+      enum: ['#FF00FF', '#00FF00', '#00FFFF'],
+      description:
+        'Pick #FF00FF (magenta) by default; pick #00FF00 (green) if the character wears pink/magenta/purple; pick #00FFFF (cyan) if character uses both green and magenta.',
+    },
+    negativeConstraints: {
+      type: 'string',
+      description: 'Comma-separated things to avoid (e.g. ground shadow, gradient background, anti-aliasing blur, text labels)',
+    },
+  },
+  required: [
+    'name',
+    'englishPrompt',
+    'silhouetteSummary',
+    'colorPalette',
+    'outfitDetails',
+    'accessoriesAndWeapons',
+    'proportionsNote',
+    'isAsymmetrical',
+    'recommendedChromaHex',
+    'negativeConstraints',
+  ],
+}
+
+export async function buildCharacterBible(
+  config: CharacterConfig,
+  settings: ModelSettings
+): Promise<CharacterBible> {
+  const ai = createGeminiClient()
+
+  const isHdPixel = config.spriteSize >= 64
+  const densityNote = isHdPixel
+    ? `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical HD pixels (high-detail HD-2D / 32-bit modern indie pixel art like Octopath Traveler, Blasphemous, Metal Slug, or Owlboy — use 3.5 to 4-head heroic proportions, layered cloth folds, multi-tone metallic/hair shading ramps, expressive eyes/face, ornate weapon/armor trim, and 16 to 32 rich cohesive colors while keeping every pixel edge crisp with zero blur).`
+    : `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical retro pixels (classic compact 16-bit SNES/GBA silhouette — bold, iconic, readable forms with 8 to 16 tight colors; avoid microscopic noise that dissolves at ${config.spriteSize}px).`
+
+  const directive = `You are a Principal Pixel Art Director designing a game-ready 8-directional character sprite.
+Convert the user's request into a strict, locked Character Bible JSON so an image generation model can reproduce the EXACT same character across all 8 compass angles and walk animation frames without drift.
+
+Target specifications:
+- Art Style: ${STYLE_LABELS[config.style]}
+- Camera Perspective: ${PERSPECTIVE_LABELS[config.perspective]}
+- ${densityNote}
+- User Description: """${config.prompt}"""
+
+Rules:
+1. Explicitly describe BACK and SIDE details (back of hair, cape/backpack, boots) so North / NE / NW views don't invent random features.
+2. Specify an exact ${isHdPixel ? '10-16' : '6-10'} color hex palette.
+3. Choose recommendedChromaHex that has MAXIMUM contrast against the character's palette:
+   - Prefer "#FF00FF" unless the character uses pink/purple/magenta tones.
+   - If the character uses pink/purple/magenta, choose "#00FF00" (unless character is mostly bright green, then choose "#00FFFF").
+4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.`
+
+  const input: Array<Record<string, unknown>> = []
+  if (config.referenceImageDataUrl) {
+    const parsed = parseDataUrl(config.referenceImageDataUrl)
+    input.push({
+      type: 'image',
+      data: parsed.data,
+      mime_type: parsed.mime_type,
+    })
+    input.push({
+      type: 'text',
+      text: `${directive}\n\nAlso analyze the attached reference image closely and faithfully preserve the character's identity, colors, hairstyle, and outfit in the Character Bible.`,
+    })
+  } else {
+    input.push({ type: 'text', text: directive })
+  }
+
+  const interaction = await ai.interactions.create({
+    model: settings.textModel,
+    input: toUserInput(input) as never,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: CHARACTER_BIBLE_SCHEMA,
+    } as never,
+    store: false,
+  })
+
+  const rawText = extractTextFromInteraction(interaction)
+  const parsed = JSON.parse(rawText) as Partial<CharacterBible>
+
+  const validChroma: ChromaKeyColor =
+    parsed.recommendedChromaHex === '#00FF00' || parsed.recommendedChromaHex === '#00FFFF'
+      ? parsed.recommendedChromaHex
+      : '#FF00FF'
+
+  return {
+    name: parsed.name || '像素冒险者',
+    englishPrompt: parsed.englishPrompt || config.prompt,
+    silhouetteSummary: parsed.silhouetteSummary || 'Clear full-body pixel character silhouette',
+    colorPalette:
+      Array.isArray(parsed.colorPalette) && parsed.colorPalette.length > 0
+        ? parsed.colorPalette
+        : ['#1E293B', '#E2E8F0', '#38BDF8', '#F59E0B', '#92400E', '#FDE68A'],
+    outfitDetails: parsed.outfitDetails || parsed.englishPrompt || config.prompt,
+    accessoriesAndWeapons: parsed.accessoriesAndWeapons || 'None',
+    proportionsNote: parsed.proportionsNote || `Readable proportions tailored for ${config.spriteSize}x${config.spriteSize} pixel grid`,
+    isAsymmetrical: Boolean(parsed.isAsymmetrical),
+    recommendedChromaHex: validChroma,
+    negativeConstraints:
+      parsed.negativeConstraints ||
+      'cast shadow, ground shadow, checkerboard, gradient background, anti-aliased blur, text labels, UI frame',
+  }
+}
+
+const QA_SCHEMA = {
+  type: 'object',
+  properties: {
+    overallScore: { type: 'number', description: '0 to 100 quality score' },
+    consistencyScore: { type: 'number', description: '0 to 100 character identity consistency across rows' },
+    silhouetteScore: { type: 'number', description: '0 to 100 pixel readability and cleanliness' },
+    issues: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          direction: {
+            type: 'string',
+            enum: ['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE', 'ALL'],
+          },
+          severity: { type: 'string', enum: ['info', 'warn', 'error'] },
+          message: { type: 'string', description: 'Concise issue description in Chinese' },
+        },
+        required: ['direction', 'severity', 'message'],
+      },
+    },
+    suggestion: { type: 'string', description: 'Actionable next-step improvement advice in Chinese' },
+  },
+  required: ['overallScore', 'consistencyScore', 'silhouetteScore', 'issues', 'suggestion'],
+}
+
+export async function evaluateSpriteSheetQA(
+  sheetDataUrl: string,
+  bible: CharacterBible,
+  settings: ModelSettings
+): Promise<QAFrameReport> {
+  const ai = createGeminiClient()
+  const parsedImg = parseDataUrl(sheetDataUrl)
+
+  const interaction = await ai.interactions.create({
+    model: settings.textModel,
+    input: toUserInput([
+      {
+        type: 'image',
+        data: parsedImg.data,
+        mime_type: parsedImg.mime_type,
+      },
+      {
+        type: 'text',
+        text: `Inspect this 8-direction pixel art walk sprite sheet (rows top-to-bottom are S, SW, W, NW, N, NE, E, SE; columns are walk animation frames) for character "${bible.name}".
+Expected character design: ${bible.englishPrompt}. Outfit: ${bible.outfitDetails}.
+Evaluate visual consistency, direction accuracy, walk motion smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
+      },
+    ]) as never,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: QA_SCHEMA,
+    } as never,
+    store: false,
+  })
+
+  const rawText = extractTextFromInteraction(interaction)
+  return JSON.parse(rawText) as QAFrameReport
+}
+
+export function getStylePromptText(style: CharacterConfig['style']): string {
+  return STYLE_LABELS[style]
+}
+
+export function getPerspectivePromptText(perspective: CharacterConfig['perspective']): string {
+  return PERSPECTIVE_LABELS[perspective]
+}
