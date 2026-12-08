@@ -4,28 +4,39 @@ import type {
   CharacterConfig,
   ChromaKeyColor,
   Direction8,
+  FrameOffset,
   MasterConceptResult,
   ModelSettings,
   MotionClipMeta,
   MotionLoopMode,
   OmniVideoResult,
+  PixelProcessConfig,
+  ProjectManifest,
   QAFrameReport,
+  SavedProjectSummary,
   StudioStatusResponse,
+  StudioWorkspaceConfig,
+  SyncExportFilePayload,
+  SyncExportResult,
   TurnaroundResult,
   WalkStripResult,
 } from '@shared/types'
 
-async function postJson<T>(url: string, body: unknown): Promise<T> {
+async function requestJson<T>(url: string, method: string, body?: unknown): Promise<T> {
   const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   const data = (await resp.json().catch(() => ({}))) as { error?: string } & T
   if (!resp.ok) {
     throw new Error(data.error || `请求失败 (${resp.status})`)
   }
   return data
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  return requestJson<T>(url, 'POST', body)
 }
 
 export async function fetchStudioStatus(): Promise<StudioStatusResponse> {
@@ -169,4 +180,197 @@ export async function deleteCustomMotionApi(id: string): Promise<void> {
     const data = (await resp.json().catch(() => ({}))) as { error?: string }
     throw new Error(data.error || `删除自定义动作失败 (${resp.status})`)
   }
+}
+
+// --- Studio Workspace Config & Folder-Based Character Asset Persistence ---
+
+export async function fetchStudioWorkspaceConfig(): Promise<StudioWorkspaceConfig> {
+  const data = await requestJson<{ config: StudioWorkspaceConfig }>('/api/studio-config', 'GET')
+  return data.config
+}
+
+export async function saveStudioWorkspaceConfig(
+  patch: Partial<StudioWorkspaceConfig>
+): Promise<StudioWorkspaceConfig> {
+  const data = await requestJson<{ config: StudioWorkspaceConfig }>('/api/studio-config', 'PUT', patch)
+  return data.config
+}
+
+export async function fetchSavedProjects(): Promise<SavedProjectSummary[]> {
+  const data = await requestJson<{ projects: SavedProjectSummary[] }>('/api/projects', 'GET')
+  return Array.isArray(data.projects) ? data.projects : []
+}
+
+export async function apiCreateProject(params: {
+  id?: string
+  name: string
+  tags?: string[]
+  config: CharacterConfig
+  bible?: CharacterBible | null
+  chromaHex?: ChromaKeyColor
+  masterInteractionId?: string
+  processConfig: PixelProcessConfig
+  pinnedActions?: ActionType[]
+  actionFps?: Record<ActionType, number>
+}): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>('/api/projects', params)
+  return data.project
+}
+
+export async function apiLoadProject(id: string): Promise<ProjectManifest> {
+  const data = await requestJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}`,
+    'GET'
+  )
+  return data.project
+}
+
+export async function apiUpdateProjectMeta(
+  id: string,
+  patch: {
+    name?: string
+    tags?: string[]
+    config?: CharacterConfig
+    bible?: CharacterBible | null
+    chromaHex?: ChromaKeyColor
+    masterInteractionId?: string
+    processConfig?: PixelProcessConfig
+    pinnedActions?: ActionType[]
+    actionFps?: Record<ActionType, number>
+    actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+    previewDataUrl?: string
+  }
+): Promise<ProjectManifest> {
+  const data = await requestJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.project
+}
+
+export async function apiDuplicateProject(id: string, name?: string): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/duplicate`,
+    { name }
+  )
+  return data.project
+}
+
+export async function apiDeleteProject(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiSaveProjectMaster(
+  id: string,
+  params: {
+    imageDataUrl: string
+    previewDataUrl?: string
+    label?: string
+    skipHistory?: boolean
+  }
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/master`,
+    params
+  )
+  return data.project
+}
+
+export async function apiSaveProjectTurnaround(
+  id: string,
+  sheetDataUrl: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/turnaround`,
+    { sheetDataUrl }
+  )
+  return data.project
+}
+
+export async function apiSaveProjectAnchor(
+  id: string,
+  params: {
+    direction: Direction8
+    imageDataUrl: string
+    label?: string
+    skipHistory?: boolean
+  }
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/anchor`,
+    params
+  )
+  return data.project
+}
+
+export async function apiSaveProjectActionDir(
+  id: string,
+  params: {
+    actionType: ActionType
+    direction: Direction8
+    stripDataUrl: string
+    cols: number
+    rows: number
+    frameCount: number
+    videoDataUrl?: string
+    startNorm?: number
+    periodNorm?: number
+    label?: string
+    skipHistory?: boolean
+  }
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/action-dir`,
+    params
+  )
+  return data.project
+}
+
+export async function apiSaveProjectOverride(
+  id: string,
+  params: {
+    actionType: ActionType
+    direction: Direction8
+    frameIdx: number
+    imageDataUrl: string | null
+  }
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/override`,
+    params
+  )
+  return data.project
+}
+
+export async function apiRestoreProjectHistory(
+  id: string,
+  snapshotId: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}/restore`,
+    {}
+  )
+  return data.project
+}
+
+export async function apiDeleteProjectHistory(
+  id: string,
+  snapshotId: string
+): Promise<ProjectManifest> {
+  const data = await requestJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`,
+    'DELETE'
+  )
+  return data.project
+}
+
+export async function apiSyncExportToDisk(params: {
+  projectId?: string | null
+  targetDir: string
+  createSubfolder: boolean
+  subfolderSlug: string
+  files: SyncExportFilePayload[]
+}): Promise<SyncExportResult> {
+  return postJson<SyncExportResult>('/api/sync-export', params)
 }

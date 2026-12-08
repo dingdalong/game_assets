@@ -2,6 +2,7 @@ import { useState } from 'react'
 import {
   CheckCircle2,
   ExternalLink,
+  FolderSync,
   KeyRound,
   Loader2,
   ShieldCheck,
@@ -14,8 +15,10 @@ import type {
   GeminiTextModel,
   ModelSettings,
   StudioStatusResponse,
+  SyncExportConfig,
+  SyncExportPreset,
 } from '@shared/types'
-import { saveStudioSettings, testApiConnection } from '@/lib/api'
+import { saveStudioSettings, saveStudioWorkspaceConfig, testApiConnection } from '@/lib/api'
 
 interface SettingsModalProps {
   open: boolean
@@ -24,6 +27,8 @@ interface SettingsModalProps {
   models: ModelSettings
   onStatusUpdated: (next: StudioStatusResponse) => void
   onModelsChange: (next: ModelSettings) => void
+  syncExportConfig: SyncExportConfig
+  onSyncExportConfigSaved: (next: SyncExportConfig) => void
 }
 
 export function SettingsModal({
@@ -33,8 +38,16 @@ export function SettingsModal({
   models,
   onStatusUpdated,
   onModelsChange,
+  syncExportConfig,
+  onSyncExportConfigSaved,
 }: SettingsModalProps) {
   const [apiKeyInput, setApiKeyInput] = useState('')
+  const [syncDraft, setSyncDraft] = useState<SyncExportConfig>(syncExportConfig)
+  const [prevOpen, setPrevOpen] = useState(open)
+  if (open !== prevOpen) {
+    setPrevOpen(open)
+    if (open) setSyncDraft(syncExportConfig)
+  }
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{
@@ -54,8 +67,15 @@ export function SettingsModal({
         models,
       })
       onStatusUpdated(updated)
+      const wsCfg = await saveStudioWorkspaceConfig({
+        defaultSyncExport: syncDraft,
+      })
+      onSyncExportConfigSaved(wsCfg.defaultSyncExport)
       setApiKeyInput('')
-      setTestResult({ ok: true, message: '配置已保存到本地 .env.local，API Key 仅存于本机服务端。' })
+      setTestResult({
+        ok: true,
+        message: '配置已保存（API Key 仅存于本机 .env.local，同步目录配置已写入 projects/_studio_config.json）。',
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -259,6 +279,58 @@ export function SettingsModal({
                 value={models.videoModel}
                 className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 font-mono text-xs text-slate-400"
               />
+            </div>
+          </div>
+
+          {/* Local Game Engine One-Click Sync Export Directory */}
+          <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-[#0B0E14] p-4">
+            <div className="flex items-center gap-2">
+              <FolderSync className="h-4 w-4 text-emerald-400" />
+              <span className="text-xs font-semibold text-white">
+                默认游戏工程一键同步导出目录
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="sync-target-dir" className="text-[11px] text-slate-400">
+                本地目标文件夹绝对路径（例如 Godot 的 assets/sprites 或 Unity 的 Assets/Sprites）
+              </label>
+              <input
+                id="sync-target-dir"
+                type="text"
+                value={syncDraft.targetDir}
+                onChange={(e) => setSyncDraft({ ...syncDraft, targetDir: e.target.value })}
+                placeholder="/Users/你的用户名/my_godot_game/assets/sprites"
+                className="w-full rounded-lg border border-slate-700 bg-[#111622] px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <span className="text-[11px] text-slate-400">同步内容格式</span>
+                <select
+                  value={syncDraft.preset}
+                  onChange={(e) =>
+                    setSyncDraft({ ...syncDraft, preset: e.target.value as SyncExportPreset })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-[#111622] px-3 py-1.5 text-xs text-slate-100 focus:border-emerald-400 focus:outline-none"
+                >
+                  <option value="godot4">Godot 4 套装（透明总表 PNG + .tres + 设定卡）</option>
+                  <option value="unity_phaser">Unity / Phaser 套装（总表 PNG + Atlas JSON + 设定卡）</option>
+                  <option value="all">全格式完整同步（PNG + .tres + JSON + 单帧 + GIF）</option>
+                </select>
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-xs text-slate-200">
+                <span>按角色自动建子目录 (&lt;slug&gt;/)</span>
+                <input
+                  type="checkbox"
+                  checked={syncDraft.createSubfolder}
+                  onChange={(e) =>
+                    setSyncDraft({ ...syncDraft, createSubfolder: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-emerald-400"
+                />
+              </label>
             </div>
           </div>
 

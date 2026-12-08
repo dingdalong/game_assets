@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import {
   CANONICAL_5,
@@ -15,20 +15,41 @@ import {
   type ModelSettings,
   type MotionClipMeta,
   type PixelProcessConfig,
+  type ProjectHistoryEntry,
+  type ProjectManifest,
   type QAFrameReport,
+  type SavedProjectSummary,
   type StudioStatusResponse,
+  type SyncExportConfig,
+  type SyncExportResult,
 } from '@shared/types'
 import {
+  apiCreateProject,
+  apiDeleteProject,
+  apiDeleteProjectHistory,
+  apiDuplicateProject,
   apiEditMaster,
   apiEvaluateQA,
   apiGenerateMaster,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
+  apiLoadProject,
+  apiRestoreProjectHistory,
+  apiSaveProjectActionDir,
+  apiSaveProjectAnchor,
+  apiSaveProjectMaster,
+  apiSaveProjectOverride,
+  apiSaveProjectTurnaround,
+  apiSyncExportToDisk,
+  apiUpdateProjectMeta,
   fetchMotionLibrary,
+  fetchSavedProjects,
   fetchStudioStatus,
+  fetchStudioWorkspaceConfig,
+  saveStudioWorkspaceConfig,
 } from '@/lib/api'
-import type { ExportActionPayload } from '@/lib/exporters'
+import { buildSyncExportFiles, type ExportActionPayload } from '@/lib/exporters'
 import { DEMO_PRESETS, generateDemoPack, type DemoPreset } from '@/lib/demoSprites'
 import { loadRealAiDemoSuite, REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
 import {
@@ -44,8 +65,9 @@ import {
   pixelBufferToDataUrl,
   sliceDataUrlToBuffers,
 } from '@/lib/pixelEngine'
-import { HeaderBar, type StudioStep } from '@/components/HeaderBar'
+import { HeaderBar, type SaveIndicatorState, type StudioStep } from '@/components/HeaderBar'
 import { SettingsModal } from '@/components/SettingsModal'
+import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
 import { ConceptStage } from '@/components/ConceptStage'
 import { TurnaroundStage } from '@/components/TurnaroundStage'
 import {
@@ -53,6 +75,18 @@ import {
   type CachedDirVideo,
   type DirProgressInfo,
 } from '@/components/AnimationStudioStage'
+
+async function fetchUrlAsDataUrl(url: string): Promise<string> {
+  const resp = await fetch(url)
+  if (!resp.ok) throw new Error(`加载资产文件失败 (${resp.status})`)
+  const blob = await resp.blob()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('读取资产数据失败'))
+    reader.readAsDataURL(blob)
+  })
+}
 
 const DEFAULT_CONFIG: CharacterConfig = {
   prompt: DEMO_PRESETS[0].prompt,
@@ -97,6 +131,24 @@ export default function App() {
   })
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [libraryOpen, setLibraryOpen] = useState(false)
+  const [libraryInitialTab, setLibraryInitialTab] = useState<'library' | 'history'>('library')
+  const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([])
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null)
+  const [activeProjectName, setActiveProjectName] = useState<string>(DEMO_PRESETS[0].bible.name)
+  const [activeHistory, setActiveHistory] = useState<ProjectHistoryEntry[]>([])
+  const [saveState, setSaveState] = useState<SaveIndicatorState>('demo')
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
+  const [syncExportConfig, setSyncExportConfig] = useState<SyncExportConfig>({
+    targetDir: '',
+    preset: 'godot4',
+    createSubfolder: true,
+  })
+  const [lastSyncResult, setLastSyncResult] = useState<SyncExportResult | null>(null)
+  const hydratingRef = useRef(false)
+  const activeProjectIdRef = useRef<string | null>(null)
+  activeProjectIdRef.current = activeProjectId
+
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [busyLabel, setBusyLabel] = useState('')
@@ -166,7 +218,162 @@ export default function App() {
     }
   }
 
-  // Load initial backend status, 3D motion catalog & auto-hydrate Demo Knight
+  const refreshSavedProjects = async () => {
+    try {
+      const list = await fetchSavedProjects()
+      setSavedProjects(list)
+      return list
+    } catch {
+      return [] as SavedProjectSummary[]
+    }
+  }
+
+  const hydrateProjectFromManifest = async (manifest: ProjectManifest) => {
+    hydratingRef.current = true
+    try {
+      const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
+      const ver = encodeURIComponent(manifest.updatedAt)
+
+      // 1. Master + Turnaround
+      let masterUrl: string | null = null
+      let masterBuf: PixelBuffer | null = null
+      if (manifest.assets.hasMaster) {
+        masterUrl = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
+        masterBuf = await dataUrlToPixelBuffer(masterUrl)
+      }
+      let turnaroundUrl: string | null = null
+      if (manifest.assets.hasTurnaround) {
+        turnaroundUrl = await fetchUrlAsDataUrl(`${assetBase}/turnaround.png?v=${ver}`).catch(
+          () => null
+        )
+      }
+
+      // 2. Per-direction Anchors
+      const loadedAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
+      const loadedAnchorUrls: Partial<Record<Direction8, string>> = {}
+      if (masterBuf && masterUrl) {
+        loadedAnchors.S = masterBuf
+        loadedAnchorUrls.S = masterUrl
+      }
+      await Promise.all(
+        (Object.entries(manifest.assets.anchors || {}) as [Direction8, string][]).map(
+          async ([dir, rel]) => {
+            if (!rel) return
+            try {
+              const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
+              loadedAnchorUrls[dir] = url
+              loadedAnchors[dir] = await dataUrlToPixelBuffer(url)
+            } catch {
+              // Skip missing file gracefully
+            }
+          }
+        )
+      )
+
+      // 3. Per-action Strips + Cached MP4 URLs
+      const loadedFrames: Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>> = {
+        walk: {},
+        run: {},
+      }
+      const loadedVideos: Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>> = {
+        walk: {},
+        run: {},
+      }
+      const actionTasks: Promise<void>[] = []
+      for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
+        if (!loadedFrames[act]) loadedFrames[act] = {}
+        if (!loadedVideos[act]) loadedVideos[act] = {}
+        for (const [dir, ref] of Object.entries(dirMap || {}) as [Direction8, NonNullable<typeof dirMap>[Direction8]][]) {
+          if (!ref) continue
+          actionTasks.push(
+            (async () => {
+              try {
+                const stripUrl = await fetchUrlAsDataUrl(`${assetBase}/${ref.file}?v=${ver}`)
+                const tiles = await sliceDataUrlToBuffers(stripUrl, ref.cols, ref.rows)
+                loadedFrames[act][dir] = tiles.slice(0, ref.frameCount)
+                if (ref.videoFile) {
+                  loadedVideos[act][dir] = {
+                    videoUrl: `${assetBase}/${ref.videoFile}?v=${ver}`,
+                    startNorm: ref.startNorm,
+                    periodNorm: ref.periodNorm,
+                  }
+                }
+              } catch {
+                // Skip unreadable strip
+              }
+            })()
+          )
+        }
+      }
+      await Promise.all(actionTasks)
+
+      // 4. Manual Pixel Frame Overrides
+      const loadedOverrides: Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>> = {
+        walk: {},
+        run: {},
+      }
+      const overrideTasks: Promise<void>[] = []
+      for (const [act, dirMap] of Object.entries(manifest.assets.overrides || {})) {
+        if (!loadedOverrides[act]) loadedOverrides[act] = {}
+        for (const [dir, frameMap] of Object.entries(dirMap || {}) as [
+          Direction8,
+          Record<number, string>,
+        ][]) {
+          if (!loadedOverrides[act][dir]) loadedOverrides[act][dir] = {}
+          for (const [idxStr, rel] of Object.entries(frameMap || {})) {
+            const fIdx = Number(idxStr)
+            overrideTasks.push(
+              (async () => {
+                try {
+                  const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
+                  loadedOverrides[act][dir]![fIdx] = await dataUrlToPixelBuffer(url)
+                } catch {
+                  // Ignore missing override
+                }
+              })()
+            )
+          }
+        }
+      }
+      await Promise.all(overrideTasks)
+
+      setActiveProjectId(manifest.id)
+      setActiveProjectName(manifest.name)
+      setActiveHistory(manifest.history || [])
+      setLastSavedAt(manifest.updatedAt)
+      setSaveState('saved')
+      setLastSyncResult(null)
+      setActivePresetId('')
+      setConfig(manifest.config)
+      setBible(manifest.bible)
+      setChromaHex(manifest.chromaHex)
+      setMasterInteractionId(manifest.masterInteractionId)
+      setProcessConfig(manifest.processConfig)
+      setPinnedActions(
+        manifest.pinnedActions?.length ? manifest.pinnedActions : [...DEFAULT_STUDIO_ACTIONS]
+      )
+      setActiveAction(manifest.pinnedActions?.[0] || 'walk')
+      setActionFps({ walk: 10, run: 14, ...(manifest.actionFps || {}) })
+      setActionOffsets({ walk: {}, run: {}, ...(manifest.actionOffsets || {}) })
+      setRawMasterBuf(masterBuf)
+      setRawMasterDataUrl(masterUrl)
+      setRawTurnaroundSheetUrl(turnaroundUrl)
+      setRawAnchors(loadedAnchors)
+      setRawAnchorsDataUrl(loadedAnchorUrls)
+      setRawActionFrames(loadedFrames)
+      setActionCachedVideos(loadedVideos)
+      setActionManualOverrides(loadedOverrides)
+      setActionDirProgress({ walk: {}, run: {} })
+      setQaReport(null)
+    } finally {
+      // Allow React state commit to settle before re-enabling debounced metadata auto-save
+      window.setTimeout(() => {
+        hydratingRef.current = false
+      }, 150)
+    }
+  }
+
+  // Load initial backend status, 3D motion catalog, workspace config, saved projects & restore last character
   useEffect(() => {
     void (async () => {
       try {
@@ -183,12 +390,73 @@ export default function App() {
 
     void refreshMotionLibrary()
 
-    void loadDemoCharacter(
-      DEMO_PRESETS[0].id,
-      DEFAULT_CONFIG.walkFrameCount,
-      DEFAULT_CONFIG.spriteSize
-    )
+    void (async () => {
+      try {
+        const [wsCfg, projects] = await Promise.all([
+          fetchStudioWorkspaceConfig(),
+          refreshSavedProjects(),
+        ])
+        setSyncExportConfig(wsCfg.defaultSyncExport)
+        if (
+          wsCfg.lastOpenedProjectId &&
+          projects.some((p) => p.id === wsCfg.lastOpenedProjectId)
+        ) {
+          const loaded = await apiLoadProject(wsCfg.lastOpenedProjectId)
+          await hydrateProjectFromManifest(loaded)
+          return
+        }
+      } catch {
+        // Fall back seamlessly to Demo showcase if API is offline
+      }
+
+      await loadDemoCharacter(
+        DEMO_PRESETS[0].id,
+        DEFAULT_CONFIG.walkFrameCount,
+        DEFAULT_CONFIG.spriteSize
+      )
+    })()
   }, [])
+
+  // Debounced lightweight metadata auto-save (600ms) whenever editing a saved character folder
+  useEffect(() => {
+    if (!activeProjectId || hydratingRef.current) return
+    const projId = activeProjectId
+    setSaveState('saving')
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const updated = await apiUpdateProjectMeta(projId, {
+            name: activeProjectName,
+            config,
+            bible,
+            chromaHex,
+            masterInteractionId,
+            processConfig,
+            pinnedActions,
+            actionFps,
+            actionOffsets,
+          })
+          setLastSavedAt(updated.updatedAt)
+          setSaveState('saved')
+          void refreshSavedProjects()
+        } catch {
+          setSaveState('error')
+        }
+      })()
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [
+    activeProjectId,
+    activeProjectName,
+    config,
+    bible,
+    chromaHex,
+    masterInteractionId,
+    processConfig,
+    pinnedActions,
+    actionFps,
+    actionOffsets,
+  ])
 
   // Keep targetSize & default playback FPS synced when config changes across steps
   const handleConfigChange = (next: CharacterConfig) => {
@@ -210,6 +478,13 @@ export default function App() {
   }
 
   const handleSelectPreset = (preset: DemoPreset) => {
+    setActiveProjectId(null)
+    setActiveProjectName(preset.bible.name)
+    setActiveHistory([])
+    setSaveState('demo')
+    setLastSavedAt(null)
+    setLastSyncResult(null)
+    void saveStudioWorkspaceConfig({ lastOpenedProjectId: null }).catch(() => {})
     setActivePresetId(preset.id)
     setActiveAction('walk')
     setActionDirProgress({ walk: {}, run: {} })
@@ -246,6 +521,7 @@ export default function App() {
       const realSuite = await loadRealAiDemoSuite(presetId)
       if (realSuite) {
         const m = realSuite.manifest
+        setActiveProjectName(m.bible.name)
         setBible(m.bible)
         setChromaHex(m.chromaHex)
         setMasterInteractionId(m.masterInteractionId)
@@ -282,6 +558,7 @@ export default function App() {
 
     // 2. Fallback to procedural demo sprite pack
     const pack = generateDemoPack(presetId, frameCount, spriteSize)
+    setActiveProjectName(pack.preset.bible.name)
     setBible(pack.preset.bible)
     setChromaHex(pack.preset.bible.recommendedChromaHex)
     setRawMasterBuf(pack.rawMaster)
@@ -599,6 +876,278 @@ export default function App() {
     }))
   }
 
+  // Ensure a real `projects/<id>/` folder exists before persisting paid AI generations or edits
+  const ensurePersistentProject = async (opts?: {
+    suggestedName?: string
+    nextBible?: CharacterBible | null
+    nextChroma?: ChromaKeyColor
+    nextInteractionId?: string
+  }): Promise<string | null> => {
+    if (activeProjectIdRef.current) return activeProjectIdRef.current
+    try {
+      const name = opts?.suggestedName || opts?.nextBible?.name || activeProjectName || '未命名角色'
+      const created = await apiCreateProject({
+        name,
+        config,
+        bible: opts?.nextBible !== undefined ? opts.nextBible : bible,
+        chromaHex: opts?.nextChroma || chromaHex,
+        masterInteractionId: opts?.nextInteractionId ?? masterInteractionId,
+        processConfig,
+        pinnedActions,
+        actionFps,
+      })
+      activeProjectIdRef.current = created.id
+      setActiveProjectId(created.id)
+      setActiveProjectName(created.name)
+      setActiveHistory(created.history)
+      setLastSavedAt(created.updatedAt)
+      setSaveState('saved')
+      setActivePresetId('')
+      void refreshSavedProjects()
+      return created.id
+    } catch {
+      setSaveState('error')
+      return null
+    }
+  }
+
+  const applySavedManifestMeta = (manifest: ProjectManifest) => {
+    setActiveHistory(manifest.history || [])
+    setLastSavedAt(manifest.updatedAt)
+    setSaveState('saved')
+    void refreshSavedProjects()
+  }
+
+  // --- Character Library Actions ---
+  const handleCreateBlankProject = async () => {
+    setErrorBanner(null)
+    const blankConfig: CharacterConfig = {
+      ...DEFAULT_CONFIG,
+      prompt: '',
+      referenceImageDataUrl: null,
+    }
+    const created = await apiCreateProject({
+      name: `新角色 ${savedProjects.length + 1}`,
+      config: blankConfig,
+      bible: null,
+      chromaHex: '#00FF00',
+      processConfig: DEFAULT_PROCESS_CONFIG,
+      pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
+      actionFps: { walk: 10, run: 14 },
+    })
+    await hydrateProjectFromManifest(created)
+    setActiveStep('concept')
+    void refreshSavedProjects()
+  }
+
+  const handleSaveCurrentAsProject = async () => {
+    setErrorBanner(null)
+    setSaveState('saving')
+    try {
+      const baseName = bible?.name || activeProjectName || '未命名角色'
+      const created = await apiCreateProject({
+        name: activeProjectId ? `${baseName} 副本` : baseName,
+        config,
+        bible,
+        chromaHex,
+        masterInteractionId,
+        processConfig,
+        pinnedActions,
+        actionFps,
+      })
+      let latest = created
+      if (rawMasterDataUrl) {
+        const previewDataUrl = processedMaster ? pixelBufferToDataUrl(processedMaster) : undefined
+        latest = await apiSaveProjectMaster(created.id, {
+          imageDataUrl: rawMasterDataUrl,
+          previewDataUrl,
+          skipHistory: true,
+        })
+      }
+      if (rawTurnaroundSheetUrl) {
+        latest = await apiSaveProjectTurnaround(created.id, rawTurnaroundSheetUrl)
+      }
+      for (const dir of DIRECTIONS_8) {
+        const url = rawAnchorsDataUrl[dir]
+        if (url) {
+          latest = await apiSaveProjectAnchor(created.id, {
+            direction: dir,
+            imageDataUrl: url,
+            skipHistory: true,
+          })
+        }
+      }
+      for (const [act, dirMap] of Object.entries(rawActionFrames)) {
+        for (const [dir, frames] of Object.entries(dirMap || {}) as [Direction8, PixelBuffer[]][]) {
+          if (!frames || frames.length === 0) continue
+          const stripUrl = pixelBufferToDataUrl(composeSpriteSheet([frames]))
+          const cachedVid = actionCachedVideos[act]?.[dir]
+          const videoDataUrl =
+            cachedVid?.videoUrl?.startsWith('data:') ? cachedVid.videoUrl : undefined
+          latest = await apiSaveProjectActionDir(created.id, {
+            actionType: act,
+            direction: dir,
+            stripDataUrl: stripUrl,
+            cols: frames.length,
+            rows: 1,
+            frameCount: frames.length,
+            videoDataUrl,
+            startNorm: cachedVid?.startNorm,
+            periodNorm: cachedVid?.periodNorm,
+            skipHistory: true,
+          })
+        }
+      }
+      for (const [act, dirMap] of Object.entries(actionManualOverrides)) {
+        for (const [dir, frameMap] of Object.entries(dirMap || {}) as [
+          Direction8,
+          Record<number, PixelBuffer>,
+        ][]) {
+          for (const [idxStr, buf] of Object.entries(frameMap || {})) {
+            latest = await apiSaveProjectOverride(created.id, {
+              actionType: act,
+              direction: dir,
+              frameIdx: Number(idxStr),
+              imageDataUrl: pixelBufferToDataUrl(buf),
+            })
+          }
+        }
+      }
+      activeProjectIdRef.current = latest.id
+      setActiveProjectId(latest.id)
+      setActiveProjectName(latest.name)
+      setActiveHistory(latest.history)
+      setLastSavedAt(latest.updatedAt)
+      setSaveState('saved')
+      setActivePresetId('')
+      await refreshSavedProjects()
+    } catch (err) {
+      setSaveState('error')
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleSelectSavedProject = async (id: string) => {
+    setErrorBanner(null)
+    try {
+      const manifest = await apiLoadProject(id)
+      await hydrateProjectFromManifest(manifest)
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleRenameProject = async (id: string, nextName: string) => {
+    try {
+      const updated = await apiUpdateProjectMeta(id, { name: nextName })
+      if (id === activeProjectId) {
+        setActiveProjectName(updated.name)
+        setLastSavedAt(updated.updatedAt)
+      }
+      await refreshSavedProjects()
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleDuplicateProject = async (id: string) => {
+    try {
+      await apiDuplicateProject(id)
+      await refreshSavedProjects()
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleDeleteProject = async (id: string) => {
+    try {
+      await apiDeleteProject(id)
+      const remaining = await refreshSavedProjects()
+      if (id === activeProjectId) {
+        if (remaining[0]) {
+          const next = await apiLoadProject(remaining[0].id)
+          await hydrateProjectFromManifest(next)
+        } else {
+          setActiveProjectId(null)
+          setActiveHistory([])
+          setSaveState('demo')
+          await loadDemoCharacter(
+            DEMO_PRESETS[0].id,
+            DEFAULT_CONFIG.walkFrameCount,
+            DEFAULT_CONFIG.spriteSize
+          )
+        }
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleRestoreHistory = async (snapshotId: string) => {
+    if (!activeProjectId) return
+    setErrorBanner(null)
+    try {
+      const restored = await apiRestoreProjectHistory(activeProjectId, snapshotId)
+      await hydrateProjectFromManifest(restored)
+      await refreshSavedProjects()
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleDeleteHistory = async (snapshotId: string) => {
+    if (!activeProjectId) return
+    try {
+      const updated = await apiDeleteProjectHistory(activeProjectId, snapshotId)
+      setActiveHistory(updated.history)
+      await refreshSavedProjects()
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleSaveSyncExportConfig = async (next: SyncExportConfig) => {
+    const saved = await saveStudioWorkspaceConfig({ defaultSyncExport: next })
+    setSyncExportConfig(saved.defaultSyncExport)
+  }
+
+  const handleSyncExportToDisk = async (
+    override?: SyncExportConfig
+  ): Promise<SyncExportResult | null> => {
+    setErrorBanner(null)
+    const cfg = override || syncExportConfig
+    if (!cfg.targetDir.trim()) {
+      setSettingsOpen(true)
+      return null
+    }
+    const activeMeta = motionCatalog.find((m) => m.id === activeAction)
+    const isActiveLoop =
+      (activeMeta?.loopMode ?? (activeAction === 'death' ? 'oneshot_hold' : 'loop')) === 'loop'
+    const { slug, files } = await buildSyncExportFiles({
+      characterName: activeProjectName || bible?.name || 'pixel_hero',
+      bible,
+      masterSheet: activeProcessed.masterSheet,
+      framesByDir: activeProcessed.framesByDir,
+      frameSize: processConfig.targetSize,
+      frameCount: config.walkFrameCount,
+      fps: actionFps[activeAction] ?? 10,
+      actionType: activeAction,
+      loop: isActiveLoop,
+      extraActions: extraExportActions,
+      preset: cfg.preset,
+    })
+    const result = await apiSyncExportToDisk({
+      projectId: activeProjectId,
+      targetDir: cfg.targetDir,
+      createSubfolder: cfg.createSubfolder,
+      subfolderSlug: slug,
+      files,
+    })
+    setLastSyncResult(result)
+    void refreshSavedProjects()
+    return result
+  }
+
   // --- Step 1: Generate South Master ---
   const handleGenerateMaster = async (presetId?: string) => {
     setErrorBanner(null)
@@ -618,6 +1167,7 @@ export default function App() {
       const res = await apiGenerateMaster({ config, models })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setBible(res.bible)
+      setActiveProjectName(res.bible.name)
       setChromaHex(res.chromaHex)
       setMasterInteractionId(res.interactionId)
       setRawMasterBuf(buf)
@@ -631,6 +1181,31 @@ export default function App() {
       setActionCachedVideos({ walk: {}, run: {} })
       setQaReport(null)
       addCost({ textCalls: 1, imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+
+      // Auto-persist master image to local character folder (auto-snapshots previous master into history/)
+      const projId = await ensurePersistentProject({
+        suggestedName: res.bible.name,
+        nextBible: res.bible,
+        nextChroma: res.chromaHex,
+        nextInteractionId: res.interactionId,
+      })
+      if (projId) {
+        const previewPx = processSpriteBatch([buf], {
+          ...processConfig,
+          chromaHex: processConfig.chromaHex === 'auto' ? res.chromaHex : processConfig.chromaHex,
+        }).frames[0]
+        const updated = await apiSaveProjectMaster(projId, {
+          imageDataUrl: res.imageDataUrl,
+          previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
+          label: '重新生成正面定妆图前留档',
+        })
+        await apiSaveProjectAnchor(projId, {
+          direction: 'S',
+          imageDataUrl: res.imageDataUrl,
+          skipHistory: true,
+        })
+        applySavedManifestMeta(updated)
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     } finally {
@@ -661,6 +1236,22 @@ export default function App() {
       setRawAnchors((prev) => ({ ...prev, S: buf }))
       setRawAnchorsDataUrl((prev) => ({ ...prev, S: res.imageDataUrl }))
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+
+      const projId = await ensurePersistentProject({ nextInteractionId: res.interactionId })
+      if (projId) {
+        const previewPx = processSpriteBatch([buf], resolvedProcessConfig).frames[0]
+        const updated = await apiSaveProjectMaster(projId, {
+          imageDataUrl: res.imageDataUrl,
+          previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
+          label: `局部微调「${instruction.slice(0, 14)}」前留档`,
+        })
+        await apiSaveProjectAnchor(projId, {
+          direction: 'S',
+          imageDataUrl: res.imageDataUrl,
+          skipHistory: true,
+        })
+        applySavedManifestMeta(updated)
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     } finally {
@@ -714,6 +1305,23 @@ export default function App() {
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextAnchorUrls)
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+
+      const projId = await ensurePersistentProject()
+      if (projId) {
+        await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
+        let latest: ProjectManifest | null = null
+        for (const dir of res.sheetDirections) {
+          const url = nextAnchorUrls[dir]
+          if (url) {
+            latest = await apiSaveProjectAnchor(projId, {
+              direction: dir,
+              imageDataUrl: url,
+              label: `重新生成转向表 (${dir}) 前留档`,
+            })
+          }
+        }
+        if (latest) applySavedManifestMeta(latest)
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     } finally {
@@ -744,6 +1352,22 @@ export default function App() {
         setRawMasterDataUrl(res.imageDataUrl)
       }
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+
+      const projId = await ensurePersistentProject()
+      if (projId) {
+        const updated = await apiSaveProjectAnchor(projId, {
+          direction: dir,
+          imageDataUrl: res.imageDataUrl,
+          label: `单向重刷 ${dir} 锚点前留档`,
+        })
+        if (dir === 'S') {
+          await apiSaveProjectMaster(projId, {
+            imageDataUrl: res.imageDataUrl,
+            label: '单向重刷南向 S 前留档',
+          })
+        }
+        applySavedManifestMeta(updated)
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     } finally {
@@ -775,6 +1399,21 @@ export default function App() {
       })
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextUrls)
+      if (activeProjectIdRef.current) {
+        const projId = activeProjectIdRef.current
+        await apiSaveProjectTurnaround(projId, dataUrl)
+        let latest: ProjectManifest | null = null
+        for (const d of dirs) {
+          if (nextUrls[d]) {
+            latest = await apiSaveProjectAnchor(projId, {
+              direction: d,
+              imageDataUrl: nextUrls[d]!,
+              label: `导入外部转向图 (${d}) 前留档`,
+            })
+          }
+        }
+        if (latest) applySavedManifestMeta(latest)
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     }
@@ -896,6 +1535,25 @@ export default function App() {
               ? { videoCalls: 1, estimatedUsd: res.estimatedCostUsd }
               : { imageCalls: 1, estimatedUsd: res.estimatedCostUsd }
           )
+
+          // Auto-save generated action strip + raw Omni MP4 into projects/<id>/actions/ (with rollback history!)
+          const projId = await ensurePersistentProject()
+          if (projId) {
+            const cm = res.cycleMeta
+            const updated = await apiSaveProjectActionDir(projId, {
+              actionType: action,
+              direction: dir,
+              stripDataUrl: res.stripDataUrl,
+              cols: res.cols,
+              rows: res.rows,
+              frameCount: res.frameCount,
+              videoDataUrl: res.videoDataUrl,
+              startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
+              periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+              label: `重新生成「${activeMeta?.labelZh || action} · ${dir}」前留档`,
+            })
+            applySavedManifestMeta(updated)
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           errors.push({ dir, msg })
@@ -961,6 +1619,16 @@ export default function App() {
       existing[frameIdx] = offset
       return { ...prev, [activeAction]: { ...actPrev, [dir]: existing } }
     })
+    if (activeProjectIdRef.current) {
+      void apiSaveProjectOverride(activeProjectIdRef.current, {
+        actionType: activeAction,
+        direction: dir,
+        frameIdx,
+        imageDataUrl: pixelBufferToDataUrl(buf),
+      })
+        .then(applySavedManifestMeta)
+        .catch(() => setSaveState('error'))
+    }
   }
 
   const handleResetFrameEdit = (dir: Direction8, frameIdx: number) => {
@@ -977,6 +1645,16 @@ export default function App() {
       arr[frameIdx] = { dx: 0, dy: 0 }
       return { ...prev, [activeAction]: { ...actPrev, [dir]: arr } }
     })
+    if (activeProjectIdRef.current) {
+      void apiSaveProjectOverride(activeProjectIdRef.current, {
+        actionType: activeAction,
+        direction: dir,
+        frameIdx,
+        imageDataUrl: null,
+      })
+        .then(applySavedManifestMeta)
+        .catch(() => setSaveState('error'))
+    }
   }
 
   // --- Import Local MP4 (Veo / Kling / Seedance / Flow) & Zero-Cost Video Trimmer ---
@@ -1034,6 +1712,22 @@ export default function App() {
       ...prev,
       [activeAction]: { ...(prev[activeAction] || {}), [dir]: { status: 'done' } },
     }))
+    if (activeProjectIdRef.current && rawFrames.length > 0) {
+      const stripDataUrl = pixelBufferToDataUrl(composeSpriteSheet([rawFrames]))
+      void apiSaveProjectActionDir(activeProjectIdRef.current, {
+        actionType: activeAction,
+        direction: dir,
+        stripDataUrl,
+        cols: rawFrames.length,
+        rows: 1,
+        frameCount: rawFrames.length,
+        startNorm: windowMeta.startNorm,
+        periodNorm: windowMeta.periodNorm,
+        label: `视频重剪「${activeAction} · ${dir}」前留档`,
+      })
+        .then(applySavedManifestMeta)
+        .catch(() => setSaveState('error'))
+    }
   }
 
   const completedSteps: Record<StudioStep, boolean> = {
@@ -1060,6 +1754,20 @@ export default function App() {
         status={status}
         cost={cost}
         onOpenSettings={() => setSettingsOpen(true)}
+        activeProjectName={activeProjectName || bible?.name || '未命名角色'}
+        activeProjectPreviewUrl={
+          activeProjectId
+            ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl || rawMasterDataUrl
+            : rawMasterDataUrl
+        }
+        savedProjectCount={savedProjects.length}
+        historyCount={activeHistory.length}
+        saveState={saveState}
+        lastSavedAt={lastSavedAt}
+        onOpenLibrary={(tab = 'library') => {
+          setLibraryInitialTab(tab)
+          setLibraryOpen(true)
+        }}
       />
 
       {/* Global Error Toast */}
@@ -1143,7 +1851,7 @@ export default function App() {
             runFramesByDir={hasRunFrames ? processedRun.framesByDir : undefined}
             runFps={actionFps.run ?? 14}
             extraExportActions={extraExportActions}
-            characterName={bible?.name || 'pixel_hero'}
+            characterName={activeProjectName || bible?.name || 'pixel_hero'}
             bible={bible}
             chromaHex={chromaHex}
             framesByDir={activeProcessed.framesByDir}
@@ -1168,9 +1876,38 @@ export default function App() {
             onResetFrameEdit={handleResetFrameEdit}
             onImportVideoForDirection={handleImportVideoForDirection}
             onApplyVideoTrim={handleApplyVideoTrim}
+            syncExportConfig={syncExportConfig}
+            onSaveSyncExportConfig={handleSaveSyncExportConfig}
+            onSyncExportToDisk={handleSyncExportToDisk}
+            lastSyncResult={lastSyncResult}
           />
         )}
       </main>
+
+      {/* Scheme A Slide-Over Character Asset Library & Version History Drawer */}
+      <CharacterLibraryDrawer
+        open={libraryOpen}
+        initialTab={libraryInitialTab}
+        onClose={() => setLibraryOpen(false)}
+        projects={savedProjects}
+        activeProjectId={activeProjectId}
+        activeProjectName={activeProjectName || bible?.name || '未命名角色'}
+        activeHistory={activeHistory}
+        syncTargetDir={syncExportConfig.targetDir}
+        busy={busy}
+        onSelectProject={handleSelectSavedProject}
+        onCreateBlankProject={handleCreateBlankProject}
+        onSaveCurrentAsProject={handleSaveCurrentAsProject}
+        onRenameProject={handleRenameProject}
+        onDuplicateProject={handleDuplicateProject}
+        onDeleteProject={handleDeleteProject}
+        onRestoreHistory={handleRestoreHistory}
+        onDeleteHistory={handleDeleteHistory}
+        onSyncExportCurrent={async () => {
+          await handleSyncExportToDisk()
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       {/* Settings Modal */}
       <SettingsModal
@@ -1184,6 +1921,8 @@ export default function App() {
           if (next.configured) setDemoMode(false)
         }}
         onModelsChange={setModels}
+        syncExportConfig={syncExportConfig}
+        onSyncExportConfigSaved={setSyncExportConfig}
       />
     </div>
   )

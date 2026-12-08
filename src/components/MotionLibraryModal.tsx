@@ -896,7 +896,7 @@ export function MotionLibraryModal({
               )}
 
               <p className="rounded-xl border border-slate-800 bg-[#0B0E14] px-3 py-2 text-[10px] leading-relaxed text-slate-400">
-                合规提示：您自行上传的商业或第三方 `.glb / .bvh` 仅保存在本地 `.cache/custom-motions/` 目录供本机生成，不会被打包进开源分发包。
+                合规提示：您自行上传的商业或第三方 `.glb / .bvh` 仅保存在本地 `library/motions/` 持久目录供本机生成，不会被打包进开源分发包。
               </p>
             </div>
 

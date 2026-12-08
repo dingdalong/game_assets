@@ -9,7 +9,14 @@
 
 import JSZip from 'jszip'
 import { GIFEncoder, quantize, applyPalette } from 'gifenc'
-import { DIRECTIONS_8, type ActionType, type CharacterBible, type Direction8 } from '@shared/types'
+import {
+  DIRECTIONS_8,
+  type ActionType,
+  type CharacterBible,
+  type Direction8,
+  type SyncExportFilePayload,
+  type SyncExportPreset,
+} from '@shared/types'
 import { type PixelBuffer } from './pixelCore'
 import { pixelBufferToCanvas } from './pixelEngine'
 
@@ -384,4 +391,145 @@ export async function exportFullAssetBundleZip(params: {
   }
 
   return zip.generateAsync({ type: 'blob' })
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+/**
+ * Build the flat list of lossless PNG / Godot .tres / Unity Atlas JSON / optional frames & GIF files
+ * ready for one-click direct disk sync into a local game engine project directory.
+ */
+export async function buildSyncExportFiles(params: {
+  characterName: string
+  bible: CharacterBible | null
+  masterSheet: PixelBuffer
+  framesByDir: Record<Direction8, PixelBuffer[]>
+  frameSize: number
+  frameCount: number
+  fps: number
+  actionType?: ActionType
+  loop?: boolean
+  extraActions?: ExportActionPayload[]
+  preset: SyncExportPreset
+}): Promise<{ slug: string; files: SyncExportFilePayload[] }> {
+  const {
+    characterName,
+    bible,
+    masterSheet,
+    framesByDir,
+    frameSize,
+    frameCount,
+    fps,
+    actionType = 'walk',
+    loop = true,
+    extraActions = [],
+    preset,
+  } = params
+
+  const slug = slugifyName(characterName)
+  const allActions: ExportActionPayload[] = [
+    { actionType, masterSheet, framesByDir, frameCount, fps, loop },
+    ...extraActions.filter((a) => a.actionType !== actionType),
+  ]
+  const multiAction = allActions.length > 1
+  const files: SyncExportFilePayload[] = []
+  const sheetSpecs: MultiActionSheetSpec[] = []
+
+  for (const act of allActions) {
+    const sheetFilename = multiAction
+      ? `${slug}_${act.actionType}_8dir_${frameSize}px.png`
+      : `${slug}_${act.actionType}_8dir_${frameSize}px.png`
+    sheetSpecs.push({
+      actionType: act.actionType,
+      sheetFilename,
+      frameSize,
+      frameCount: act.frameCount,
+      fps: act.fps,
+      loop: act.loop ?? true,
+    })
+
+    const pngBlob = await pixelBufferToPngBlob(act.masterSheet)
+    files.push({
+      relativePath: sheetFilename,
+      encoding: 'base64',
+      content: await blobToBase64(pngBlob),
+    })
+
+    if (preset === 'unity_phaser' || preset === 'all') {
+      const atlas = buildAtlasJson({
+        characterName,
+        sheetFilename,
+        frameSize,
+        frameCount: act.frameCount,
+        fps: act.fps,
+        actionType: act.actionType,
+      })
+      files.push({
+        relativePath: `${slug}_${act.actionType}_atlas.json`,
+        encoding: 'utf8',
+        content: `${JSON.stringify(atlas, null, 2)}\n`,
+      })
+    }
+  }
+
+  if (preset === 'godot4' || preset === 'all') {
+    const [primarySpec, ...otherSpecs] = sheetSpecs
+    const tres = buildGodot4SpriteFramesTres({
+      sheetFilename: primarySpec.sheetFilename,
+      frameSize: primarySpec.frameSize,
+      frameCount: primarySpec.frameCount,
+      fps: primarySpec.fps,
+      actionType: primarySpec.actionType,
+      loop: primarySpec.loop,
+      extraActions: otherSpecs,
+    })
+    files.push({
+      relativePath: `${slug}_godot4.tres`,
+      encoding: 'utf8',
+      content: tres,
+    })
+  }
+
+  if (bible) {
+    files.push({
+      relativePath: `${slug}_bible.json`,
+      encoding: 'utf8',
+      content: `${JSON.stringify(bible, null, 2)}\n`,
+    })
+  }
+
+  if (preset === 'all') {
+    for (const act of allActions) {
+      for (const dir of DIRECTIONS_8) {
+        const dirFrames = act.framesByDir[dir] || []
+        for (let i = 0; i < dirFrames.length; i++) {
+          const frameBlob = await pixelBufferToPngBlob(dirFrames[i])
+          files.push({
+            relativePath: `frames/${act.actionType}/${dir.toLowerCase()}/${slug}_${act.actionType}_${dir.toLowerCase()}_${String(i + 1).padStart(2, '0')}.png`,
+            encoding: 'base64',
+            content: await blobToBase64(frameBlob),
+          })
+        }
+        if (dirFrames.length > 0) {
+          const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, 4)
+          files.push({
+            relativePath: `gifs/${slug}_${act.actionType}_${dir.toLowerCase()}.gif`,
+            encoding: 'base64',
+            content: await blobToBase64(gifBlob),
+          })
+        }
+      }
+    }
+  }
+
+  return { slug, files }
 }

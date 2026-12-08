@@ -1,4 +1,6 @@
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { PNG } from 'pngjs'
 import {
@@ -38,6 +40,7 @@ import {
   renderPuppetMotionFrame,
 } from '../../../server/services/motionTemplates'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
+import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
 import {
   parseBvhSkeleton,
   parseGlbSkeleton,
@@ -837,5 +840,133 @@ Frame Time: 0.1
     expect(multiTres).toContain('"loop": true,\n"name": &"walk_e"')
     // Explicit idle_e should appear only once (no duplicate synthetic 1-frame idle_e!)
     expect(multiTres.match(/"name": &"idle_e"/g)).toHaveLength(1)
+  })
+
+  it('persists folder-based character assets, auto-snapshots & restores history, blocks unsafe export paths, and sync-exports to disk', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-proj-test-'))
+    const tmpExport = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-export-test-'))
+    try {
+      const store = createProjectStore(tmpRoot)
+
+      const makePngDataUrl = (r: number, g: number, b: number) => {
+        const p = new PNG({ width: 8, height: 8 })
+        for (let i = 0; i < 8 * 8 * 4; i += 4) {
+          p.data[i] = r
+          p.data[i + 1] = g
+          p.data[i + 2] = b
+          p.data[i + 3] = 255
+        }
+        return `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+      }
+
+      const created = store.createProject({
+        name: 'Cyber Ronin',
+        config: {
+          prompt: 'cyberpunk samurai',
+          style: 'cyberpunk_neon',
+          perspective: 'topdown_34',
+          spriteSize: 96,
+          directionMode: 'mirror_5',
+          walkFrameCount: 8,
+          walkEngine: 'video_omni',
+          videoResolution: '720p',
+          sourceRenderMode: 'native_pixel',
+          useMultiViewVideoRef: true,
+          useMotionTemplate: true,
+        },
+        bible: null,
+        chromaHex: '#00FF00',
+        processConfig: {
+          removeBackground: true,
+          chromaHex: 'auto',
+          chromaTolerance: 72,
+          despillStrength: 65,
+          quantizeToGrid: true,
+          targetSize: 96,
+          sampleMethod: 'majority',
+          lockGlobalPalette: true,
+          maxColors: 48,
+          alignFeetBaseline: true,
+          footMarginPx: 2,
+          addOutline: false,
+          outlineColor: '#1E1C2A',
+        },
+      })
+      expect(created.id).toBe('cyber_ronin')
+      expect(store.listProjects()).toHaveLength(1)
+
+      // 1. Save master v1 (red), then overwrite with master v2 (blue) -> v1 must auto-snapshot into history!
+      const redUrl = makePngDataUrl(220, 20, 20)
+      const blueUrl = makePngDataUrl(20, 60, 220)
+      store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
+      const afterV2 = store.saveProjectMaster(created.id, {
+        imageDataUrl: blueUrl,
+        label: '重绘定妆前留档',
+      })
+      expect(afterV2.history).toHaveLength(1)
+      expect(afterV2.history[0].kind).toBe('master')
+
+      // Confirm active master.png is blue
+      const activeMasterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
+      expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[2]).toBe(220)
+
+      // 2. Restore v1 (red) -> active master becomes red AND v2 (blue) is auto-snapshotted before restore!
+      const afterRestore = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
+      expect(afterRestore.history).toHaveLength(2)
+      expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[0]).toBe(220)
+
+      // 3. Rolling retention guard: never exceeds 20 snapshots on disk
+      for (let k = 0; k < 22; k++) {
+        store.saveProjectAnchor(created.id, {
+          direction: 'E',
+          imageDataUrl: makePngDataUrl(k * 10, 100, 150),
+          label: `锚点留档 ${k}`,
+        })
+      }
+      const capped = store.loadProject(created.id)!
+      expect(capped.history.length).toBeLessThanOrEqual(20)
+
+      // 4. Path traversal & OS system directory security checks
+      expect(store.resolveProjectAssetFile(created.id, '../_studio_config.json')).toBeNull()
+      expect(() => validateSyncTargetDir('/etc')).toThrow(/安全拦截/)
+      expect(() => validateSyncTargetDir('relative/path')).toThrow(/绝对路径/)
+      expect(() =>
+        store.syncExportToDisk({
+          projectId: created.id,
+          targetDir: tmpExport,
+          createSubfolder: true,
+          subfolderSlug: 'cyber_ronin',
+          files: [{ relativePath: '../escape.txt', encoding: 'utf8', content: 'bad' }],
+        })
+      ).toThrow(/非法导出子路径/)
+
+      // 5. Real one-click sync export to disk writes files & records lastSyncedAt/Dir on manifest
+      const syncRes = store.syncExportToDisk({
+        projectId: created.id,
+        targetDir: tmpExport,
+        createSubfolder: true,
+        subfolderSlug: 'cyber_ronin',
+        files: [
+          { relativePath: 'cyber_ronin_walk_8dir_96px.png', encoding: 'base64', content: redUrl },
+          { relativePath: 'cyber_ronin_godot4.tres', encoding: 'utf8', content: '[gd_resource]\n' },
+        ],
+      })
+      expect(syncRes.ok).toBe(true)
+      expect(syncRes.writtenFiles).toHaveLength(2)
+      expect(fs.existsSync(path.join(syncRes.outputDir, 'cyber_ronin_walk_8dir_96px.png'))).toBe(true)
+      expect(fs.existsSync(path.join(syncRes.outputDir, 'cyber_ronin_godot4.tres'))).toBe(true)
+      const reloaded = store.loadProject(created.id)!
+      expect(reloaded.lastSyncedDir).toBe(syncRes.outputDir)
+
+      // 6. Duplicate & delete
+      const copy = store.duplicateProject(created.id, 'Cyber Ronin Alt')
+      expect(copy.id).not.toBe(created.id)
+      expect(store.listProjects()).toHaveLength(2)
+      expect(store.deleteProject(copy.id)).toBe(true)
+      expect(store.listProjects()).toHaveLength(1)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+      fs.rmSync(tmpExport, { recursive: true, force: true })
+    }
   })
 })

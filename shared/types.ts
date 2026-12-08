@@ -324,3 +324,99 @@ export interface QAFrameReport {
   }[]
   suggestion: string
 }
+
+export type SyncExportPreset = 'godot4' | 'unity_phaser' | 'all'
+
+export interface SyncExportConfig {
+  targetDir: string
+  preset: SyncExportPreset
+  createSubfolder: boolean
+}
+
+export interface StudioWorkspaceConfig {
+  defaultSyncExport: SyncExportConfig
+  lastOpenedProjectId?: string | null
+}
+
+export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
+
+export interface ProjectHistoryEntry {
+  id: string
+  kind: ProjectHistoryKind
+  label: string
+  createdAt: string
+  direction?: Direction8
+  actionType?: ActionType
+  cols?: number
+  rows?: number
+  frameCount?: number
+  hasVideo?: boolean
+  previewUrl: string
+}
+
+export interface ProjectActionStripRef {
+  file: string
+  cols: number
+  rows: number
+  frameCount: number
+  videoFile?: string
+  startNorm?: number
+  periodNorm?: number
+}
+
+export interface ProjectAssetIndex {
+  hasMaster: boolean
+  hasTurnaround: boolean
+  anchors: Partial<Record<Direction8, string>>
+  actions: Record<ActionType, Partial<Record<Direction8, ProjectActionStripRef>>>
+  overrides: Record<ActionType, Partial<Record<Direction8, Record<number, string>>>>
+}
+
+export interface ProjectManifest {
+  version: 2
+  id: string
+  name: string
+  tags: string[]
+  createdAt: string
+  updatedAt: string
+  config: CharacterConfig
+  bible: CharacterBible | null
+  chromaHex: ChromaKeyColor
+  masterInteractionId?: string
+  processConfig: PixelProcessConfig
+  pinnedActions: ActionType[]
+  actionFps: Record<ActionType, number>
+  actionOffsets: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+  assets: ProjectAssetIndex
+  history: ProjectHistoryEntry[]
+  lastSyncedAt?: string
+  lastSyncedDir?: string
+}
+
+export interface SavedProjectSummary {
+  id: string
+  name: string
+  tags: string[]
+  createdAt: string
+  updatedAt: string
+  spriteSize: SpriteSize
+  directionMode: DirectionMode
+  actionCounts: Record<string, number>
+  historyCount: number
+  previewUrl?: string
+  lastSyncedAt?: string
+  lastSyncedDir?: string
+}
+
+export interface SyncExportFilePayload {
+  relativePath: string
+  encoding: 'base64' | 'utf8'
+  content: string
+}
+
+export interface SyncExportResult {
+  ok: boolean
+  outputDir: string
+  writtenFiles: { relativePath: string; bytes: number }[]
+  syncedAt: string
+}

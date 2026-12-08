@@ -8,6 +8,7 @@ import {
   FileImage,
   Film,
   FlipHorizontal2,
+  FolderSync,
   Gamepad2,
   Keyboard,
   Loader2,
@@ -44,6 +45,9 @@ import {
   type PixelProcessConfig,
   type QAFrameReport,
   type SpriteSize,
+  type SyncExportConfig,
+  type SyncExportPreset,
+  type SyncExportResult,
   type WalkFrameCount,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
@@ -127,6 +131,10 @@ interface AnimationStudioStageProps {
     frameCount: WalkFrameCount,
     windowMeta: { startNorm: number; periodNorm: number }
   ) => void
+  syncExportConfig: SyncExportConfig
+  onSaveSyncExportConfig: (next: SyncExportConfig) => Promise<void>
+  onSyncExportToDisk: (override?: SyncExportConfig) => Promise<SyncExportResult | null>
+  lastSyncResult?: SyncExportResult | null
 }
 
 type ArenaTheme = 'meadow' | 'dungeon' | 'checker' | 'darkgrid'
@@ -255,6 +263,10 @@ export function AnimationStudioStage({
   onResetFrameEdit,
   onImportVideoForDirection,
   onApplyVideoTrim,
+  syncExportConfig,
+  onSaveSyncExportConfig,
+  onSyncExportToDisk,
+  lastSyncResult,
 }: AnimationStudioStageProps) {
   const frameCount = config.walkFrameCount
   const frameSize = processConfig.targetSize
@@ -312,6 +324,9 @@ export function AnimationStudioStage({
   const [matrixPlaying, setMatrixPlaying] = useState(true)
   const [gifDir, setGifDir] = useState<Direction8>('S')
   const [exporting, setExporting] = useState<string | null>(null)
+  const [editingSyncDir, setEditingSyncDir] = useState(false)
+  const [syncDirInput, setSyncDirInput] = useState(syncExportConfig.targetDir)
+  const [syncError, setSyncError] = useState<string | null>(null)
 
   // Modals
   const [motionLibraryOpen, setMotionLibraryOpen] = useState(false)
@@ -753,6 +768,29 @@ export function AnimationStudioStage({
         extraActions: extraExportActions,
       })
       triggerDownloadBlob(blob, `${slug}_8dir_bundle.zip`)
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const handleSyncExport = async () => {
+    setSyncError(null)
+    const dir = (editingSyncDir ? syncDirInput : syncExportConfig.targetDir).trim()
+    if (!dir) {
+      setEditingSyncDir(true)
+      setSyncDirInput(syncExportConfig.targetDir)
+      return
+    }
+    setExporting('sync')
+    try {
+      const nextCfg: SyncExportConfig = { ...syncExportConfig, targetDir: dir }
+      if (dir !== syncExportConfig.targetDir) {
+        await onSaveSyncExportConfig(nextCfg)
+      }
+      setEditingSyncDir(false)
+      await onSyncExportToDisk(nextCfg)
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : String(err))
     } finally {
       setExporting(null)
     }
@@ -1690,6 +1728,97 @@ export function AnimationStudioStage({
                     </div>
                     <Download className="h-4 w-4 shrink-0" />
                   </button>
+
+                  {/* One-Click Direct Sync Export to Local Game Engine Folder */}
+                  <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-[#0B0E14] p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                        <FolderSync className="h-3.5 w-3.5 text-emerald-400" />
+                        一键同步到游戏工程目录
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { id: 'godot4', label: 'Godot' },
+                            { id: 'unity_phaser', label: 'Unity' },
+                            { id: 'all', label: '全格式' },
+                          ] as { id: SyncExportPreset; label: string }[]
+                        ).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() =>
+                              void onSaveSyncExportConfig({ ...syncExportConfig, preset: p.id })
+                            }
+                            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                              syncExportConfig.preset === p.id
+                                ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
+                                : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {editingSyncDir || !syncExportConfig.targetDir ? (
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={syncDirInput}
+                          onChange={(e) => setSyncDirInput(e.target.value)}
+                          placeholder="/Users/你的用户名/my_game/assets/sprites"
+                          className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-[#111622] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder-slate-500 focus:border-emerald-400 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={Boolean(exporting) || !syncDirInput.trim()}
+                          onClick={() => void handleSyncExport()}
+                          className="cursor-pointer rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                        >
+                          {exporting === 'sync' ? '同步中...' : '保存并同步'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSyncDirInput(syncExportConfig.targetDir)
+                            setEditingSyncDir(true)
+                          }}
+                          title="点击修改同步目录"
+                          className="min-w-0 flex-1 truncate rounded-lg border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-left font-mono text-[10px] text-slate-300 hover:border-slate-700"
+                        >
+                          {syncExportConfig.targetDir}
+                          {syncExportConfig.createSubfolder ? `/${slug}` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(exporting)}
+                          onClick={() => void handleSyncExport()}
+                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                        >
+                          {exporting === 'sync' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FolderSync className="h-3.5 w-3.5" />
+                          )}
+                          立即同步
+                        </button>
+                      </div>
+                    )}
+
+                    {syncError && (
+                      <p className="text-[10px] text-rose-300">{syncError}</p>
+                    )}
+                    {lastSyncResult && !syncError && (
+                      <p className="truncate text-[10px] text-emerald-300">
+                        ✓ 已写入 {lastSyncResult.writtenFiles.length} 个文件至 {lastSyncResult.outputDir}
+                      </p>
+                    )}
+                  </div>
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <button

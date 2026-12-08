@@ -28,7 +28,26 @@ import {
   listMotionLibrary,
   registerCustomMotion,
 } from './services/motionLibrary.js'
-import { deleteProject, listProjects, loadProject, saveProject } from './storage/projectStore.js'
+import {
+  createProject,
+  deleteHistorySnapshot,
+  deleteProject,
+  duplicateProject,
+  getStudioConfig,
+  listProjects,
+  loadProject,
+  resolveProjectAssetFile,
+  restoreHistorySnapshot,
+  saveProjectActionDir,
+  saveProjectAnchor,
+  saveProjectMaster,
+  saveProjectOverride,
+  saveProjectTurnaround,
+  syncExportToDisk,
+  updateProjectMetadata,
+  updateStudioConfig,
+  type ProjectMetadataPatch,
+} from './storage/projectStore.js'
 import type {
   ActionType,
   CharacterBible,
@@ -37,7 +56,10 @@ import type {
   Direction8,
   ModelSettings,
   MotionLoopMode,
+  PixelProcessConfig,
   StudioStatusResponse,
+  StudioWorkspaceConfig,
+  SyncExportFilePayload,
 } from '../shared/types.js'
 
 const app = express()
@@ -390,32 +412,216 @@ app.post('/api/generate/omni-video', async (req, res) => {
   }
 })
 
-// Local project persistence
+// Studio Workspace Config (Default Sync Export Directory & Last Opened Character)
+app.get('/api/studio-config', (_req, res) => {
+  res.json({ config: getStudioConfig() })
+})
+
+app.put('/api/studio-config', (req, res) => {
+  try {
+    const patch = req.body as Partial<StudioWorkspaceConfig>
+    const config = updateStudioConfig(patch)
+    res.json({ config })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+// Local Folder-Based Character Asset Persistence (`projects/<id>/`)
 app.get('/api/projects', (_req, res) => {
   res.json({ projects: listProjects() })
 })
 
-app.post('/api/projects/:id', (req, res) => {
+app.post('/api/projects', (req, res) => {
   try {
-    const summary = saveProject(req.params.id, req.body as Record<string, unknown>)
-    res.json(summary)
+    const body = req.body as {
+      id?: string
+      name: string
+      tags?: string[]
+      config: CharacterConfig
+      bible?: CharacterBible | null
+      chromaHex?: ChromaKeyColor
+      masterInteractionId?: string
+      processConfig: PixelProcessConfig
+      pinnedActions?: ActionType[]
+      actionFps?: Record<ActionType, number>
+    }
+    const project = createProject(body)
+    updateStudioConfig({ lastOpenedProjectId: project.id })
+    res.json({ project })
   } catch (err) {
-    res.status(500).json({ error: String(err) })
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
   }
 })
 
 app.get('/api/projects/:id', (req, res) => {
-  const data = loadProject(req.params.id)
-  if (!data) {
-    res.status(404).json({ error: '项目不存在' })
+  const project = loadProject(req.params.id)
+  if (!project) {
+    res.status(404).json({ error: '角色资产不存在' })
     return
   }
-  res.json(data)
+  updateStudioConfig({ lastOpenedProjectId: project.id })
+  res.json({ project })
+})
+
+app.patch('/api/projects/:id', (req, res) => {
+  try {
+    const project = updateProjectMetadata(req.params.id, req.body as ProjectMetadataPatch)
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.post('/api/projects/:id/duplicate', (req, res) => {
+  try {
+    const { name } = (req.body || {}) as { name?: string }
+    const project = duplicateProject(req.params.id, name)
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
 })
 
 app.delete('/api/projects/:id', (req, res) => {
   const ok = deleteProject(req.params.id)
   res.json({ ok })
+})
+
+// Individual binary asset persistence endpoints (auto-snapshots previous files into history/)
+app.post('/api/projects/:id/master', (req, res) => {
+  try {
+    const project = saveProjectMaster(
+      req.params.id,
+      req.body as {
+        imageDataUrl: string
+        previewDataUrl?: string
+        label?: string
+        skipHistory?: boolean
+      }
+    )
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.post('/api/projects/:id/turnaround', (req, res) => {
+  try {
+    const { sheetDataUrl } = req.body as { sheetDataUrl: string }
+    const project = saveProjectTurnaround(req.params.id, sheetDataUrl)
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.post('/api/projects/:id/anchor', (req, res) => {
+  try {
+    const project = saveProjectAnchor(
+      req.params.id,
+      req.body as {
+        direction: Direction8
+        imageDataUrl: string
+        label?: string
+        skipHistory?: boolean
+      }
+    )
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.post('/api/projects/:id/action-dir', (req, res) => {
+  try {
+    const project = saveProjectActionDir(
+      req.params.id,
+      req.body as {
+        actionType: ActionType
+        direction: Direction8
+        stripDataUrl: string
+        cols: number
+        rows: number
+        frameCount: number
+        videoDataUrl?: string
+        startNorm?: number
+        periodNorm?: number
+        label?: string
+        skipHistory?: boolean
+      }
+    )
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.post('/api/projects/:id/override', (req, res) => {
+  try {
+    const project = saveProjectOverride(
+      req.params.id,
+      req.body as {
+        actionType: ActionType
+        direction: Direction8
+        frameIdx: number
+        imageDataUrl: string | null
+      }
+    )
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+// Version History Restore & Delete
+app.post('/api/projects/:id/history/:snapshotId/restore', (req, res) => {
+  try {
+    const project = restoreHistorySnapshot(req.params.id, req.params.snapshotId)
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.delete('/api/projects/:id/history/:snapshotId', (req, res) => {
+  try {
+    const project = deleteHistorySnapshot(req.params.id, req.params.snapshotId)
+    res.json({ project })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+// Safe Static Binary Asset Streaming inside projects/<id>/
+app.get('/api/projects/:id/asset/{*assetPath}', (req, res) => {
+  const rawParam = (req.params as Record<string, string | string[] | undefined>).assetPath
+  const relPath = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '')
+  const resolved = resolveProjectAssetFile(req.params.id, relPath)
+  if (!resolved) {
+    res.status(404).json({ error: '资产文件不存在' })
+    return
+  }
+  res.setHeader('Content-Type', resolved.mimeType)
+  res.setHeader('Cache-Control', 'no-cache')
+  res.sendFile(resolved.absPath)
+})
+
+// One-Click Local Game Engine Sync Export
+app.post('/api/sync-export', (req, res) => {
+  try {
+    const body = req.body as {
+      projectId?: string | null
+      targetDir: string
+      createSubfolder: boolean
+      subfolderSlug: string
+      files: SyncExportFilePayload[]
+    }
+    const result = syncExportToDisk(body)
+    res.json(result)
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
 })
 
 // Production static fallback if dist/ exists
