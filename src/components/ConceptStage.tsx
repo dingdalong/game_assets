@@ -384,7 +384,8 @@ export function ConceptStage({
               <span className="font-semibold text-slate-300">高级规格参数</span>
               <span className="truncate font-mono text-[10px] text-slate-500">
                 {config.spriteSize}px · {config.walkFrameCount}帧
-                {isOmniMode ? ` Omni ${config.videoResolution || '720p'}` : ''} ·{' '}
+                {isOmniMode ? ` Omni ${config.videoResolution || '720p'}` : ''}
+                {config.sourceRenderMode === 'hd_cel' ? ' · 平涂转像素' : ''} ·{' '}
                 {config.directionMode === 'mirror_5' ? '5向镜像' : '8向独立'} · {currentStyleLabel} ·{' '}
                 {currentPerspLabel}
               </span>
@@ -528,6 +529,72 @@ export function ConceptStage({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Source Render Mode (Native Pixel vs HD-Cel -> Pixel) & Multi-View Video Ref */}
+              <div className="space-y-2 rounded-xl border border-slate-800/90 bg-[#111622]/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-200">
+                    视频源画风与人设锁定
+                  </span>
+                  {config.sourceRenderMode === 'hd_cel' && config.spriteSize < 64 && (
+                    <span className="text-[10px] text-amber-300">建议搭配 96px/128px 使用</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'native_pixel',
+                        title: '原生像素直出（推荐）',
+                        sub: 'AI 直接按像素格绘色块，缩小时五官最清晰',
+                      },
+                      {
+                        id: 'hd_cel',
+                        title: '高清平涂转像素（实验）',
+                        sub: '先出粗描边赛璐璐动画再量化，适合 96px+ 大动作',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (config.sourceRenderMode || 'native_pixel') === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onConfigChange({ ...config, sourceRenderMode: opt.id })}
+                        className={`cursor-pointer rounded-xl border p-2 text-left transition ${
+                          active
+                            ? opt.id === 'hd_cel'
+                              ? 'border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-100'
+                              : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                            : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold">{opt.title}</div>
+                        <div className="mt-0.5 text-[9px] text-slate-400">{opt.sub}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0B0E14] px-2.5 py-2 text-[11px] text-slate-300">
+                  <div>
+                    <div className="font-semibold text-slate-200">
+                      Omni 多图人设参考（S/E/N 三视图锁人设）
+                    </div>
+                    <div className="text-[9px] text-slate-400">
+                      生成动作视频时附加正面/侧面/背面定妆参考，减少细节漂移（$0 额外费用）
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={config.useMultiViewVideoRef ?? true}
+                    onChange={(e) =>
+                      onConfigChange({ ...config, useMultiViewVideoRef: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-cyan-400"
+                  />
+                </label>
               </div>
 
               {/* Direction Strategy */}

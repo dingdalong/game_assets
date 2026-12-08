@@ -6,6 +6,7 @@ import {
   type Direction8,
   type MasterConceptResult,
   type ModelSettings,
+  type SourceRenderMode,
   type TurnaroundResult,
   type WalkStripResult,
 } from '../../shared/types.js'
@@ -27,7 +28,7 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
-import { generateOmniWalkStrip } from './videoWalkPipeline.js'
+import { generateOmniWalkStrip, normalizeOuterChromaDataUrl } from './videoWalkPipeline.js'
 
 const CHROMA_NAMES: Record<ChromaKeyColor, string> = {
   '#FF00FF': 'pure flat solid bright magenta (#FF00FF)',
@@ -35,7 +36,13 @@ const CHROMA_NAMES: Record<ChromaKeyColor, string> = {
   '#00FFFF': 'pure flat solid bright cyan (#00FFFF)',
 }
 
-function buildPixelDensityRule(spriteSize: number): string {
+function buildPixelDensityRule(
+  spriteSize: number,
+  sourceRenderMode: SourceRenderMode = 'native_pixel'
+): string {
+  if (sourceRenderMode === 'hd_cel') {
+    return `Source Render Craft (HD Cel-Shaded Anime -> ${spriteSize}px Pixel Pipeline): Clean 2D hand-drawn Japanese anime game sprite art with bold crisp dark ink outlines (thick enough to survive ${spriteSize}x${spriteSize} quantization), flat solid ungraded color fills, crisp 2-tone hard cel-shading edges, strong readable facial features and eyes, ZERO painterly gradients, ZERO soft airbrush shadows, ZERO bloom or glow haze.`
+  }
   if (spriteSize >= 96) {
     return `Logical Sprite Density: HIGH-DEFINITION HD-2D / 32-bit pixel art designed for ${spriteSize}x${spriteSize} crisp pixels — fine multi-tone shading ramps, metallic specular highlights, layered cloak/fabric folds, intricate hair strands, expressive face, crisp 1px dark colored pixel linework, zero painterly blur.`
   }
@@ -45,10 +52,18 @@ function buildPixelDensityRule(spriteSize: number): string {
   return `Logical Sprite Density: Crisp, bold retro 16-bit pixel forms tailored for compact ${spriteSize}x${spriteSize} game sprite readability.`
 }
 
-function buildBackgroundRules(chromaHex: ChromaKeyColor): string {
+function buildBackgroundRules(
+  chromaHex: ChromaKeyColor,
+  sourceRenderMode: SourceRenderMode = 'native_pixel'
+): string {
+  const craftLine =
+    sourceRenderMode === 'hd_cel'
+      ? `2D CEL-SHADED CRAFT: Bold crisp dark ink outlines, flat solid color regions with hard cel-shaded shadow boundaries (NO soft gradients, NO airbrushed bloom, NO semi-transparent aura), readable silhouette designed for ${chromaHex === '#FF00FF' ? 'clean chroma-key sprite extraction (no magenta/pink fringe on the character)' : 'clean chroma-key sprite extraction'}, no text or labels.`
+      : `PIXEL ART CRAFT: Authentic crisp hard-edged pixel art with clean 1-pixel dark colored outlines, distinct square pixel blocks, readable silhouette designed for ${chromaHex === '#FF00FF' ? 'game sprites (no magenta/pink fringe on the character)' : 'game sprites'}, no blur, no painterly anti-aliasing, no text or labels.`
   return [
-    `BACKGROUND REQUIREMENT: Place the sprite on a 100% uniform, completely flat, unshaded ${CHROMA_NAMES[chromaHex]} background with ZERO gradients, ZERO floor, ZERO drop shadow, ZERO cast shadow, ZERO checkerboard pattern, ZERO vignette, and ZERO border lines.`,
-    `PIXEL ART CRAFT: Authentic crisp hard-edged pixel art with clean 1-pixel dark colored outlines, distinct square pixel blocks, readable silhouette designed for ${chromaHex === '#FF00FF' ? 'game sprites (no magenta/pink fringe on the character)' : 'game sprites'}, no blur, no painterly anti-aliasing, no text or labels.`,
+    `BACKGROUND REQUIREMENT: Place the sprite on a 100% uniform, completely flat, unshaded ${CHROMA_NAMES[chromaHex]} background across the ENTIRE canvas with ZERO left-to-right color drift, ZERO pastel lightening, ZERO gradients, ZERO floor, ZERO drop shadow, ZERO cast shadow, ZERO checkerboard pattern, ZERO vignette, and ZERO border lines.`,
+    `ANTI-SPILL LIGHTING LOCK: Illuminate the character ONLY with clean neutral studio white key light — ZERO background color bounce, ZERO ambient chroma tint, ZERO neon glow/mist/fog from the background bleeding onto the character's shoulders, cloak, hair, or boots.`,
+    craftLine,
   ].join('\n')
 }
 
@@ -61,8 +76,13 @@ export async function generateMasterConcept(
   const chromaHex = bible.recommendedChromaHex
   const styleDesc = getStylePromptText(config.style)
   const perspDesc = getPerspectivePromptText(config.perspective)
+  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const mediumNoun =
+    renderMode === 'hd_cel'
+      ? '2D cel-shaded anime game character sprite'
+      : 'pixel art game character sprite'
 
-  const prompt = `Create ONE single full-body pixel art game character sprite standing in a neutral idle pose, ${DIRECTION_ANGLES_EN.S}.
+  const prompt = `Create ONE single full-body ${mediumNoun} standing in a neutral idle pose, ${DIRECTION_ANGLES_EN.S}.
 
 CHARACTER DESIGN:
 - Character: ${bible.englishPrompt}
@@ -72,12 +92,12 @@ CHARACTER DESIGN:
 - Locked Palette Hex Reference: ${bible.colorPalette.join(', ')}
 
 STYLE & CAMERA:
-- Pixel Art Style: ${styleDesc}
+- Visual Theme: ${styleDesc}
 - Perspective: ${perspDesc}
-- ${buildPixelDensityRule(config.spriteSize)}
+- ${buildPixelDensityRule(config.spriteSize, renderMode)}
 - Framing: Centered horizontally, feet resting near 84% down from the top edge, head clear of top edge with comfortable padding (~14% margin all around). Full body visible from head to boots.
 
-${buildBackgroundRules(chromaHex)}
+${buildBackgroundRules(chromaHex, renderMode)}
 - Avoid: ${bible.negativeConstraints}, multiple characters, cropped feet, cropped head, grid lines.`
 
   const input: Array<Record<string, unknown>> = []
@@ -112,7 +132,7 @@ ${buildBackgroundRules(chromaHex)}
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: normalizeOuterChromaDataUrl(toDataUrl(img.data, img.mimeType), chromaHex),
     bible,
     chromaHex,
     estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
@@ -195,8 +215,10 @@ Keep the exact same pose (facing straight forward South), camera perspective, pi
 
 /**
  * Generate a multi-direction standing turnaround strip locked to the approved South Master.
- * - `mirror_5` mode: generates exact `4:1` strip for `[SE, E, NE, N]` (since S is already approved!).
- * - `full_8` mode: generates exact `8:1` strip for `[S, SE, E, NE, N, NW, W, SW]`.
+ * Uses parallel dedicated `1:1` (`1K`) per-direction anchor synthesis (instead of fragile `4:1`/`8:1` wide strips)
+ * to completely eliminate middle-slot ghosting, shoulder color-fog bleeding, and left-to-right chroma drift!
+ * - `mirror_5` mode: generates 4 parallel `1:1` anchors for `[SE, E, NE, N]` (since S is already approved!).
+ * - `full_8` mode: reuses `masterDataUrl` for `S` and generates 7 parallel `1:1` anchors for `[SE, E, NE, N, NW, W, SW]`.
  */
 export async function generateTurnaroundSheet(params: {
   masterDataUrl: string
@@ -205,81 +227,65 @@ export async function generateTurnaroundSheet(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
 }): Promise<TurnaroundResult> {
-  const ai = createGeminiClient()
   const { masterDataUrl, config, bible, chromaHex, settings } = params
-  const rawMaster = parseDataUrl(masterDataUrl)
-  const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
 
   const sheetDirections: Direction8[] =
     config.directionMode === 'mirror_5'
       ? ['SE', 'E', 'NE', 'N']
       : ['S', 'SE', 'E', 'NE', 'N', 'NW', 'W', 'SW']
 
-  const aspectRatio = config.directionMode === 'mirror_5' ? '4:1' : '8:1'
-  // Always prefer 2K for multi-cell turnaround sheets so every slot has >= 768px fidelity
-  const sheetImageSize: '1K' | '2K' = '2K'
+  const tileByDir: Partial<Record<Direction8, string>> = {}
+  const dirsToGenerate: Direction8[] = []
 
-  const guideBase64 = renderTurnaroundGuideBase64(sheetDirections)
-
-  const slotDescriptions = sheetDirections
-    .map((dir, i) => `Slot ${i + 1} (left-to-right): ${dir} — ${DIRECTION_ANGLES_EN[dir]}`)
-    .join('\n')
-
-  const prompt = `Generate a horizontal ${sheetDirections.length}-panel pixel art character turnaround sprite sheet matching the EXACT character shown in Image 1.
-
-INPUT IMAGES:
-- Image 1: The approved South-facing Master Pixel Character (STRICTLY copy every detail: face, hairstyle, exact colors, outfit, weapon/accessories, pixel size, and character height).
-- Image 2: Spatial layout and facing-angle blueprint showing ${sheetDirections.length} equal-width square cells left-to-right, foot baseline height, and cyan facing arrows. Use Image 2 ONLY for cell placement, consistent character height, and facing direction. DO NOT draw any grey mannequin, grid borders, dashed lines, or arrows in your output!
-
-REQUIRED PANELS (strictly left to right, ${sheetDirections.length} equal square slots, neutral standing idle pose in each):
-${slotDescriptions}
-
-CHARACTER CONTINUITY NOTES:
-- Outfit & Rear/Side Consistency: ${bible.outfitDetails}
-- Accessories / Gear: ${bible.accessoriesAndWeapons}
-- Style & Camera: ${getStylePromptText(config.style)}; ${getPerspectivePromptText(config.perspective)}
-- Locked Palette: ${bible.colorPalette.join(', ')}
-
-CRITICAL RULES:
-1. Every character across all ${sheetDirections.length} slots MUST have the EXACT same pixel height, head-to-body ratio, pixel block scale, and horizontal foot baseline.
-2. Each sprite MUST stay centered inside its equal-width 1/${sheetDirections.length} column with clean empty margin between characters so they can be cleanly sliced into ${sheetDirections.length} equal tiles.
-3. ${buildBackgroundRules(chromaHex)}
-4. ZERO divider lines, ZERO cell boxes, ZERO text labels, ZERO numbers, ZERO shadows.`
-
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
-      model: settings.imageModel,
-      input: toUserInput([
-        { type: 'image', data: master.data, mime_type: master.mime_type },
-        { type: 'image', data: guideBase64, mime_type: 'image/png' },
-        { type: 'text', text: prompt },
-      ]) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: aspectRatio,
-        image_size: sheetImageSize,
-      } as never,
-    })
-  )
-
-  const img = extractImageFromInteraction(interaction)
-  if (!img) {
-    throw new Error('8方位转向定妆表生成失败：模型未返回图像。')
+  for (const dir of sheetDirections) {
+    if (dir === 'S') {
+      tileByDir.S = normalizeOuterChromaDataUrl(masterDataUrl, chromaHex)
+    } else {
+      dirsToGenerate.push(dir)
+    }
   }
 
+  let totalCostUsd = 0
+  let lastInteractionId = ''
+  const concurrency = Math.min(4, dirsToGenerate.length)
+  const queue = [...dirsToGenerate]
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (queue.length > 0) {
+      const dir = queue.shift()
+      if (!dir) break
+      const res = await generateSingleDirectionAnchor({
+        masterDataUrl,
+        direction: dir,
+        config,
+        bible,
+        chromaHex,
+        settings,
+      })
+      tileByDir[dir] = res.imageDataUrl
+      totalCostUsd += res.estimatedCostUsd
+      if (res.interactionId) lastInteractionId = res.interactionId
+    }
+  })
+
+  await Promise.all(workers)
+
+  const orderedTiles = sheetDirections.map((d) => tileByDir[d] || masterDataUrl)
+  const cellSize = config.spriteSize >= 96 ? 512 : 384
+  const sheetDataUrl = stitchHorizontalPngsToDataUrl(orderedTiles, cellSize)
+
   return {
-    interactionId: (interaction as { id?: string }).id || '',
-    sheetDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: lastInteractionId,
+    sheetDataUrl,
     columns: sheetDirections.length,
     sheetDirections,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, sheetImageSize),
+    estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
   }
 }
 
 /**
- * Regenerate a single standing direction anchor (1:1) if one angle in the turnaround sheet drifted.
+ * Generate or regenerate a single standing direction anchor (dedicated 1:1 1024x1024 canvas).
  */
 export async function generateSingleDirectionAnchor(params: {
   masterDataUrl: string
@@ -294,18 +300,21 @@ export async function generateSingleDirectionAnchor(params: {
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const dirGuideBase64 = renderTurnaroundGuideBase64([direction])
+  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const singleNoun = renderMode === 'hd_cel' ? '2D cel-shaded anime character' : 'pixel art character'
 
-  const prompt = `Redraw the EXACT pixel art character from Image 1, now rotated to a neutral standing idle pose ${DIRECTION_ANGLES_EN[direction]}.
+  const prompt = `Redraw ONE single isolated ${singleNoun} matching Image 1, now rotated to a neutral standing idle pose ${DIRECTION_ANGLES_EN[direction]}.
 
 INPUT IMAGES:
-- Image 1: Master pixel character reference (copy exact identity, armor, hairstyle, weapon, pixel size, and locked palette: ${bible.colorPalette.join(', ')}).
+- Image 1: Master character reference (copy exact identity, armor, hairstyle, weapon, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
 - Image 2: Single-panel facing-angle blueprint showing the exact required camera rotation (${direction}) with a cyan arrow pointing in the direction the character MUST face, plus foot baseline height. Follow Image 2's facing direction STRICTLY — do NOT copy Image 1's front-facing pose if Image 2 points right, left, or away! NEVER draw any grey mannequin, grid box, or arrows in your output.
 
 CRITICAL CONSISTENCY:
-- Match Image 1's exact pixel size, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}).
-- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, ZERO duplicate/ghost body parts.
+- Draw STRICTLY ONE single character centered in the frame — ZERO duplicate silhouettes, ZERO ghost afterimages behind the body, ZERO split panels.
+- Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}).
+- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, crisp sharp edges over shoulders, collar, cloak, and boots (ZERO foggy/blurry color smudges!).
 - Perspective: ${getPerspectivePromptText(config.perspective)}.
-- ${buildBackgroundRules(chromaHex)}`
+- ${buildBackgroundRules(chromaHex, renderMode)}`
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
@@ -326,12 +335,12 @@ CRITICAL CONSISTENCY:
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
-    throw new Error(`重新生成 ${direction} 方向锚点失败：模型未返回图像。`)
+    throw new Error(`生成 ${direction} 方向锚点失败：模型未返回图像。`)
   }
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: normalizeOuterChromaDataUrl(toDataUrl(img.data, img.mimeType), chromaHex),
     estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
   }
 }
@@ -521,20 +530,34 @@ STRICT RULES:
 export async function generateWalkStrip(params: {
   masterDataUrl: string
   anchorDataUrl: string
+  referenceAnchors?: Partial<Record<Direction8, string>>
   direction: Direction8
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
 }): Promise<WalkStripResult> {
-  const { masterDataUrl, anchorDataUrl, direction, config, bible, chromaHex, settings } = params
+  const {
+    masterDataUrl,
+    anchorDataUrl,
+    referenceAnchors,
+    direction,
+    config,
+    bible,
+    chromaHex,
+    settings,
+  } = params
 
   // 8-frame silky HD walk cycle (or explicit video_omni engine):
-  // Gemini Omni 1.2 Flash 3s first===last loop -> ffmpeg 24fps decode -> SSM single-cycle extraction!
+  // Gemini Omni 1.2 Flash 3s first===last loop + optional multi-view identity ref -> ffmpeg 24fps decode -> SSM single-cycle extraction!
   if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni') {
     const cellSize = config.spriteSize >= 96 ? 384 : 256
     const omni = await generateOmniWalkStrip({
       anchorDataUrl,
+      masterDataUrl,
+      referenceAnchors,
+      useMultiViewRef: config.useMultiViewVideoRef ?? true,
+      sourceRenderMode: config.sourceRenderMode || 'native_pixel',
       direction,
       bible,
       chromaHex,
@@ -550,6 +573,7 @@ export async function generateWalkStrip(params: {
       stripDataUrl: omni.stripDataUrl,
       videoDataUrl: omni.videoDataUrl,
       cycleMeta: omni.cycleMeta,
+      usedIdentityRef: omni.usedIdentityRef,
       cols: omni.cols,
       rows: omni.rows,
       frameCount: omni.frameCount,
@@ -734,6 +758,7 @@ export async function generateWalkBatch(params: {
         const res = await generateWalkStrip({
           masterDataUrl,
           anchorDataUrl,
+          referenceAnchors: anchors,
           direction: dir,
           config,
           bible,

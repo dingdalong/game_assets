@@ -639,6 +639,16 @@ export function AnimationStudioStage({
                   </>
                 )}
               </span>
+              {config.sourceRenderMode === 'hd_cel' && (
+                <span className="inline-flex items-center rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200">
+                  平涂转像素
+                </span>
+              )}
+              {isOmniEngine && (config.useMultiViewVideoRef ?? true) && (
+                <span className="inline-flex items-center rounded-md border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                  多图锁人设
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400">
               {isOmniEngine

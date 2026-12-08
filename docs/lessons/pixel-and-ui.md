@@ -33,3 +33,11 @@ Verified · Seen: 1× (2026-12-08)
 全方向共用同一缩放系数且按全图总包围盒测高时，高举的长枪/法杖会把人物拉矮，且各方向 AI 原生 ±10% 的比例漂移会被原样保留；应使用 `measureCoreBodySpan` 按水平行宽阈值跳过细长武器尖端（顶部 `>= 25%`、底部 `>= 7%` 兼顾高抬膝单脚落地与约 3% 细枪尾），并在 `processSpriteBatch(..., groupIds)` 中按方向组中位核心身高独立缩放，同时预留武器顶部余量防止裁切，改动后需校验 5 方向核心身高差在 ±2px 内。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-010"></a>
+
+### L-010 转向锚点色键浅色漂移（`#FF00FF` → 浅粉 / `#00FF00` → 浅薄荷绿）须先归一化底色并支持均匀边界泛洪
+
+Gemini 生成锚点图（尤其 `hd_cel` 或单向重绘）偶发底色漂浅（如 `#FF00FF` 飘成 `#FF8AF7`/`#FF9BF8`，或 `#00FF00` 飘成 `#D0FAD9` 浅薄荷绿）；若直接把漂浅锚点贴进纯色 16:9 画布喂给 Omni，视频全程会保留一块双色内框导致标准容差去背残留大片底色。应在 `generateSingleDirectionAnchor`、`padSquareAnchorTo16x9PngBuffer` 与 `composeIdentityRefSheetPngBuffer` 拼接前先执行 `normalizeOuterChromaToSolid`（结合外框均匀度 `>= 72%` 与同色系色差 `>= 18`）统一归回纯色键，并在 `removeChromaBackground` 中同步支持均匀同色系浅漂移边界泛洪，改动后需通过浅粉/浅绿漂移归一化与双色框去背单测。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 1× (2026-12-08)

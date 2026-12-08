@@ -41,3 +41,11 @@ Verified · Seen: 1× (2026-12-08)
 直接将 `1:1` 锚点传给 `16:9` 视频模型会导致角色横向拉伸或裁切长武器，而仅靠单帧距离 `D[i][i+P]` 找循环周期会命中正弦对称点（`sin(π-x)===sin(x)`，位置相同但运动方向相反）或半步周期导致回弹卡顿；输入视频前必须先用纯色背景将锚点居中留边扩至 `1280×720`（`padSquareAnchorTo16x9PngBuffer`），抽帧时使用 5 帧速度感知接缝误差并限制完整步态周期下限（`minPeriod >= 34%`），修改后需用合成双腿周期单测与实跑 5 方向 8 帧条验证。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-011"></a>
+
+### L-011 8 向转向锚点应并行独立 `1:1` 生成，且深蓝/赛博系角色优先选 `#00FF00` 绿幕防紫雾串色
+
+用单张 `4:1` `2K` 宽图一次生成 `SE/E/NE/N` 转向表时，中间格（`E`/`NE`）极易出现半透明重影、局部模糊与肩部染色雾块；且深靛蓝/赛博霓虹题材配 `#FF00FF` 洋红底会诱发模型把背景当霓虹灯反光涂进深蓝肩甲。`generateTurnaroundSheet` 应改为并行调用 `generateSingleDirectionAnchor` 生成独立 `1:1`（`1K`）单人方图再拼接，`buildBackgroundRules` 强禁背景反光染色，且 `buildCharacterBible` 对蓝紫/赛博系默认选 `#00FF00` 绿幕，改动后需目视验收 5 向锚点无重影、无雾块。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [characterDirector.ts](../../server/services/characterDirector.ts)
+
+Verified · Seen: 1× (2026-12-08)

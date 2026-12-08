@@ -63,6 +63,7 @@ export type PixelArtStyle =
 export type DirectionMode = 'mirror_5' | 'full_8'
 export type WalkFrameCount = 4 | 6 | 8
 export type WalkEngineMode = 'video_omni' | 'keyframe_image'
+export type SourceRenderMode = 'native_pixel' | 'hd_cel'
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
 
 export type GeminiImageModel =
@@ -96,6 +97,10 @@ export interface CharacterConfig {
   walkEngine?: WalkEngineMode
   /** Output resolution when using Gemini Omni video engine ('720p' ultra crisp ~$0.21/dir, '360p' budget ~$0.07/dir) */
   videoResolution?: '360p' | '720p'
+  /** Visual render mode before grid quantization: native pixel art (default) vs thick-lined cel-shaded anime -> pixel */
+  sourceRenderMode?: SourceRenderMode
+  /** Attach S/E/N turnaround sheet as Image 3 identity reference during Omni video generation ($0 extra cost) */
+  useMultiViewVideoRef?: boolean
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
 }
@@ -203,6 +208,8 @@ export interface WalkStripResult {
   videoDataUrl?: string
   /** Automatic SSM single-cycle detection metadata when extracted from video */
   cycleMeta?: WalkCycleMeta
+  /** Whether multi-view turnaround / master identity reference image was attached during video generation */
+  usedIdentityRef?: boolean
 }
 
 export interface OmniVideoResult {

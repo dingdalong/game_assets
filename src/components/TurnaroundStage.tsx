@@ -75,8 +75,8 @@ export function TurnaroundStage({
           </div>
           <p className="text-xs text-slate-400">
             {directionMode === 'mirror_5'
-              ? '当前模式：保留南向 (S) 定妆图，用 Nano Banana 2.1 原生 4:1 (2K) 一次生成 SE / E / NE / N，再镜像出 SW / W / NW。'
-              : '当前模式：使用 Nano Banana 2.1 原生 8:1 (2K) 一次性独立生成全部 8 个朝向，保持非对称装备准确。'}
+              ? '当前模式：保留南向 (S) 定妆图，并行生成 4 张独立 1:1 高清方图（SE / E / NE / N，彻底消除宽图重影与串色），再镜像出 SW / W / NW。'
+              : '当前模式：保留南向 (S) 定妆图，并行生成其余 7 张独立 1:1 高清方图，保持非对称装备准确无重影。'}
           </p>
         </div>
 

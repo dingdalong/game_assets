@@ -92,6 +92,7 @@ export async function apiGenerateSingleAnchor(params: {
 export async function apiGenerateWalkStrip(params: {
   masterDataUrl: string
   anchorDataUrl: string
+  referenceAnchors?: Partial<Record<Direction8, string>>
   direction: Direction8
   config: CharacterConfig
   bible: CharacterBible

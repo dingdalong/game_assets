@@ -412,8 +412,8 @@ export default function App() {
     setBusy(true)
     setBusyLabel(
       config.directionMode === 'mirror_5'
-        ? 'Nano Banana 2.1 正在以 4:1 (2K) 生成 SE/E/NE/N 转向表...'
-        : 'Nano Banana 2.1 正在以 8:1 (2K) 生成完整 8 方位转向表...'
+        ? 'Nano Banana 2.1 正在并行生成 4 张独立 1:1 高清方向锚点（SE/E/NE/N）...'
+        : 'Nano Banana 2.1 正在并行生成 7 张独立 1:1 高清方向锚点...'
     )
     try {
       const res = await apiGenerateTurnaround({
@@ -550,9 +550,17 @@ export default function App() {
         }))
 
         try {
+          const referenceAnchors: Partial<Record<Direction8, string>> = {}
+          if (rawAnchorsDataUrl.S || rawMasterDataUrl) {
+            referenceAnchors.S = rawAnchorsDataUrl.S || rawMasterDataUrl
+          }
+          if (rawAnchorsDataUrl.E) referenceAnchors.E = rawAnchorsDataUrl.E
+          if (rawAnchorsDataUrl.N) referenceAnchors.N = rawAnchorsDataUrl.N
+
           const res = await apiGenerateWalkStrip({
             masterDataUrl: rawMasterDataUrl,
             anchorDataUrl: rawAnchorsDataUrl[dir] || rawMasterDataUrl,
+            referenceAnchors,
             direction: dir,
             config,
             bible,

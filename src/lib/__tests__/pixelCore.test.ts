@@ -23,10 +23,13 @@ import {
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
 import {
+  buildOmniWalkPrompt,
+  composeIdentityRefSheetPngBuffer,
+  normalizeOuterChromaDataUrl,
   padSquareAnchorTo16x9PngBuffer,
   selectBestWalkCycleIndices,
 } from '../../../server/services/videoWalkPipeline'
-import type { PixelProcessConfig } from '@shared/types'
+import type { CharacterBible, PixelProcessConfig } from '@shared/types'
 
 function fillRect(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -347,5 +350,154 @@ describe('engine exporters & server template renderer', () => {
     expect(meta.period).toBeLessThanOrEqual(27)
     expect(meta.seamError).toBeLessThan(0.08)
     expect(meta.halfCycleDiff).toBeGreaterThan(meta.seamError * 2)
+  })
+
+  it('composes S/E/N multi-view identity ref sheets and builds Phase 1 & Phase 2 HD-Cel Omni prompts', () => {
+    const makeTileUrl = (r: number, g: number, b: number) => {
+      const p = new PNG({ width: 32, height: 32 })
+      for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+          const i = (y * 32 + x) * 4
+          const inside = x >= 8 && x < 24 && y >= 6 && y < 28
+          p.data[i] = inside ? r : 255
+          p.data[i + 1] = inside ? g : 0
+          p.data[i + 2] = inside ? b : 255
+          p.data[i + 3] = 255
+        }
+      }
+      return `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+    }
+
+    const urlS = makeTileUrl(40, 120, 220)
+    const urlE = makeTileUrl(220, 140, 40)
+    const urlN = makeTileUrl(40, 200, 120)
+
+    // 1. 3-view composition (S, E, N) -> exact 3*128 x 128 solid chroma PNG
+    const sheet3 = composeIdentityRefSheetPngBuffer({
+      referenceAnchors: { S: urlS, E: urlE, N: urlN },
+      masterDataUrl: urlS,
+      currentDirection: 'NE',
+      chromaHex: '#FF00FF',
+      cellSize: 128,
+    })
+    expect(sheet3).not.toBeNull()
+    expect(sheet3!.directionsIncluded).toEqual(['S', 'E', 'N'])
+    const png3 = PNG.sync.read(sheet3!.buffer)
+    expect(png3.width).toBe(384)
+    expect(png3.height).toBe(128)
+    expect(png3.data[0]).toBe(255)
+    expect(png3.data[1]).toBe(0)
+    expect(png3.data[2]).toBe(255)
+
+    // 2. Single master fallback when generating non-S direction -> includes ['S']
+    const sheet1 = composeIdentityRefSheetPngBuffer({
+      masterDataUrl: urlS,
+      currentDirection: 'E',
+      chromaHex: '#FF00FF',
+      cellSize: 128,
+    })
+    expect(sheet1).not.toBeNull()
+    expect(sheet1!.directionsIncluded).toEqual(['S'])
+
+    // 3. Redundant skip when only S exists and currentDirection === 'S'
+    const skipped = composeIdentityRefSheetPngBuffer({
+      masterDataUrl: urlS,
+      currentDirection: 'S',
+      chromaHex: '#FF00FF',
+      cellSize: 128,
+    })
+    expect(skipped).toBeNull()
+
+    // 4. Verify natural-language Image 3 binding & HD-Cel vs Native Pixel prompt crafts
+    const mockBible: CharacterBible = {
+      name: 'Cyber Ronin',
+      englishPrompt: 'Cyberpunk samurai with teal visor and glowing katana',
+      silhouetteSummary: 'Wide straw hat, trench coat, katana',
+      colorPalette: ['#101828', '#22D3EE', '#F43F5E', '#E2E8F0'],
+      outfitDetails: 'Dark navy trench coat with neon cyan trim',
+      accessoriesAndWeapons: 'Plasma katana held in right hand',
+      proportionsNote: '3.5-head heroic RPG proportions',
+      isAsymmetrical: false,
+      recommendedChromaHex: '#FF00FF',
+      negativeConstraints: 'floor shadow, blur',
+    }
+
+    const promptMulti = buildOmniWalkPrompt({
+      direction: 'E',
+      bible: mockBible,
+      chromaHex: '#FF00FF',
+      identityRefDirs: ['S', 'E', 'N'],
+      sourceRenderMode: 'native_pixel',
+    })
+    expect(promptMulti).toContain('Image 3 is a multi-view character turnaround reference strip (S / E / N)')
+    expect(promptMulti).toContain('NEVER render multiple characters')
+    expect(promptMulti).toContain('HD-2D pixel art')
+
+    const promptCel = buildOmniWalkPrompt({
+      direction: 'E',
+      bible: mockBible,
+      chromaHex: '#FF00FF',
+      identityRefDirs: ['S'],
+      sourceRenderMode: 'hd_cel',
+    })
+    expect(promptCel).toContain('cel-shaded anime')
+    expect(promptCel).toContain('ZERO motion blur')
+    expect(promptCel).toContain('Use the third image (S view) STRICTLY as an appearance reference')
+
+    // 5. Pastel-drifted magenta backdrop (#FF9BF8) must be normalized to exact #FF00FF before 16:9 padding
+    //    AND cleanly stripped by removeChromaBackground without harming the character body
+    const driftedPng = new PNG({ width: 48, height: 48 })
+    for (let y = 0; y < 48; y++) {
+      for (let x = 0; x < 48; x++) {
+        const i = (y * 48 + x) * 4
+        const isChar = x >= 16 && x < 32 && y >= 10 && y < 40
+        driftedPng.data[i] = isChar ? 28 : 255
+        driftedPng.data[i + 1] = isChar ? 36 : 155
+        driftedPng.data[i + 2] = isChar ? 78 : 248
+        driftedPng.data[i + 3] = 255
+      }
+    }
+    const driftedUrl = `data:image/png;base64,${PNG.sync.write(driftedPng).toString('base64')}`
+    const normPadded = PNG.sync.read(padSquareAnchorTo16x9PngBuffer(driftedUrl, '#FF00FF', 160, 90))
+    // Inner margin just outside the character (inside the pasted square) should now be pure #FF00FF (G === 0)
+    const sampleIdx = (10 * 160 + 44) * 4
+    expect(normPadded.data[sampleIdx]).toBe(255)
+    expect(normPadded.data[sampleIdx + 1]).toBe(0)
+    expect(normPadded.data[sampleIdx + 2]).toBe(255)
+
+    // Two-tone box (#FF00FF outer ring + #FF8AF7 inner pastel pink) should also strip 100% cleanly in pixelCore
+    const twoTone = createPixelBuffer(48, 48)
+    fillRect(twoTone, 0, 0, 48, 48, '#FF00FF')
+    fillRect(twoTone, 6, 6, 36, 36, '#FF8AF7')
+    fillRect(twoTone, 16, 12, 16, 24, '#1E2852')
+    const stripped = removeChromaBackground(twoTone, '#FF00FF', 72, 65)
+    expect(stripped.data[(8 * 48 + 8) * 4 + 3]).toBe(0)
+    expect(stripped.data[(24 * 48 + 24) * 4 + 3]).toBe(255)
+
+    // 6. Pale mint-green (#D0FAD9, rgb 208,250,217) chroma drift normalization & removal for dark-indigo characters
+    const greenDrifted = new PNG({ width: 32, height: 32 })
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 32; x++) {
+        const i = (y * 32 + x) * 4
+        const isChar = x >= 10 && x < 22 && y >= 6 && y < 28
+        greenDrifted.data[i] = isChar ? 28 : 208
+        greenDrifted.data[i + 1] = isChar ? 36 : 250
+        greenDrifted.data[i + 2] = isChar ? 84 : 217
+        greenDrifted.data[i + 3] = 255
+      }
+    }
+    const greenUrl = `data:image/png;base64,${PNG.sync.write(greenDrifted).toString('base64')}`
+    const greenNormUrl = normalizeOuterChromaDataUrl(greenUrl, '#00FF00')
+    const greenNormPng = PNG.sync.read(Buffer.from(greenNormUrl.split(',')[1], 'base64'))
+    expect(greenNormPng.data[0]).toBe(0)
+    expect(greenNormPng.data[1]).toBe(255)
+    expect(greenNormPng.data[2]).toBe(0)
+
+    // Verify raw un-normalized pale mint #D0FAD9 also strips 100% cleanly in removeChromaBackground
+    const paleGreenBuf = createPixelBuffer(32, 32)
+    paleGreenBuf.data.set(greenDrifted.data)
+    const greenStripped = removeChromaBackground(paleGreenBuf, '#00FF00', 72, 65)
+    expect(greenStripped.data[3]).toBe(0)
+    expect(greenStripped.data[(16 * 32 + 16) * 4 + 3]).toBe(255)
   })
 })

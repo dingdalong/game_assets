@@ -10,6 +10,7 @@ import {
   type ChromaKeyColor,
   type Direction8,
   type ModelSettings,
+  type SourceRenderMode,
   type WalkFrameCount,
   type WalkStripResult,
 } from '../../shared/types.js'
@@ -44,6 +45,130 @@ function decodePngDataUrl(dataUrl: string): PNG {
 }
 
 /**
+ * Normalize outer chroma-key background pixels on an anchor PNG to exact solid `chromaHex`
+ * before compositing into a 16:9 video canvas or multi-view reference strip.
+ * Prevents two-tone box seams when AI turnaround sheets drift e.g. #FF00FF -> pastel #FF8CF8!
+ */
+function normalizeOuterChromaToSolid(src: PNG, chromaHex: ChromaKeyColor): PNG {
+  const w = src.width
+  const h = src.height
+  const out = new PNG({ width: w, height: h })
+  out.data.set(src.data)
+  const bg = getChromaRgb(chromaHex)
+  const isMagenta = chromaHex === '#FF00FF'
+  const isGreen = chromaHex === '#00FF00'
+  const isCyan = chromaHex === '#00FFFF'
+
+  // Sample border median to catch shifted same-hue backdrops
+  const rs: number[] = []
+  const gs: number[] = []
+  const bs: number[] = []
+  const stepX = Math.max(1, Math.floor(w / 24))
+  const stepY = Math.max(1, Math.floor(h / 24))
+  const sample = (x: number, y: number) => {
+    const p = (y * w + x) * 4
+    if (out.data[p + 3] < 24) return
+    rs.push(out.data[p])
+    gs.push(out.data[p + 1])
+    bs.push(out.data[p + 2])
+  }
+  for (let x = 0; x < w; x += stepX) {
+    sample(x, 0)
+    sample(x, h - 1)
+  }
+  for (let y = 0; y < h; y += stepY) {
+    sample(0, y)
+    sample(w - 1, y)
+  }
+  const sortedR = [...rs].sort((a, b) => a - b)
+  const sortedG = [...gs].sort((a, b) => a - b)
+  const sortedB = [...bs].sort((a, b) => a - b)
+  const mid = Math.floor(sortedR.length / 2)
+  const br = sortedR.length ? sortedR[mid] : bg.r
+  const bgG = sortedG.length ? sortedG[mid] : bg.g
+  const bb = sortedB.length ? sortedB[mid] : bg.b
+  let closeBorder = 0
+  for (let i = 0; i < rs.length; i++) {
+    if (Math.hypot(rs[i] - br, gs[i] - bgG, bs[i] - bb) <= 26) closeBorder++
+  }
+  const uniformBorder = rs.length > 0 && closeBorder / rs.length >= 0.72
+  const borderSameHue =
+    (isMagenta && Math.min(br, bb) - bgG >= (uniformBorder ? 18 : 44) && Math.abs(br - bb) <= 44) ||
+    (isGreen && bgG - Math.max(br, bb) >= (uniformBorder ? 18 : 48)) ||
+    (isCyan && Math.min(bgG, bb) - br >= (uniformBorder ? 18 : 44) && Math.abs(bgG - bb) <= 44)
+
+  const matchesChroma = (r: number, g: number, b: number, a: number): boolean => {
+    if (a < 24) return true
+    if (Math.hypot(r - bg.r, g - bg.g, b - bg.b) <= 82) return true
+    if (borderSameHue && Math.hypot(r - br, g - bgG, b - bb) <= 58) return true
+    if (isMagenta && r >= 205 && b >= 195 && Math.abs(r - b) <= 38 && Math.min(r, b) - g >= 52) {
+      return true
+    }
+    if (isGreen && g >= 205 && g - Math.max(r, b) >= 55 && Math.abs(r - b) <= 45) return true
+    if (isCyan && g >= 205 && b >= 195 && Math.abs(g - b) <= 38 && Math.min(g, b) - r >= 52) {
+      return true
+    }
+    return false
+  }
+
+  const visited = new Uint8Array(w * h)
+  const queue = new Int32Array(w * h)
+  let qHead = 0
+  let qTail = 0
+  const seed = (x: number, y: number) => {
+    const idx = y * w + x
+    if (visited[idx]) return
+    const p = idx * 4
+    if (matchesChroma(out.data[p], out.data[p + 1], out.data[p + 2], out.data[p + 3])) {
+      visited[idx] = 1
+      queue[qTail++] = idx
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    seed(x, 0)
+    seed(x, h - 1)
+  }
+  for (let y = 1; y < h - 1; y++) {
+    seed(0, y)
+    seed(w - 1, y)
+  }
+
+  while (qHead < qTail) {
+    const idx = queue[qHead++]
+    const p = idx * 4
+    out.data[p] = bg.r
+    out.data[p + 1] = bg.g
+    out.data[p + 2] = bg.b
+    out.data[p + 3] = 255
+    const x = idx % w
+    const y = (idx - x) / w
+    const tryNeighbor = (n: number) => {
+      if (visited[n]) return
+      const np = n * 4
+      if (matchesChroma(out.data[np], out.data[np + 1], out.data[np + 2], out.data[np + 3])) {
+        visited[n] = 1
+        queue[qTail++] = n
+      }
+    }
+    if (x > 0) tryNeighbor(idx - 1)
+    if (x < w - 1) tryNeighbor(idx + 1)
+    if (y > 0) tryNeighbor(idx - w)
+    if (y < h - 1) tryNeighbor(idx + w)
+  }
+
+  return out
+}
+
+/**
+ * Convenience data-URL wrapper around `normalizeOuterChromaToSolid` so stitched turnaround anchors
+ * share an exact uniform chroma-key backdrop with zero left-to-right color drift.
+ */
+export function normalizeOuterChromaDataUrl(dataUrl: string, chromaHex: ChromaKeyColor): string {
+  const norm = normalizeOuterChromaToSolid(decodePngDataUrl(dataUrl), chromaHex)
+  return `data:image/png;base64,${PNG.sync.write(norm).toString('base64')}`
+}
+
+/**
  * Pad a square (1:1) direction anchor PNG into an exact 16:9 solid chroma-key frame (default 1280x720)
  * with generous headroom/footroom so Gemini Omni 1.2 Flash never stretches the character or clips tall
  * weapons / boots during vertical walking bob.
@@ -54,7 +179,7 @@ export function padSquareAnchorTo16x9PngBuffer(
   outW = 1280,
   outH = 720
 ): Buffer {
-  const src = decodePngDataUrl(anchorDataUrl)
+  const src = normalizeOuterChromaToSolid(decodePngDataUrl(anchorDataUrl), chromaHex)
   const bg = getChromaRgb(chromaHex)
   const out = new PNG({ width: outW, height: outH })
 
@@ -87,6 +212,77 @@ export function padSquareAnchorTo16x9PngBuffer(
   }
 
   return PNG.sync.write(out)
+}
+
+/**
+ * Compose a compact horizontal multi-angle identity reference sheet (`S`, `E`, `N`) on solid chroma background
+ * to pass as Image 3 to Gemini Omni 1.2 Flash ($0 extra API cost).
+ * Locks facial features, outfit details, cape/back design, and weapon proportions across camera angles.
+ */
+export function composeIdentityRefSheetPngBuffer(params: {
+  referenceAnchors?: Partial<Record<Direction8, string>>
+  masterDataUrl?: string
+  currentDirection: Direction8
+  chromaHex: ChromaKeyColor
+  cellSize?: number
+}): { buffer: Buffer; directionsIncluded: Direction8[] } | null {
+  const { referenceAnchors, masterDataUrl, currentDirection, chromaHex, cellSize = 256 } = params
+
+  const candidateOrder: Direction8[] = ['S', 'E', 'N']
+  const picked: Array<{ dir: Direction8; dataUrl: string }> = []
+
+  for (const dir of candidateOrder) {
+    const url = referenceAnchors?.[dir] || (dir === 'S' ? masterDataUrl : undefined)
+    if (url) {
+      picked.push({ dir, dataUrl: url })
+    }
+  }
+
+  // If the only available reference is literally the same direction as the current start/end anchor, skip redundant Image 3
+  if (picked.length === 0) return null
+  if (picked.length === 1 && picked[0].dir === currentDirection) return null
+
+  const cols = picked.length
+  const outW = cols * cellSize
+  const outH = cellSize
+  const bg = getChromaRgb(chromaHex)
+  const out = new PNG({ width: outW, height: outH })
+
+  for (let i = 0; i < outW * outH; i++) {
+    const p = i * 4
+    out.data[p] = bg.r
+    out.data[p + 1] = bg.g
+    out.data[p + 2] = bg.b
+    out.data[p + 3] = 255
+  }
+
+  const innerSide = Math.round(cellSize * 0.88)
+  const pad = Math.floor((cellSize - innerSide) / 2)
+
+  picked.forEach((item, colIdx) => {
+    const src = normalizeOuterChromaToSolid(decodePngDataUrl(item.dataUrl), chromaHex)
+    const xBase = colIdx * cellSize + pad
+    const yBase = pad
+    for (let y = 0; y < innerSide; y++) {
+      const sy = Math.min(src.height - 1, Math.floor((y * src.height) / innerSide))
+      for (let x = 0; x < innerSide; x++) {
+        const sx = Math.min(src.width - 1, Math.floor((x * src.width) / innerSide))
+        const sp = (sy * src.width + sx) * 4
+        const dp = ((yBase + y) * outW + (xBase + x)) * 4
+        if (src.data[sp + 3] >= 128) {
+          out.data[dp] = src.data[sp]
+          out.data[dp + 1] = src.data[sp + 1]
+          out.data[dp + 2] = src.data[sp + 2]
+          out.data[dp + 3] = 255
+        }
+      }
+    }
+  })
+
+  return {
+    buffer: PNG.sync.write(out),
+    directionsIncluded: picked.map((p) => p.dir),
+  }
 }
 
 /**
@@ -392,15 +588,24 @@ export function stitchPngFramesHorizontal(frames: PNG[], cellSize = 384): Buffer
   return PNG.sync.write(out)
 }
 
-function buildOmniWalkPrompt(params: {
+export function buildOmniWalkPrompt(params: {
   direction: Direction8
   bible: CharacterBible
   chromaHex: ChromaKeyColor
+  identityRefDirs?: Direction8[]
+  sourceRenderMode?: SourceRenderMode
 }): string {
-  const { direction, bible, chromaHex } = params
+  const {
+    direction,
+    bible,
+    chromaHex,
+    identityRefDirs = [],
+    sourceRenderMode = 'native_pixel',
+  } = params
   const isFront = direction === 'S'
   const isBack = direction === 'N'
   const isSide = direction === 'E' || direction === 'W'
+  const isHdCel = sourceRenderMode === 'hd_cel'
 
   const dirMotionCue = isFront
     ? 'The character walks straight toward the viewer IN PLACE (facing directly forward/south): left leg and right leg clearly alternate stepping forward and lifting high at the knee, shoulders and arms counter-swing gently, cape and ponytail bounce naturally in rhythm.'
@@ -410,35 +615,59 @@ function buildOmniWalkPrompt(params: {
         ? `The character walks strictly in side profile IN PLACE (${DIRECTION_ANGLES_EN[direction]}): full natural rhythmic left-and-right alternating strides with clear knee bend, trailing heel lift, subtle vertical head and torso bob on every step, counter-swinging shoulders/arms, rhythmic slight vertical bob of the weapon, and flowing secondary wave motion on the hair and cape.`
         : `The character walks strictly at a 3/4 diagonal angle IN PLACE (${DIRECTION_ANGLES_EN[direction]}): natural rhythmic alternating left and right leg strides with knee bends and heel lifts, subtle vertical head and torso bobbing, natural counter-swinging arms, and flowing secondary motion on the hair and cape.`
 
-  return `Use the first image as the starting frame and the second image as the final frame to create a seamless looping 2D HD-2D pixel art RPG walk-in-place sprite animation in a single unbroken locked-off static camera shot.
+  const styleHeader = isHdCel
+    ? 'seamless looping 2D hand-drawn cel-shaded anime game sprite walk-in-place animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)'
+    : 'seamless looping 2D HD-2D pixel art RPG walk-in-place sprite animation'
+
+  const identityRefLine =
+    identityRefDirs.length > 1
+      ? ` Image 3 is a multi-view character turnaround reference strip (${identityRefDirs.join(' / ')}) showing this same character's front, side, and back details: use Image 3 STRICTLY as an appearance reference so face, outfit, cape, and weapon details stay 100% faithful during motion — NEVER render multiple characters, split screens, or turnaround sheets in the video!`
+      : identityRefDirs.length === 1
+        ? ` Use the third image (${identityRefDirs[0]} view) STRICTLY as an appearance reference for face, armor, and weapon continuity — NEVER rotate to face the third image's angle and NEVER render a second character!`
+        : ''
+
+  const craftRule = isHdCel
+    ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from the first and last frames.`
+    : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from the first and last frames.`
+
+  const qualityCue = isHdCel
+    ? 'Keep footsteps crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.'
+    : 'Keep footsteps steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).'
+
+  return `Use the first image as the starting frame and the second image as the final frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.${identityRefLine}
 
 CHARACTER & ANGLE LOCK:
 - Exact character: "${bible.name}" (${bible.englishPrompt}).
-- Keep the character STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER walk across the screen!
+- Keep ONLY ONE single character in the center of the frame, STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER walk across the screen!
 - The character stays centered at the exact same horizontal screen position (like walking on an invisible treadmill) at the exact same scale.
 
 MOTION (FULL-BODY NATURAL RPG WALK CYCLE):
 - Perform 2 complete, steady, rhythmic alternating walk cycles from start to end (Left stride -> Passing -> Right stride -> Passing -> smooth loop back into the final frame).
 - ${dirMotionCue}
-- Keep footsteps steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).
+- ${qualityCue}
 
 STRICT TECHNICAL RULES:
 - Static locked-off orthographic camera: ZERO zoom, ZERO pan, ZERO camera shake, ZERO cuts.
 - Background MUST remain 100% pure flat solid ${chromaHex} across every frame — ZERO floor tiles, ZERO ground shadow, ZERO dust clouds, ZERO lighting gradients, ZERO glow bloom into the background.
-- Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from the first and last frames.
+- ${craftRule}
 - Completely silent video: no dialogue, no music, no sound effects.`
 }
 
 /**
  * End-to-end Plan A Video-to-Sprite Walk Generator:
  * 1. Pads the square direction anchor to exact 16:9 solid chroma canvas (1280x720)
- * 2. Generates a 3s 720p seamless walk-in-place loop via Gemini Omni 1.2 Flash (first === last frame)
- * 3. Decodes 24fps center-square frames via bundled ffmpeg-static
- * 4. Automatically extracts ONE complete seamless left+right stride cycle via Self-Similarity Matrix (SSM)
- * 5. Stitches exact `targetFrameCount` (6 or 8) crisp frames into a horizontal PNG strip ready for pixelCore!
+ * 2. Optionally composes a compact S/E/N identity reference strip (Image 3, $0 extra cost)
+ * 3. Generates a 3s 720p seamless walk-in-place loop via Gemini Omni 1.2 Flash (first === last frame)
+ * 4. Decodes 24fps center-square frames via bundled ffmpeg-static
+ * 5. Automatically extracts ONE complete seamless left+right stride cycle via Self-Similarity Matrix (SSM)
+ * 6. Stitches exact `targetFrameCount` (6 or 8) crisp frames into a horizontal PNG strip ready for pixelCore!
  */
 export async function generateOmniWalkStrip(params: {
   anchorDataUrl: string
+  masterDataUrl?: string
+  referenceAnchors?: Partial<Record<Direction8, string>>
+  useMultiViewRef?: boolean
+  sourceRenderMode?: SourceRenderMode
   direction: Direction8
   bible: CharacterBible
   chromaHex: ChromaKeyColor
@@ -451,6 +680,10 @@ export async function generateOmniWalkStrip(params: {
   const ai = createGeminiClient()
   const {
     anchorDataUrl,
+    masterDataUrl,
+    referenceAnchors,
+    useMultiViewRef = true,
+    sourceRenderMode = 'native_pixel',
     direction,
     bible,
     chromaHex,
@@ -464,16 +697,42 @@ export async function generateOmniWalkStrip(params: {
   const clampedDuration = Math.max(3, Math.min(10, Math.round(durationSec)))
   const paddedPngBuf = padSquareAnchorTo16x9PngBuffer(anchorDataUrl, chromaHex, 1280, 720)
   const paddedB64 = paddedPngBuf.toString('base64')
-  const prompt = buildOmniWalkPrompt({ direction, bible, chromaHex })
+
+  const identityRef = useMultiViewRef
+    ? composeIdentityRefSheetPngBuffer({
+        referenceAnchors,
+        masterDataUrl,
+        currentDirection: direction,
+        chromaHex,
+        cellSize: 256,
+      })
+    : null
+
+  const prompt = buildOmniWalkPrompt({
+    direction,
+    bible,
+    chromaHex,
+    identityRefDirs: identityRef?.directionsIncluded ?? [],
+    sourceRenderMode,
+  })
+
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: paddedB64, mime_type: 'image/png' },
+    { type: 'image', data: paddedB64, mime_type: 'image/png' },
+  ]
+  if (identityRef) {
+    inputParts.push({
+      type: 'image',
+      data: identityRef.buffer.toString('base64'),
+      mime_type: 'image/png',
+    })
+  }
+  inputParts.push({ type: 'text', text: prompt })
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: settings.videoModel,
-      input: toUserInput([
-        { type: 'image', data: paddedB64, mime_type: 'image/png' },
-        { type: 'image', data: paddedB64, mime_type: 'image/png' },
-        { type: 'text', text: prompt },
-      ]) as never,
+      input: toUserInput(inputParts) as never,
       response_format: {
         type: 'video',
         aspect_ratio: '16:9',
@@ -508,6 +767,7 @@ export async function generateOmniWalkStrip(params: {
     frameCount: targetFrameCount,
     chromaHex,
     cycleMeta,
+    usedIdentityRef: Boolean(identityRef),
     estimatedCostUsd: estimateVideoCostUsd(resolution, clampedDuration),
   }
 }

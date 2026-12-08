@@ -93,16 +93,23 @@ export async function buildCharacterBible(
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
 
+  const isHdCel = config.sourceRenderMode === 'hd_cel'
   const isHdPixel = config.spriteSize >= 64
-  const densityNote = isHdPixel
-    ? `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical HD pixels (high-detail HD-2D / 32-bit modern indie pixel art like Octopath Traveler, Blasphemous, Metal Slug, or Owlboy — use 3.5 to 4-head heroic proportions, layered cloth folds, multi-tone metallic/hair shading ramps, expressive eyes/face, ornate weapon/armor trim, and 16 to 32 rich cohesive colors while keeping every pixel edge crisp with zero blur).`
-    : `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical retro pixels (classic compact 16-bit SNES/GBA silhouette — bold, iconic, readable forms with 8 to 16 tight colors; avoid microscopic noise that dissolves at ${config.spriteSize}px).`
+  const densityNote = isHdCel
+    ? `Source Render Mode: HIGH-RES 2D CEL-SHADED ANIME SPRITE ART (to be quantized cleanly into ${config.spriteSize}x${config.spriteSize} HD pixels downstream) — bold crisp uniform dark ink outlines, flat solid ungraded color fills, hard 2-tone cel shading (ZERO soft painterly airbrush gradients, ZERO thin sketchy pencil lines, ZERO intricate noisy filigree that turns muddy at ${config.spriteSize}px), 3.5 to 4-head heroic proportions, strong unmistakable silhouette, and 12 to 24 cohesive flat colors.`
+    : isHdPixel
+      ? `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical HD pixels (high-detail HD-2D / 32-bit modern indie pixel art like Octopath Traveler, Blasphemous, Metal Slug, or Owlboy — use 3.5 to 4-head heroic proportions, layered cloth folds, multi-tone metallic/hair shading ramps, expressive eyes/face, ornate weapon/armor trim, and 16 to 32 rich cohesive colors while keeping every pixel edge crisp with zero blur).`
+      : `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical retro pixels (classic compact 16-bit SNES/GBA silhouette — bold, iconic, readable forms with 8 to 16 tight colors; avoid microscopic noise that dissolves at ${config.spriteSize}px).`
 
-  const directive = `You are a Principal Pixel Art Director designing a game-ready 8-directional character sprite.
+  const artRole = isHdCel
+    ? 'Principal 2D Cel-Shaded Game Character Art Director designing a clean anime sprite optimized for crisp pixel downsampling'
+    : 'Principal Pixel Art Director designing a game-ready 8-directional character sprite'
+
+  const directive = `You are a ${artRole}.
 Convert the user's request into a strict, locked Character Bible JSON so an image generation model can reproduce the EXACT same character across all 8 compass angles and walk animation frames without drift.
 
 Target specifications:
-- Art Style: ${STYLE_LABELS[config.style]}
+- Art Style Theme: ${STYLE_LABELS[config.style]}
 - Camera Perspective: ${PERSPECTIVE_LABELS[config.perspective]}
 - ${densityNote}
 - User Description: """${config.prompt}"""
@@ -110,9 +117,9 @@ Target specifications:
 Rules:
 1. Explicitly describe BACK and SIDE details (back of hair, cape/backpack, boots) so North / NE / NW views don't invent random features.
 2. Specify an exact ${isHdPixel ? '10-16' : '6-10'} color hex palette.
-3. Choose recommendedChromaHex that has MAXIMUM contrast against the character's palette:
-   - Prefer "#FF00FF" unless the character uses pink/purple/magenta tones.
-   - If the character uses pink/purple/magenta, choose "#00FF00" (unless character is mostly bright green, then choose "#00FFFF").
+3. Choose recommendedChromaHex that has MAXIMUM contrast against the character's palette AND prevents background color-bounce tinting onto the character:
+   - Prefer "#00FF00" (chroma green) whenever the character wears purple, magenta, pink, deep indigo/violet clothing/armor, or uses cyberpunk/neon themes (prevents magenta neon glow or purple haze from bleeding onto dark indigo shoulders!).
+   - Otherwise prefer "#FF00FF" unless the character wears bright green/lime (in which case pick "#00FFFF").
 4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.`
 
   const input: Array<Record<string, unknown>> = []

@@ -87,8 +87,8 @@ export function colorDist(r1: number, g1: number, b1: number, r2: number, g2: nu
   return Math.sqrt(dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114) * 2.2
 }
 
-/** Sample corners and perimeter edges to determine background chroma color automatically */
-export function detectBorderChroma(buf: PixelBuffer): RGB {
+/** Sample corners and perimeter edges to determine background chroma color and uniformity */
+function detectBorderChromaStats(buf: PixelBuffer): { rgb: RGB; uniformity: number } {
   const { width: w, height: h, data } = buf
   const samplesR: number[] = []
   const samplesG: number[] = []
@@ -113,12 +113,25 @@ export function detectBorderChroma(buf: PixelBuffer): RGB {
     addPx(w - 1, y)
   }
 
-  if (samplesR.length === 0) return { r: 255, g: 0, b: 255 }
-  samplesR.sort((a, b) => a - b)
-  samplesG.sort((a, b) => a - b)
-  samplesB.sort((a, b) => a - b)
-  const mid = Math.floor(samplesR.length / 2)
-  return { r: samplesR[mid], g: samplesG[mid], b: samplesB[mid] }
+  if (samplesR.length === 0) return { rgb: { r: 255, g: 0, b: 255 }, uniformity: 1 }
+  const sortedR = [...samplesR].sort((a, b) => a - b)
+  const sortedG = [...samplesG].sort((a, b) => a - b)
+  const sortedB = [...samplesB].sort((a, b) => a - b)
+  const mid = Math.floor(sortedR.length / 2)
+  const rgb = { r: sortedR[mid], g: sortedG[mid], b: sortedB[mid] }
+
+  let close = 0
+  for (let i = 0; i < samplesR.length; i++) {
+    if (colorDist(samplesR[i], samplesG[i], samplesB[i], rgb.r, rgb.g, rgb.b) <= 26) {
+      close++
+    }
+  }
+  return { rgb, uniformity: close / samplesR.length }
+}
+
+/** Sample corners and perimeter edges to determine background chroma color automatically */
+export function detectBorderChroma(buf: PixelBuffer): RGB {
+  return detectBorderChromaStats(buf).rgb
 }
 
 /**
@@ -166,7 +179,9 @@ export function removeChromaBackground(
   const { width: w, height: h, data } = out
   if (w === 0 || h === 0) return out
 
-  const target = chromaHex === 'auto' ? detectBorderChroma(out) : hexToRgb(chromaHex)
+  const detected = detectBorderChromaStats(out)
+  const target = chromaHex === 'auto' ? detected.rgb : hexToRgb(chromaHex)
+  const borderSample = detected.rgb
   const tol = Math.max(8, tolerance)
 
   const keyKind: 'magenta' | 'green' | 'cyan' | 'other' =
@@ -178,6 +193,31 @@ export function removeChromaBackground(
           ? 'cyan'
           : 'other'
 
+  // Detect pastel-drifted same-hue chroma background (e.g., #FF00FF -> #FF8CF8 or #00FF00 -> #D0FAD9)
+  const borderExcess = measureChromaHueExcess(
+    borderSample.r,
+    borderSample.g,
+    borderSample.b,
+    keyKind
+  )
+  const hasDriftedBorder =
+    keyKind !== 'other' &&
+    colorDist(borderSample.r, borderSample.g, borderSample.b, target.r, target.g, target.b) > 20 &&
+    (borderExcess >= 50 || (detected.uniformity >= 0.72 && borderExcess >= 18))
+
+  const isBrightDriftedChromaBackdrop = (r: number, g: number, b: number): boolean => {
+    if (keyKind === 'magenta') {
+      return r >= 205 && b >= 195 && Math.abs(r - b) <= 38 && Math.min(r, b) - g >= 52
+    }
+    if (keyKind === 'green') {
+      return g >= 205 && g - Math.max(r, b) >= 55 && Math.abs(r - b) <= 45
+    }
+    if (keyKind === 'cyan') {
+      return g >= 205 && b >= 195 && Math.abs(g - b) <= 38 && Math.min(g, b) - r >= 52
+    }
+    return false
+  }
+
   // Track pixels cleared as background
   const visited = new Uint8Array(w * h)
   const queue = new Int32Array(w * h)
@@ -187,8 +227,18 @@ export function removeChromaBackground(
   const isBgLike = (idx: number, strictFactor = 1.0): boolean => {
     const p = idx * 4
     if (data[p + 3] < 24) return true
-    const d = colorDist(data[p], data[p + 1], data[p + 2], target.r, target.g, target.b)
-    return d <= tol * strictFactor
+    const r = data[p]
+    const g = data[p + 1]
+    const b = data[p + 2]
+    if (colorDist(r, g, b, target.r, target.g, target.b) <= tol * strictFactor) return true
+    if (
+      hasDriftedBorder &&
+      colorDist(r, g, b, borderSample.r, borderSample.g, borderSample.b) <= tol * strictFactor
+    ) {
+      return true
+    }
+    if (isBrightDriftedChromaBackdrop(r, g, b)) return true
+    return false
   }
 
   const enqueueIfBg = (x: number, y: number) => {
@@ -268,8 +318,19 @@ export function removeChromaBackground(
     const d = colorDist(r, g, b, target.r, target.g, target.b)
     const excess = measureChromaHueExcess(r, g, b, keyKind)
     const balancedVideoChromaHole =
-      keyKind === 'magenta' && excess >= 116 && Math.abs(r - b) <= 22
-    if (d <= innerTol || (d <= innerAaMaxDist && excess >= 145) || balancedVideoChromaHole) {
+      (keyKind === 'magenta' && excess >= 116 && Math.abs(r - b) <= 22) ||
+      (keyKind === 'green' && excess >= 110 && g >= 165)
+    const driftedBorderHole =
+      hasDriftedBorder &&
+      colorDist(r, g, b, borderSample.r, borderSample.g, borderSample.b) <= Math.min(48, tol * 0.65)
+    const brightPastelHole = isBrightDriftedChromaBackdrop(r, g, b)
+    if (
+      d <= innerTol ||
+      (d <= innerAaMaxDist && excess >= 145) ||
+      balancedVideoChromaHole ||
+      driftedBorderHole ||
+      brightPastelHole
+    ) {
       data[p] = 0
       data[p + 1] = 0
       data[p + 2] = 0

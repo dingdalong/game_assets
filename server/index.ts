@@ -208,20 +208,30 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
 
 app.post('/api/generate/walk-strip', async (req, res) => {
   try {
-    const { masterDataUrl, anchorDataUrl, direction, config, bible, chromaHex, models } =
-      req.body as {
-        masterDataUrl: string
-        anchorDataUrl: string
-        direction: Direction8
-        config: CharacterConfig
-        bible: CharacterBible
-        chromaHex: ChromaKeyColor
-        models?: Partial<ModelSettings>
-      }
+    const {
+      masterDataUrl,
+      anchorDataUrl,
+      referenceAnchors,
+      direction,
+      config,
+      bible,
+      chromaHex,
+      models,
+    } = req.body as {
+      masterDataUrl: string
+      anchorDataUrl: string
+      referenceAnchors?: Partial<Record<Direction8, string>>
+      direction: Direction8
+      config: CharacterConfig
+      bible: CharacterBible
+      chromaHex: ChromaKeyColor
+      models?: Partial<ModelSettings>
+    }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const result = await generateWalkStrip({
       masterDataUrl,
       anchorDataUrl,
+      referenceAnchors,
       direction,
       config,
       bible,
