@@ -4,5 +4,6 @@ dist/
 .env
 .env.local
 projects/
+.agents/experience/
 *.log
 .DS_Store
