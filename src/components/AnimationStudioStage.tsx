@@ -232,6 +232,137 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
   )
 })
 
+/**
+ * 720p template MP4 player with zero-flicker cache hits (<120ms) and an honest elapsed-seconds
+ * stopwatch + smooth progress bar whenever a new (motion, direction, perspective, style) MP4 is
+ * being rendered on-demand for the first time (~2-3s, permanently cached afterwards).
+ */
+function TemplateVideoPlayer({
+  src,
+  badge,
+  isOpenPose,
+  compact = false,
+}: {
+  src: string
+  badge: string
+  isOpenPose: boolean
+  compact?: boolean
+}) {
+  const [showOverlay, setShowOverlay] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const [failed, setFailed] = useState(false)
+  const settledRef = useRef(false)
+  const timersRef = useRef<{ show: number | null; tick: number | null }>({ show: null, tick: null })
+
+  const clearTimers = () => {
+    if (timersRef.current.show !== null) {
+      window.clearTimeout(timersRef.current.show)
+      timersRef.current.show = null
+    }
+    if (timersRef.current.tick !== null) {
+      window.clearInterval(timersRef.current.tick)
+      timersRef.current.tick = null
+    }
+  }
+
+  const markReady = () => {
+    settledRef.current = true
+    clearTimers()
+    setShowOverlay(false)
+  }
+
+  useEffect(() => {
+    settledRef.current = false
+    clearTimers()
+    setShowOverlay(false)
+    setElapsedSec(0)
+    setFailed(false)
+    const startedAt = performance.now()
+    timersRef.current.show = window.setTimeout(() => {
+      if (settledRef.current) return
+      setShowOverlay(true)
+      timersRef.current.tick = window.setInterval(() => {
+        if (settledRef.current) {
+          clearTimers()
+          return
+        }
+        setElapsedSec((performance.now() - startedAt) / 1000)
+      }, 100)
+    }, 120)
+
+    return () => {
+      settledRef.current = true
+      clearTimers()
+    }
+  }, [src])
+
+  const progressPct = Math.min(92, Math.round(100 * (1 - Math.exp(-elapsedSec / 2.0))))
+
+  return (
+    <div
+      className={`relative flex aspect-video w-full items-center justify-center overflow-hidden ${
+        compact ? 'rounded-lg border border-slate-800' : ''
+      } ${isOpenPose ? 'bg-black' : 'bg-[#E2E8F0]'}`}
+    >
+      <span
+        className={`pointer-events-none absolute z-10 rounded bg-slate-950/85 font-mono font-semibold text-amber-300 ${
+          compact ? 'top-2 left-2 px-2 py-0.5 text-[10px]' : 'top-2.5 left-2.5 px-2.5 py-1 text-[11px]'
+        }`}
+      >
+        {badge}
+      </span>
+      <video
+        key={src}
+        src={src}
+        controls
+        loop
+        autoPlay
+        muted
+        playsInline
+        onLoadedData={markReady}
+        onCanPlay={markReady}
+        onError={() => {
+          settledRef.current = true
+          clearTimers()
+          setShowOverlay(false)
+          setFailed(true)
+        }}
+        className="h-full w-full object-contain"
+      />
+      {showOverlay && !failed && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-slate-950/80 px-5 text-center backdrop-blur-[2px]">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-300" />
+            <span>
+              首次渲染 720p {isOpenPose ? 'OpenPose 骨架' : '真 3D 素模'}视频...
+            </span>
+          </div>
+          <div className="w-full max-w-[240px] space-y-1">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-amber-400 to-cyan-400 transition-all duration-150"
+                style={{ width: `${Math.max(12, progressPct)}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between font-mono text-[10px] text-slate-300">
+              <span>已耗时 {elapsedSec.toFixed(1)}s</span>
+              <span className="text-slate-400">预计 ~2-4s</span>
+            </div>
+          </div>
+          <p className="text-[10px] text-slate-400">
+            完成后自动永久缓存到本地，下次点开秒播
+          </p>
+        </div>
+      )}
+      {failed && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/85 p-4 text-center text-xs text-rose-200">
+          参考视频加载失败，请稍后重试或切换其他动作方向。
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function AnimationStudioStage({
   config,
   onConfigChange,
@@ -521,7 +652,7 @@ export function AnimationStudioStage({
   const isMirroredVideoDir = effectiveVideoDir !== currentDir
   const activeCachedVideo = cachedVideos[effectiveVideoDir]
   const cachedVideoDirs = canonicalDirs.filter((d) => Boolean(cachedVideos[d]?.videoUrl))
-  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}`
+  const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}&v=4`
 
   const openVideoViewer = (preferredDir?: Direction8, preferredSubMode?: VideoViewMode) => {
     let targetDir: Direction8 = preferredDir ?? effectiveVideoDir
@@ -1683,46 +1814,19 @@ export function AnimationStudioStage({
                       )}
                     </div>
 
-                    <div
-                      className={`relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 ${
-                        motionRenderStyle === 'openpose' ? 'bg-black' : 'bg-[#E2E8F0]'
-                      }`}
-                    >
-                      <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                        {MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]} · {effectiveVideoDir}
-                      </span>
-                      <video
-                        key={`cmp-tpl-${templateVideoUrl}`}
-                        src={templateVideoUrl}
-                        controls
-                        loop
-                        autoPlay
-                        muted
-                        playsInline
-                        className="h-full w-full object-contain"
-                      />
-                    </div>
-                  </div>
-                ) : videoViewMode === 'template' ? (
-                  <div
-                    className={`relative aspect-video w-full ${
-                      motionRenderStyle === 'openpose' ? 'bg-black' : 'bg-[#E2E8F0]'
-                    }`}
-                  >
-                    <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-300">
-                      {MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]}参考 · {actionLabelShort} · DIR:{effectiveVideoDir} ($0)
-                    </span>
-                    <video
-                      key={`tpl-${templateVideoUrl}`}
+                    <TemplateVideoPlayer
                       src={templateVideoUrl}
-                      controls
-                      loop
-                      autoPlay
-                      muted
-                      playsInline
-                      className="h-full w-full object-contain"
+                      badge={`720p ${MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]} · ${effectiveVideoDir}`}
+                      isOpenPose={motionRenderStyle === 'openpose'}
+                      compact
                     />
                   </div>
+                ) : videoViewMode === 'template' ? (
+                  <TemplateVideoPlayer
+                    src={templateVideoUrl}
+                    badge={`720p ${MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]}参考 · ${actionLabelShort} · DIR:${effectiveVideoDir} ($0)`}
+                    isOpenPose={motionRenderStyle === 'openpose'}
+                  />
                 ) : activeCachedVideo?.videoUrl ? (
                   <div className="relative aspect-video w-full bg-black">
                     <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-cyan-300">

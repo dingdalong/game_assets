@@ -37,8 +37,13 @@ import {
 import {
   ensureMotionTemplateMp4,
   listAvailableMotionTemplates,
+  mapTemplateFrameToClipTime,
   renderPuppetMotionFrame,
 } from '../../../server/services/motionTemplates'
+import {
+  loadSharedMannequinMesh,
+  renderSkinnedMannequinFrame,
+} from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
 import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
 import {
@@ -518,25 +523,43 @@ describe('engine exporters & server template renderer', () => {
     expect(greenStripped.data[(16 * 32 + 16) * 4 + 3]).toBe(255)
   })
 
-  it('renders offline walk/run puppet motion templates, builds run prompts, and exports multi-action Godot .tres', () => {
-    // 1. Offline puppet motion frames across all 5 canonical directions for walk & run
+  it('renders offline 720p skinned mannequin & OpenPose templates, builds run prompts, and exports multi-action Godot .tres', () => {
+    // 0. Shared CC0 13,743-triangle skinned mannequin mesh loads cleanly
+    const sharedMesh = loadSharedMannequinMesh()
+    expect(sharedMesh).not.toBeNull()
+    expect(sharedMesh!.totalTriangles).toBe(13743)
+    expect(sharedMesh!.jointNames).toHaveLength(53)
+
+    // Slow loops (>=1.8s like idle 2.5s) play 1.25 cycles (~1.04x real speed) instead of frantic 1.67x
+    const idleMidT = mapTemplateFrameToClipTime({
+      frameIndex: 36,
+      totalFrames: 72,
+      clipDurationSec: 2.5,
+      loopMode: 'loop',
+    })
+    expect(idleMidT).toBeGreaterThan(1.4)
+    expect(idleMidT).toBeLessThan(1.7)
+
+    // 1. Offline 720p skinned mannequin frames across canonical directions for walk & run
     for (const dir of ['S', 'SE', 'E', 'NE', 'N'] as Direction8[]) {
       const wf = renderPuppetMotionFrame({ action: 'walk', direction: dir, frameIndex: 20 })
       const rf = renderPuppetMotionFrame({ action: 'run', direction: dir, frameIndex: 20 })
-      expect(wf.width).toBe(640)
-      expect(wf.height).toBe(360)
-      expect(rf.width).toBe(640)
-      expect(rf.height).toBe(360)
+      expect(wf.width).toBe(1280)
+      expect(wf.height).toBe(720)
+      expect(rf.width).toBe(1280)
+      expect(rf.height).toBe(720)
     }
 
-    // 2. Real ffmpeg-static 3D CC0 MP4 encoding & caching for run_E and attack_E
-    const { mp4Path, cacheKey } = ensureMotionTemplateMp4('run', 'E')
-    expect(fs.existsSync(mp4Path)).toBe(true)
-    expect(fs.statSync(mp4Path).size).toBeGreaterThan(8000)
-    expect(cacheKey).toContain('run_E_topdown_34')
+    // 2. Real ffmpeg-static 720p 3D CC0 MP4 encoding & local disk cache hit
+    const first = ensureMotionTemplateMp4('run', 'E')
+    expect(fs.existsSync(first.mp4Path)).toBe(true)
+    expect(fs.statSync(first.mp4Path).size).toBeGreaterThan(10000)
+    expect(first.cacheKey).toContain('run_E_topdown_34_clay_mannequin_y0_v4_mesh')
+    const second = ensureMotionTemplateMp4('run', 'E')
+    expect(second.fromCache).toBe(true)
     const catalogIds = listAvailableMotionTemplates().map((t) => t.action)
     expect(catalogIds).toEqual(
-      expect.arrayContaining(['idle', 'walk', 'run', 'attack', 'cast', 'roll', 'hit', 'death'])
+      expect.arrayContaining(['idle', 'walk', 'run', 'jump', 'attack', 'cast', 'roll', 'hit', 'death'])
     )
 
     // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed
@@ -695,7 +718,7 @@ describe('engine exporters & server template renderer', () => {
     expect(countRed(sub4.framesByDir.S[0])).toBe(0)
     expect(countRed(sub4.framesByDir.S[2])).toBeGreaterThan(20)
     expect(countRed(sub4.framesByDir.S[3])).toBeGreaterThan(20)
-  })
+  }, 20000)
 
   it('parses built-in CC0 GLB & standard BVH skeletons, locks root XZ, extracts oneshot arcs, and exports loop/oneshot Godot .tres', () => {
     // 1. All 25 built-in CC0 GLB files parse with zero extensions, bilingual tags, forearms, and consistent normalization
@@ -887,6 +910,16 @@ Frame Time: 0.1
     if (head0.kind === 'sphere' && headEnd.kind === 'sphere') {
       expect(Math.abs(headEnd.cx - head0.cx)).toBeLessThan(12)
     }
+    // Non-Quaternius BVH rig gracefully returns null from skinned mannequin rasterizer (triggers parametric fallback)
+    expect(
+      renderSkinnedMannequinFrame({
+        clip: parsedBvh.clips[0],
+        timeSec: 0,
+        width: 320,
+        height: 180,
+        direction: 'E',
+      })
+    ).toBeNull()
 
     // 3. Oneshot arc extractor skips static lead-in/tail-out padding and captures peak + end pose
     const oneshotFrames: PNG[] = []

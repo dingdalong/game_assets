@@ -25,9 +25,30 @@ import {
   type SkeletonClip,
 } from '../../shared/skeletonCore.js'
 import { getMotionEntry, listMotionLibrary } from './motionLibrary.js'
+import { renderSkinnedMannequinFrame } from './mannequinRasterizer.js'
 
 const TEMPLATE_CACHE_DIR = path.join(process.cwd(), '.cache', 'motion-templates')
-const TEMPLATE_VERSION = 'v3_std'
+const TEMPLATE_VERSION = 'v4_mesh'
+
+let legacyCacheCleaned = false
+function cleanupLegacyTemplateCachesOnce(): void {
+  if (legacyCacheCleaned) return
+  legacyCacheCleaned = true
+  try {
+    if (!fs.existsSync(TEMPLATE_CACHE_DIR)) return
+    for (const file of fs.readdirSync(TEMPLATE_CACHE_DIR)) {
+      if (
+        file.endsWith('_v1.mp4') ||
+        file.endsWith('_v2_3d.mp4') ||
+        file.endsWith('_v3_std.mp4')
+      ) {
+        fs.unlinkSync(path.join(TEMPLATE_CACHE_DIR, file))
+      }
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}
 
 type RgbTuple = [number, number, number]
 
@@ -328,7 +349,9 @@ export function mapTemplateFrameToClipTime(params: {
   const dur = Math.max(0.1, clipDurationSec)
 
   if (loopMode === 'loop') {
-    const cycles = dur <= 0.95 ? 3 : 2
+    // Slow loops (>=1.8s like idle/crouch_idle/spell_idle) play 1.25 cycles (~0.83x-1.04x real speed + overlap seam)
+    // instead of rushing 2x; normal loops play 2 cycles; fast sprints play 3 cycles.
+    const cycles = dur >= 1.8 ? 1.25 : dur <= 0.95 ? 3 : 2
     const norm = (frameIndex / Math.max(1, totalFrames)) * cycles
     return (norm % 1) * dur
   }
@@ -437,8 +460,10 @@ function rasterizeProjectedFrame(png: PNG, projected: ProjectedPuppetFrame): voi
 }
 
 /**
- * Render one `640x360` 16:9 industry-standard motion reference frame (`clay_mannequin` or `openpose`)
+ * Render one `1280x720` (720p HD) 16:9 industry-standard motion reference frame (`clay_mannequin` or `openpose`)
  * for ANY built-in CC0 or user-uploaded `.glb`/`.bvh` motion across all 8 directions & 3 perspectives.
+ * Uses the real 13,743-triangle CC0 skinned mannequin mesh when compatible, falling back smoothly to the
+ * parametric 3D clay renderer for arbitrary user-uploaded rigs.
  */
 export function renderPuppetMotionFrame(params: {
   action: ActionType
@@ -463,8 +488,8 @@ export function renderPuppetMotionFrame(params: {
     yawOffsetDeg,
     clipOverride,
     loopModeOverride,
-    width = 640,
-    height = 360,
+    width = 1280,
+    height = 720,
   } = params
 
   const entry = clipOverride ? null : getMotionEntry(action)
@@ -481,6 +506,21 @@ export function renderPuppetMotionFrame(params: {
     clipDurationSec: clip.durationSec,
     loopMode,
   })
+
+  if (style === 'clay_mannequin') {
+    const skinned = renderSkinnedMannequinFrame({
+      clip,
+      timeSec,
+      width,
+      height,
+      direction,
+      perspective,
+      yawOffsetDeg: resolvedYaw,
+      lockRootXZ: true,
+      heightFill: 0.68,
+    })
+    if (skinned) return skinned
+  }
 
   const projected = projectSkeletonFrame(clip, timeSec, {
     width,
@@ -499,14 +539,15 @@ export function renderPuppetMotionFrame(params: {
 }
 
 /**
- * Ensure a cached 3-second (`72` frames @ `24fps`, `640x360`) motion reference MP4 exists on disk
+ * Ensure a cached 3-second (`72` frames @ `24fps`, `1280x720` 720p HD) motion reference MP4 exists on disk
  * for `(action, direction, perspective, style)`, encoding via bundled `ffmpeg-static`.
  */
 export function ensureMotionTemplateMp4(
   action: ActionType,
   direction: Direction8,
   options?: { perspective?: PerspectiveMode; style?: MotionRenderStyle; yawOffsetDeg?: number }
-): { mp4Path: string; cacheKey: string } {
+): { mp4Path: string; cacheKey: string; fromCache: boolean } {
+  cleanupLegacyTemplateCachesOnce()
   const perspective = options?.perspective || 'topdown_34'
   const style: MotionRenderStyle = options?.style === 'openpose' ? 'openpose' : 'clay_mannequin'
   const entry = getMotionEntry(action)
@@ -520,7 +561,7 @@ export function ensureMotionTemplateMp4(
   fs.mkdirSync(TEMPLATE_CACHE_DIR, { recursive: true })
   const outPath = path.join(TEMPLATE_CACHE_DIR, `${cacheKey}.mp4`)
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 2048) {
-    return { mp4Path: outPath, cacheKey }
+    return { mp4Path: outPath, cacheKey, fromCache: true }
   }
 
   const bin = ffmpegPath
@@ -543,6 +584,8 @@ export function ensureMotionTemplateMp4(
         yawOffsetDeg: yaw,
         clipOverride: entry.clip,
         loopModeOverride: entry.meta.loopMode,
+        width: 1280,
+        height: 720,
       })
       fs.writeFileSync(
         path.join(tmpDir, `f_${String(f).padStart(4, '0')}.png`),
@@ -563,6 +606,10 @@ export function ensureMotionTemplateMp4(
         path.join(tmpDir, 'f_%04d.png'),
         '-c:v',
         'libx264',
+        '-preset',
+        'fast',
+        '-crf',
+        '19',
         '-pix_fmt',
         'yuv420p',
         '-movflags',
@@ -572,7 +619,7 @@ export function ensureMotionTemplateMp4(
       { stdio: 'pipe' }
     )
     fs.renameSync(tmpOut, outPath)
-    return { mp4Path: outPath, cacheKey }
+    return { mp4Path: outPath, cacheKey, fromCache: false }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

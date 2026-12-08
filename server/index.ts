@@ -273,9 +273,13 @@ app.get('/api/motions/:id/template-video', (req, res) => {
     const rawStyle = String(req.query.style || 'clay_mannequin')
     const style: MotionRenderStyle = rawStyle === 'openpose' ? 'openpose' : 'clay_mannequin'
     const wantsDownload = req.query.download === '1' || req.query.download === 'true'
-    const { mp4Path } = ensureMotionTemplateMp4(req.params.id, direction, { perspective, style })
+    const { mp4Path, fromCache } = ensureMotionTemplateMp4(req.params.id, direction, {
+      perspective,
+      style,
+    })
     const headers: Record<string, string> = {
       'Content-Type': 'video/mp4',
+      'X-Template-Cache': fromCache ? 'hit' : 'rendered',
     }
     if (wantsDownload) {
       const safeId = req.params.id.replace(/[^a-zA-Z0-9_-]/g, '_')

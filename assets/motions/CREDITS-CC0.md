@@ -1,6 +1,6 @@
 # 内置 3D 骨骼动作资产许可声明（CC0 1.0 公有领域）
 
-本目录（`assets/motions/`）内置的 25 个常用游戏人形 3D 骨骼动作 `.glb` 文件均提取自以下开源公有领域动作库（仅保留纯骨骼与标准无压缩动画轨道，已剥离网格与贴图）：
+本目录（`assets/motions/`）内置的 25 个常用游戏人形 3D 骨骼动作 `.glb` 文件及 1 个共享 13,743 面标准素模蒙皮网格 `mannequin_mesh.glb`（已剥离贴图坐标，渲染时覆写为中性哑光灰陶材质）均提取自以下开源公有领域动作库：
 
 - **原始作者与资产包**：Quaternius — *Universal Animation Library (Standard)*
 - **上游镜像仓库**：[J-Ponzo/gltf-universal-animation-library](https://github.com/J-Ponzo/gltf-universal-animation-library)

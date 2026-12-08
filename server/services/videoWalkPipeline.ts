@@ -408,7 +408,8 @@ export function selectBestWalkCycleIndices(
   frames: PNG[],
   targetCount: number,
   chromaHex: string,
-  actionType: ActionType = 'walk'
+  actionType: ActionType = 'walk',
+  clipDurationSec?: number
 ): CycleExtractionMeta {
   const n = frames.length
   const safeTarget = Math.max(2, targetCount)
@@ -449,9 +450,11 @@ export function selectBestWalkCycleIndices(
 
   const skipStart = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
   const skipEnd = Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  // A complete bipedal Left+Right cycle in a 3s 24fps clip spans ~34%-68% for walk, ~28%-60% for faster sprint run
-  const minRatio = actionType === 'run' ? 0.28 : 0.34
-  const maxRatio = actionType === 'run' ? 0.6 : 0.68
+  // Slow loops (>=1.8s like idle/crouch_idle) play 1.25 cycles across 3s -> period spans ~55%-86% of video;
+  // regular walks span ~34%-68%; brisk sprints span ~28%-60%.
+  const isSlowLoop = clipDurationSec !== undefined && clipDurationSec >= 1.8
+  const minRatio = isSlowLoop ? 0.52 : actionType === 'run' ? 0.28 : 0.34
+  const maxRatio = isSlowLoop ? 0.86 : actionType === 'run' ? 0.6 : 0.68
   const minPeriod = Math.max(safeTarget, Math.round(n * minRatio))
   const maxPeriod = Math.max(
     minPeriod + 1,
@@ -1030,7 +1033,13 @@ export async function generateOmniWalkStrip(params: {
 
   const cycleMeta =
     loopMode === 'loop'
-      ? selectBestWalkCycleIndices(decodedFrames, targetFrameCount, chromaHex, actionType)
+      ? selectBestWalkCycleIndices(
+          decodedFrames,
+          targetFrameCount,
+          chromaHex,
+          actionType,
+          motionEntry?.clip.durationSec
+        )
       : selectOneshotActionIndices(decodedFrames, targetFrameCount, chromaHex, loopMode)
   const chosenFrames = cycleMeta.selectedIndices.map((idx) => decodedFrames[idx])
   const stripBuf = stitchPngFramesHorizontal(chosenFrames, cellSize)

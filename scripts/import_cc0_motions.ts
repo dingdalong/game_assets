@@ -403,11 +403,31 @@ interface GltfAnimation {
   samplers: Array<{ input: number; interpolation?: string; output: number }>
 }
 
+interface GltfMeshPrimitive {
+  attributes: Record<string, number>
+  indices: number
+  material?: number
+}
+
+interface GltfMesh {
+  name?: string
+  primitives: GltfMeshPrimitive[]
+}
+
+interface GltfSkin {
+  inverseBindMatrices: number
+  joints: number[]
+  name?: string
+}
+
 interface GltfRoot {
   asset: { version: string; generator?: string }
   scenes?: Array<{ name?: string; nodes?: number[] }>
   scene?: number
   nodes: GltfNode[]
+  meshes?: GltfMesh[]
+  skins?: GltfSkin[]
+  materials?: Array<{ name?: string }>
   accessors: GltfAccessor[]
   bufferViews: GltfBufferView[]
   buffers: Array<{ byteLength: number; uri?: string }>
@@ -971,6 +991,155 @@ function buildSkeletonOnlyGlb(gltf: GltfRoot, bin: Buffer, anim: GltfAnimation):
   return glb
 }
 
+/**
+ * Extract the shared CC0 13,743-triangle skinned Mannequin mesh (`M_Main` + `M_Joints`)
+ * without unused UVs/textures into a single compact `mannequin_mesh.glb` (~465 KB) reused by all 25 CC0 animations.
+ */
+function buildSharedMannequinMeshGlb(gltf: GltfRoot, bin: Buffer): Buffer | null {
+  const srcMesh = gltf.meshes?.[0]
+  const srcSkin = gltf.skins?.[0]
+  if (!srcMesh || !srcSkin) return null
+
+  const cleanNodes: GltfNode[] = gltf.nodes.map((n) => {
+    const out: GltfNode = {}
+    if (n.name !== undefined) out.name = n.name
+    if (n.children && n.children.length > 0) out.children = [...n.children]
+    if (n.translation) out.translation = [...n.translation]
+    if (n.rotation) out.rotation = [...n.rotation]
+    if (n.scale) out.scale = [...n.scale]
+    if (n.mesh !== undefined) out.mesh = 0
+    if (n.skin !== undefined) out.skin = 0
+    return out
+  })
+
+  const accessorRemap = new Map<number, number>()
+  const outAccessors: GltfAccessor[] = []
+  const outBufferViews: GltfBufferView[] = []
+  const chunks: Buffer[] = []
+  let binCursor = 0
+
+  const copyAccessor = (oldIdx: number): number => {
+    const existing = accessorRemap.get(oldIdx)
+    if (existing !== undefined) return existing
+
+    const acc = gltf.accessors[oldIdx]
+    const bv = gltf.bufferViews[acc.bufferView]
+    const elemSize = componentByteSize(acc.componentType) * typeComponentCount(acc.type)
+    const stride = bv.byteStride || elemSize
+    const srcStart = (bv.byteOffset || 0) + (acc.byteOffset || 0)
+    const outBytes = Buffer.alloc(acc.count * elemSize)
+
+    if (stride === elemSize) {
+      bin.copy(outBytes, 0, srcStart, srcStart + acc.count * elemSize)
+    } else {
+      for (let i = 0; i < acc.count; i++) {
+        bin.copy(outBytes, i * elemSize, srcStart + i * stride, srcStart + i * stride + elemSize)
+      }
+    }
+
+    const pad = (4 - (binCursor % 4)) % 4
+    if (pad > 0) {
+      chunks.push(Buffer.alloc(pad))
+      binCursor += pad
+    }
+
+    const newBvIdx = outBufferViews.length
+    outBufferViews.push({
+      buffer: 0,
+      byteOffset: binCursor,
+      byteLength: outBytes.length,
+    })
+    chunks.push(outBytes)
+    binCursor += outBytes.length
+
+    const newAccIdx = outAccessors.length
+    const cleanAcc: GltfAccessor = {
+      bufferView: newBvIdx,
+      componentType: acc.componentType,
+      count: acc.count,
+      type: acc.type,
+    }
+    if (acc.min) cleanAcc.min = acc.min
+    if (acc.max) cleanAcc.max = acc.max
+    outAccessors.push(cleanAcc)
+    accessorRemap.set(oldIdx, newAccIdx)
+    return newAccIdx
+  }
+
+  const cleanPrimitives: GltfMeshPrimitive[] = srcMesh.primitives.map((p) => {
+    const attrs: Record<string, number> = {}
+    for (const key of ['POSITION', 'NORMAL', 'JOINTS_0', 'WEIGHTS_0']) {
+      if (p.attributes[key] !== undefined) {
+        attrs[key] = copyAccessor(p.attributes[key])
+      }
+    }
+    return {
+      attributes: attrs,
+      indices: copyAccessor(p.indices),
+      material: p.material ?? 0,
+    }
+  })
+
+  const cleanSkin: GltfSkin = {
+    name: srcSkin.name || 'MannequinSkin',
+    inverseBindMatrices: copyAccessor(srcSkin.inverseBindMatrices),
+    joints: [...srcSkin.joints],
+  }
+
+  const binPad = (4 - (binCursor % 4)) % 4
+  if (binPad > 0) {
+    chunks.push(Buffer.alloc(binPad))
+    binCursor += binPad
+  }
+  const binChunkData = Buffer.concat(chunks)
+
+  const outJson = {
+    asset: {
+      version: '2.0',
+      generator: 'PixelForge Studio CC0 Shared Mannequin Mesh Extractor',
+    },
+    scene: 0,
+    scenes: gltf.scenes || [{ name: 'Scene', nodes: [cleanNodes.length - 1] }],
+    nodes: cleanNodes,
+    materials: (gltf.materials || [{ name: 'M_Main' }, { name: 'M_Joints' }]).map((m) => ({
+      name: m.name || 'M_Main',
+    })),
+    meshes: [{ name: srcMesh.name || 'Mannequin', primitives: cleanPrimitives }],
+    skins: [cleanSkin],
+    accessors: outAccessors,
+    bufferViews: outBufferViews,
+    buffers: [{ byteLength: binChunkData.length }],
+  }
+
+  let jsonBuf = Buffer.from(JSON.stringify(outJson), 'utf8')
+  const jsonPad = (4 - (jsonBuf.length % 4)) % 4
+  if (jsonPad > 0) {
+    jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(jsonPad, 0x20)])
+  }
+
+  const totalLength = 12 + 8 + jsonBuf.length + 8 + binChunkData.length
+  const glb = Buffer.alloc(totalLength)
+  let offset = 0
+  glb.write('glTF', offset, 4, 'ascii')
+  offset += 4
+  glb.writeUInt32LE(2, offset)
+  offset += 4
+  glb.writeUInt32LE(totalLength, offset)
+  offset += 4
+  glb.writeUInt32LE(jsonBuf.length, offset)
+  offset += 4
+  glb.writeUInt32LE(0x4e4f534a, offset)
+  offset += 4
+  jsonBuf.copy(glb, offset)
+  offset += jsonBuf.length
+  glb.writeUInt32LE(binChunkData.length, offset)
+  offset += 4
+  glb.writeUInt32LE(0x004e4942, offset)
+  offset += 4
+  binChunkData.copy(glb, offset)
+  return glb
+}
+
 async function loadSource(): Promise<{ gltf: GltfRoot; bin: Buffer }> {
   const localIdx = process.argv.indexOf('--local-dir')
   if (localIdx >= 0 && process.argv[localIdx + 1]) {
@@ -996,6 +1165,15 @@ async function main() {
   const { gltf, bin } = await loadSource()
   const outDir = path.resolve(process.cwd(), 'assets/motions')
   fs.mkdirSync(outDir, { recursive: true })
+
+  const sharedMeshGlb = buildSharedMannequinMeshGlb(gltf, bin)
+  if (sharedMeshGlb) {
+    const meshPath = path.join(outDir, 'mannequin_mesh.glb')
+    fs.writeFileSync(meshPath, sharedMeshGlb)
+    console.log(
+      `Extracted shared CC0 Mannequin mesh -> mannequin_mesh.glb (${(sharedMeshGlb.length / 1024).toFixed(1)} KB)`
+    )
+  }
 
   const manifestEntries: Array<Record<string, unknown>> = []
 
