@@ -94,6 +94,8 @@ export interface CharacterConfig {
   walkFrameCount: WalkFrameCount
   /** Optional walk generation engine override ('video_omni' uses Gemini Omni 1.2 Flash + SSM loop extractor) */
   walkEngine?: WalkEngineMode
+  /** Output resolution when using Gemini Omni video engine ('720p' ultra crisp ~$0.21/dir, '360p' budget ~$0.07/dir) */
+  videoResolution?: '360p' | '720p'
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
 }
@@ -179,6 +181,15 @@ export interface TurnaroundResult {
   estimatedCostUsd: number
 }
 
+export interface WalkCycleMeta {
+  decodedFrames: number
+  startIdx: number
+  period: number
+  selectedIndices: number[]
+  seamError: number
+  halfCycleDiff: number
+}
+
 export interface WalkStripResult {
   direction: Direction8
   interactionId: string
@@ -188,6 +199,10 @@ export interface WalkStripResult {
   frameCount: WalkFrameCount
   chromaHex: ChromaKeyColor
   estimatedCostUsd: number
+  /** Original generated MP4 data URL when generated via Omni video engine (enables $0 timeline re-extraction) */
+  videoDataUrl?: string
+  /** Automatic SSM single-cycle detection metadata when extracted from video */
+  cycleMeta?: WalkCycleMeta
 }
 
 export interface OmniVideoResult {

@@ -1,11 +1,15 @@
 import { useState, useRef } from 'react'
 import {
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Film,
   ImagePlus,
   Loader2,
   MessageSquarePlus,
   Palette,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -77,10 +81,15 @@ export function ConceptStage({
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [editPrompt, setEditPrompt] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const hdPresets = DEMO_PRESETS.filter((p) => p.tier === 'hd')
   const retroPresets = DEMO_PRESETS.filter((p) => p.tier === 'retro')
+  const isOmniMode = config.walkFrameCount === 8 || config.walkEngine === 'video_omni'
+  const currentStyleLabel = STYLE_OPTIONS.find((s) => s.id === config.style)?.label || config.style
+  const currentPerspLabel =
+    PERSPECTIVE_OPTIONS.find((p) => p.id === config.perspective)?.label.split(' ')[0] || '俯视'
 
   const handleUploadRef = (file: File | undefined) => {
     if (!file) return
@@ -291,135 +300,272 @@ export function ConceptStage({
           )}
         </div>
 
-        {/* Style Pills */}
+        {/* Simplified 2-Card Animation Quality Mode */}
         <div className="space-y-2">
-          <span className="text-xs font-semibold text-slate-200">像素美术风格</span>
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-            {STYLE_OPTIONS.map((opt) => {
-              const active = config.style === opt.id
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onConfigChange({ ...config, style: opt.id })}
-                  className={`cursor-pointer rounded-lg border px-2.5 py-2 text-left transition ${
-                    active
-                      ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                      : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{opt.label}</div>
-                  <div className="text-[10px] text-slate-400">{opt.desc}</div>
-                </button>
-              )
-            })}
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-200">动画生成档位</span>
+            <span className="text-[10px] text-slate-500">一键配齐分辨率、帧数与引擎</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onConfigChange({
+                  ...config,
+                  style: 'hd_2d',
+                  spriteSize: 96,
+                  walkFrameCount: 8,
+                  walkEngine: 'video_omni',
+                  videoResolution: config.videoResolution || '720p',
+                })
+              }
+              className={`cursor-pointer rounded-xl border p-3 text-left transition ${
+                isOmniMode
+                  ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-100 ring-1 ring-cyan-400/25'
+                  : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-xs font-bold">
+                  <Film className="h-3.5 w-3.5 text-cyan-400" />
+                  HD-2D 丝滑
+                </span>
+                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
+                  推荐
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug text-slate-400">
+                96px · 8 帧 Omni 视频，全身起伏与头发披风自然飘动
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onConfigChange({
+                  ...config,
+                  style: config.style === 'hd_2d' ? 'snes_16bit' : config.style,
+                  spriteSize: config.spriteSize >= 64 ? 48 : config.spriteSize,
+                  walkFrameCount: 4,
+                  walkEngine: 'keyframe_image',
+                })
+              }
+              className={`cursor-pointer rounded-xl border p-3 text-left transition ${
+                !isOmniMode
+                  ? 'border-amber-400/70 bg-amber-500/15 text-amber-100 ring-1 ring-amber-400/25'
+                  : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-xs font-bold">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  经典复古
+                </span>
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                  省额度
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug text-slate-400">
+                32/48px · 4 帧纯生图，快速低成本出复古块状像素
+              </p>
+            </button>
           </div>
         </div>
 
-        {/* Grid Size (Retro 32/48 vs HD 64/96/128), Walk Frames */}
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">逻辑像素分辨率</span>
-              <span className="text-[10px] text-slate-400">
-                {config.spriteSize >= 64 ? '高清 HD 像素模式（支持细腻光影与 2K 生图）' : '经典复古像素模式'}
+        {/* Collapsible Advanced Specs Accordion */}
+        <div className="rounded-xl border border-slate-800/90 bg-[#0B0E14]">
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between px-3.5 py-2.5 text-left text-xs transition hover:bg-slate-900/60"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span className="font-semibold text-slate-300">高级规格参数</span>
+              <span className="truncate font-mono text-[10px] text-slate-500">
+                {config.spriteSize}px · {config.walkFrameCount}帧
+                {isOmniMode ? ` Omni ${config.videoResolution || '720p'}` : ''} ·{' '}
+                {config.directionMode === 'mirror_5' ? '5向镜像' : '8向独立'} · {currentStyleLabel} ·{' '}
+                {currentPerspLabel}
               </span>
             </div>
-            <div className="grid grid-cols-5 gap-1.5">
-              {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
-                <button
-                  key={sz}
-                  type="button"
-                  onClick={() => onConfigChange({ ...config, spriteSize: sz })}
-                  className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
-                    config.spriteSize === sz
-                      ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                      : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <div className="font-mono text-xs font-semibold">{sz}px</div>
-                  <div className="text-[9px] opacity-70">{sz >= 96 ? 'HD+' : sz === 64 ? 'HD' : '复古'}</div>
-                </button>
-              ))}
-            </div>
-          </div>
+            {advancedOpen ? (
+              <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+            )}
+          </button>
 
-          <div className="space-y-1.5">
-            <span className="text-xs font-semibold text-slate-200">行走步态帧数</span>
-            <div className="grid grid-cols-3 gap-1.5">
-              {([4, 6, 8] as WalkFrameCount[]).map((cnt) => (
-                <button
-                  key={cnt}
-                  type="button"
-                  onClick={() => onConfigChange({ ...config, walkFrameCount: cnt })}
-                  className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
-                    config.walkFrameCount === cnt
-                      ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                      : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{cnt} 帧</div>
-                  <div className="text-[9px] opacity-75">
-                    {cnt === 8 ? 'Omni 丝滑' : cnt === 6 ? 'HD 流畅' : '复古经典'}
+          {advancedOpen && (
+            <div className="space-y-4 border-t border-slate-800/80 p-3.5">
+              {/* Style Pills */}
+              <div className="space-y-2">
+                <span className="text-[11px] font-semibold text-slate-300">像素美术风格</span>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {STYLE_OPTIONS.map((opt) => {
+                    const active = config.style === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onConfigChange({ ...config, style: opt.id })}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-left transition ${
+                          active
+                            ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                            : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold">{opt.label}</div>
+                        <div className="text-[9px] text-slate-400">{opt.desc}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Grid Size */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-slate-300">逻辑像素分辨率</span>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => onConfigChange({ ...config, spriteSize: sz })}
+                      className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
+                        config.spriteSize === sz
+                          ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="font-mono text-xs font-semibold">{sz}px</div>
+                      <div className="text-[9px] opacity-70">{sz >= 96 ? 'HD+' : sz === 64 ? 'HD' : '复古'}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Frame Count & Video Resolution */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-slate-300">行走步态帧数</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([4, 6, 8] as WalkFrameCount[]).map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() =>
+                          onConfigChange({
+                            ...config,
+                            walkFrameCount: cnt,
+                            walkEngine: cnt === 8 ? 'video_omni' : 'keyframe_image',
+                          })
+                        }
+                        className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
+                          config.walkFrameCount === cnt
+                            ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
+                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{cnt} 帧</div>
+                        <div className="text-[9px] opacity-75">
+                          {cnt === 8 ? 'Omni 视频' : cnt === 6 ? 'HD 流畅' : '复古'}
+                        </div>
+                      </button>
+                    ))}
                   </div>
-                </button>
-              ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-slate-300">Omni 视频画质</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: '720p', label: '720p 高清', sub: '~$0.21/向' },
+                        { id: '360p', label: '360p 省流', sub: '~$0.07/向' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onConfigChange({
+                            ...config,
+                            videoResolution: opt.id,
+                            walkEngine: 'video_omni',
+                          })
+                        }
+                        className={`cursor-pointer rounded-lg border py-1.5 text-center transition ${
+                          (config.videoResolution || '720p') === opt.id
+                            ? 'border-indigo-400/60 bg-indigo-500/15 text-indigo-200'
+                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{opt.label}</div>
+                        <div className="font-mono text-[9px] opacity-75">{opt.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Perspective */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-slate-300">游戏视角</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {PERSPECTIVE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onConfigChange({ ...config, perspective: opt.id })}
+                      className={`cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+                        config.perspective === opt.id
+                          ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Direction Strategy */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-slate-300">8 方位生成策略</span>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'mirror_5' as DirectionMode,
+                        title: '5 方向 + 镜像（推荐）',
+                        sub: '省 37% 视频与生图额度',
+                      },
+                      {
+                        id: 'full_8' as DirectionMode,
+                        title: '完整 8 方向独立生成',
+                        sub: '适合非对称左右手持武器',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onConfigChange({ ...config, directionMode: opt.id })}
+                      className={`cursor-pointer rounded-xl border p-2 text-left transition ${
+                        config.directionMode === opt.id
+                          ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-[11px] font-semibold">{opt.title}</div>
+                      <div className="mt-0.5 text-[9px] text-slate-400">{opt.sub}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <span className="text-xs font-semibold text-slate-200">游戏视角</span>
-          <div className="grid grid-cols-3 gap-1.5">
-            {PERSPECTIVE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onConfigChange({ ...config, perspective: opt.id })}
-                className={`cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
-                  config.perspective === opt.id
-                    ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                    : 'border-slate-800 bg-[#0B0E14] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <span className="text-xs font-semibold text-slate-200">8 方位生成策略</span>
-          <div className="grid grid-cols-2 gap-2">
-            {(
-              [
-                {
-                  id: 'mirror_5' as DirectionMode,
-                  title: '5 方向 + 镜像（推荐）',
-                  sub: '生成 S/SE/E/NE/N，镜像 SW/W/NW，省 37% 额度',
-                },
-                {
-                  id: 'full_8' as DirectionMode,
-                  title: '完整 8 方向独立生成',
-                  sub: '适合左手盾/右手剑等非对称角色',
-                },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onConfigChange({ ...config, directionMode: opt.id })}
-                className={`cursor-pointer rounded-xl border p-2.5 text-left transition ${
-                  config.directionMode === opt.id
-                    ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                    : 'border-slate-800 bg-[#0B0E14] text-slate-300 hover:border-slate-700'
-                }`}
-              >
-                <div className="text-xs font-semibold">{opt.title}</div>
-                <div className="mt-0.5 text-[10px] leading-snug text-slate-400">{opt.sub}</div>
-              </button>
-            ))}
-          </div>
+          )}
         </div>
 
         {/* Primary CTA */}

@@ -1,0 +1,1675 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  Code2,
+  Download,
+  FileImage,
+  Film,
+  FlipHorizontal2,
+  Gamepad2,
+  Keyboard,
+  Loader2,
+  Pause,
+  Pencil,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Scissors,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+} from 'lucide-react'
+import {
+  CANONICAL_5,
+  DIRECTIONS_8,
+  DIRECTION_LABELS_ZH,
+  MIRROR_SOURCE,
+  type CharacterBible,
+  type CharacterConfig,
+  type ChromaKeyColor,
+  type Direction8,
+  type FrameOffset,
+  type PixelProcessConfig,
+  type QAFrameReport,
+  type SpriteSize,
+  type WalkFrameCount,
+} from '@shared/types'
+import type { PixelBuffer } from '@/lib/pixelCore'
+import { pixelBufferToCanvas } from '@/lib/pixelEngine'
+import {
+  buildAtlasJson,
+  buildGodot4SpriteFramesTres,
+  encodeAnimatedGifBlob,
+  exportFullAssetBundleZip,
+  pixelBufferToPngBlob,
+  slugifyName,
+  triggerDownloadBlob,
+} from '@/lib/exporters'
+import { PixelCanvas } from './PixelCanvas'
+import { PixelFrameEditorModal } from './PixelFrameEditorModal'
+import { VideoCycleTrimmerModal } from './VideoCycleTrimmerModal'
+
+export type DirTaskStatus = 'idle' | 'queued' | 'running' | 'done' | 'error'
+
+export interface DirProgressInfo {
+  status: DirTaskStatus
+  label?: string
+  error?: string
+}
+
+export interface CachedDirVideo {
+  videoUrl: string
+  startNorm?: number
+  periodNorm?: number
+}
+
+interface AnimationStudioStageProps {
+  config: CharacterConfig
+  characterName: string
+  bible: CharacterBible | null
+  chromaHex: ChromaKeyColor
+  framesByDir: Record<Direction8, PixelBuffer[]>
+  masterSheet: PixelBuffer
+  palette: string[]
+  processConfig: PixelProcessConfig
+  onProcessConfigChange: (next: PixelProcessConfig) => void
+  offsets: Partial<Record<Direction8, FrameOffset[]>>
+  fps: number
+  onFpsChange: (fps: number) => void
+  demoMode: boolean
+  busy: boolean
+  dirProgress: Partial<Record<Direction8, DirProgressInfo>>
+  cachedVideos: Partial<Record<Direction8, CachedDirVideo>>
+  qaReport: QAFrameReport | null
+  qaBusy: boolean
+  onGenerateDirections: (dirs: Direction8[]) => Promise<void>
+  onRunQA: () => Promise<void>
+  onApplyFrameEdit: (
+    dir: Direction8,
+    frameIdx: number,
+    buf: PixelBuffer,
+    offset: FrameOffset
+  ) => void
+  onResetFrameEdit: (dir: Direction8, frameIdx: number) => void
+  onImportVideoForDirection: (dir: Direction8, file: File) => void
+  onApplyVideoTrim: (
+    dir: Direction8,
+    rawFrames: PixelBuffer[],
+    frameCount: WalkFrameCount,
+    windowMeta: { startNorm: number; periodNorm: number }
+  ) => void
+}
+
+type ArenaTheme = 'meadow' | 'dungeon' | 'checker' | 'darkgrid'
+type SandboxMode = 'treadmill' | 'free'
+type InspectorTab = 'export' | 'pixel'
+
+const VECTOR_TO_DIR = (dx: number, dy: number): Direction8 | null => {
+  if (dx === 0 && dy === 0) return null
+  if (dx === 0 && dy > 0) return 'S'
+  if (dx < 0 && dy > 0) return 'SW'
+  if (dx < 0 && dy === 0) return 'W'
+  if (dx < 0 && dy < 0) return 'NW'
+  if (dx === 0 && dy < 0) return 'N'
+  if (dx > 0 && dy < 0) return 'NE'
+  if (dx > 0 && dy === 0) return 'E'
+  return 'SE'
+}
+
+const DIR_TO_VEC: Record<Direction8, { dx: number; dy: number }> = {
+  S: { dx: 0, dy: 1 },
+  SW: { dx: -1, dy: 1 },
+  W: { dx: -1, dy: 0 },
+  NW: { dx: -1, dy: -1 },
+  N: { dx: 0, dy: -1 },
+  NE: { dx: 1, dy: -1 },
+  E: { dx: 1, dy: 0 },
+  SE: { dx: 1, dy: 1 },
+}
+
+const PAD_LAYOUT: (Direction8 | 'STOP')[] = ['NW', 'N', 'NE', 'W', 'STOP', 'E', 'SW', 'S', 'SE']
+
+export function AnimationStudioStage({
+  config,
+  characterName,
+  bible,
+  chromaHex,
+  framesByDir,
+  masterSheet,
+  palette,
+  processConfig,
+  onProcessConfigChange,
+  offsets,
+  fps,
+  onFpsChange,
+  demoMode,
+  busy,
+  dirProgress,
+  cachedVideos,
+  qaReport,
+  qaBusy,
+  onGenerateDirections,
+  onRunQA,
+  onApplyFrameEdit,
+  onResetFrameEdit,
+  onImportVideoForDirection,
+  onApplyVideoTrim,
+}: AnimationStudioStageProps) {
+  const frameCount = config.walkFrameCount
+  const frameSize = processConfig.targetSize
+  const isOmniEngine = config.walkFrameCount === 8 || config.walkEngine === 'video_omni'
+  const canonicalDirs: Direction8[] =
+    config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+
+  const perDirCostUsd = isOmniEngine
+    ? (config.videoResolution || '720p') === '360p'
+      ? 0.069
+      : 0.21
+    : config.walkFrameCount === 4
+      ? 0.067
+      : 0.05
+
+  // Determine which canonical directions still need generation (or haven't been run in this session)
+  const completedInSession = canonicalDirs.filter((d) => dirProgress[d]?.status === 'done')
+  const remainingDirs =
+    completedInSession.length > 0 && completedInSession.length < canonicalDirs.length
+      ? canonicalDirs.filter((d) => dirProgress[d]?.status !== 'done')
+      : canonicalDirs
+
+  const anyProgressVisible = canonicalDirs.some(
+    (d) => dirProgress[d] && dirProgress[d]!.status !== 'idle'
+  )
+
+  // Sandbox state
+  const [sandboxMode, setSandboxMode] = useState<SandboxMode>('treadmill')
+  const [treadmillWalking, setTreadmillWalking] = useState(true)
+  const [theme, setTheme] = useState<ArenaTheme>('meadow')
+  const [scale, setScale] = useState<number>(() =>
+    frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
+  )
+  const [showShadow, setShowShadow] = useState(true)
+  const [showHitbox, setShowHitbox] = useState(false)
+  const [currentDir, setCurrentDir] = useState<Direction8>('S')
+  const [isMoving, setIsMoving] = useState(true)
+  const [padDir, setPadDir] = useState<Direction8 | null>(null)
+
+  // Matrix & Inspector state
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('export')
+  const [matrixPlaying, setMatrixPlaying] = useState(true)
+  const [tickFrame, setTickFrame] = useState(0)
+  const [gifDir, setGifDir] = useState<Direction8>('S')
+  const [exporting, setExporting] = useState<string | null>(null)
+
+  // Modals
+  const [editingTarget, setEditingTarget] = useState<{ dir: Direction8; frameIdx: number } | null>(
+    null
+  )
+  const [trimmingDir, setTrimmingDir] = useState<Direction8 | null>(null)
+  const [pendingImportDir, setPendingImportDir] = useState<Direction8>('E')
+  const videoFileRef = useRef<HTMLInputElement>(null)
+
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const sheetPreviewRef = useRef<HTMLCanvasElement>(null)
+
+  useEffect(() => {
+    setScale(frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4)
+  }, [frameSize])
+
+  // Matrix tick timer
+  useEffect(() => {
+    if (!matrixPlaying) return
+    const ms = Math.max(40, Math.round(1000 / Math.max(1, fps)))
+    const id = window.setInterval(() => {
+      setTickFrame((f) => (f + 1) % Math.max(1, frameCount))
+    }, ms)
+    return () => window.clearInterval(id)
+  }, [matrixPlaying, fps, frameCount])
+
+  // Pre-convert frames to offscreen canvases for 60fps drawing
+  const frameCanvases = useMemo(() => {
+    const map = {} as Record<Direction8, HTMLCanvasElement[]>
+    for (const dir of DIRECTIONS_8) {
+      map[dir] = (framesByDir[dir] || []).map((b) => pixelBufferToCanvas(b))
+    }
+    return map
+  }, [framesByDir])
+
+  // Render Master Sheet preview canvas whenever tab is 'export' or sheet updates
+  useEffect(() => {
+    if (inspectorTab !== 'export') return
+    const c = sheetPreviewRef.current
+    if (!c || !masterSheet) return
+    c.width = masterSheet.width
+    c.height = masterSheet.height
+    const ctx = c.getContext('2d')!
+    ctx.clearRect(0, 0, c.width, c.height)
+    ctx.putImageData(
+      new ImageData(new Uint8ClampedArray(masterSheet.data), masterSheet.width, masterSheet.height),
+      0,
+      0
+    )
+  }, [masterSheet, inspectorTab])
+
+  // Refs for 60fps Sandbox loop
+  const keysRef = useRef<Set<string>>(new Set())
+  const padDirRef = useRef<Direction8 | null>(null)
+  const posRef = useRef({ x: 320, y: 215 })
+  const dirRef = useRef<Direction8>('S')
+  const animTimeRef = useRef(0)
+  const sandboxModeRef = useRef<SandboxMode>(sandboxMode)
+  const treadmillWalkingRef = useRef<boolean>(treadmillWalking)
+
+  useEffect(() => {
+    padDirRef.current = padDir
+  }, [padDir])
+
+  useEffect(() => {
+    sandboxModeRef.current = sandboxMode
+    if (sandboxMode === 'treadmill') {
+      posRef.current = { x: 320, y: 215 }
+    }
+  }, [sandboxMode])
+
+  useEffect(() => {
+    treadmillWalkingRef.current = treadmillWalking
+  }, [treadmillWalking])
+
+  const focusSandboxDirection = (dir: Direction8) => {
+    dirRef.current = dir
+    setCurrentDir(dir)
+    if (sandboxModeRef.current === 'treadmill') {
+      setTreadmillWalking(true)
+    }
+  }
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      const key = e.key.toLowerCase()
+      if (
+        ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'].includes(
+          key
+        )
+      ) {
+        if (key.startsWith('arrow')) e.preventDefault()
+        keysRef.current.add(key)
+        // Pressing WASD automatically lets the user roam freely if they were in treadmill mode
+        if (sandboxModeRef.current === 'treadmill' && key !== 'shift') {
+          setSandboxMode('free')
+        }
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysRef.current.delete(e.key.toLowerCase())
+    }
+    const onBlur = () => keysRef.current.clear()
+
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    let rafId = 0
+    let lastTs = performance.now()
+    let lastMovingState = true
+    let lastDirState: Direction8 = dirRef.current
+
+    const drawArenaBg = (w: number, h: number) => {
+      if (theme === 'meadow') {
+        ctx.fillStyle = '#2d4c2b'
+        ctx.fillRect(0, 0, w, h)
+        const tile = 32
+        for (let y = 0; y < h; y += tile) {
+          for (let x = 0; x < w; x += tile) {
+            const checker = (x / tile + y / tile) % 2 === 0
+            ctx.fillStyle = checker ? '#345832' : '#2e4f2c'
+            ctx.fillRect(x, y, tile, tile)
+            if ((x * 7 + y * 13) % 5 === 0) {
+              ctx.fillStyle = '#477640'
+              ctx.fillRect(x + 8, y + 10, 4, 4)
+              ctx.fillRect(x + 12, y + 14, 4, 4)
+            }
+            if ((x * 11 + y * 3) % 17 === 0) {
+              ctx.fillStyle = '#e8c468'
+              ctx.fillRect(x + 20, y + 18, 4, 4)
+            }
+          }
+        }
+        ctx.fillStyle = '#6f6556'
+        ctx.fillRect(w / 2 - 44, 0, 88, h)
+        ctx.fillRect(0, h / 2 - 36, w, 72)
+        ctx.fillStyle = '#857a69'
+        for (let y = 8; y < h; y += 24) {
+          ctx.fillRect(w / 2 - 34, y, 28, 16)
+          ctx.fillRect(w / 2 + 4, y + 8, 28, 14)
+        }
+      } else if (theme === 'dungeon') {
+        ctx.fillStyle = '#1b1d29'
+        ctx.fillRect(0, 0, w, h)
+        const tile = 32
+        for (let y = 0; y < h; y += tile) {
+          for (let x = 0; x < w; x += tile) {
+            ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#232736' : '#1f2331'
+            ctx.fillRect(x + 1, y + 1, tile - 2, tile - 2)
+          }
+        }
+      } else if (theme === 'checker') {
+        const tile = 16
+        for (let y = 0; y < h; y += tile) {
+          for (let x = 0; x < w; x += tile) {
+            ctx.fillStyle = (x / tile + y / tile) % 2 === 0 ? '#1e2432' : '#151a24'
+            ctx.fillRect(x, y, tile, tile)
+          }
+        }
+      } else {
+        ctx.fillStyle = '#0b0f17'
+        ctx.fillRect(0, 0, w, h)
+        ctx.strokeStyle = 'rgba(34,211,238,0.12)'
+        ctx.lineWidth = 1
+        for (let x = 0; x <= w; x += 32) {
+          ctx.beginPath()
+          ctx.moveTo(x + 0.5, 0)
+          ctx.lineTo(x + 0.5, h)
+          ctx.stroke()
+        }
+        for (let y = 0; y <= h; y += 32) {
+          ctx.beginPath()
+          ctx.moveTo(0, y + 0.5)
+          ctx.lineTo(w, y + 0.5)
+          ctx.stroke()
+        }
+      }
+    }
+
+    const loop = (ts: number) => {
+      const dt = Math.min(0.05, (ts - lastTs) / 1000)
+      lastTs = ts
+
+      let dx = 0
+      let dy = 0
+      const k = keysRef.current
+      if (k.has('w') || k.has('arrowup')) dy -= 1
+      if (k.has('s') || k.has('arrowdown')) dy += 1
+      if (k.has('a') || k.has('arrowleft')) dx -= 1
+      if (k.has('d') || k.has('arrowright')) dx += 1
+
+      if (dx === 0 && dy === 0 && padDirRef.current) {
+        dx = DIR_TO_VEC[padDirRef.current].dx
+        dy = DIR_TO_VEC[padDirRef.current].dy
+      }
+
+      const nextDir = VECTOR_TO_DIR(dx, dy)
+      if (nextDir) dirRef.current = nextDir
+
+      let moving = false
+      if (sandboxModeRef.current === 'treadmill') {
+        moving = treadmillWalkingRef.current
+        posRef.current.x = canvas.width / 2
+        posRef.current.y = Math.round(canvas.height * 0.64)
+        if (moving) {
+          animTimeRef.current += dt * fps
+        } else {
+          animTimeRef.current = 1
+        }
+      } else {
+        moving = dx !== 0 || dy !== 0
+        const speed = (k.has('shift') ? 210 : 125) * dt
+        if (moving) {
+          const len = Math.hypot(dx, dy) || 1
+          posRef.current.x += (dx / len) * speed
+          posRef.current.y += (dy / len) * speed
+          animTimeRef.current += dt * (k.has('shift') ? fps * 1.45 : fps)
+        } else {
+          animTimeRef.current = 1
+        }
+        const pad = Math.round((frameSize * scale) / 2)
+        posRef.current.x = Math.max(pad, Math.min(canvas.width - pad, posRef.current.x))
+        posRef.current.y = Math.max(pad + 12, Math.min(canvas.height - 18, posRef.current.y))
+      }
+
+      if (moving !== lastMovingState) {
+        lastMovingState = moving
+        setIsMoving(moving)
+      }
+      if (dirRef.current !== lastDirState) {
+        lastDirState = dirRef.current
+        setCurrentDir(dirRef.current)
+      }
+
+      drawArenaBg(canvas.width, canvas.height)
+
+      const dirFrames = frameCanvases[dirRef.current] || []
+      const frameIdx = moving
+        ? Math.floor(animTimeRef.current) % Math.max(1, dirFrames.length)
+        : Math.min(1, Math.max(0, dirFrames.length - 1))
+      const sprite = dirFrames[frameIdx]
+
+      const drawW = frameSize * scale
+      const drawH = frameSize * scale
+      const drawX = Math.round(posRef.current.x - drawW / 2)
+      const drawY = Math.round(posRef.current.y - drawH + 4 * scale)
+
+      if (showShadow) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.36)'
+        ctx.beginPath()
+        ctx.ellipse(
+          posRef.current.x,
+          posRef.current.y - 2,
+          drawW * 0.27,
+          drawH * 0.09,
+          0,
+          0,
+          Math.PI * 2
+        )
+        ctx.fill()
+      }
+
+      if (sprite) {
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(sprite, drawX, drawY, drawW, drawH)
+      }
+
+      if (showHitbox) {
+        ctx.strokeStyle = '#22D3EE'
+        ctx.lineWidth = 1.5
+        ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1)
+        ctx.fillStyle = '#F59E0B'
+        ctx.fillRect(posRef.current.x - 2, posRef.current.y - 2, 4, 4)
+      }
+
+      // Crisp HUD overlay
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.74)'
+      ctx.fillRect(10, 10, 232, 28)
+      ctx.fillStyle = '#22D3EE'
+      ctx.font = '600 12px "JetBrains Mono", monospace'
+      ctx.fillText(
+        `DIR:${dirRef.current.padEnd(2, ' ')}  ${sandboxModeRef.current === 'treadmill' ? '原地走' : '自由走'}  F${frameIdx + 1}/${frameCount}`,
+        18,
+        28
+      )
+
+      rafId = requestAnimationFrame(loop)
+    }
+
+    rafId = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(rafId)
+  }, [frameCanvases, frameSize, frameCount, fps, scale, theme, showShadow, showHitbox])
+
+  // Exporters
+  const slug = slugifyName(characterName)
+
+  const handleExportPng = async () => {
+    setExporting('png')
+    try {
+      const blob = await pixelBufferToPngBlob(masterSheet)
+      triggerDownloadBlob(blob, `${slug}_8dir_${frameSize}px.png`)
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const handleExportJson = () => {
+    const atlas = buildAtlasJson({
+      characterName,
+      sheetFilename: `${slug}_8dir_${frameSize}px.png`,
+      frameSize,
+      frameCount,
+      fps,
+    })
+    triggerDownloadBlob(
+      new Blob([JSON.stringify(atlas, null, 2)], { type: 'application/json' }),
+      `${slug}_atlas.json`
+    )
+  }
+
+  const handleExportGodot = () => {
+    const tres = buildGodot4SpriteFramesTres({
+      sheetFilename: `${slug}_8dir_${frameSize}px.png`,
+      frameSize,
+      frameCount,
+      fps,
+    })
+    triggerDownloadBlob(
+      new Blob([tres], { type: 'text/plain;charset=utf-8' }),
+      `${slug}_godot4.tres`
+    )
+  }
+
+  const handleExportGif = () => {
+    setExporting('gif')
+    try {
+      const blob = encodeAnimatedGifBlob(framesByDir[gifDir] || [], fps, 4)
+      triggerDownloadBlob(blob, `${slug}_walk_${gifDir.toLowerCase()}.gif`)
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const handleExportZip = async () => {
+    setExporting('zip')
+    try {
+      const blob = await exportFullAssetBundleZip({
+        characterName,
+        bible,
+        masterSheet,
+        framesByDir,
+        frameSize,
+        frameCount,
+        fps,
+      })
+      triggerDownloadBlob(blob, `${slug}_8dir_bundle.zip`)
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const triggerVideoImport = (dir: Direction8) => {
+    setPendingImportDir(dir)
+    videoFileRef.current?.click()
+  }
+
+  const activeBuffer =
+    editingTarget && framesByDir[editingTarget.dir]
+      ? framesByDir[editingTarget.dir][editingTarget.frameIdx] ?? null
+      : null
+
+  const activeOffset: FrameOffset =
+    editingTarget && offsets[editingTarget.dir]?.[editingTarget.frameIdx]
+      ? offsets[editingTarget.dir]![editingTarget.frameIdx]!
+      : { dx: 0, dy: 0 }
+
+  const activeTrimVideo = trimmingDir ? cachedVideos[trimmingDir] : undefined
+
+  return (
+    <div className="space-y-5">
+      {/* Hidden shared MP4 file picker */}
+      <input
+        ref={videoFileRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          if (f) {
+            onImportVideoForDirection(pendingImportDir, f)
+            setTrimmingDir(pendingImportDir)
+          }
+          e.target.value = ''
+        }}
+      />
+
+      {/* Top Generation & Cost-Safe Action Bar */}
+      <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Gamepad2 className="h-5 w-5 text-cyan-400" />
+              <h2 className="text-sm font-semibold text-white">3. 动画工坊 · 实机试玩与导出</h2>
+              <span
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  isOmniEngine
+                    ? 'border border-indigo-400/35 bg-indigo-500/15 text-indigo-200'
+                    : 'border border-amber-400/35 bg-amber-500/15 text-amber-200'
+                }`}
+              >
+                {isOmniEngine ? (
+                  <>
+                    <Film className="h-3 w-3" />
+                    Omni 视频 · {frameCount} 帧 ({config.videoResolution || '720p'})
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3 w-3" />
+                    关键帧生图 · {frameCount} 帧
+                  </>
+                )}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              {isOmniEngine
+                ? '每个方向由 Gemini Omni 生成 3 秒原地循环视频并自动 SSM 截取单周期；建议先试跑 1 个侧面方向满意再补齐全部。'
+                : '复古模式采用 1:1 反相关键帧拼接；上方直接试走看效果，右侧同屏调参或一键导出游戏引擎包。'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Import External MP4 (Veo / Kling / Seedance / Flow) */}
+            <button
+              type="button"
+              onClick={() => triggerVideoImport(MIRROR_SOURCE[currentDir] || currentDir)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0B0E14] px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-indigo-400/50 hover:text-indigo-200"
+              title="导入外部 Veo / 可灵 / 即梦 / Google Flow MP4 视频，本地 SSM 零费用抽帧"
+            >
+              <Upload className="h-3.5 w-3.5 text-indigo-300" />
+              导入 MP4 ({MIRROR_SOURCE[currentDir] || currentDir})
+            </button>
+
+            {/* AI Vision QA */}
+            <button
+              type="button"
+              disabled={qaBusy || busy || demoMode}
+              onClick={() => void onRunQA()}
+              title={
+                demoMode
+                  ? '切换到 Gemini 实时模式可调用 Gemini 4 自动视觉质检'
+                  : '用 Gemini 4 检查 8 方位一致性与边缘质量'
+              }
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {qaBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+              AI 质检
+            </button>
+
+            {/* Try 1 Direction First (Cost-Safe Preview) */}
+            <button
+              type="button"
+              disabled={busy || demoMode}
+              onClick={() => void onGenerateDirections(['E'])}
+              title={
+                demoMode
+                  ? '演示模式已预加载女武神，切到 Gemini 实时模式即可实跑'
+                  : `先试跑东向侧面 E（约 $${perDirCostUsd.toFixed(2)}，约 35 秒），满意再生成其余方向`
+              }
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>试跑侧面 E (~${perDirCostUsd.toFixed(2)})</span>
+            </button>
+
+            {/* Generate All / Remaining Canonical Directions */}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onGenerateDirections(remainingDirs)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:brightness-110 disabled:opacity-50"
+            >
+              {busy ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>分方向并行生成中...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>
+                    {demoMode
+                      ? '重新加载当前演示'
+                      : remainingDirs.length < canonicalDirs.length
+                        ? `补齐其余 ${remainingDirs.length} 向 (~$${(remainingDirs.length * perDirCostUsd).toFixed(2)})`
+                        : `生成全部 ${canonicalDirs.length} 主方向 (~$${(canonicalDirs.length * perDirCostUsd).toFixed(2)})`}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Live Per-Direction Progress Strip */}
+        {anyProgressVisible && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+            <span className="text-[11px] font-semibold text-slate-400">分方向进度：</span>
+            {canonicalDirs.map((dir) => {
+              const info = dirProgress[dir]
+              const st = info?.status || 'idle'
+              return (
+                <div
+                  key={dir}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] ${
+                    st === 'done'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                      : st === 'running'
+                        ? 'border-cyan-400/45 bg-cyan-500/15 text-cyan-200'
+                        : st === 'error'
+                          ? 'border-rose-500/45 bg-rose-500/10 text-rose-200'
+                          : 'border-slate-800 bg-[#0B0E14] text-slate-400'
+                  }`}
+                >
+                  {st === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {st === 'done' && <CheckCircle2 className="h-3 w-3 text-emerald-400" />}
+                  {st === 'error' && <AlertTriangle className="h-3 w-3 text-rose-400" />}
+                  <span className="font-mono font-bold">{dir}</span>
+                  <span className="text-[10px] opacity-85">
+                    {st === 'running'
+                      ? info?.label || '生成中...'
+                      : st === 'queued'
+                        ? '排队中'
+                        : st === 'done'
+                          ? '已完成'
+                          : st === 'error'
+                            ? '失败'
+                            : '待生成'}
+                  </span>
+                  {st === 'error' && !busy && (
+                    <button
+                      type="button"
+                      onClick={() => void onGenerateDirections([dir])}
+                      className="ml-1 cursor-pointer rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/40"
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Optional Gemini 4 QA Report Banner */}
+      {qaReport && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+              <CheckCircle2 className="h-4 w-4 text-amber-400" />
+              <span>Gemini 4 视觉质检报告</span>
+            </div>
+            <div className="flex items-center gap-4 font-mono text-xs">
+              <span className="text-slate-300">
+                综合评分 <strong className="text-cyan-300">{qaReport.overallScore}/100</strong>
+              </span>
+              <span className="text-slate-300">
+                一致性 <strong className="text-emerald-300">{qaReport.consistencyScore}</strong>
+              </span>
+              <span className="text-slate-300">
+                清晰度 <strong className="text-amber-300">{qaReport.silhouetteScore}</strong>
+              </span>
+            </div>
+          </div>
+          <p className="mt-2 text-xs text-slate-300">{qaReport.suggestion}</p>
+          {qaReport.issues.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {qaReport.issues.map((item, i) => (
+                <span
+                  key={i}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/25 bg-[#0B0E14] px-2.5 py-1 text-[11px] text-amber-200"
+                >
+                  <AlertTriangle className="h-3 w-3 text-amber-400" />
+                  <strong className="font-mono">{item.direction}</strong>: {item.message}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Unified Split Workspace: Left (Live Sandbox + 8-Dir Matrix) | Right (Export / Pixel Engine Tabs) */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        {/* LEFT COLUMN */}
+        <div className="space-y-5 xl:col-span-7">
+          {/* 1. Interactive 8-Direction Live Sandbox */}
+          <section className="space-y-3.5 rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Mode Toggle: Treadmill vs Free WASD */}
+              <div className="flex items-center gap-2">
+                <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSandboxMode('treadmill')
+                      setTreadmillWalking(true)
+                    }}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 font-semibold transition ${
+                      sandboxMode === 'treadmill'
+                        ? 'bg-cyan-500/20 text-cyan-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    原地走看细节
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSandboxMode('free')}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 font-semibold transition ${
+                      sandboxMode === 'free'
+                        ? 'bg-cyan-500/20 text-cyan-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    WASD 自由跑图
+                  </button>
+                </div>
+
+                {sandboxMode === 'treadmill' && (
+                  <button
+                    type="button"
+                    onClick={() => setTreadmillWalking((w) => !w)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                  >
+                    {treadmillWalking ? (
+                      <>
+                        <Pause className="h-3 w-3 text-cyan-300" />
+                        暂停
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3 w-3 text-cyan-300" />
+                        继续走
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="hidden text-[11px] text-slate-400 sm:inline">
+                  按 <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-cyan-200">WASD</kbd> 可随时切自由跑
+                </span>
+                {sandboxMode === 'free' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      posRef.current = { x: 320, y: 215 }
+                      dirRef.current = 'S'
+                      setCurrentDir('S')
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    复位
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Arena Canvas */}
+            <div className="overflow-hidden rounded-xl border border-slate-700/80 bg-black shadow-inner">
+              <canvas
+                ref={canvasRef}
+                width={640}
+                height={360}
+                className="pixel-crisp block h-auto w-full"
+              />
+            </div>
+
+            {/* Sandbox Controls + Virtual 8-Dir D-Pad */}
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-12">
+              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3 sm:col-span-7">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-semibold text-slate-400">场景背景</span>
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        { id: 'meadow', label: '草地' },
+                        { id: 'dungeon', label: '石砖' },
+                        { id: 'checker', label: '透明棋盘' },
+                        { id: 'darkgrid', label: '网格' },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setTheme(t.id)}
+                        className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] transition ${
+                          theme === t.id
+                            ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                            : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-400">帧率 (FPS)</span>
+                      <span className="font-mono text-cyan-300">{fps}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={4}
+                      max={16}
+                      value={fps}
+                      onChange={(e) => onFpsChange(Number(e.target.value))}
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-400">放大倍数</span>
+                      <span className="font-mono text-cyan-300">{scale}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={5}
+                      value={scale}
+                      onChange={(e) => setScale(Number(e.target.value))}
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-4 text-[11px] text-slate-300">
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={showShadow}
+                      onChange={(e) => setShowShadow(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    脚底阴影
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={showHitbox}
+                      onChange={(e) => setShowHitbox(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    边框与脚底锚点
+                  </label>
+                </div>
+              </div>
+
+              {/* 8-Dir Quick Switch / Virtual Pad */}
+              <div className="flex flex-col items-center justify-center rounded-xl border border-slate-800 bg-[#0B0E14] p-2.5 sm:col-span-5">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                  <Keyboard className="h-3 w-3 text-cyan-400" />
+                  <span>{sandboxMode === 'treadmill' ? '点击切换 8 方向观察' : '按住方向键走动'}</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {PAD_LAYOUT.map((slot) => {
+                    if (slot === 'STOP') {
+                      return (
+                        <button
+                          key="STOP"
+                          type="button"
+                          onClick={() => {
+                            if (sandboxMode === 'treadmill') {
+                              setTreadmillWalking((w) => !w)
+                            } else {
+                              setPadDir(null)
+                            }
+                          }}
+                          className="flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-900 font-mono text-[10px] text-slate-400 hover:text-white"
+                          title={sandboxMode === 'treadmill' ? '暂停/恢复原地行走' : '停止持续行走'}
+                        >
+                          {isMoving ? '●' : 'IDLE'}
+                        </button>
+                      )
+                    }
+                    const active = currentDir === slot
+                    return (
+                      <button
+                        key={slot}
+                        type="button"
+                        onClick={() => {
+                          if (sandboxMode === 'treadmill') {
+                            focusSandboxDirection(slot)
+                          }
+                        }}
+                        onPointerDown={() => {
+                          if (sandboxMode === 'free') setPadDir(slot)
+                        }}
+                        onPointerUp={() => setPadDir(null)}
+                        onPointerLeave={() => {
+                          if (padDir === slot) setPadDir(null)
+                        }}
+                        className={`flex h-8 w-11 cursor-pointer items-center justify-center rounded-lg border font-mono text-[11px] font-bold transition ${
+                          active
+                            ? 'border-cyan-400 bg-cyan-500/25 text-cyan-100'
+                            : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/40 hover:text-white'
+                        }`}
+                      >
+                        {slot}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. Compact 8-Direction x N-Frame Matrix */}
+          <section className="space-y-2.5 rounded-2xl border border-slate-800/90 bg-[#111622] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-white">
+                  8 方向 × {frameCount} 帧序列矩阵
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  点左侧动图切沙盒朝向 · 点任意单帧精修像素
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMatrixPlaying((p) => !p)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-800 bg-[#0B0E14] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                >
+                  {matrixPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                  {matrixPlaying ? '暂停列表' : '播放列表'}
+                </button>
+                <span className="font-mono text-[11px] text-slate-500">
+                  #{tickFrame + 1}/{frameCount}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 overflow-x-auto">
+              {DIRECTIONS_8.map((dir) => {
+                const rowFrames = framesByDir[dir] || []
+                const mirroredFrom =
+                  config.directionMode === 'mirror_5' ? MIRROR_SOURCE[dir] : undefined
+                const isRunning = dirProgress[dir]?.status === 'running'
+                const hasCachedVideo = Boolean(cachedVideos[dir]?.videoUrl)
+                const isFocused = currentDir === dir
+                const currentAnimFrame =
+                  rowFrames[tickFrame % Math.max(1, rowFrames.length)] ?? null
+
+                return (
+                  <div
+                    key={dir}
+                    className={`flex min-w-[560px] items-center gap-2.5 rounded-xl border p-2 transition ${
+                      isFocused
+                        ? 'border-cyan-400/55 bg-cyan-950/15'
+                        : 'border-slate-800/80 bg-[#0B0E14] hover:border-slate-700'
+                    }`}
+                  >
+                    {/* Animated Preview + Row Actions */}
+                    <div className="flex w-44 shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => focusSandboxDirection(dir)}
+                        title={`在上方沙盒中观察 ${dir} 方向`}
+                        className={`flex h-14 w-14 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition pixel-checker-sm ${
+                          isFocused
+                            ? 'border-cyan-400 ring-1 ring-cyan-400/40'
+                            : 'border-slate-700/80 hover:border-cyan-500/50'
+                        }`}
+                      >
+                        <PixelCanvas buffer={currentAnimFrame} displaySize={50} />
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-cyan-300">
+                            {dir}
+                          </span>
+                          <span className="truncate text-[11px] font-medium text-slate-200">
+                            {DIRECTION_LABELS_ZH[dir].split(' ')[0]}
+                          </span>
+                        </div>
+
+                        {mirroredFrom ? (
+                          <span className="mt-1 inline-flex items-center gap-1 text-[10px] text-indigo-300">
+                            <FlipHorizontal2 className="h-2.5 w-2.5" />
+                            镜像 {mirroredFrom}
+                          </span>
+                        ) : (
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busy || isRunning || demoMode}
+                              onClick={() => void onGenerateDirections([dir])}
+                              className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              {isRunning ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-2.5 w-2.5" />
+                              )}
+                              重刷
+                            </button>
+
+                            {hasCachedVideo ? (
+                              <button
+                                type="button"
+                                onClick={() => setTrimmingDir(dir)}
+                                className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                                title="基于已缓存原视频零费用重新截取循环区间"
+                              >
+                                <Scissors className="h-2.5 w-2.5" />
+                                重抽
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => triggerVideoImport(dir)}
+                                className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-800 bg-slate-900/70 px-1.5 py-0.5 text-[10px] text-slate-400 hover:border-indigo-400/40 hover:text-indigo-200"
+                                title="为此方向导入本地 MP4 视频抽帧"
+                              >
+                                <Upload className="h-2.5 w-2.5" />
+                                MP4
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Individual Frame Tiles */}
+                    <div
+                      className="grid flex-1 gap-1"
+                      style={{
+                        gridTemplateColumns: `repeat(${frameCount}, minmax(${frameCount >= 8 ? 44 : 56}px, 1fr))`,
+                      }}
+                    >
+                      {Array.from({ length: frameCount }).map((_, fIdx) => {
+                        const frameBuf = rowFrames[fIdx] ?? null
+                        const isCurrent = matrixPlaying && tickFrame === fIdx
+                        const off = offsets[dir]?.[fIdx]
+                        const hasOffset = Boolean(off && (off.dx !== 0 || off.dy !== 0))
+
+                        return (
+                          <button
+                            key={fIdx}
+                            type="button"
+                            onClick={() => setEditingTarget({ dir, frameIdx: fIdx })}
+                            className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-lg border p-1 transition pixel-checker-sm ${
+                              isCurrent
+                                ? 'border-cyan-400/70 ring-1 ring-cyan-400/35'
+                                : 'border-slate-800/90 hover:border-slate-600'
+                            }`}
+                            title={`点击精修 ${dir} 第 ${fIdx + 1} 帧`}
+                          >
+                            <PixelCanvas
+                              buffer={frameBuf}
+                              displaySize={frameCount >= 8 ? 42 : 50}
+                            />
+                            <span className="mt-0.5 font-mono text-[9px] text-slate-500">
+                              F{fIdx + 1}
+                              {hasOffset ? '*' : ''}
+                            </span>
+                            <span className="pointer-events-none absolute top-0.5 right-0.5 rounded bg-slate-950/80 p-0.5 text-cyan-300 opacity-0 transition group-hover:opacity-100">
+                              <Pencil className="h-2.5 w-2.5" />
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        </div>
+
+        {/* RIGHT COLUMN: Tabbed Inspector (Master Sheet + Export | Live Pixel Engine) */}
+        <aside className="xl:col-span-5">
+          <div className="sticky top-16 space-y-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
+            {/* Inspector Tab Bar */}
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-slate-800 bg-[#0B0E14] p-1">
+              <button
+                type="button"
+                onClick={() => setInspectorTab('export')}
+                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
+                  inspectorTab === 'export'
+                    ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Archive className="h-3.5 w-3.5" />
+                精灵总表与导出
+              </button>
+              <button
+                type="button"
+                onClick={() => setInspectorTab('pixel')}
+                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
+                  inspectorTab === 'pixel'
+                    ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                去背与像素引擎
+              </button>
+            </div>
+
+            {inspectorTab === 'export' ? (
+              <div className="space-y-4">
+                {/* Master Sheet Preview */}
+                <div className="space-y-2.5">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">
+                      最终 8×{frameCount} 透明精灵图总表
+                    </h3>
+                    <p className="font-mono text-[11px] text-slate-400">
+                      {masterSheet.width}×{masterSheet.height}px · 单帧 {frameSize}×{frameSize}px ·{' '}
+                      {palette.length} 色 · 无损 RGBA PNG
+                    </p>
+                  </div>
+
+                  <div className="flex max-h-[300px] items-center justify-center overflow-auto rounded-xl border border-slate-800 pixel-checker p-4">
+                    {(() => {
+                      const previewScale = Math.min(
+                        256 / Math.max(1, masterSheet.height),
+                        360 / Math.max(1, masterSheet.width),
+                        2
+                      )
+                      return (
+                        <canvas
+                          ref={sheetPreviewRef}
+                          className="pixel-crisp block rounded border border-white/10"
+                          style={{
+                            width: Math.round(masterSheet.width * previewScale),
+                            height: Math.round(masterSheet.height * previewScale),
+                          }}
+                        />
+                      )
+                    })()}
+                  </div>
+                </div>
+
+                {/* One-Click Engine Exporters */}
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={Boolean(exporting)}
+                    onClick={() => void handleExportZip()}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 px-4 py-3 text-left text-slate-950 shadow-[0_0_24px_rgba(34,211,238,0.2)] transition hover:brightness-110 disabled:opacity-60"
+                  >
+                    <div className="flex items-center gap-3">
+                      {exporting === 'zip' ? (
+                        <Loader2 className="h-5 w-5 animate-spin" />
+                      ) : (
+                        <Archive className="h-5 w-5" />
+                      )}
+                      <div>
+                        <div className="text-xs font-extrabold">下载完整游戏资产包 (.ZIP)</div>
+                        <div className="text-[10px] font-medium text-slate-900/80">
+                          8×{frameCount} 总表 + 单帧 PNG + 8 向 GIF + Godot .tres + Unity JSON
+                        </div>
+                      </div>
+                    </div>
+                    <Download className="h-4 w-4 shrink-0" />
+                  </button>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(exporting)}
+                      onClick={() => void handleExportPng()}
+                      className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700/80 bg-[#0B0E14] px-3 py-2.5 text-left text-xs text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-900"
+                    >
+                      <FileImage className="h-4 w-4 shrink-0 text-cyan-400" />
+                      <div>
+                        <div className="font-semibold">Sprite Sheet PNG</div>
+                        <div className="text-[10px] text-slate-400">透明通道总表</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportGodot}
+                      className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700/80 bg-[#0B0E14] px-3 py-2.5 text-left text-xs text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-900"
+                    >
+                      <Code2 className="h-4 w-4 shrink-0 text-indigo-400" />
+                      <div>
+                        <div className="font-semibold">Godot 4 (.tres)</div>
+                        <div className="text-[10px] text-slate-400">walk_* / idle_* 动画</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700/80 bg-[#0B0E14] px-3 py-2.5 text-left text-xs text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-900"
+                    >
+                      <Code2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                      <div>
+                        <div className="font-semibold">Unity / Phaser JSON</div>
+                        <div className="text-[10px] text-slate-400">TexturePacker 索引</div>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#0B0E14] px-2.5 py-2">
+                      <Film className="h-4 w-4 shrink-0 text-amber-400" />
+                      <select
+                        value={gifDir}
+                        onChange={(e) => setGifDir(e.target.value as Direction8)}
+                        aria-label="选择导出 GIF 的方向"
+                        className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-200 focus:outline-none"
+                      >
+                        {DIRECTIONS_8.map((d) => (
+                          <option key={d} value={d} className="bg-slate-900">
+                            {d} · {DIRECTION_LABELS_ZH[d].split(' ')[0]}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={Boolean(exporting)}
+                        onClick={handleExportGif}
+                        className="cursor-pointer rounded-lg bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30"
+                      >
+                        GIF
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Tab 2: Real-Time True-Pixel Post-Processing Engine */
+              <div className="space-y-3.5">
+                <p className="text-[11px] text-slate-400">
+                  拖动任意滑块，左侧沙盒里的角色与下方 8 方向矩阵都会毫秒级实时更新（0 API 消耗）。
+                </p>
+
+                {/* Chroma Key & Despill */}
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+                  <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-200">
+                    <span>智能色度去背 + 紫边剥离</span>
+                    <input
+                      type="checkbox"
+                      checked={processConfig.removeBackground}
+                      onChange={(e) =>
+                        onProcessConfigChange({
+                          ...processConfig,
+                          removeBackground: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  {processConfig.removeBackground && (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-slate-400">背景抠图色</span>
+                        <div className="flex gap-1">
+                          {(
+                            ['auto', '#FF00FF', '#00FF00', '#00FFFF'] as (ChromaKeyColor | 'auto')[]
+                          ).map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              onClick={() =>
+                                onProcessConfigChange({ ...processConfig, chromaHex: hex })
+                              }
+                              className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] transition ${
+                                processConfig.chromaHex === hex
+                                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                                  : 'border-slate-700 bg-slate-900 text-slate-400'
+                              }`}
+                            >
+                              {hex === 'auto' ? 'Auto' : hex}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-400">色度容差</span>
+                          <span className="font-mono text-cyan-300">
+                            {processConfig.chromaTolerance}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={15}
+                          max={150}
+                          value={processConfig.chromaTolerance}
+                          onChange={(e) =>
+                            onProcessConfigChange({
+                              ...processConfig,
+                              chromaTolerance: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-cyan-400"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-400">边缘溢色净化 (Despill)</span>
+                          <span className="font-mono text-cyan-300">
+                            {processConfig.despillStrength}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={processConfig.despillStrength}
+                          onChange={(e) =>
+                            onProcessConfigChange({
+                              ...processConfig,
+                              despillStrength: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-cyan-400"
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Logical Grid Size & Foot Alignment */}
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-semibold text-slate-200">逻辑像素网格尺寸</span>
+                    <div className="grid grid-cols-5 gap-1">
+                      {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() =>
+                            onProcessConfigChange({ ...processConfig, targetSize: sz })
+                          }
+                          className={`cursor-pointer rounded border py-1 font-mono text-[11px] ${
+                            processConfig.targetSize === sz
+                              ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                              : 'border-slate-700 bg-slate-900 text-slate-400'
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-slate-400">采样算法</span>
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          { id: 'majority', label: '多数投票' },
+                          { id: 'median', label: '中值' },
+                          { id: 'center', label: '中心' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() =>
+                            onProcessConfigChange({ ...processConfig, sampleMethod: m.id })
+                          }
+                          className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] ${
+                            processConfig.sampleMethod === m.id
+                              ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                              : 'border-slate-700 bg-slate-900 text-slate-400'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between pt-1 text-xs font-medium text-slate-200">
+                    <span>跨方向核心等高 + 脚底对齐</span>
+                    <input
+                      type="checkbox"
+                      checked={processConfig.alignFeetBaseline}
+                      onChange={(e) =>
+                        onProcessConfigChange({
+                          ...processConfig,
+                          alignFeetBaseline: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  {processConfig.alignFeetBaseline && (
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-400">脚底留边 (px)</span>
+                        <span className="font-mono text-cyan-300">
+                          {processConfig.footMarginPx}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={8}
+                        value={processConfig.footMarginPx}
+                        onChange={(e) =>
+                          onProcessConfigChange({
+                            ...processConfig,
+                            footMarginPx: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Global Palette Lock + 1px Auto Outline */}
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+                  <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-200">
+                    <span>全 8 方向统一调色板锁定</span>
+                    <input
+                      type="checkbox"
+                      checked={processConfig.lockGlobalPalette}
+                      onChange={(e) =>
+                        onProcessConfigChange({
+                          ...processConfig,
+                          lockGlobalPalette: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  {processConfig.lockGlobalPalette && (
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-400">限制总颜色数</span>
+                        <span className="font-mono text-cyan-300">
+                          {processConfig.maxColors} 色
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={8}
+                        max={64}
+                        step={2}
+                        value={processConfig.maxColors}
+                        onChange={(e) =>
+                          onProcessConfigChange({
+                            ...processConfig,
+                            maxColors: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+                  )}
+
+                  <label className="flex cursor-pointer items-center justify-between pt-1 text-xs font-medium text-slate-200">
+                    <span>自动补齐 1px 硬轮廓描边</span>
+                    <input
+                      type="checkbox"
+                      checked={processConfig.addOutline}
+                      onChange={(e) =>
+                        onProcessConfigChange({
+                          ...processConfig,
+                          addOutline: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                  </label>
+
+                  {palette.length > 0 && (
+                    <div className="space-y-1 border-t border-slate-800/80 pt-2">
+                      <div className="flex justify-between text-[10px] text-slate-500">
+                        <span>当前生效调色板</span>
+                        <span className="font-mono">{palette.length} 色</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {palette.slice(0, 48).map((hex) => (
+                          <span
+                            key={hex}
+                            title={hex}
+                            className="h-3.5 w-3.5 rounded-sm border border-white/15"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* Per-Frame Pixel Brush & Offset Editor Modal */}
+      {editingTarget && activeBuffer && (
+        <PixelFrameEditorModal
+          open={Boolean(editingTarget)}
+          direction={editingTarget.dir}
+          frameIndex={editingTarget.frameIdx}
+          buffer={activeBuffer}
+          offset={activeOffset}
+          palette={palette}
+          onClose={() => setEditingTarget(null)}
+          onApply={(newBuf, newOffset) => {
+            onApplyFrameEdit(editingTarget.dir, editingTarget.frameIdx, newBuf, newOffset)
+            setEditingTarget(null)
+          }}
+          onReset={() => {
+            onResetFrameEdit(editingTarget.dir, editingTarget.frameIdx)
+            setEditingTarget(null)
+          }}
+        />
+      )}
+
+      {/* Zero-Cost ($0) Video Timeline Cycle Trimmer Modal */}
+      {trimmingDir && activeTrimVideo && (
+        <VideoCycleTrimmerModal
+          open={Boolean(trimmingDir)}
+          direction={trimmingDir}
+          videoUrl={activeTrimVideo.videoUrl}
+          initialFrameCount={config.walkFrameCount}
+          initialStartNorm={activeTrimVideo.startNorm}
+          initialPeriodNorm={activeTrimVideo.periodNorm}
+          chromaHex={chromaHex}
+          processConfig={processConfig}
+          fps={fps}
+          onClose={() => setTrimmingDir(null)}
+          onApply={onApplyVideoTrim}
+        />
+      )}
+    </div>
+  )
+}

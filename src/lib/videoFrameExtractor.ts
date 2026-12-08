@@ -11,6 +11,17 @@ export interface VideoExtractOptions {
   autoDetectCycle?: boolean
   /** Chroma key background hex used to mask foreground during SSM pose comparison */
   chromaHex?: string
+  /** Explicit normalized start point [0, 0.9] when manually trimming the loop window ($0 re-extraction) */
+  windowStartNorm?: number
+  /** Explicit normalized loop period [0.1, 1.0] when manually trimming the loop window */
+  windowPeriodNorm?: number
+}
+
+export interface VideoExtractDetailedResult {
+  frames: PixelBuffer[]
+  durationSec: number
+  windowStartNorm: number
+  windowPeriodNorm: number
 }
 
 function buildCompactDesc(buf: PixelBuffer, bgHex: string, grid = 48): { mask: Uint8Array; rgb: Uint8Array } {
@@ -74,9 +85,11 @@ function selectCycleFramesFromPool(
   pool: PixelBuffer[],
   targetCount: number,
   chromaHex: string
-): PixelBuffer[] {
+): { frames: PixelBuffer[]; startNorm: number; periodNorm: number } {
   const n = pool.length
-  if (n <= targetCount) return pool.slice(0, targetCount)
+  if (n <= targetCount) {
+    return { frames: pool.slice(0, targetCount), startNorm: 0, periodNorm: 1 }
+  }
 
   const grid = 48
   const descs = pool.map((f) => buildCompactDesc(f, chromaHex, grid))
@@ -155,17 +168,22 @@ function selectCycleFramesFromPool(
 
   const start = best?.start ?? skip
   const period = best?.p ?? Math.max(targetCount, n - skip * 2 - 1)
-  return Array.from({ length: targetCount }, (_, k) => {
+  const frames = Array.from({ length: targetCount }, (_, k) => {
     const idx = Math.min(n - 1, Math.round(start + (k * period) / targetCount))
     return pool[idx]
   })
+  return {
+    frames,
+    startNorm: start / n,
+    periodNorm: period / n,
+  }
 }
 
-export async function extractFramesFromVideoSource(
+export async function extractFramesDetailedFromVideoSource(
   videoSrc: string,
   frameCount: number,
   options?: VideoExtractOptions
-): Promise<PixelBuffer[]> {
+): Promise<VideoExtractDetailedResult> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     video.crossOrigin = 'anonymous'
@@ -197,8 +215,34 @@ export async function extractFramesFromVideoSource(
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!
 
         const safeCount = Math.max(2, Math.min(24, frameCount))
+        const hasManualWindow =
+          typeof options?.windowStartNorm === 'number' &&
+          typeof options?.windowPeriodNorm === 'number'
+
+        if (hasManualWindow) {
+          const startNorm = Math.max(0, Math.min(0.85, options!.windowStartNorm!))
+          const periodNorm = Math.max(0.12, Math.min(0.98 - startNorm, options!.windowPeriodNorm!))
+          const frames: PixelBuffer[] = []
+          for (let k = 0; k < safeCount; k++) {
+            const normT = startNorm + (k * periodNorm) / safeCount
+            const t = Math.min(duration * 0.98, normT * duration)
+            await seekVideo(video, t)
+            ctx.clearRect(0, 0, outSide, outSide)
+            ctx.drawImage(video, sx, sy, side, side, 0, 0, outSide, outSide)
+            const imgData = ctx.getImageData(0, 0, outSide, outSide)
+            frames.push({
+              width: outSide,
+              height: outSide,
+              data: new Uint8ClampedArray(imgData.data),
+            })
+          }
+          resolve({ frames, durationSec: duration, windowStartNorm: startNorm, windowPeriodNorm: periodNorm })
+          return
+        }
+
         const useAutoCycle = options?.autoDetectCycle ?? true
-        const sampleCount = useAutoCycle && duration >= 1.5 ? Math.min(48, Math.max(safeCount * 4, 32)) : safeCount
+        const sampleCount =
+          useAutoCycle && duration >= 1.5 ? Math.min(48, Math.max(safeCount * 4, 32)) : safeCount
 
         const pool: PixelBuffer[] = []
         for (let i = 0; i < sampleCount; i++) {
@@ -215,15 +259,35 @@ export async function extractFramesFromVideoSource(
         }
 
         if (useAutoCycle && pool.length > safeCount) {
-          resolve(selectCycleFramesFromPool(pool, safeCount, options?.chromaHex || '#FF00FF'))
+          const picked = selectCycleFramesFromPool(pool, safeCount, options?.chromaHex || '#FF00FF')
+          resolve({
+            frames: picked.frames,
+            durationSec: duration,
+            windowStartNorm: picked.startNorm * 0.96,
+            windowPeriodNorm: picked.periodNorm * 0.96,
+          })
         } else {
-          resolve(pool.slice(0, safeCount))
+          resolve({
+            frames: pool.slice(0, safeCount),
+            durationSec: duration,
+            windowStartNorm: 0,
+            windowPeriodNorm: 0.96,
+          })
         }
       } catch (err) {
         reject(err)
       }
     }
   })
+}
+
+export async function extractFramesFromVideoSource(
+  videoSrc: string,
+  frameCount: number,
+  options?: VideoExtractOptions
+): Promise<PixelBuffer[]> {
+  const res = await extractFramesDetailedFromVideoSource(videoSrc, frameCount, options)
+  return res.frames
 }
 
 function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {

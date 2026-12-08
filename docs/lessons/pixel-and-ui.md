@@ -14,7 +14,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-005 非正方形精灵总表 `<canvas>` 预览禁止混用固定 `width` 与 `max-h`
 
-给 8×4 / 8×6 竖长精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 4 步沙盒页核对总表渲染宽高比与原始像素比一致。 [SandboxStage.tsx](../../src/components/SandboxStage.tsx)
+给 8×4 / 8×6 / 8×8 精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 3 步动画工坊核对总表渲染宽高比与原始像素比一致。 [AnimationStudioStage.tsx](../../src/components/AnimationStudioStage.tsx)
 
 Verified · Seen: 1× (2026-12-08)
 

@@ -273,9 +273,9 @@ export function TurnaroundStage({
                 </p>
               </li>
               <li className="rounded-xl border border-slate-800 bg-[#0B0E14] p-3">
-                <strong className="text-cyan-300">3. 精准驱动行走序列帧</strong>
+                <strong className="text-cyan-300">3. 锁死 Omni 视频首尾帧</strong>
                 <p className="mt-1 text-slate-400">
-                  下一步生成每个方向的行走动画时，都会把「正面定妆图 + 该方向锚点图 + 步态骨架模板」三图联合输入，确保走路不换脸、不歪角度。
+                  下一步进入动画工坊后，每个方向的锚点会作为 Gemini Omni 1.2 Flash 3 秒原地行走视频的首尾同帧，先确认锚点再跑视频最省额度。
                 </p>
               </li>
             </ul>
@@ -287,7 +287,7 @@ export function TurnaroundStage({
             onClick={onNextStage}
             className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 py-3 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(16,185,129,0.25)] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <span>锚点确认无误，生成全部 8 方位行走序列帧</span>
+            <span>锚点确认无误，进入第 3 步：动画试玩与导出</span>
             <ArrowRight className="h-4 w-4" />
           </button>
         </div>
