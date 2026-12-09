@@ -29,6 +29,12 @@ export const PixelCanvas = memo(function PixelCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const offscreenRef = useRef<HTMLCanvasElement | null>(null)
 
+  const dpr =
+    smooth && typeof window !== 'undefined'
+      ? Math.max(1, Math.min(3, window.devicePixelRatio || 1))
+      : 1
+  const backingSize = Math.round(displaySize * dpr)
+
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -85,21 +91,21 @@ export const PixelCanvas = memo(function PixelCanvas({
       const baseRow = buffer.height - footMarginPx
       const py = oy + Math.round(baseRow * scale) + 0.5
       ctx.strokeStyle = 'rgba(34, 211, 238, 0.65)'
-      ctx.setLineDash([4, 3])
-      ctx.lineWidth = 1
+      ctx.setLineDash([4 * dpr, 3 * dpr])
+      ctx.lineWidth = dpr
       ctx.beginPath()
       ctx.moveTo(ox, py)
       ctx.lineTo(ox + drawW, py)
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [buffer, displaySize, showGrid, showBaseline, footMarginPx, smooth])
+  }, [buffer, backingSize, dpr, showGrid, showBaseline, footMarginPx, smooth])
 
   return (
     <canvas
       ref={canvasRef}
-      width={displaySize}
-      height={displaySize}
+      width={backingSize}
+      height={backingSize}
       className={`${smooth ? '' : 'pixel-crisp '}block ${className}`}
       style={{ width: displaySize, height: displaySize }}
     />

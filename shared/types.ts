@@ -252,6 +252,24 @@ export function formatUsdApprox(usd: number): string {
   return `~$${usd.toFixed(2)}`
 }
 
+/** Human-readable byte size (e.g. "324 KB", "1.7 MB") */
+export function formatBytesApprox(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** Estimate decoded binary byte size of a base64 data URL (returns null for non-data URLs) */
+export function estimateDataUrlBytes(dataUrl: string | null | undefined): number | null {
+  if (!dataUrl || !dataUrl.startsWith('data:')) return null
+  const commaIdx = dataUrl.indexOf(',')
+  if (commaIdx < 0) return null
+  const payload = dataUrl.slice(commaIdx + 1)
+  const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((payload.length * 3) / 4) - padding)
+}
+
 /** Normalize an AI-returned hex color (e.g. "F2F4F8", " #1E1C2A ") into canonical "#RRGGBB" */
 export function normalizeHexColor(raw: string): string {
   const cleaned = raw.trim().replace(/^#+/, '')

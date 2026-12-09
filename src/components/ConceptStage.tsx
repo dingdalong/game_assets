@@ -15,7 +15,9 @@ import {
   Wand2,
 } from 'lucide-react'
 import {
+  estimateDataUrlBytes,
   estimateImageUnitUsd,
+  formatBytesApprox,
   formatUsdApprox,
   HD_2D_ART_STYLES,
   normalizeHexColor,
@@ -42,6 +44,7 @@ interface ConceptStageProps {
   bible: CharacterBible | null
   onBibleChange: (next: CharacterBible) => void
   rawMasterDataUrl: string | null
+  rawMasterSize?: { width: number; height: number } | null
   rawMasterHasAlpha?: boolean
   processedMaster: PixelBuffer | null
   processConfig: PixelProcessConfig
@@ -86,6 +89,7 @@ export function ConceptStage({
   bible,
   onBibleChange,
   rawMasterDataUrl,
+  rawMasterSize = null,
   rawMasterHasAlpha = false,
   processedMaster,
   processConfig,
@@ -101,6 +105,7 @@ export function ConceptStage({
   onNextStage,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
+  const [previewZoom, setPreviewZoom] = useState<'fit' | 'actual'>('fit')
   const [editPrompt, setEditPrompt] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [bibleOpen, setBibleOpen] = useState(false)
@@ -119,6 +124,12 @@ export function ConceptStage({
     : SOURCE_RENDER_LABELS_ZH[config.sourceRenderMode === 'hd_cel' ? 'hd_cel' : 'native_pixel']
   const hasMaster = Boolean(processedMaster || rawMasterDataUrl)
   const singleImageCostLabel = formatUsdApprox(estimateImageUnitUsd(imageSize))
+  const rawMasterBytes = estimateDataUrlBytes(rawMasterDataUrl)
+  const rawMasterSizeText = rawMasterSize ? `${rawMasterSize.width}×${rawMasterSize.height}px` : null
+  const previewDisplaySize =
+    smooth && previewZoom === 'actual' ? Math.min(360, processConfig.targetSize) : 288
+  const previewScaleRatio =
+    processedMaster && processedMaster.width > 0 ? previewDisplaySize / processedMaster.width : 1
 
   const handleUploadRef = (file: File | undefined) => {
     if (!file) return
@@ -581,7 +592,7 @@ export function ConceptStage({
                 </h2>
                 <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
                   {viewMode === 'raw'
-                    ? 'AI 原图底片'
+                    ? `AI 原图${rawMasterSizeText ? ` · ${rawMasterSizeText}` : ''}`
                     : `后期 ${processConfig.targetSize}×${processConfig.targetSize}px`}
                 </span>
               </div>
@@ -643,24 +654,37 @@ export function ConceptStage({
                 <div className="flex flex-col items-center gap-3">
                   <PixelCanvas
                     buffer={processedMaster}
-                    displaySize={288}
+                    displaySize={previewDisplaySize}
                     showGrid={!smooth && processedMaster.width <= 48}
                     showBaseline
                     footMarginPx={smooth && processedMaster.width >= 256 ? 4 : 2}
                     smooth={smooth}
                     className="rounded-lg border border-white/10 shadow-xl"
                   />
-                  <div className="flex flex-wrap items-center justify-center gap-2.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                  <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
                     <span>
-                      后期透明 RGBA · {processedMaster.width}×{processedMaster.height}px
+                      后期输出 {processedMaster.width}×{processedMaster.height}px RGBA
                     </span>
+                    {smooth && previewScaleRatio > 1.15 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className="rounded bg-amber-500/12 px-1.5 py-0.5 font-sans text-[10px] text-amber-200"
+                          title="当前小尺寸图被预览框拉大显示；点下方「1:1 实寸」可按实际像素大小查看"
+                        >
+                          预览放大 {previewScaleRatio.toFixed(1)}×
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1.5">
                       {rawMasterHasAlpha ? (
-                        <span className="text-emerald-300">底片：原生透明底 RGBA</span>
+                        <span className="text-emerald-300">
+                          AI 原图 {rawMasterSizeText || ''} 原生透明底
+                        </span>
                       ) : (
                         <>
-                          底片：旧纯色幕抠图
+                          AI 原图 {rawMasterSizeText || ''} 纯色幕
                           <span
                             className="inline-block h-2.5 w-2.5 rounded-xs border border-white/25"
                             style={{ backgroundColor: chromaHex }}
@@ -714,6 +738,39 @@ export function ConceptStage({
                         </button>
                       ))}
                     </div>
+                    {smooth && (
+                      <div
+                        role="group"
+                        aria-label="高清预览比例"
+                        className="ml-1 inline-flex items-center rounded border border-slate-800 bg-[#111622] p-0.5 text-[10px]"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={previewZoom === 'fit'}
+                          onClick={() => setPreviewZoom('fit')}
+                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                            previewZoom === 'fit'
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          适应框
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={previewZoom === 'actual'}
+                          onClick={() => setPreviewZoom('actual')}
+                          title="按实际输出像素大小预览（避免把 128px 强行放大误判为模糊）"
+                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                            previewZoom === 'actual'
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          1:1 实寸
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -726,17 +783,33 @@ export function ConceptStage({
                       height={288}
                       className={`max-h-[288px] w-auto rounded-lg border border-white/10 object-contain shadow-xl ${smooth ? '' : 'pixel-crisp'}`}
                     />
-                    <p className="text-center font-mono text-[11px] text-slate-400">
+                    <div className="flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-800/90 bg-[#0D111A]/90 px-3 py-1.5 font-mono text-[11px] text-slate-300 tabular-nums">
+                      <span className="text-cyan-300">
+                        AI 原图分辨率 {rawMasterSizeText || '未知'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span>PNG</span>
+                      {rawMasterBytes !== null && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-600">
+                            ·
+                          </span>
+                          <span>约 {formatBytesApprox(rawMasterBytes)}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
                       {rawMasterHasAlpha ? (
-                        <span className="text-emerald-300">
-                          当前 AI 原图：Nano Banana 3 原生透明底 PNG (RGBA)
-                        </span>
+                        <span className="text-emerald-300">Nano Banana 3 原生透明底 (RGBA)</span>
                       ) : (
-                        <span>
-                          当前 AI 原图为旧范例/存档纯色幕 ({chromaHex})；点左侧「重新生成正面定妆」即可出真透明底
+                        <span className="text-slate-400">
+                          旧纯色幕 ({chromaHex})，点重新生成可出透明底
                         </span>
                       )}
-                    </p>
+                    </div>
                   </div>
                 )
               )

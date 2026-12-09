@@ -1939,6 +1939,9 @@ export default function App() {
             bible={bible}
             onBibleChange={setBible}
             rawMasterDataUrl={rawMasterDataUrl}
+            rawMasterSize={
+              rawMasterBuf ? { width: rawMasterBuf.width, height: rawMasterBuf.height } : null
+            }
             rawMasterHasAlpha={Boolean(rawMasterBuf && hasNativeTransparentBorder(rawMasterBuf))}
             processedMaster={processedMaster}
             processConfig={processConfig}
@@ -1964,6 +1967,14 @@ export default function App() {
             imageSize={models.imageSize}
             isAsymmetrical={Boolean(bible?.isAsymmetrical)}
             rawTurnaroundSheetUrl={rawTurnaroundSheetUrl}
+            rawAnchorSize={(() => {
+              const sample =
+                rawAnchors.S ||
+                rawAnchors.E ||
+                rawAnchors.N ||
+                Object.values(rawAnchors).find(Boolean)
+              return sample ? { width: sample.width, height: sample.height } : null
+            })()}
             processedAnchors={processedAnchors}
             processConfig={processConfig}
             onProcessConfigChange={setProcessConfig}
@@ -2003,6 +2014,12 @@ export default function App() {
             bible={bible}
             chromaHex={chromaHex}
             framesByDir={activeProcessed.framesByDir}
+            rawActionFrameSize={(() => {
+              const dirMap = rawActionFrames[activeAction] || {}
+              const firstArr = Object.values(dirMap).find((arr) => arr && arr.length > 0)
+              const first = firstArr?.[0]
+              return first ? { width: first.width, height: first.height } : null
+            })()}
             masterSheet={activeProcessed.masterSheet}
             palette={activeProcessed.palette}
             processConfig={processConfig}

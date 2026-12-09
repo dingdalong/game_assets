@@ -32,8 +32,10 @@ import {
   DIRECTIONS_8,
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
+  estimateDataUrlBytes,
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
+  formatBytesApprox,
   formatUsdApprox,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
@@ -100,6 +102,7 @@ interface AnimationStudioStageProps {
   bible: CharacterBible | null
   chromaHex: ChromaKeyColor
   framesByDir: Record<Direction8, PixelBuffer[]>
+  rawActionFrameSize?: { width: number; height: number } | null
   masterSheet: PixelBuffer
   palette: string[]
   processConfig: PixelProcessConfig
@@ -242,6 +245,11 @@ function TemplateVideoPlayer({
   const [showOverlay, setShowOverlay] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
   const [failed, setFailed] = useState(false)
+  const [videoMeta, setVideoMeta] = useState<{
+    width: number
+    height: number
+    duration: number
+  } | null>(null)
   const settledRef = useRef(false)
   const timersRef = useRef<{ show: number | null; tick: number | null }>({ show: null, tick: null })
 
@@ -268,6 +276,7 @@ function TemplateVideoPlayer({
     setShowOverlay(false)
     setElapsedSec(0)
     setFailed(false)
+    setVideoMeta(null)
     const startedAt = performance.now()
     timersRef.current.show = window.setTimeout(() => {
       if (settledRef.current) return
@@ -296,11 +305,14 @@ function TemplateVideoPlayer({
       } ${isOpenPose ? 'bg-black' : 'bg-[#E2E8F0]'}`}
     >
       <span
-        className={`pointer-events-none absolute z-10 rounded bg-slate-950/85 font-mono font-semibold text-amber-300 ${
+        className={`pointer-events-none absolute z-10 rounded bg-slate-950/85 font-mono font-semibold text-amber-300 tabular-nums ${
           compact ? 'top-2 left-2 px-2 py-0.5 text-[10px]' : 'top-2.5 left-2.5 px-2.5 py-1 text-[11px]'
         }`}
       >
         {badge}
+        {videoMeta
+          ? ` · ${videoMeta.width}×${videoMeta.height} · ${videoMeta.duration.toFixed(1)}s`
+          : ''}
       </span>
       <video
         key={src}
@@ -310,6 +322,16 @@ function TemplateVideoPlayer({
         autoPlay
         muted
         playsInline
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            setVideoMeta({
+              width: v.videoWidth,
+              height: v.videoHeight,
+              duration: Number.isFinite(v.duration) ? v.duration : 0,
+            })
+          }
+        }}
         onLoadedData={markReady}
         onCanPlay={markReady}
         onError={() => {
@@ -380,6 +402,7 @@ export function AnimationStudioStage({
   bible,
   chromaHex,
   framesByDir,
+  rawActionFrameSize = null,
   masterSheet,
   palette,
   processConfig,
@@ -657,6 +680,50 @@ export function AnimationStudioStage({
   const activeCachedVideo = cachedVideos[effectiveVideoDir]
   const cachedVideoDirs = canonicalDirs.filter((d) => Boolean(cachedVideos[d]?.videoUrl))
   const templateVideoUrl = `/api/motions/${encodeURIComponent(activeAction)}/template-video?direction=${effectiveVideoDir}&perspective=${config.perspective}&style=${motionRenderStyle}&yaw=${activeMotionMeta?.yawOffsetDeg ?? 0}&v=5`
+
+  const [aiVideoMeta, setAiVideoMeta] = useState<{
+    url: string
+    width: number
+    height: number
+    duration: number
+  } | null>(null)
+  const [aiVideoBytes, setAiVideoBytes] = useState<{ url: string; bytes: number } | null>(null)
+  const activeVideoUrl = activeCachedVideo?.videoUrl || null
+  const currentAiVideoMeta =
+    activeVideoUrl && aiVideoMeta?.url === activeVideoUrl ? aiVideoMeta : null
+  const currentAiVideoBytes =
+    activeVideoUrl && aiVideoBytes?.url === activeVideoUrl
+      ? aiVideoBytes.bytes
+      : estimateDataUrlBytes(activeVideoUrl)
+
+  useEffect(() => {
+    if (!activeVideoUrl || activeVideoUrl.startsWith('data:') || activeVideoUrl.startsWith('blob:')) {
+      return
+    }
+    let cancelled = false
+    void fetch(activeVideoUrl, { method: 'HEAD' })
+      .then((resp) => {
+        const len = Number(resp.headers.get('content-length') || 0)
+        if (!cancelled && Number.isFinite(len) && len > 0) {
+          setAiVideoBytes({ url: activeVideoUrl, bytes: len })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [activeVideoUrl])
+
+  const handleAiVideoMetadata = (url: string, v: HTMLVideoElement) => {
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      setAiVideoMeta({
+        url,
+        width: v.videoWidth,
+        height: v.videoHeight,
+        duration: Number.isFinite(v.duration) ? v.duration : 0,
+      })
+    }
+  }
 
   const openVideoViewer = (preferredDir?: Direction8, preferredSubMode?: VideoViewMode) => {
     let targetDir: Direction8 = preferredDir ?? effectiveVideoDir
@@ -1719,8 +1786,11 @@ export function AnimationStudioStage({
                 {videoViewMode === 'compare' ? (
                   <div className="grid grid-cols-1 gap-2 p-2 sm:grid-cols-2">
                     <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-md border border-slate-800 bg-black">
-                      <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                      <span className="pointer-events-none absolute top-2 left-2 z-10 rounded bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 tabular-nums">
                         AI 原视频 · {effectiveVideoDir}
+                        {currentAiVideoMeta
+                          ? ` · ${currentAiVideoMeta.width}×${currentAiVideoMeta.height} · ${currentAiVideoMeta.duration.toFixed(1)}s`
+                          : ''}
                       </span>
                       {activeCachedVideo?.videoUrl ? (
                         <video
@@ -1731,6 +1801,9 @@ export function AnimationStudioStage({
                           autoPlay
                           muted
                           playsInline
+                          onLoadedMetadata={(e) =>
+                            handleAiVideoMetadata(activeCachedVideo.videoUrl, e.currentTarget)
+                          }
                           className="h-full w-full object-contain"
                         />
                       ) : (
@@ -1776,8 +1849,11 @@ export function AnimationStudioStage({
                   />
                 ) : activeCachedVideo?.videoUrl ? (
                   <div className="relative aspect-video w-full bg-black">
-                    <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-cyan-300">
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded bg-slate-950/85 px-2.5 py-1 font-mono text-[11px] font-semibold text-cyan-300 tabular-nums">
                       AI 原始视频 · {actionLabelShort} · {effectiveVideoDir}
+                      {currentAiVideoMeta
+                        ? ` · ${currentAiVideoMeta.width}×${currentAiVideoMeta.height} · ${currentAiVideoMeta.duration.toFixed(1)}s`
+                        : ''}
                     </span>
                     <video
                       key={`ai-${activeCachedVideo.videoUrl}`}
@@ -1787,6 +1863,9 @@ export function AnimationStudioStage({
                       autoPlay
                       muted
                       playsInline
+                      onLoadedMetadata={(e) =>
+                        handleAiVideoMetadata(activeCachedVideo.videoUrl, e.currentTarget)
+                      }
                       className="h-full w-full object-contain"
                     />
                   </div>
@@ -1963,6 +2042,37 @@ export function AnimationStudioStage({
                       )
                     })}
                   </div>
+
+                  {activeCachedVideo?.videoUrl && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 tabular-nums">
+                      <span className="text-cyan-300">
+                        AI 原视频 ·{' '}
+                        {currentAiVideoMeta
+                          ? `${currentAiVideoMeta.width}×${currentAiVideoMeta.height}px`
+                          : '读取分辨率中…'}
+                      </span>
+                      {currentAiVideoMeta && currentAiVideoMeta.duration > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-600">
+                            ·
+                          </span>
+                          <span>{currentAiVideoMeta.duration.toFixed(1)}s</span>
+                        </>
+                      )}
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span>MP4</span>
+                      {currentAiVideoBytes !== null && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-600">
+                            ·
+                          </span>
+                          <span>约 {formatBytesApprox(currentAiVideoBytes)}</span>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   {isMirroredVideoDir && (
                     <p className="text-[11px] text-slate-400">
@@ -2195,7 +2305,10 @@ export function AnimationStudioStage({
                   8 方向 × {frameCount} 帧序列
                 </h2>
                 <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 tabular-nums">
-                  本地后期 {frameSize}px · $0
+                  {rawActionFrameSize
+                    ? `AI 原帧 ${rawActionFrameSize.width}×${rawActionFrameSize.height}px → `
+                    : ''}
+                  本地后期 {frameSize}×{frameSize}px · $0
                 </span>
                 <span className="text-xs text-slate-400">
                   点缩略图切朝向，点单帧修补；调分辨率/抠图请用右侧「后期精修 ($0)」

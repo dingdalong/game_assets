@@ -57,8 +57,10 @@ import {
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
 import {
+  estimateDataUrlBytes,
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
+  formatBytesApprox,
   formatUsdApprox,
   normalizeHexColor,
   pickHydratedProjectView,
@@ -1410,5 +1412,13 @@ Frame Time: 0.1
     expect(jumpOnly.step).toBe('studio')
     expect(jumpOnly.action).toBe('jump_start')
     expect(jumpOnly.pinnedActions).toContain('jump_start')
+
+    // 4. Media size & data-URL byte estimation formatters
+    expect(formatBytesApprox(512)).toBe('512 B')
+    expect(formatBytesApprox(320 * 1024)).toBe('320 KB')
+    expect(formatBytesApprox(1.75 * 1024 * 1024)).toBe('1.8 MB')
+    expect(estimateDataUrlBytes('data:image/png;base64,AAAA')).toBe(3)
+    expect(estimateDataUrlBytes('data:image/png;base64,AA==')).toBe(1)
+    expect(estimateDataUrlBytes('/api/projects/x/asset/E_raw.mp4')).toBeNull()
   })
 })

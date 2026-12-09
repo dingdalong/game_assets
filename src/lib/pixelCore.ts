@@ -808,10 +808,18 @@ export function quantizeAndAlignFrame(
   return out
 }
 
+function lanczos3Weight(x: number): number {
+  const ax = Math.abs(x)
+  if (ax < 1e-6) return 1
+  if (ax >= 3) return 0
+  const px = Math.PI * ax
+  return (3 * Math.sin(px) * Math.sin(px / 3)) / (px * px)
+}
+
 /**
  * Smooth premultiplied-alpha resampling + foot-baseline / airborne-arc alignment for Non-Pixel HD 2D sprites
- * (`128px` / `256px` / `512px`). Uses exact area averaging when downscaling and bilinear filtering when upscaling
- * so anti-aliased outlines, hair strands, and continuous alpha edges stay silky clean with zero dark fringe.
+ * (`128px` / `256px` / `512px`). Uses 2-pass separable Lanczos3 filtering when downscaling (preserving crisp
+ * anime lineart, eyes, and armor speculars like Photoshop/Unity Bicubic-Sharper) and bilinear when upscaling.
  */
 export function resizeAndAlignSmoothFrame(
   src: PixelBuffer,
@@ -878,53 +886,119 @@ export function resizeAndAlignSmoothFrame(
   const sdata = src.data
 
   if (scale < 1) {
-    // Area-averaged premultiplied-alpha downscaling (zero aliasing, zero black halo!)
-    for (let ty = 0; ty < targetSize; ty++) {
-      const relY = ty - dstStartY
-      if (relY < 0 || relY >= dstH) continue
-      const sy0 = bbox.minY + relY * invScale
-      const sy1 = bbox.minY + (relY + 1) * invScale
-      const iy0 = Math.max(0, Math.floor(sy0))
-      const iy1 = Math.min(sh - 1, Math.ceil(sy1) - 1)
+    // 2-pass separable Lanczos3 premultiplied-alpha downscaling (crisp edges, zero black halo!)
+    const cropW = Math.max(1, bbox.width)
+    const cropH = Math.max(1, bbox.height)
+    const scaleX = dstW / cropW
+    const scaleY = dstH / cropH
+    const radiusX = 3 / Math.max(1e-5, scaleX)
+    const radiusY = 3 / Math.max(1e-5, scaleY)
 
-      for (let tx = 0; tx < targetSize; tx++) {
-        const relX = tx - dstStartX
-        if (relX < 0 || relX >= dstW) continue
-        const sx0 = bbox.minX + relX * invScale
-        const sx1 = bbox.minX + (relX + 1) * invScale
-        const ix0 = Math.max(0, Math.floor(sx0))
-        const ix1 = Math.min(sw - 1, Math.ceil(sx1) - 1)
+    // Precompute horizontal 1D Lanczos3 kernel taps
+    const xStarts = new Int32Array(dstW)
+    const xLens = new Int32Array(dstW)
+    const xWeights: Float32Array[] = new Array(dstW)
+    for (let tx = 0; tx < dstW; tx++) {
+      const cx = (tx + 0.5) / scaleX - 0.5
+      const ix0 = Math.max(0, Math.floor(cx - radiusX))
+      const ix1 = Math.min(cropW - 1, Math.ceil(cx + radiusX))
+      const len = ix1 - ix0 + 1
+      const wArr = new Float32Array(len)
+      let wSum = 0
+      for (let i = 0; i < len; i++) {
+        const w = lanczos3Weight((ix0 + i - cx) * scaleX)
+        wArr[i] = w
+        wSum += w
+      }
+      if (Math.abs(wSum) > 1e-6) {
+        const invW = 1 / wSum
+        for (let i = 0; i < len; i++) wArr[i] *= invW
+      }
+      xStarts[tx] = ix0
+      xLens[tx] = len
+      xWeights[tx] = wArr
+    }
 
-        let wSum = 0
+    // Pass 1: horizontal resample [cropW x cropH] -> [dstW x cropH] premultiplied floats
+    const tmp = new Float32Array(dstW * cropH * 4)
+    for (let cy = 0; cy < cropH; cy++) {
+      const sy = bbox.minY + cy
+      const srcRowOff = sy * sw
+      const tmpRowOff = cy * dstW * 4
+      for (let tx = 0; tx < dstW; tx++) {
+        const ix0 = xStarts[tx]
+        const len = xLens[tx]
+        const wArr = xWeights[tx]
+        let pr = 0
+        let pg = 0
+        let pb = 0
         let aSum = 0
-        let prSum = 0
-        let pgSum = 0
-        let pbSum = 0
-
-        for (let sy = iy0; sy <= iy1; sy++) {
-          const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0)
-          if (wy <= 0) continue
-          const rowOff = sy * sw
-          for (let sx = ix0; sx <= ix1; sx++) {
-            const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0)
-            if (wx <= 0) continue
-            const w = wx * wy
-            const sp = (rowOff + sx) * 4
-            const a = sdata[sp + 3] / 255
-            wSum += w
-            aSum += w * a
-            prSum += w * sdata[sp] * a
-            pgSum += w * sdata[sp + 1] * a
-            pbSum += w * sdata[sp + 2] * a
-          }
+        for (let i = 0; i < len; i++) {
+          const w = wArr[i]
+          if (w === 0) continue
+          const sx = bbox.minX + ix0 + i
+          const sp = (srcRowOff + sx) * 4
+          const a = sdata[sp + 3] / 255
+          if (a === 0) continue
+          const wa = w * a
+          aSum += wa
+          pr += wa * sdata[sp]
+          pg += wa * sdata[sp + 1]
+          pb += wa * sdata[sp + 2]
         }
+        const tp = tmpRowOff + tx * 4
+        tmp[tp] = pr
+        tmp[tp + 1] = pg
+        tmp[tp + 2] = pb
+        tmp[tp + 3] = aSum
+      }
+    }
 
-        if (wSum > 0 && aSum > 1e-4) {
-          const dp = (ty * targetSize + tx) * 4
-          out.data[dp] = Math.min(255, Math.round(prSum / aSum))
-          out.data[dp + 1] = Math.min(255, Math.round(pgSum / aSum))
-          out.data[dp + 2] = Math.min(255, Math.round(pbSum / aSum))
-          out.data[dp + 3] = Math.min(255, Math.round((aSum / wSum) * 255))
+    // Pass 2: vertical resample [dstW x cropH] -> [dstW x dstH] and unpremultiply safely
+    for (let ry = 0; ry < dstH; ry++) {
+      const ty = dstStartY + ry
+      if (ty < 0 || ty >= targetSize) continue
+      const cyCenter = (ry + 0.5) / scaleY - 0.5
+      const iy0 = Math.max(0, Math.floor(cyCenter - radiusY))
+      const iy1 = Math.min(cropH - 1, Math.ceil(cyCenter + radiusY))
+      const len = iy1 - iy0 + 1
+      const wArr = new Float32Array(len)
+      let wSum = 0
+      for (let i = 0; i < len; i++) {
+        const w = lanczos3Weight((iy0 + i - cyCenter) * scaleY)
+        wArr[i] = w
+        wSum += w
+      }
+      if (Math.abs(wSum) > 1e-6) {
+        const invW = 1 / wSum
+        for (let i = 0; i < len; i++) wArr[i] *= invW
+      }
+
+      const dstRowOff = ty * targetSize
+      for (let tx = 0; tx < dstW; tx++) {
+        const ox = dstStartX + tx
+        if (ox < 0 || ox >= targetSize) continue
+        let pr = 0
+        let pg = 0
+        let pb = 0
+        let aSum = 0
+        for (let i = 0; i < len; i++) {
+          const w = wArr[i]
+          if (w === 0) continue
+          const tp = ((iy0 + i) * dstW + tx) * 4
+          pr += w * tmp[tp]
+          pg += w * tmp[tp + 1]
+          pb += w * tmp[tp + 2]
+          aSum += w * tmp[tp + 3]
+        }
+        const clampedA = Math.max(0, Math.min(1, aSum))
+        if (clampedA >= 1 / 510) {
+          const invA = 1 / clampedA
+          const dp = (dstRowOff + ox) * 4
+          out.data[dp] = Math.max(0, Math.min(255, Math.round(pr * invA)))
+          out.data[dp + 1] = Math.max(0, Math.min(255, Math.round(pg * invA)))
+          out.data[dp + 2] = Math.max(0, Math.min(255, Math.round(pb * invA)))
+          out.data[dp + 3] = Math.max(0, Math.min(255, Math.round(clampedA * 255)))
         }
       }
     }

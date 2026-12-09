@@ -17,7 +17,9 @@ import {
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
   DIRECTIONS_8,
+  estimateDataUrlBytes,
   estimateImageUnitUsd,
+  formatBytesApprox,
   formatUsdApprox,
   MIRROR_SOURCE,
   PERSPECTIVE_LABELS_ZH,
@@ -40,6 +42,7 @@ interface TurnaroundStageProps {
   imageSize?: '1K' | '2K'
   isAsymmetrical?: boolean
   rawTurnaroundSheetUrl: string | null
+  rawAnchorSize?: { width: number; height: number } | null
   processedAnchors: Partial<Record<Direction8, PixelBuffer>>
   processConfig: PixelProcessConfig
   onProcessConfigChange: (next: PixelProcessConfig) => void
@@ -76,6 +79,7 @@ export function TurnaroundStage({
   imageSize = '1K',
   isAsymmetrical = false,
   rawTurnaroundSheetUrl,
+  rawAnchorSize = null,
   processedAnchors,
   processConfig,
   onProcessConfigChange,
@@ -91,7 +95,12 @@ export function TurnaroundStage({
   onNextStage,
 }: TurnaroundStageProps) {
   const [showRawSheet, setShowRawSheet] = useState(false)
+  const [rawSheetNaturalSize, setRawSheetNaturalSize] = useState<{
+    width: number
+    height: number
+  } | null>(null)
   const importRef = useRef<HTMLInputElement>(null)
+  const rawSheetBytes = estimateDataUrlBytes(rawTurnaroundSheetUrl)
 
   const spriteSize = processConfig.targetSize
   const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
@@ -334,11 +343,42 @@ export function TurnaroundStage({
               alt="AI 原始转向条带底片"
               width={640}
               height={160}
+              onLoad={(e) => {
+                const img = e.currentTarget
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setRawSheetNaturalSize({ width: img.naturalWidth, height: img.naturalHeight })
+                }
+              }}
               className={`mx-auto max-h-40 w-auto rounded object-contain ${smooth ? '' : 'pixel-crisp'}`}
             />
-            <p className="mt-2 text-center font-mono text-[11px] text-slate-400">
-              AI 原始转向底片（Nano Banana 3 生图原件，未受上方本地后期尺寸影响）
-            </p>
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-300 tabular-nums">
+              <span className="text-cyan-300">
+                AI 原始转向底片
+                {rawSheetNaturalSize
+                  ? ` · ${rawSheetNaturalSize.width}×${rawSheetNaturalSize.height}px`
+                  : ''}
+              </span>
+              {rawAnchorSize && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span>单向底片 {rawAnchorSize.width}×{rawAnchorSize.height}px</span>
+                </>
+              )}
+              {rawSheetBytes !== null && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span>PNG · 约 {formatBytesApprox(rawSheetBytes)}</span>
+                </>
+              )}
+              <span aria-hidden="true" className="text-slate-600">
+                ·
+              </span>
+              <span className="text-slate-400">未经上方本地后期缩放</span>
+            </div>
           </div>
         )}
 
@@ -355,10 +395,11 @@ export function TurnaroundStage({
                     主方向 {readyCanonicalCount}/{canonicalDirs.length} 已就绪
                   </div>
                   <p className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
-                    后期 {spriteSize}×{spriteSize}px · {DIRECTION_MODE_LABELS_ZH[directionMode]}
+                    {rawAnchorSize ? `底片 ${rawAnchorSize.width}×${rawAnchorSize.height}px → ` : ''}
+                    后期 {spriteSize}×{spriteSize}px
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    已自动统一身高与脚底基线（本地 $0）
+                    {DIRECTION_MODE_LABELS_ZH[directionMode]} · 已对齐身高基线 ($0)
                   </p>
                 </div>
               )
