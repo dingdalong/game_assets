@@ -131,6 +131,25 @@ app.post('/api/test-connection', async (req, res) => {
   }
 })
 
+app.post('/api/generate/bible', async (req, res) => {
+  try {
+    const { config, masterImageDataUrl, models } = req.body as {
+      config: CharacterConfig
+      masterImageDataUrl?: string | null
+      models?: Partial<ModelSettings>
+    }
+    if (!config?.prompt?.trim() && !masterImageDataUrl) {
+      res.status(400).json({ error: '请先填写角色描述或生成正面定妆图。' })
+      return
+    }
+    const settings = { ...getModelSettings(), ...(models || {}) }
+    const bible = await buildCharacterBible(config, settings, masterImageDataUrl)
+    res.json({ bible, estimatedCostUsd: 0.001 })
+  } catch (err) {
+    res.status(500).json({ error: formatGeminiError(err) })
+  }
+})
+
 app.post('/api/generate/master', async (req, res) => {
   try {
     const { config, existingBible, models } = req.body as {

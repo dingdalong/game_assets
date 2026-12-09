@@ -1159,6 +1159,9 @@ export async function generateOmniWalkStrip(params: {
     usedIdentityRef: Boolean(identityRef),
     usedMotionTemplate,
     motionTemplateFallbackNote,
-    estimatedCostUsd: estimateVideoCostUsd(resolution, clampedDuration),
+    estimatedCostUsd: estimateVideoCostUsd(resolution, clampedDuration, {
+      multiViewRef: Boolean(identityRef),
+      motionTemplate: usedMotionTemplate,
+    }),
   }
 }

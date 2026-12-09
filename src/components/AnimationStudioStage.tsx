@@ -11,6 +11,7 @@ import {
   FlipHorizontal2,
   Keyboard,
   Loader2,
+  Palette,
   Pause,
   Pencil,
   Play,
@@ -37,6 +38,7 @@ import {
   estimateVideoUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
+  GEMINI_IMAGE_SIZE_PIXELS,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
   MOTION_RENDER_STYLE_LABELS_ZH,
@@ -47,6 +49,7 @@ import {
   type ChromaKeyColor,
   type Direction8,
   type FrameOffset,
+  type GeminiImageSize,
   type MotionClipMeta,
   type MotionRenderStyle,
   type PixelProcessConfig,
@@ -83,7 +86,9 @@ export interface CachedDirVideo {
 interface AnimationStudioStageProps {
   config: CharacterConfig
   onConfigChange: (next: CharacterConfig) => void
-  imageSize?: '1K' | '2K'
+  imageSize?: GeminiImageSize
+  onImageSizeChange?: (size: GeminiImageSize) => void
+  onOpenBibleModal?: () => void
   onJumpToTurnaround: () => void
   motionCatalog: MotionClipMeta[]
   pinnedActions: ActionType[]
@@ -394,6 +399,8 @@ export function AnimationStudioStage({
   config,
   onConfigChange,
   imageSize = '1K',
+  onImageSizeChange,
+  onOpenBibleModal,
   onJumpToTurnaround,
   motionCatalog,
   pinnedActions,
@@ -455,16 +462,22 @@ export function AnimationStudioStage({
     (ACTION_LABELS_ZH[activeAction] ? ACTION_LABELS_ZH[activeAction].split(' ')[0] : activeAction)
   const slug = slugifyName(characterName)
 
+  const useMultiView = config.useMultiViewVideoRef ?? true
+  const useMotionTpl = config.useMotionTemplate ?? true
+  const omniInputRefs = { multiViewRef: useMultiView, motionTemplate: useMotionTpl }
   const singleImageCostUsd = estimateImageUnitUsd(imageSize)
-  const video720CostLabel = formatUsdApprox(estimateVideoUnitUsd('720p', 3))
-  const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3))
+  const video1080CostLabel = formatUsdApprox(estimateVideoUnitUsd('1080p', 3, omniInputRefs))
+  const video720CostLabel = formatUsdApprox(estimateVideoUnitUsd('720p', 3, omniInputRefs))
+  const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3, omniInputRefs))
   const perDirCostUsd = isOmniEngine
-    ? estimateVideoUnitUsd(config.videoResolution || '720p', 3)
+    ? estimateVideoUnitUsd(config.videoResolution || '720p', 3, omniInputRefs)
     : config.walkFrameCount === 4
-      ? estimateImageUnitUsd('1K') * 2
+      ? singleImageCostUsd * 2
       : singleImageCostUsd
   const perDirCostLabel = formatUsdApprox(perDirCostUsd)
   const engineKindLabel = isOmniEngine ? 'AI 生视频' : 'AI 生图'
+  const omniRawCellPx =
+    config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
 
   const completedInSession = canonicalDirs.filter((d) => dirProgress[d]?.status === 'done')
   const remainingDirs =
@@ -1032,7 +1045,7 @@ export function AnimationStudioStage({
 
   const genSummaryText = isOmniEngine
     ? `Omni · ${config.videoResolution || '720p'} · ${frameCount}帧`
-    : `NB3 (${config.walkFrameCount === 4 ? '1K×2' : imageSize}) · ${frameCount}帧`
+    : `NB3 (${imageSize}${config.walkFrameCount === 4 ? '×2' : ''}) · ${frameCount}帧`
 
   const centerPadLabel =
     sandboxMode === 'live3d'
@@ -1240,12 +1253,55 @@ export function AnimationStudioStage({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-1.5 text-[11px]">
               <span className="font-mono font-semibold text-cyan-200">
                 {isOmniEngine
-                  ? 'AI 生视频参数 · Gemini Omni 1.2 Flash'
-                  : `AI 关键帧生图参数 · Nano Banana 3 (${config.walkFrameCount === 4 ? '1K×2' : imageSize})`}
+                  ? `AI 生视频参数 · Gemini Omni 1.2 Flash (${config.videoResolution || '720p'})`
+                  : `AI 关键帧生图参数 · Nano Banana 3 (${imageSize}${config.walkFrameCount === 4 ? '×2' : ''})`}
               </span>
               <span className="text-slate-300">
                 仅点击「试跑 / 生成 / 重刷」时调用 AI 计费；改输出尺寸、抠图、锁色请用右侧「后期精修 ($0)」
               </span>
+            </div>
+
+            {/* Transparent Pipeline I/O Summary Strip */}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800/80 bg-[#0D111A]/85 px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
+              <span className="font-sans font-medium text-slate-500">本步链路</span>
+              {isOmniEngine ? (
+                <>
+                  <span>
+                    输入 方向 AI 锚点(扩 1280×720)
+                    {(config.useMultiViewVideoRef ?? true) ? ' + 三视图' : ''}
+                    {(config.useMotionTemplate ?? true)
+                      ? ` + 3D 模板(${motionRenderStyle === 'openpose' ? 'OpenPose' : '素模'})`
+                      : ''}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-cyan-300">
+                    AI 输出 {config.videoResolution || '720p'} 3s MP4 → 抽帧 {omniRawCellPx}px
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-emerald-300">本地后期 {frameSize}px ($0)</span>
+                </>
+              ) : (
+                <>
+                  <span>输入 方向 AI 锚点(发模型 512px) + 步态蓝图</span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-cyan-300">
+                    AI 输出{' '}
+                    {config.walkFrameCount === 4
+                      ? `2 张 1:1 透明关键帧 (${imageSize} · ${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)`
+                      : `1 张 3:2 透明条带 (${imageSize})`}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-emerald-300">本地后期 {frameSize}px ($0)</span>
+                </>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5">
@@ -1299,6 +1355,7 @@ export function AnimationStudioStage({
                     <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5">
                       {(
                         [
+                          { id: '1080p', label: '1080p 超清', sub: `${video1080CostLabel}/向` },
                           { id: '720p', label: '720p 高清', sub: `${video720CostLabel}/向` },
                           { id: '360p', label: '360p 省流', sub: `${video360CostLabel}/向` },
                         ] as const
@@ -1333,47 +1390,49 @@ export function AnimationStudioStage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-slate-400">视频引导约束 ($0)</span>
+                    <span className="text-xs font-medium text-slate-400">
+                      视频引导约束 <span className="font-mono text-[10px] text-slate-500">(&lt;$0.01/向)</span>
+                    </span>
                     <button
                       type="button"
                       disabled={busy}
-                      aria-pressed={config.useMultiViewVideoRef ?? true}
+                      aria-pressed={useMultiView}
                       onClick={() =>
                         onConfigChange({
                           ...config,
-                          useMultiViewVideoRef: !(config.useMultiViewVideoRef ?? true),
+                          useMultiViewVideoRef: !useMultiView,
                         })
                       }
-                      title="免费附加正/侧/背三视图锁人设，减少细节漂移"
+                      title="附加正/侧/背三视图锁人设，减少细节漂移（约增 $0.001 输入 Token）"
                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
-                        (config.useMultiViewVideoRef ?? true)
+                        useMultiView
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
                           : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       <Sparkles className="h-3 w-3" aria-hidden="true" />
-                      <span>多图锁人设 {(config.useMultiViewVideoRef ?? true) ? '开' : '关'}</span>
+                      <span>多图锁人设 {useMultiView ? '开' : '关'}</span>
                     </button>
 
                     <button
                       type="button"
                       disabled={busy}
-                      aria-pressed={config.useMotionTemplate ?? true}
+                      aria-pressed={useMotionTpl}
                       onClick={() =>
                         onConfigChange({
                           ...config,
-                          useMotionTemplate: !(config.useMotionTemplate ?? true),
+                          useMotionTemplate: !useMotionTpl,
                         })
                       }
-                      title="免费附加 3 秒 3D 木偶动作模板，统一 8 向步频与姿态"
+                      title="附加 3 秒 3D 动作模板，统一 8 向步频与姿态（约增 $0.003 输入 Token）"
                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
-                        (config.useMotionTemplate ?? true)
+                        useMotionTpl
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
                           : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       <Film className="h-3 w-3" aria-hidden="true" />
-                      <span>动作模板 {(config.useMotionTemplate ?? true) ? '开' : '关'}</span>
+                      <span>动作模板 {useMotionTpl ? '开' : '关'}</span>
                     </button>
 
                     {(config.useMotionTemplate ?? true) && (
@@ -1404,12 +1463,44 @@ export function AnimationStudioStage({
                   </div>
                 </>
               ) : (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
-                  <span className="rounded border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 font-mono text-[11px] tabular-nums">
-                    {config.walkFrameCount === 4
-                      ? `AI 生图 · 每向 2 张 1K 透明关键帧 (${perDirCostLabel}/向)`
-                      : `AI 生图 · 每向 1 张 ${imageSize} 透明精灵条带 (${perDirCostLabel}/向)`}
-                  </span>
+                <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-300">
+                  {onImageSizeChange && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-slate-400">AI 出图分辨率</span>
+                      <div
+                        role="group"
+                        aria-label="AI 出图分辨率"
+                        className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5"
+                      >
+                        {(['1K', '2K', '4K'] as const).map((sz) => {
+                          const active = imageSize === sz
+                          const dirCost =
+                            config.walkFrameCount === 4
+                              ? estimateImageUnitUsd(sz) * 2
+                              : estimateImageUnitUsd(sz)
+                          return (
+                            <button
+                              key={sz}
+                              type="button"
+                              disabled={busy}
+                              aria-pressed={active}
+                              onClick={() => onImageSizeChange(sz)}
+                              className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
+                                active
+                                  ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {sz}{' '}
+                              <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                                {formatUsdApprox(dirCost)}/向
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
                   <span className="text-[11px] text-slate-400">
                     不调用视频模型；生成后同样可在右侧 $0 实时调后期
                   </span>
@@ -1435,6 +1526,17 @@ export function AnimationStudioStage({
                   <ArrowLeft className="h-3 w-3" aria-hidden="true" />
                   <span>返回第 2 步改方位</span>
                 </button>
+                {onOpenBibleModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenBibleModal}
+                    title="查看、手改或让 AI 看图重写角色设定稿（控制动作与服装一致性）"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-800 bg-[#0D111A] px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
+                  >
+                    <Palette className="h-3 w-3 text-amber-400" aria-hidden="true" />
+                    <span>AI 设定稿</span>
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">

@@ -14,6 +14,7 @@ import {
   type CostMetrics,
   type Direction8,
   type FrameOffset,
+  type GeminiImageSize,
   type ModelSettings,
   type MotionClipMeta,
   type PixelProcessConfig,
@@ -37,6 +38,7 @@ import {
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
   apiLoadProject,
+  apiRegenerateBible,
   apiRestoreProjectHistory,
   apiSaveProjectActionDir,
   apiSaveProjectAnchor,
@@ -49,6 +51,7 @@ import {
   fetchSavedProjects,
   fetchStudioStatus,
   fetchStudioWorkspaceConfig,
+  saveStudioSettings,
   saveStudioWorkspaceConfig,
 } from '@/lib/api'
 import { buildSyncExportFiles, type ExportActionPayload } from '@/lib/exporters'
@@ -70,6 +73,7 @@ import {
 } from '@/lib/pixelEngine'
 import { HeaderBar, type SaveIndicatorState, type StudioStep } from '@/components/HeaderBar'
 import { SettingsModal } from '@/components/SettingsModal'
+import { CharacterBibleModal } from '@/components/CharacterBibleModal'
 import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
 import { ConceptStage } from '@/components/ConceptStage'
 import { TurnaroundStage } from '@/components/TurnaroundStage'
@@ -134,9 +138,12 @@ export default function App() {
     textModel: 'gemini-4-hydrogen',
     videoModel: 'gemini-omni-1.2-flash',
     imageSize: '1K',
+    batchImageSize: '1K',
   })
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [bibleModalOpen, setBibleModalOpen] = useState(false)
+  const [bibleRegenBusy, setBibleRegenBusy] = useState(false)
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [libraryInitialTab, setLibraryInitialTab] = useState<'library' | 'history'>('library')
   const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([])
@@ -399,7 +406,7 @@ export default function App() {
       try {
         const s = await fetchStudioStatus()
         setStatus(s)
-        setModels(s.models)
+        setModels({ batchImageSize: '1K', ...s.models })
         if (s.configured) {
           setDemoMode(false)
         }
@@ -1341,6 +1348,40 @@ export default function App() {
     }
   }
 
+  const handleImageSizeChange = (nextSize: GeminiImageSize) => {
+    setModels((prev) => ({ ...prev, imageSize: nextSize }))
+    void saveStudioSettings({ models: { imageSize: nextSize } }).catch(() => {})
+  }
+
+  const handleBatchImageSizeChange = (nextSize: GeminiImageSize) => {
+    setModels((prev) => ({ ...prev, batchImageSize: nextSize }))
+    void saveStudioSettings({ models: { batchImageSize: nextSize } }).catch(() => {})
+  }
+
+  const handleRegenerateBible = async () => {
+    if (demoMode || busy || bibleRegenBusy) return
+    setErrorBanner(null)
+    setBibleRegenBusy(true)
+    try {
+      const res = await apiRegenerateBible({
+        config,
+        masterImageDataUrl: rawMasterDataUrl,
+        models,
+      })
+      const normalized: CharacterBible = {
+        ...res.bible,
+        colorPalette: (res.bible.colorPalette || []).map((c) => normalizeHexColor(c)),
+      }
+      setBible(normalized)
+      setChromaHex(normalized.recommendedChromaHex)
+      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBibleRegenBusy(false)
+    }
+  }
+
   // --- Step 1B: Multi-turn Conversational Edit on South Master ---
   const handleEditMaster = async (instruction: string) => {
     if (!rawMasterDataUrl || !bible) return
@@ -1937,7 +1978,7 @@ export default function App() {
             onSelectPreset={handleSelectPreset}
             activePresetId={activePresetId}
             bible={bible}
-            onBibleChange={setBible}
+            onOpenBibleModal={() => setBibleModalOpen(true)}
             rawMasterDataUrl={rawMasterDataUrl}
             rawMasterSize={
               rawMasterBuf ? { width: rawMasterBuf.width, height: rawMasterBuf.height } : null
@@ -1948,6 +1989,7 @@ export default function App() {
             onProcessConfigChange={setProcessConfig}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
+            onImageSizeChange={handleImageSizeChange}
             smooth={processConfig.outputMode === 'hd_smooth'}
             demoMode={demoMode}
             busy={busy}
@@ -1964,7 +2006,9 @@ export default function App() {
             onDirectionModeChange={(mode) => setConfig((c) => ({ ...c, directionMode: mode }))}
             perspective={config.perspective}
             sourceRenderMode={config.sourceRenderMode || 'native_pixel'}
-            imageSize={models.imageSize}
+            imageSize={models.batchImageSize || '1K'}
+            onImageSizeChange={handleBatchImageSizeChange}
+            onOpenBibleModal={() => setBibleModalOpen(true)}
             isAsymmetrical={Boolean(bible?.isAsymmetrical)}
             rawTurnaroundSheetUrl={rawTurnaroundSheetUrl}
             rawAnchorSize={(() => {
@@ -1995,7 +2039,9 @@ export default function App() {
           <AnimationStudioStage
             config={config}
             onConfigChange={handleConfigChange}
-            imageSize={models.imageSize}
+            imageSize={models.batchImageSize || '1K'}
+            onImageSizeChange={handleBatchImageSizeChange}
+            onOpenBibleModal={() => setBibleModalOpen(true)}
             onJumpToTurnaround={() => setActiveStep('turnaround')}
             motionCatalog={motionCatalog}
             pinnedActions={pinnedActions}
@@ -2074,6 +2120,24 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {/* Character Consistency Bible Modal (accessible from Steps 1/2/3) */}
+      <CharacterBibleModal
+        open={bibleModalOpen}
+        onClose={() => setBibleModalOpen(false)}
+        bible={bible}
+        onBibleChange={(next) => {
+          setBible(next)
+          if (next.recommendedChromaHex !== chromaHex) {
+            setChromaHex(next.recommendedChromaHex)
+          }
+        }}
+        onRegenerateBible={handleRegenerateBible}
+        hasMasterImage={Boolean(rawMasterDataUrl)}
+        demoMode={demoMode}
+        busy={busy}
+        regenerating={bibleRegenBusy}
+      />
+
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}
@@ -2082,7 +2146,7 @@ export default function App() {
         models={models}
         onStatusUpdated={(next) => {
           setStatus(next)
-          setModels(next.models)
+          setModels({ batchImageSize: '1K', ...next.models })
           if (next.configured) setDemoMode(false)
         }}
         onModelsChange={setModels}

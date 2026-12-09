@@ -9,6 +9,7 @@ import {
   Eye,
   FlipHorizontal2,
   Loader2,
+  Palette,
   RefreshCw,
   Upload,
 } from 'lucide-react'
@@ -21,11 +22,13 @@ import {
   estimateImageUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
+  GEMINI_IMAGE_SIZE_PIXELS,
   MIRROR_SOURCE,
   PERSPECTIVE_LABELS_ZH,
   SOURCE_RENDER_LABELS_ZH,
   type Direction8,
   type DirectionMode,
+  type GeminiImageSize,
   type PerspectiveMode,
   type PixelProcessConfig,
   type SourceRenderMode,
@@ -39,7 +42,9 @@ interface TurnaroundStageProps {
   onDirectionModeChange: (mode: DirectionMode) => void
   perspective: PerspectiveMode
   sourceRenderMode: SourceRenderMode
-  imageSize?: '1K' | '2K'
+  imageSize?: GeminiImageSize
+  onImageSizeChange?: (size: GeminiImageSize) => void
+  onOpenBibleModal?: () => void
   isAsymmetrical?: boolean
   rawTurnaroundSheetUrl: string | null
   rawAnchorSize?: { width: number; height: number } | null
@@ -77,6 +82,8 @@ export function TurnaroundStage({
   perspective,
   sourceRenderMode,
   imageSize = '1K',
+  onImageSizeChange,
+  onOpenBibleModal,
   isAsymmetrical = false,
   rawTurnaroundSheetUrl,
   rawAnchorSize = null,
@@ -197,6 +204,48 @@ export function TurnaroundStage({
               </button>
             </div>
 
+            {/* AI Output Resolution Switch (Nano Banana 3: 1K / 2K / 4K) */}
+            {onImageSizeChange && (
+              <div
+                role="group"
+                aria-label="AI 出图分辨率"
+                className="flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+              >
+                {(['1K', '2K', '4K'] as const).map((sz) => {
+                  const active = imageSize === sz
+                  return (
+                    <button
+                      key={sz}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={active}
+                      onClick={() => onImageSizeChange(sz)}
+                      title={`Nano Banana 3 单向原图输出 ${GEMINI_IMAGE_SIZE_PIXELS[sz]}×${GEMINI_IMAGE_SIZE_PIXELS[sz]}px（约 ${formatUsdApprox(estimateImageUnitUsd(sz))}/张）`}
+                      className={`cursor-pointer rounded-md px-2 py-1 font-mono font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
+                        active
+                          ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {onOpenBibleModal && (
+              <button
+                type="button"
+                onClick={onOpenBibleModal}
+                title="查看、手改或让 AI 看图重写角色设定稿（控制 8 方位外观一致性）"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
+              >
+                <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                <span>AI 设定稿</span>
+              </button>
+            )}
+
             <input
               ref={importRef}
               type="file"
@@ -260,6 +309,29 @@ export function TurnaroundStage({
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
+        </div>
+
+        {/* Transparent Pipeline I/O Summary Strip */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800/80 bg-[#0D111A]/85 px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
+          <span className="font-sans font-medium text-slate-500">本步链路</span>
+          <span>
+            输入 定妆 AI 原图 ({rawAnchorSize ? `${rawAnchorSize.width}px` : `${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px`}，发模型 512px) + 朝向蓝图
+          </span>
+          <span aria-hidden="true" className="text-slate-600">
+            →
+          </span>
+          <span className="text-cyan-300">
+            AI 输出 {batchImageCount} 张 1:1 透明 PNG ({imageSize} · {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)
+          </span>
+          <span aria-hidden="true" className="text-slate-600">
+            →
+          </span>
+          <span className="text-emerald-300">本地后期 {spriteSize}px ($0)</span>
+          {imageSize !== '1K' && (
+            <span className="font-sans text-[10px] text-amber-300">
+              · 提示：第 3 步视频会自动缩至 720p，仅需静态超清 8 向图时才建议用 {imageSize}
+            </span>
+          )}
         </div>
 
         {/* Actionable Asymmetry Notice */}

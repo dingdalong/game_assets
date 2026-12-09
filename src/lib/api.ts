@@ -62,6 +62,17 @@ export async function testApiConnection(
   return resp.json()
 }
 
+export async function apiRegenerateBible(params: {
+  config: CharacterConfig
+  masterImageDataUrl?: string | null
+  models?: Partial<ModelSettings>
+}): Promise<{ bible: CharacterBible; estimatedCostUsd: number }> {
+  return postJson<{ bible: CharacterBible; estimatedCostUsd: number }>(
+    '/api/generate/bible',
+    params
+  )
+}
+
 export async function apiGenerateMaster(params: {
   config: CharacterConfig
   existingBible?: CharacterBible | null

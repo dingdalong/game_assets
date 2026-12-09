@@ -20,6 +20,7 @@ import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
 import { buildProcessed8DirWalk } from '../pixelEngine'
 import { generateDemoPack } from '../demoSprites'
 import {
+  compactReferencePngBase64,
   measureLowerHalfDiffRatio,
   renderSingleWalkPoseGuideBase64,
   renderTurnaroundGuideBase64,
@@ -62,6 +63,7 @@ import {
   estimateVideoUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
+  GEMINI_IMAGE_SIZE_PIXELS,
   normalizeHexColor,
   pickHydratedProjectView,
   type CharacterBible,
@@ -1420,5 +1422,35 @@ Frame Time: 0.1
     expect(estimateDataUrlBytes('data:image/png;base64,AAAA')).toBe(3)
     expect(estimateDataUrlBytes('data:image/png;base64,AA==')).toBe(1)
     expect(estimateDataUrlBytes('/api/projects/x/asset/E_raw.mp4')).toBeNull()
+
+    // 5. Verified Nano Banana 3 (1K/2K/4K) & Omni 1.2 Flash (360p/720p/1080p + input refs) pricing
+    expect(GEMINI_IMAGE_SIZE_PIXELS).toEqual({ '1K': 1024, '2K': 2048, '4K': 4096 })
+    expect(estimateImageUnitUsd('1K')).toBeCloseTo(0.0336, 4)
+    expect(estimateImageUnitUsd('2K')).toBeCloseTo(0.0504, 4)
+    expect(estimateImageUnitUsd('4K')).toBeCloseTo(0.1134, 4)
+    expect(estimateImageCostUsd('gemini-nano-banana-3', '4K')).toBeCloseTo(0.1134, 4)
+    expect(formatUsdApprox(estimateImageUnitUsd('4K'))).toBe('~$0.11')
+    expect(estimateVideoUnitUsd('1080p', 3)).toBeCloseTo(0.312, 4)
+    expect(
+      estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true })
+    ).toBeCloseTo(0.3155, 4)
+    expect(
+      estimateVideoCostUsd('720p', 3, { multiViewRef: true, motionTemplate: true })
+    ).toBeCloseTo(0.2135, 4)
+    expect(formatUsdApprox(estimateVideoUnitUsd('1080p', 3))).toBe('~$0.31')
+    expect(
+      formatUsdApprox(estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true }))
+    ).toBe('~$0.32')
+
+    // 6. Oversized QA/reference PNG compaction keeps aspect ratio & caps longest edge <= 1024px
+    const bigSheet = new PNG({ width: 2048, height: 1024 })
+    const compacted = compactReferencePngBase64(
+      PNG.sync.write(bigSheet).toString('base64'),
+      'image/png',
+      1024
+    )
+    const compactedPng = PNG.sync.read(Buffer.from(compacted.data, 'base64'))
+    expect(compactedPng.width).toBe(1024)
+    expect(compactedPng.height).toBe(512)
   })
 })

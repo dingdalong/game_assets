@@ -5,6 +5,7 @@ import {
   type CharacterConfig,
   type ChromaKeyColor,
   type Direction8,
+  type GeminiImageSize,
   type MasterConceptResult,
   type ModelSettings,
   type SourceRenderMode,
@@ -34,7 +35,7 @@ import { generateOmniWalkStrip } from './videoWalkPipeline.js'
 const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 function transparentImageResponseFormat(
-  imageSize: '1K' | '2K',
+  imageSize: GeminiImageSize,
   aspectRatio: '1:1' | '3:2' = '1:1'
 ): Record<string, unknown> {
   return {
@@ -117,7 +118,8 @@ ${buildTransparentBackgroundRules(renderMode)}
 
   const input: Array<Record<string, unknown>> = []
   if (config.referenceImageDataUrl) {
-    const ref = parseDataUrl(config.referenceImageDataUrl)
+    const rawRef = parseDataUrl(config.referenceImageDataUrl)
+    const ref = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
     input.push({
       type: 'text',
@@ -164,6 +166,18 @@ export async function editMasterConcept(params: {
 Keep the exact same pose (facing straight forward South), camera perspective, art rendering style, proportions, framing, and 100% NATIVE TRANSPARENT alpha background with NO floor shadow, NO fake checkerboard, and NO borders.`
 
   const format = transparentImageResponseFormat(settings.imageSize, '1:1')
+  const fallbackImageInput = () => {
+    const parsed = parseDataUrl(currentMasterDataUrl)
+    const imgPart =
+      parsed.data.length > 4_000_000
+        ? compactReferencePngBase64(parsed.data, parsed.mime_type, 1024)
+        : parsed
+    return toUserInput([
+      { type: 'image', data: imgPart.data, mime_type: imgPart.mime_type },
+      { type: 'text', text: textPrompt },
+    ]) as never
+  }
+
   let interaction: unknown
   if (previousInteractionId) {
     try {
@@ -174,24 +188,16 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
         response_format: format as never,
       })
     } catch {
-      const parsed = parseDataUrl(currentMasterDataUrl)
       interaction = await ai.interactions.create({
         model: IMAGE_MODEL,
-        input: toUserInput([
-          { type: 'image', data: parsed.data, mime_type: parsed.mime_type },
-          { type: 'text', text: textPrompt },
-        ]) as never,
+        input: fallbackImageInput(),
         response_format: format as never,
       })
     }
   } else {
-    const parsed = parseDataUrl(currentMasterDataUrl)
     interaction = await ai.interactions.create({
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: parsed.data, mime_type: parsed.mime_type },
-        { type: 'text', text: textPrompt },
-      ]) as never,
+      input: fallbackImageInput(),
       response_format: format as never,
     })
   }
@@ -311,6 +317,7 @@ CRITICAL CONSISTENCY:
 - Perspective: ${getPerspectivePromptText(config.perspective)}.
 - ${buildTransparentBackgroundRules(renderMode)}`
 
+  const anchorSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: IMAGE_MODEL,
@@ -319,7 +326,7 @@ CRITICAL CONSISTENCY:
         { type: 'image', data: dirGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]) as never,
-      response_format: transparentImageResponseFormat(settings.imageSize, '1:1') as never,
+      response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
     })
   )
 
@@ -331,7 +338,7 @@ CRITICAL CONSISTENCY:
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, anchorSize),
   }
 }
 
@@ -359,6 +366,7 @@ async function generateContrastiveWalkKeyframe(params: {
     phase,
     config,
     bible,
+    settings,
     extraEmphasis = false,
   } = params
 
@@ -371,7 +379,7 @@ async function generateContrastiveWalkKeyframe(params: {
   const isFacingLeft = direction === 'W' || direction === 'SW' || direction === 'NW'
   const fwdWord = isFacingLeft ? 'LEFT' : 'RIGHT'
   const backWord = isFacingLeft ? 'RIGHT' : 'LEFT'
-  const keyframeSize: '1K' | '2K' = '1K'
+  const keyframeSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
 
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const keyframeNoun = getMediumNoun(renderMode)
@@ -685,6 +693,7 @@ STRICT SPRITE SHEET RULES:
 5. ${buildTransparentBackgroundRules(renderMode)}
 6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows.`
 
+  const stripSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: IMAGE_MODEL,
@@ -694,7 +703,7 @@ STRICT SPRITE SHEET RULES:
         { type: 'image', data: gaitGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]) as never,
-      response_format: transparentImageResponseFormat(settings.imageSize, aspectRatio) as never,
+      response_format: transparentImageResponseFormat(stripSize, aspectRatio) as never,
     })
   )
 
@@ -711,7 +720,7 @@ STRICT SPRITE SHEET RULES:
     rows,
     frameCount: config.walkFrameCount,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, stripSize),
   }
 }
 

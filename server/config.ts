@@ -5,8 +5,10 @@ import {
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
   type GeminiImageModel,
+  type GeminiImageSize,
   type GeminiTextModel,
   type GeminiVideoModel,
+  type GeminiVideoResolution,
   type ModelSettings,
 } from '../shared/types.js'
 
@@ -32,6 +34,7 @@ let runtimeModels: ModelSettings = {
   textModel: (process.env.GEMINI_TEXT_MODEL as GeminiTextModel) || 'gemini-4-hydrogen',
   videoModel: (process.env.GEMINI_VIDEO_MODEL as GeminiVideoModel) || 'gemini-omni-1.2-flash',
   imageSize: '1K',
+  batchImageSize: '1K',
 }
 
 function readEnvFileKey(filePath: string): string {
@@ -93,13 +96,14 @@ export function saveApiKeyToLocalEnv(newKey: string): void {
   fs.writeFileSync(ENV_LOCAL_PATH, lines.join('\n') + (lines.length ? '\n' : ''), 'utf-8')
 }
 
-export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: '1K' | '2K'): number {
+export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: GeminiImageSize): number {
   return estimateImageUnitUsd(imageSize)
 }
 
 export function estimateVideoCostUsd(
-  resolution: '360p' | '720p' | '1080p',
-  durationSec: number
+  resolution: GeminiVideoResolution,
+  durationSec: number,
+  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean }
 ): number {
-  return estimateVideoUnitUsd(resolution, durationSec)
+  return estimateVideoUnitUsd(resolution, durationSec, inputRefs)
 }

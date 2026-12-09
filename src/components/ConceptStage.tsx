@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  AlertTriangle,
   ArrowRight,
   ChevronDown,
   ChevronUp,
@@ -19,6 +18,7 @@ import {
   estimateImageUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
+  GEMINI_IMAGE_SIZE_PIXELS,
   HD_2D_ART_STYLES,
   normalizeHexColor,
   PERSPECTIVE_LABELS_ZH,
@@ -27,6 +27,7 @@ import {
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
+  type GeminiImageSize,
   type PerspectiveMode,
   type PixelArtStyle,
   type PixelProcessConfig,
@@ -42,7 +43,7 @@ interface ConceptStageProps {
   onSelectPreset: (preset: DemoPreset) => void
   activePresetId: string
   bible: CharacterBible | null
-  onBibleChange: (next: CharacterBible) => void
+  onOpenBibleModal?: () => void
   rawMasterDataUrl: string | null
   rawMasterSize?: { width: number; height: number } | null
   rawMasterHasAlpha?: boolean
@@ -50,7 +51,8 @@ interface ConceptStageProps {
   processConfig: PixelProcessConfig
   onProcessConfigChange: (next: PixelProcessConfig) => void
   chromaHex: ChromaKeyColor
-  imageSize?: '1K' | '2K'
+  imageSize?: GeminiImageSize
+  onImageSizeChange?: (size: GeminiImageSize) => void
   smooth?: boolean
   demoMode: boolean
   busy: boolean
@@ -87,7 +89,7 @@ export function ConceptStage({
   onSelectPreset,
   activePresetId,
   bible,
-  onBibleChange,
+  onOpenBibleModal,
   rawMasterDataUrl,
   rawMasterSize = null,
   rawMasterHasAlpha = false,
@@ -96,6 +98,7 @@ export function ConceptStage({
   onProcessConfigChange,
   chromaHex,
   imageSize = '1K',
+  onImageSizeChange,
   smooth = false,
   demoMode,
   busy,
@@ -110,7 +113,6 @@ export function ConceptStage({
   )
   const [editPrompt, setEditPrompt] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [bibleOpen, setBibleOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -146,9 +148,39 @@ export function ConceptStage({
     if (!file) return
     const reader = new FileReader()
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onConfigChange({ ...config, referenceImageDataUrl: reader.result })
+      if (typeof reader.result !== 'string') return
+      const rawUrl = reader.result
+      // Downscale oversized uploaded reference images (PNG/JPEG/WebP > 1024px) client-side so
+      // reference inputs stay fast and low-token regardless of original photo resolution.
+      const img = new Image()
+      img.onload = () => {
+        const maxSide = 1024
+        if (img.naturalWidth <= maxSide && img.naturalHeight <= maxSide) {
+          onConfigChange({ ...config, referenceImageDataUrl: rawUrl })
+          return
+        }
+        const scale = maxSide / Math.max(img.naturalWidth, img.naturalHeight)
+        const w = Math.max(1, Math.round(img.naturalWidth * scale))
+        const h = Math.max(1, Math.round(img.naturalHeight * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          onConfigChange({ ...config, referenceImageDataUrl: rawUrl })
+          return
+        }
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, w, h)
+        const outMime = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png'
+        onConfigChange({
+          ...config,
+          referenceImageDataUrl: canvas.toDataURL(outMime, outMime === 'image/jpeg' ? 0.92 : undefined),
+        })
       }
+      img.onerror = () => onConfigChange({ ...config, referenceImageDataUrl: rawUrl })
+      img.src = rawUrl
     }
     reader.readAsDataURL(file)
   }
@@ -377,7 +409,7 @@ export function ConceptStage({
                 />
                 <span className="shrink-0 font-medium text-slate-300">生图规格</span>
                 <span className="truncate font-mono text-[11px] text-slate-500">
-                  {currentStyleLabel} · {currentPerspLabel} · {currentPipelineLabel}
+                  {currentStyleLabel} · {currentPerspLabel} · {imageSize} · {currentPipelineLabel}
                 </span>
               </div>
               {advancedOpen ? (
@@ -447,6 +479,66 @@ export function ConceptStage({
                   </div>
                 </div>
 
+                {/* AI Raw Output Resolution (Nano Banana 3 native tiers) */}
+                {onImageSizeChange && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-slate-300">AI 出图分辨率</span>
+                      <span className="text-[10px] text-slate-500">
+                        仅影响本步定妆，不带高第 2/3 步费用
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="AI 出图分辨率"
+                      className="grid grid-cols-3 gap-1.5"
+                    >
+                      {(
+                        [
+                          {
+                            id: '1K' as GeminiImageSize,
+                            title: '1K 推荐',
+                            sub: `1024px · ${formatUsdApprox(estimateImageUnitUsd('1K'))}`,
+                          },
+                          {
+                            id: '2K' as GeminiImageSize,
+                            title: '2K 高清',
+                            sub: `2048px · ${formatUsdApprox(estimateImageUnitUsd('2K'))}`,
+                          },
+                          {
+                            id: '4K' as GeminiImageSize,
+                            title: '4K 超清',
+                            sub: `4096px · ${formatUsdApprox(estimateImageUnitUsd('4K'))}`,
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = imageSize === opt.id
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={busy}
+                            aria-pressed={active}
+                            onClick={() => onImageSizeChange(opt.id)}
+                            className={`cursor-pointer rounded-lg border px-2 py-1.5 text-left transition-colors duration-150 disabled:opacity-50 ${
+                              active
+                                ? isHd2dArt
+                                  ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
+                                  : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                                : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold">{opt.title}</div>
+                            <div className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+                              {opt.sub}
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Tier-Isolated Generation Pipeline & Composition Density (NEVER crosses HD <-> Pixel!) */}
                 {isHd2dArt ? (
                   <div className="space-y-1.5">
@@ -459,7 +551,7 @@ export function ConceptStage({
                         原生透明底直出（RGBA · 不像素化）
                       </div>
                       <div className="mt-0.5 text-[10px] leading-relaxed text-slate-300">
-                        定妆与 8 方位由 Nano Banana 3 直接生成 1024px 透明 PNG，第 3 步动作自动走 Omni 720p + 柔边抠图；最终导出尺寸（128/256/512px）可在右侧随时免费调节。
+                        定妆与 8 方位由 Nano Banana 3 直接生成 {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px ({imageSize}) 透明 PNG，第 3 步动作默认走 Omni 720p + 柔边抠图；最终导出尺寸（128/256/512px）可在右侧随时免费调节。
                       </div>
                     </div>
                   </div>
@@ -645,6 +737,36 @@ export function ConceptStage({
                   AI 原图
                 </button>
               </div>
+
+              {onOpenBibleModal && (
+                <button
+                  type="button"
+                  onClick={onOpenBibleModal}
+                  title="查看、手改或让 AI 看图重写角色设定稿（用于锁定第 2、3 步的服装/装备/配色一致性）"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
+                >
+                  <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                  <span>AI 设定稿</span>
+                  {bible && bible.colorPalette.length > 0 && (
+                    <span className="hidden items-center gap-0.5 sm:inline-flex" aria-hidden="true">
+                      {bible.colorPalette.slice(0, 3).map((hex, idx) => (
+                        <span
+                          key={`${hex}-${idx}`}
+                          className="h-2 w-2 rounded-xs border border-white/20"
+                          style={{ backgroundColor: normalizeHexColor(hex) }}
+                        />
+                      ))}
+                    </span>
+                  )}
+                  {bible?.isAsymmetrical && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-amber-400"
+                      title="含非对称装备"
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -844,9 +966,29 @@ export function ConceptStage({
             )}
           </div>
 
+          {/* Transparent Pipeline I/O Summary Strip */}
+          <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800/80 bg-[#0D111A]/85 px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
+            <span className="font-sans font-medium text-slate-500">本步链路</span>
+            <span>
+              输入 文字描述{config.referenceImageDataUrl ? '+参考图' : ''}
+            </span>
+            <span aria-hidden="true" className="text-slate-600">
+              →
+            </span>
+            <span className="text-cyan-300">
+              AI 输出 1:1 透明 PNG ({imageSize} · {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)
+            </span>
+            <span aria-hidden="true" className="text-slate-600">
+              →
+            </span>
+            <span className="text-emerald-300">
+              本地后期 {processConfig.targetSize}px ($0)
+            </span>
+          </div>
+
           {/* Conversational Local Refinement (clean inline bar) */}
           {rawMasterDataUrl && (
-            <div className="mt-3.5">
+            <div className="mt-3">
               {demoMode ? (
                 <p className="text-xs text-slate-400">
                   提示：切到顶部「AI 实时」模式后，可直接在这里输入指令微调发型、配饰或颜色（例如“把披风改成墨绿色”）。
@@ -892,118 +1034,6 @@ export function ConceptStage({
             </div>
           )}
         </div>
-
-        {/* Progressive-Disclosure Character Consistency Sheet (collapsed summary by default) */}
-        {bible && (
-          <div className="rounded-xl border border-slate-800/90 bg-[#111622]">
-            <button
-              type="button"
-              aria-expanded={bibleOpen}
-              onClick={() => setBibleOpen((v) => !v)}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-slate-900/50"
-            >
-              <div className="flex min-w-0 items-center gap-2.5">
-                <Palette className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-                <div className="min-w-0">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span
-                      title={`角色外观设定卡 · ${bible.name}`}
-                      className="max-w-full truncate text-xs font-semibold text-white"
-                    >
-                      角色外观设定卡 · {bible.name}
-                    </span>
-                    {bible.isAsymmetrical && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                        <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
-                        含非对称装备
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-0.5 truncate text-[11px] text-slate-400">
-                    锁定配色与服装细节，避免转向和动画走样（点此展开查看或修改）
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-2">
-                <div className="hidden items-center gap-1 sm:flex" aria-hidden="true">
-                  {bible.colorPalette.slice(0, 6).map((hex, idx) => {
-                    const color = normalizeHexColor(hex)
-                    return (
-                      <span
-                        key={`${color}-${idx}`}
-                        title={color}
-                        className="h-3.5 w-3.5 rounded-xs border border-white/15"
-                        style={{ backgroundColor: color }}
-                      />
-                    )
-                  })}
-                </div>
-                {bibleOpen ? (
-                  <ChevronUp className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                ) : (
-                  <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                )}
-              </div>
-            </button>
-
-            {bibleOpen && (
-              <div className="space-y-3 border-t border-slate-800/80 px-4 py-3.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-1 text-[11px] text-slate-400">锁定色板</span>
-                  {bible.colorPalette.map((hex, idx) => {
-                    const color = normalizeHexColor(hex)
-                    return (
-                      <span
-                        key={`${color}-${idx}`}
-                        title={color}
-                        className="h-4 w-4 rounded-xs border border-white/20"
-                        style={{ backgroundColor: color }}
-                      />
-                    )
-                  })}
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="bible-outfit-details"
-                      className="block text-[11px] font-medium text-slate-300"
-                    >
-                      服装一致性描述（可手动微调）
-                    </label>
-                    <textarea
-                      id="bible-outfit-details"
-                      rows={4}
-                      value={bible.outfitDetails}
-                      onChange={(e) => onBibleChange({ ...bible, outfitDetails: e.target.value })}
-                      className="w-full resize-none rounded-lg border border-slate-800 bg-[#0D111A] p-2.5 text-xs leading-relaxed text-slate-200 transition-colors duration-150 focus:border-cyan-400"
-                    />
-                  </div>
-                  <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
-                    <div>
-                      <div className="text-[11px] font-medium text-slate-400">装备与武器</div>
-                      <p className="mt-0.5 leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
-                        {bible.accessoriesAndWeapons}
-                      </p>
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-medium text-slate-400">比例约束</div>
-                      <p className="mt-0.5 leading-relaxed text-slate-300 [overflow-wrap:anywhere]">
-                        {bible.proportionsNote}
-                      </p>
-                    </div>
-                    {bible.isAsymmetrical && (
-                      <p className="rounded-md bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                        角色含左右非对称装备：进入第 2 步后可切换「独立 8 方向」保留左右手持区别。
-                      </p>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
       </section>
     </div>
   )

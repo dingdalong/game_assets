@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import type {
   GeminiImageModel,
+  GeminiImageSize,
   GeminiTextModel,
   ModelSettings,
   StudioStatusResponse,
@@ -247,22 +248,44 @@ export function SettingsModal({
 
             <div className="space-y-1.5">
               <label htmlFor="img-size" className="text-xs font-semibold text-slate-200">
-                单帧/条带生图尺寸
+                第 1 步定妆出图分辨率
               </label>
               <select
                 id="img-size"
                 value={models.imageSize}
                 onChange={(e) =>
-                  onModelsChange({ ...models, imageSize: e.target.value as '1K' | '2K' })
+                  onModelsChange({ ...models, imageSize: e.target.value as GeminiImageSize })
                 }
                 className="w-full rounded-lg border border-slate-700 bg-[#0B0E14] px-3 py-2 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
               >
-                <option value="1K">1K（推荐 · 4:1 条带 2048×512 · 省钱快速）</option>
-                <option value="2K">2K（超清 · 4:1 条带 4096×1024 · 细节更稳）</option>
+                <option value="1K">1K（推荐 · 1024×1024px · ~$0.03/张）</option>
+                <option value="2K">2K（高清 · 2048×2048px · ~$0.05/张）</option>
+                <option value="4K">4K（超清 · 4096×4096px · ~$0.11/张 · 约 15MB）</option>
               </select>
             </div>
 
             <div className="space-y-1.5">
+              <label htmlFor="batch-img-size" className="text-xs font-semibold text-slate-200">
+                第 2/3 步批量出图分辨率（独立防误刷）
+              </label>
+              <select
+                id="batch-img-size"
+                value={models.batchImageSize || '1K'}
+                onChange={(e) =>
+                  onModelsChange({
+                    ...models,
+                    batchImageSize: e.target.value as GeminiImageSize,
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-[#0B0E14] px-3 py-2 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+              >
+                <option value="1K">1K（强烈推荐 · 1024px · ~$0.03/张）</option>
+                <option value="2K">2K（高清静态图 · 2048px · ~$0.05/张）</option>
+                <option value="4K">4K（超清静态图 · 4096px · ~$0.11/张）</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5 sm:col-span-2">
               <label htmlFor="vid-model" className="text-xs font-semibold text-slate-200">
                 视频动作实验室模型
               </label>

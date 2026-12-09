@@ -215,6 +215,14 @@ export const MOTION_LOOP_LABELS_ZH: Record<MotionLoopMode, string> = {
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
 
 export type GeminiImageModel = 'gemini-nano-banana-3'
+export type GeminiImageSize = '1K' | '2K' | '4K'
+export type GeminiVideoResolution = '360p' | '720p' | '1080p'
+
+export const GEMINI_IMAGE_SIZE_PIXELS: Record<GeminiImageSize, number> = {
+  '1K': 1024,
+  '2K': 2048,
+  '4K': 4096,
+}
 
 export type GeminiTextModel =
   | 'gemini-4-hydrogen'
@@ -228,21 +236,30 @@ export interface ModelSettings {
   imageModel: GeminiImageModel
   textModel: GeminiTextModel
   videoModel: GeminiVideoModel
-  imageSize: '1K' | '2K'
+  /** Step 1 South Master output resolution */
+  imageSize: GeminiImageSize
+  /** Step 2 turnaround anchors & Step 3 NB3 keyframes resolution (decoupled from Step 1 to prevent accidental 4K batch spend) */
+  batchImageSize?: GeminiImageSize
 }
 
-/** Official unit price (USD) for a single gemini-nano-banana-3 image call */
-export function estimateImageUnitUsd(imageSize: '1K' | '2K'): number {
-  return imageSize === '2K' ? 0.0504 : 0.0336
+/** Official unit price (USD) for a single gemini-nano-banana-3 image call ($30 / 1M output image tokens) */
+export function estimateImageUnitUsd(imageSize: GeminiImageSize): number {
+  if (imageSize === '4K') return 0.1134
+  if (imageSize === '2K') return 0.0504
+  return 0.0336
 }
 
-/** Official unit price (USD) for a gemini-omni-1.2-flash video call */
+/** Official unit price (USD) for a gemini-omni-1.2-flash video call (output video + optional reference input tokens) */
 export function estimateVideoUnitUsd(
-  resolution: '360p' | '720p' | '1080p',
-  durationSec = 3
+  resolution: GeminiVideoResolution,
+  durationSec = 3,
+  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean }
 ): number {
   const perSec = resolution === '360p' ? 0.023 : resolution === '1080p' ? 0.104 : 0.07
-  return Number((perSec * durationSec).toFixed(4))
+  // Official Omni 1.2 Flash input price: $1.50/1M tokens (multi-view 768x256 ≈ 560 tok, 3s template ≈ 1800 tok)
+  const inputExtra =
+    (inputRefs?.multiViewRef ? 0.0008 : 0) + (inputRefs?.motionTemplate ? 0.0027 : 0)
+  return Number((perSec * durationSec + inputExtra).toFixed(4))
 }
 
 /** Concise approximate USD label for generation buttons (e.g. "~$0.03", "~$0.21", "<$0.01") */
@@ -326,13 +343,13 @@ export interface CharacterConfig {
   walkFrameCount: WalkFrameCount
   /** Optional walk generation engine override ('video_omni' uses Gemini Omni 1.2 Flash + SSM loop extractor) */
   walkEngine?: WalkEngineMode
-  /** Output resolution when using Gemini Omni video engine ('720p' ultra crisp ~$0.21/dir, '360p' budget ~$0.07/dir) */
-  videoResolution?: '360p' | '720p'
+  /** Output resolution when using Gemini Omni video engine ('360p' ~$0.07/dir, '720p' ~$0.21/dir, '1080p' ~$0.31/dir) */
+  videoResolution?: GeminiVideoResolution
   /** Visual render mode before grid quantization: native pixel art (default) vs thick-lined cel-shaded anime -> pixel */
   sourceRenderMode?: SourceRenderMode
-  /** Attach S/E/N turnaround sheet as Image 3 identity reference during Omni video generation ($0 extra cost) */
+  /** Attach S/E/N turnaround sheet as Image 3 identity reference during Omni video generation (~$0.0008 input tokens) */
   useMultiViewVideoRef?: boolean
-  /** Attach built-in featureless 3s puppet motion template video as choreography reference ($0 extra cost) */
+  /** Attach built-in featureless 3s puppet motion template video as choreography reference (~$0.0027 input tokens) */
   useMotionTemplate?: boolean
   /** Visual rendering standard for 3D motion reference videos: 3D shaded clay mannequin (recommended for Omni) vs industry OpenPose COCO-18 skeleton */
   motionRenderStyle?: MotionRenderStyle

@@ -12,6 +12,7 @@ import {
   parseDataUrl,
   toUserInput,
 } from './geminiClient.js'
+import { compactReferencePngBase64 } from './templateRenderer.js'
 
 const STYLE_LABELS: Record<CharacterConfig['style'], string> = {
   snes_16bit: '16-bit SNES/Chrono Trigger crisp pixel art with vibrant shading and dark colored outlines',
@@ -98,7 +99,8 @@ const CHARACTER_BIBLE_SCHEMA = {
 
 export async function buildCharacterBible(
   config: CharacterConfig,
-  settings: ModelSettings
+  settings: ModelSettings,
+  masterImageDataUrl?: string | null
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
 
@@ -137,12 +139,25 @@ Rules:
 4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.`
 
   const input: Array<Record<string, unknown>> = []
-  if (config.referenceImageDataUrl) {
-    const parsed = parseDataUrl(config.referenceImageDataUrl)
+  if (masterImageDataUrl) {
+    const rawMaster = parseDataUrl(masterImageDataUrl)
+    const compact = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
     input.push({
       type: 'image',
-      data: parsed.data,
-      mime_type: parsed.mime_type,
+      data: compact.data,
+      mime_type: compact.mime_type,
+    })
+    input.push({
+      type: 'text',
+      text: `${directive}\n\nIMPORTANT: The attached image is the ACTUAL approved front-facing (South) master character sprite! Inspect the image pixel-by-pixel and extract its EXACT visible hairstyle, face, armor/outfit colors, weapon hand/design, proportions, and asymmetry into the Character Bible JSON so Step 2 (8-direction turnaround) and Step 3 (animation) match this exact artwork without drift. Infer cohesive side and back details consistent with the visible front design.`,
+    })
+  } else if (config.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(config.referenceImageDataUrl)
+    const compact = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
+    input.push({
+      type: 'image',
+      data: compact.data,
+      mime_type: compact.mime_type,
     })
     input.push({
       type: 'text',
@@ -228,7 +243,10 @@ export async function evaluateSpriteSheetQA(
   settings: ModelSettings
 ): Promise<QAFrameReport> {
   const ai = createGeminiClient()
-  const parsedImg = parseDataUrl(sheetDataUrl)
+  const rawImg = parseDataUrl(sheetDataUrl)
+  // Cap QA sheet input to <=1024px so high-res HD 2D sheets (up to 4096x4096 at 512px x 8x8)
+  // never inflate vision input tokens or risk request timeouts.
+  const parsedImg = compactReferencePngBase64(rawImg.data, rawImg.mime_type, 1024)
 
   const interaction = await ai.interactions.create({
     model: settings.textModel,
