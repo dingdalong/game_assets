@@ -33,17 +33,20 @@ interface HeaderBarProps {
   onOpenLibrary: (initialTab?: 'library' | 'history') => void
 }
 
-const STEPS: { id: StudioStep; num: number; label: string; icon: typeof Wand2 }[] = [
-  { id: 'concept', num: 1, label: '角色定妆', icon: Wand2 },
-  { id: 'turnaround', num: 2, label: '8向锚点', icon: Compass },
-  { id: 'studio', num: 3, label: '动画试玩与导出', icon: Gamepad2 },
+const STEPS: { id: StudioStep; num: number; label: string; shortLabel: string; icon: typeof Wand2 }[] = [
+  { id: 'concept', num: 1, label: '角色定妆', shortLabel: '定妆', icon: Wand2 },
+  { id: 'turnaround', num: 2, label: '8向锚点', shortLabel: '8向', icon: Compass },
+  { id: 'studio', num: 3, label: '动画与导出', shortLabel: '动画', icon: Gamepad2 },
 ]
 
 function formatShortTime(iso?: string | null): string {
   if (!iso) return ''
   try {
-    const d = new Date(iso)
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    return new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(iso))
   } catch {
     return ''
   }
@@ -68,90 +71,106 @@ export function HeaderBar({
 }: HeaderBarProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-2 lg:flex-nowrap lg:px-5">
-        {/* Left: Brand + Scheme A Character Library Switcher */}
-        <div className="flex shrink-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/30 bg-gradient-to-br from-cyan-500/20 to-indigo-600/25 shadow-[0_0_20px_rgba(34,211,238,0.18)]">
+      <div className="mx-auto flex min-h-14 max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-2 md:h-14 md:flex-nowrap md:gap-3 md:py-0 lg:px-6">
+        {/* Left: Brand + Active Character Project Switcher */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/10"
+            aria-hidden="true"
+          >
             <Sparkles className="h-4 w-4 text-cyan-300" />
           </div>
-          <div className="hidden xl:block">
-            <div className="flex items-center gap-1.5">
-              <span className="font-pixel text-xs tracking-wider text-white">PIXELFORGE</span>
-              <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-cyan-300">
-                V3
-              </span>
-            </div>
-            <p className="text-[10px] text-slate-400">3D 动作驱动 · 像素工坊</p>
+          <div className="hidden shrink-0 2xl:block">
+            <span className="font-pixel text-xs tracking-wider text-white" translate="no">
+              PIXELFORGE
+            </span>
           </div>
 
-          <div className="hidden h-6 w-px bg-slate-800 xl:block" />
+          <div className="hidden h-5 w-px shrink-0 bg-slate-800 2xl:block" aria-hidden="true" />
 
-          {/* Character Asset Library Switcher Pill */}
-          <div className="flex items-center gap-1">
+          {/* Character Asset Library Switcher */}
+          <div className="flex min-w-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => onOpenLibrary('library')}
-              title="打开我的角色资产库：切换、新建、复制、同步导出"
-              className="flex max-w-[190px] cursor-pointer items-center gap-2 rounded-xl border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-left transition hover:border-cyan-400/50 hover:bg-slate-900"
+              title={`切换或管理角色资产：${activeProjectName}`}
+              className="flex min-w-0 max-w-[140px] cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-left transition-colors duration-150 hover:border-slate-700 hover:bg-slate-900 sm:max-w-[200px] lg:max-w-[230px]"
             >
               {activeProjectPreviewUrl ? (
                 <img
                   src={activeProjectPreviewUrl}
-                  alt={activeProjectName}
-                  className="h-6 w-6 shrink-0 rounded border border-slate-700 object-contain pixel-crisp pixel-checker-sm"
+                  alt=""
+                  width={24}
+                  height={24}
+                  className="h-6 w-6 shrink-0 rounded border border-slate-700/80 object-contain pixel-crisp pixel-checker-sm"
                 />
               ) : (
-                <FolderKanban className="h-4 w-4 shrink-0 text-cyan-300" />
+                <FolderKanban className="h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
               )}
-              <div className="min-w-0">
-                <div className="flex items-center gap-1">
-                  <span className="truncate text-xs font-semibold text-white">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-xs font-semibold text-slate-100">
                     {activeProjectName}
                   </span>
-                  <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 font-mono text-[9px] text-slate-400">
-                    {savedProjectCount}
-                  </span>
+                  {savedProjectCount > 0 && (
+                    <span className="shrink-0 rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-400 tabular-nums">
+                      {savedProjectCount}
+                    </span>
+                  )}
                 </div>
-                <div className="flex items-center gap-1 text-[9px]">
+                <div className="mt-0.5 flex items-center gap-1 text-[10px] leading-none">
                   {saveState === 'saving' ? (
                     <>
-                      <Loader2 className="h-2.5 w-2.5 animate-spin text-cyan-300" />
-                      <span className="text-cyan-300">自动保存中...</span>
+                      <Loader2
+                        className="h-2.5 w-2.5 shrink-0 animate-spin text-cyan-300"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-cyan-300">保存中…</span>
                     </>
                   ) : saveState === 'saved' ? (
                     <>
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                      <span className="text-emerald-300">
-                        已自动保存{lastSavedAt ? ` ${formatShortTime(lastSavedAt)}` : ''}
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-emerald-300 tabular-nums">
+                        已保存{lastSavedAt ? ` ${formatShortTime(lastSavedAt)}` : ''}
                       </span>
                     </>
                   ) : saveState === 'error' ? (
                     <>
-                      <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />
-                      <span className="text-rose-300">保存异常</span>
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-rose-300">保存失败</span>
                     </>
                   ) : (
                     <>
-                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                      <span className="text-amber-300">演示范例 · 点此存为资产</span>
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-slate-400">演示范例 · 点击存为角色</span>
                     </>
                   )}
                 </div>
               </div>
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
             </button>
 
             {saveState !== 'demo' && (
               <button
                 type="button"
                 onClick={() => onOpenLibrary('history')}
+                aria-label={`查看版本留档（${historyCount} 条）`}
                 title="查看当前角色的版本留档与一键回滚"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-800 bg-[#111622] px-2 py-2 text-[11px] font-medium text-slate-300 transition hover:border-indigo-400/50 hover:text-indigo-200"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-800 bg-[#111622] px-2 py-2 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:text-white"
               >
-                <History className="h-3.5 w-3.5 text-indigo-300" />
-                <span className="hidden sm:inline">留档</span>
+                <History className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                <span className="hidden lg:inline">留档</span>
                 {historyCount > 0 && (
-                  <span className="rounded bg-indigo-500/20 px-1 font-mono text-[9px] text-indigo-200">
+                  <span className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
                     {historyCount}
                   </span>
                 )}
@@ -162,8 +181,8 @@ export function HeaderBar({
 
         {/* Center: 3-Step Pipeline Stepper */}
         <nav
-          aria-label="生成管线步骤"
-          className="flex shrink-0 items-center gap-1 rounded-xl border border-slate-800 bg-[#090C12] p-1"
+          aria-label="制作流程步骤"
+          className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
         >
           {STEPS.map((step, idx) => {
             const Icon = step.icon
@@ -173,19 +192,21 @@ export function HeaderBar({
               <div key={step.id} className="flex items-center">
                 <button
                   type="button"
+                  aria-current={isActive ? 'step' : undefined}
                   onClick={() => onStepChange(step.id)}
-                  className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
+                  className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 md:px-3 ${
                     isActive
-                      ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/45 shadow-[0_0_12px_rgba(34,211,238,0.15)]'
+                      ? 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-400/40'
                       : isDone
-                        ? 'text-slate-200 hover:bg-slate-800/80'
+                        ? 'text-slate-200 hover:bg-slate-800/70'
                         : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
                   }`}
                 >
                   <span
-                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${
+                    aria-hidden="true"
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
                       isDone
-                        ? 'bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-400/40'
+                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
                         : isActive
                           ? 'bg-cyan-400 text-slate-950'
                           : 'bg-slate-800 text-slate-400'
@@ -193,71 +214,82 @@ export function HeaderBar({
                   >
                     {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
                   </span>
-                  <Icon className="hidden h-3.5 w-3.5 sm:block" />
-                  <span>{step.label}</span>
+                  <Icon className="hidden h-3.5 w-3.5 shrink-0 lg:block" aria-hidden="true" />
+                  <span className="hidden sm:inline">{step.label}</span>
+                  <span className="sm:hidden">{step.shortLabel}</span>
                 </button>
-                {idx < STEPS.length - 1 && <div className="mx-1 h-px w-3 bg-slate-800" />}
+                {idx < STEPS.length - 1 && (
+                  <div className="mx-0.5 h-px w-2 bg-slate-800 md:mx-1 md:w-3" aria-hidden="true" />
+                )}
               </div>
             )
           })}
         </nav>
 
-        {/* Right Actions */}
+        {/* Right: Mode Toggle, Cost Counter & Settings */}
         <div className="flex shrink-0 items-center gap-2">
-          {/* Demo vs Live Mode Toggle */}
-          <div className="flex items-center rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]">
+          <div
+            role="group"
+            aria-label="运行模式"
+            className="flex items-center rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]"
+          >
             <button
               type="button"
+              aria-pressed={demoMode}
               onClick={() => onToggleDemoMode(true)}
-              className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+              className={`cursor-pointer whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                 demoMode
-                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/35'
+                  ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              演示模式
+              演示
             </button>
             <button
               type="button"
+              aria-pressed={!demoMode}
               onClick={() => onToggleDemoMode(false)}
-              className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+              className={`cursor-pointer whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                 !demoMode
-                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                  ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Gemini 实时
+              AI 实时
             </button>
           </div>
 
-          {/* Cost Counter (only when live calls happened) */}
           {cost.estimatedUsd > 0 && (
             <div
-              className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 md:flex"
-              title="本次会话预估 Gemini API 消耗"
+              className="hidden items-center gap-1 rounded-lg border border-slate-800 bg-[#111622] px-2 py-1.5 font-mono text-[11px] text-slate-300 tabular-nums xl:flex"
+              title="本次会话预估 API 费用"
             >
               <span className="text-slate-500">预估</span>
               <span className="text-cyan-300">${cost.estimatedUsd.toFixed(3)}</span>
             </div>
           )}
 
-          {/* Settings & API Key Status */}
           <button
             type="button"
             onClick={onOpenSettings}
-            className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+            aria-label={status?.configured ? '设置（API 已连接）' : '配置 API Key'}
+            title={status?.configured ? '打开模型与工程目录设置' : '配置 Gemini API Key 以启用实时生成'}
+            className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 ${
               status?.configured
-                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+                ? 'border-slate-700/80 bg-[#111622] text-slate-200 hover:border-slate-600 hover:bg-slate-900'
                 : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
             }`}
           >
             <span
-              className={`h-2 w-2 rounded-full ${
-                status?.configured ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'
+              aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                status?.configured ? 'bg-emerald-400' : 'bg-amber-400'
               }`}
             />
-            <Settings className="h-3.5 w-3.5" />
-            <span>{status?.configured ? 'API 已连接' : '配置 API Key'}</span>
+            <Settings className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline">
+              {status?.configured ? '设置' : '配置 Key'}
+            </span>
           </button>
         </div>
       </div>

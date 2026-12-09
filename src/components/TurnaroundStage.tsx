@@ -1,15 +1,22 @@
 import { useRef, useState } from 'react'
 import {
+  AlertTriangle,
+  ArrowLeft,
   ArrowRight,
+  CheckCircle2,
+  ChevronDown,
   Compass,
+  Eye,
   FlipHorizontal2,
   Loader2,
   RefreshCw,
   Upload,
 } from 'lucide-react'
 import {
+  CANONICAL_5,
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
+  DIRECTIONS_8,
   MIRROR_SOURCE,
   PERSPECTIVE_LABELS_ZH,
   SOURCE_RENDER_LABELS_ZH,
@@ -37,6 +44,7 @@ interface TurnaroundStageProps {
   onGenerateTurnaround: () => Promise<void>
   onRegenerateSingleDir: (dir: Direction8) => Promise<void>
   onImportExternalTurnaround: (file: File, cols: 4 | 8) => Promise<void>
+  onPrevStage: () => void
   onNextStage: () => void
 }
 
@@ -69,43 +77,64 @@ export function TurnaroundStage({
   onGenerateTurnaround,
   onRegenerateSingleDir,
   onImportExternalTurnaround,
+  onPrevStage,
   onNextStage,
 }: TurnaroundStageProps) {
   const [showRawSheet, setShowRawSheet] = useState(false)
   const importRef = useRef<HTMLInputElement>(null)
+
+  const canonicalDirs: Direction8[] =
+    directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+  const readyCanonicalCount = canonicalDirs.filter((d) => Boolean(processedAnchors[d])).length
+  const readyTotalCount = DIRECTIONS_8.filter((d) => Boolean(processedAnchors[d])).length
   const hasAllAnchors = Boolean(processedAnchors.S && processedAnchors.N && processedAnchors.E)
 
   return (
-    <div className="space-y-6">
-      {/* Control Banner */}
-      <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-[#111622] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
+    <div className="space-y-4">
+      {/* Compact Stage Header & Controls */}
+      <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Compass className="h-5 w-5 text-cyan-400" />
-              <h2 className="text-sm font-semibold text-white">2. 8 方位站立定妆锚点（Turnaround Sheet）</h2>
-              <span className="rounded-md border border-slate-800 bg-[#0B0E14] px-2 py-0.5 font-mono text-[10px] text-slate-400">
-                沿用定妆：{spriteSize}px · {PERSPECTIVE_LABELS_ZH[perspective].split(' ')[0]} ·{' '}
+              <h1 className="text-base font-semibold text-white">8 方位站立锚点</h1>
+              <span
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
+                  hasAllAnchors
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {hasAllAnchors && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
+                {readyTotalCount}/8 就绪
+              </span>
+              <span className="rounded-md border border-slate-800 bg-[#0D111A] px-2 py-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                {spriteSize}px · {PERSPECTIVE_LABELS_ZH[perspective].split(' ')[0]} ·{' '}
                 {SOURCE_RENDER_LABELS_ZH[sourceRenderMode]}
               </span>
             </div>
             <p className="text-xs text-slate-400">
               {directionMode === 'mirror_5'
-                ? '当前策略：保留南向 (S) 定妆图，并行生成 4 张独立 1:1 高清方图（SE / E / NE / N），再水平镜像出 SW / W / NW（省 37% 额度）。'
-                : '当前策略：保留南向 (S) 定妆图，并行生成其余 7 张独立 1:1 高清方图，严格区分非对称左右手装备。'}
+                ? '生成 5 个主方向（S / SE / E / NE / N）并自动水平镜像左侧 3 向；任意单向不满意可单独重刷。'
+                : '8 个方向全部独立生成，保留左右手持武器与肩甲差异；任意单向不满意可单独重刷。'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Single Authoritative 8-Direction Strategy Switch */}
-            <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0E14] p-0.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Direction Mode Switch */}
+            <div
+              role="group"
+              aria-label="方位生成策略"
+              className="flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+            >
               <button
                 type="button"
+                disabled={busy}
+                aria-pressed={directionMode === 'mirror_5'}
                 onClick={() => onDirectionModeChange('mirror_5')}
-                title="生成 5 个主方向并水平镜像出其余 3 向，省 37% 生图与视频额度"
-                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+                title="生成 5 个主方向并水平镜像出其余 3 向，更省额度"
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
                   directionMode === 'mirror_5'
-                    ? 'bg-cyan-500/20 text-cyan-200'
+                    ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -113,11 +142,13 @@ export function TurnaroundStage({
               </button>
               <button
                 type="button"
+                disabled={busy}
+                aria-pressed={directionMode === 'full_8'}
                 onClick={() => onDirectionModeChange('full_8')}
                 title="8 个方向全部独立生成，适合非对称武器或肩甲"
-                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
                   directionMode === 'full_8'
-                    ? 'bg-cyan-500/20 text-cyan-200'
+                    ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -125,7 +156,6 @@ export function TurnaroundStage({
               </button>
             </div>
 
-            {/* Import external turnaround sheet (e.g., from Google Flow / Gemini Web) */}
             <input
               ref={importRef}
               type="file"
@@ -140,192 +170,244 @@ export function TurnaroundStage({
             <button
               type="button"
               onClick={() => importRef.current?.click()}
-              className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-white"
-              title="支持直接导入 Google Flow 或 Gemini 网页版生成的 4:1 / 8:1 横排转向图"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-slate-600 hover:text-white"
+              title="导入外部生成的 4:1 或 8:1 横排转向图"
             >
-              <Upload className="h-3.5 w-3.5" />
-              导入外部转向图
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>导入转向图</span>
             </button>
 
             <button
               type="button"
               disabled={busy}
               onClick={() => void onGenerateTurnaround()}
-              className="flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:brightness-110 disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy ? (
                 <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>{busyLabel || '生成转向表中...'}</span>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>{busyLabel || '生成转向锚点中…'}</span>
                 </>
               ) : (
                 <>
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>{hasAllAnchors ? '重新生成 8 方位转向表' : '一键生成 8 方位转向表'}</span>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{hasAllAnchors ? '重新生成全部锚点' : '一键生成 8 向锚点'}</span>
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              disabled={!hasAllAnchors || busy}
+              onClick={onNextStage}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <span>下一步：动画与导出</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
         </div>
 
+        {/* Actionable Asymmetry Notice */}
         {isAsymmetrical && directionMode === 'mirror_5' && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-            <span>
-              设定卡检测到角色含非对称装备（如单手持武器）：若需严格区分左右手持，建议切换为「{DIRECTION_MODE_LABELS_ZH.full_8}」。
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span>
+                角色含单手武器或非对称装备：若需严格区分左右手持，建议切为「{DIRECTION_MODE_LABELS_ZH.full_8}」。
+              </span>
             </span>
             <button
               type="button"
               onClick={() => onDirectionModeChange('full_8')}
-              className="cursor-pointer rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+              className="shrink-0 cursor-pointer rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 transition-colors duration-150 hover:bg-amber-500/30"
             >
-              切为{DIRECTION_MODE_LABELS_ZH.full_8}
+              切换为{DIRECTION_MODE_LABELS_ZH.full_8}
             </button>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Compass 3x3 Layout */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        <div className="rounded-2xl border border-slate-800/90 bg-[#111622] p-5 xl:col-span-8">
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
-              8 方位罗盘检视（任意单方向偏离可单独 1:1 重刷）
-            </h3>
-            {rawTurnaroundSheetUrl && (
-              <button
-                type="button"
-                onClick={() => setShowRawSheet((v) => !v)}
-                className="cursor-pointer text-xs font-medium text-cyan-300 hover:text-cyan-200"
-              >
-                {showRawSheet ? '隐藏原始 AI 转向条带' : '查看原始 AI 转向条带'}
-              </button>
-            )}
+      {/* Main Full-Width 3x3 Compass Workspace */}
+      <section className="rounded-xl border border-slate-800/90 bg-[#111622] p-4 sm:p-5">
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-white">8 方位罗盘检视</h2>
+            <span className="text-xs text-slate-400">
+              检查正、侧、背轮廓与身高比例是否一致
+            </span>
           </div>
-
-          {showRawSheet && rawTurnaroundSheetUrl && (
-            <div className="mb-5 overflow-x-auto rounded-xl border border-slate-700 bg-[#0B0E14] p-3">
-              <img
-                src={rawTurnaroundSheetUrl}
-                alt="AI 原始转向条带"
-                className="mx-auto max-h-40 rounded object-contain pixel-crisp"
-              />
-            </div>
+          {rawTurnaroundSheetUrl && (
+            <button
+              type="button"
+              onClick={() => setShowRawSheet((v) => !v)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1 text-xs font-medium text-cyan-300 transition-colors duration-150 hover:border-slate-700 hover:text-cyan-200"
+            >
+              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{showRawSheet ? '收起原始转向图' : '查看 AI 原始转向图'}</span>
+            </button>
           )}
+        </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            {COMPASS_GRID.map((slot) => {
-              if (slot === 'CENTER') {
-                return (
-                  <div
-                    key="CENTER"
-                    className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-700/80 bg-[#0B0E14]/60 p-4 text-center"
-                  >
-                    <Compass className="mb-2 h-8 w-8 text-cyan-400/50" />
-                    <div className="font-pixel text-xs text-slate-300">8-DIR HUB</div>
-                    <p className="mt-1 text-[11px] text-slate-500">
-                      逻辑尺寸 {spriteSize}×{spriteSize}px
-                    </p>
-                    <p className="mt-0.5 text-[10px] text-slate-500">
-                      已自动统一身高与脚底基线
-                    </p>
-                  </div>
-                )
-              }
+        {showRawSheet && rawTurnaroundSheetUrl && (
+          <div className="mb-4 overflow-x-auto rounded-lg border border-slate-800 bg-[#0D111A] p-3">
+            <img
+              src={rawTurnaroundSheetUrl}
+              alt="AI 原始转向条带"
+              width={640}
+              height={160}
+              className="mx-auto max-h-40 w-auto rounded object-contain pixel-crisp"
+            />
+          </div>
+        )}
 
-              const buf = processedAnchors[slot] ?? null
-              const mirroredFrom = directionMode === 'mirror_5' ? MIRROR_SOURCE[slot] : undefined
-              const isRegen = regeneratingDir === slot
-
+        <div className="mx-auto grid max-w-5xl grid-cols-1 gap-3 sm:grid-cols-3">
+          {COMPASS_GRID.map((slot) => {
+            if (slot === 'CENTER') {
               return (
                 <div
-                  key={slot}
-                  className="group relative flex flex-col items-center rounded-xl border border-slate-800 bg-[#0B0E14] p-3 transition hover:border-cyan-500/40"
+                  key="CENTER"
+                  className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-[#0D111A]/80 p-4 text-center"
                 >
-                  <div className="mb-2 flex w-full items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-                        {slot}
-                      </span>
-                      <span className="hidden text-[11px] text-slate-400 sm:inline">
-                        {DIRECTION_LABELS_ZH[slot].split(' ')[0]}
-                      </span>
-                    </span>
-                    {mirroredFrom ? (
-                      <span
-                        className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300"
-                        title={`由 ${mirroredFrom} 方向精确水平镜像`}
-                      >
-                        <FlipHorizontal2 className="h-2.5 w-2.5" />
-                        镜像 {mirroredFrom}
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy || isRegen || demoMode}
-                        onClick={() => void onRegenerateSingleDir(slot)}
-                        title={demoMode ? '切换到 Gemini 实时模式可单方向重生成' : `单独重生成 ${slot} 方向`}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 opacity-80 transition hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        {isRegen ? (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="h-2.5 w-2.5" />
-                        )}
-                        重刷
-                      </button>
-                    )}
+                  <Compass className="mb-2 h-7 w-7 text-cyan-400/70" aria-hidden="true" />
+                  <div className="text-xs font-semibold text-slate-200 tabular-nums">
+                    主方向 {readyCanonicalCount}/{canonicalDirs.length} 已就绪
                   </div>
-
-                  <div className="flex h-32 w-full items-center justify-center rounded-lg pixel-checker-sm">
-                    {buf ? (
-                      <PixelCanvas buffer={buf} displaySize={112} showBaseline footMarginPx={2} />
-                    ) : (
-                      <span className="text-[11px] text-slate-600">待生成</span>
-                    )}
-                  </div>
+                  <p className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
+                    {spriteSize}×{spriteSize}px · {DIRECTION_MODE_LABELS_ZH[directionMode]}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    已自动统一身高与脚底基线
+                  </p>
                 </div>
               )
-            })}
-          </div>
-        </div>
+            }
 
-        {/* Right Info & Next Step */}
-        <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-800/90 bg-[#111622] p-5 xl:col-span-4">
-          <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-white">为什么先锁 8 方位锚点？</h3>
-            <ul className="space-y-2.5 text-xs leading-relaxed text-slate-300">
-              <li className="rounded-xl border border-slate-800 bg-[#0B0E14] p-3">
-                <strong className="text-cyan-300">1. 杜绝角度漂移</strong>
-                <p className="mt-1 text-slate-400">
-                  把正面定妆图与服务端渲染的「方位姿态蓝图」一起喂给 Nano Banana 2.1，能保证背面的披风、头发和高度与正面 100% 吻合。
-                </p>
-              </li>
-              <li className="rounded-xl border border-slate-800 bg-[#0B0E14] p-3">
-                <strong className="text-cyan-300">2. 低成本局部修复</strong>
-                <p className="mt-1 text-slate-400">
-                  若某一个斜角（如 NE 东北背侧）不满意，点该格右上角「重刷」即可单独用 1:1 补画（仅 ~$0.034），无需全部重来。
-                </p>
-              </li>
-              <li className="rounded-xl border border-slate-800 bg-[#0B0E14] p-3">
-                <strong className="text-cyan-300">3. 锁死 Omni 视频首尾帧</strong>
-                <p className="mt-1 text-slate-400">
-                  下一步进入动画工坊后，每个方向的锚点会作为 Gemini Omni 1.2 Flash 3 秒原地行走视频的首尾同帧，先确认锚点再跑视频最省额度。
-                </p>
-              </li>
-            </ul>
-          </div>
+            const buf = processedAnchors[slot] ?? null
+            const mirroredFrom = directionMode === 'mirror_5' ? MIRROR_SOURCE[slot] : undefined
+            const isRegen = regeneratingDir === slot
+            const isMasterSouth = slot === 'S'
 
-          <button
-            type="button"
-            disabled={!hasAllAnchors || busy}
-            onClick={onNextStage}
-            className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 py-3 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(16,185,129,0.25)] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <span>锚点确认无误，进入第 3 步：动画试玩与导出</span>
-            <ArrowRight className="h-4 w-4" />
-          </button>
+            return (
+              <div
+                key={slot}
+                className={`flex flex-col rounded-xl border p-3 transition-colors duration-150 ${
+                  isMasterSouth
+                    ? 'border-cyan-500/35 bg-[#0D111A]'
+                    : 'border-slate-800 bg-[#0D111A] hover:border-slate-700'
+                }`}
+              >
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-cyan-300">
+                      {slot}
+                    </span>
+                    <span className="truncate text-xs font-medium text-slate-200">
+                      {DIRECTION_LABELS_ZH[slot].split(' ')[0]}
+                    </span>
+                    {isMasterSouth && (
+                      <span className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                        定妆基准
+                      </span>
+                    )}
+                  </div>
+
+                  {mirroredFrom ? (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-800/90 px-1.5 py-0.5 text-[11px] text-slate-300"
+                      title={`由 ${mirroredFrom} 方向水平镜像生成`}
+                    >
+                      <FlipHorizontal2 className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                      <span>镜像 {mirroredFrom}</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy || isRegen || demoMode}
+                      onClick={() => void onRegenerateSingleDir(slot)}
+                      aria-label={`单独重刷 ${slot} 方向`}
+                      title={
+                        demoMode
+                          ? '切换到顶部「AI 实时」模式可单独重刷某个方向'
+                          : `单独重新生成 ${slot} 方向`
+                      }
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {isRegen ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{isRegen ? '重刷中…' : '重刷'}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex h-40 w-full items-center justify-center rounded-lg pixel-checker-sm">
+                  {buf ? (
+                    <PixelCanvas buffer={buf} displaySize={136} showBaseline footMarginPx={2} />
+                  ) : (
+                    <span className="text-xs text-slate-500">待生成</span>
+                  )}
+                </div>
+              </div>
+            )
+          })}
         </div>
+      </section>
+
+      {/* Bottom Wayfinding Bar + Collapsible Concise Guide */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onPrevStage}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-[#111622] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:text-white"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>返回第 1 步：角色定妆</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasAllAnchors || busy}
+          onClick={onNextStage}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-5 py-2 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <span>锚点无误，进入第 3 步：动画与导出</span>
+          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
       </div>
+
+      {/* Collapsible Native <details> Tip (zero clutter when not needed) */}
+      <details className="group rounded-xl border border-slate-800/80 bg-[#111622]/70 px-4 py-3 text-xs text-slate-400">
+        <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-slate-300 select-none">
+          <span>小提示：为什么先确认 8 方位锚点再生成动画？</span>
+          <ChevronDown
+            className="h-4 w-4 text-slate-500 transition-transform duration-150 group-open:rotate-180"
+            aria-hidden="true"
+          />
+        </summary>
+        <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-800/80 pt-3 sm:grid-cols-3">
+          <div>
+            <div className="font-medium text-slate-200">1. 防止转身走样</div>
+            <p className="mt-1 leading-relaxed">
+              先把正、侧、背的披风、发型和身高对齐，后续生成行走或攻击动画时角色不会忽高忽矮。
+            </p>
+          </div>
+          <div>
+            <div className="font-medium text-slate-200">2. 单向低成本修补</div>
+            <p className="mt-1 leading-relaxed">
+              哪个斜角不满意直接点该格右上角「重刷」单独补画，不必整套推倒重来。
+            </p>
+          </div>
+          <div>
+            <div className="font-medium text-slate-200">3. 动画无缝循环</div>
+            <p className="mt-1 leading-relaxed">
+              每个方向的锚点会作为第 3 步动画生成的首尾基准帧，先锁好锚点最省时间与费用。
+            </p>
+          </div>
+        </div>
+      </details>
     </div>
   )
 }

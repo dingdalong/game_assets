@@ -1746,6 +1746,13 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#0B0E14] text-slate-100">
+      <a
+        href="#studio-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-cyan-400 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-slate-950"
+      >
+        跳到主工作区
+      </a>
+
       <HeaderBar
         activeStep={activeStep}
         onStepChange={setActiveStep}
@@ -1776,28 +1783,32 @@ export default function App() {
         }}
       />
 
-      {/* Global Error Toast */}
+      {/* Global Error Alert */}
       {errorBanner && (
-        <div className="mx-auto max-w-[1600px] px-4 pt-4 lg:px-6">
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <span className="leading-relaxed">{errorBanner}</span>
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="mx-auto max-w-[1600px] px-4 pt-3 lg:px-6"
+        >
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/45 px-4 py-3 text-xs text-rose-100">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]">{errorBanner}</span>
             </div>
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              aria-label="关闭提示"
-              className="cursor-pointer rounded p-0.5 text-rose-300 hover:bg-rose-900/50"
+              aria-label="关闭错误提示"
+              className="shrink-0 cursor-pointer rounded-md p-1 text-rose-300 transition-colors duration-150 hover:bg-rose-900/60 hover:text-white"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
       )}
 
       {/* Main 3-Step Studio Stage */}
-      <main className="mx-auto max-w-[1600px] px-4 py-6 lg:px-6">
+      <main id="studio-main" className="mx-auto max-w-[1600px] px-4 py-5 lg:px-6">
         {activeStep === 'concept' && (
           <ConceptStage
             config={config}
@@ -1835,6 +1846,7 @@ export default function App() {
             onGenerateTurnaround={handleGenerateTurnaround}
             onRegenerateSingleDir={handleRegenerateSingleDir}
             onImportExternalTurnaround={handleImportExternalTurnaround}
+            onPrevStage={() => setActiveStep('concept')}
             onNextStage={() => setActiveStep('studio')}
           />
         )}
