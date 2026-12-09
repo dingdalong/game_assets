@@ -105,7 +105,7 @@ export function ConceptStage({
   onNextStage,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
-  const [previewZoom, setPreviewZoom] = useState<'fit' | 'actual'>('fit')
+  const [previewZoom, setPreviewZoom] = useState<'actual' | 'fit'>('actual')
   const [editPrompt, setEditPrompt] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [bibleOpen, setBibleOpen] = useState(false)
@@ -126,10 +126,15 @@ export function ConceptStage({
   const singleImageCostLabel = formatUsdApprox(estimateImageUnitUsd(imageSize))
   const rawMasterBytes = estimateDataUrlBytes(rawMasterDataUrl)
   const rawMasterSizeText = rawMasterSize ? `${rawMasterSize.width}×${rawMasterSize.height}px` : null
+  const deviceDpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
   const previewDisplaySize =
-    smooth && previewZoom === 'actual' ? Math.min(360, processConfig.targetSize) : 288
+    smooth && previewZoom === 'actual'
+      ? Math.max(32, Math.min(360, processConfig.targetSize / deviceDpr))
+      : 288
+  const previewPhysicalPx = Math.round(previewDisplaySize * deviceDpr)
   const previewScaleRatio =
-    processedMaster && processedMaster.width > 0 ? previewDisplaySize / processedMaster.width : 1
+    processedMaster && processedMaster.width > 0 ? previewPhysicalPx / processedMaster.width : 1
 
   const handleUploadRef = (file: File | undefined) => {
     if (!file) return
@@ -670,9 +675,9 @@ export function ConceptStage({
                         <span aria-hidden="true">·</span>
                         <span
                           className="rounded bg-amber-500/12 px-1.5 py-0.5 font-sans text-[10px] text-amber-200"
-                          title="当前小尺寸图被预览框拉大显示；点下方「1:1 实寸」可按实际像素大小查看"
+                          title={`当前预览框在你的屏幕上占 ${previewPhysicalPx}×${previewPhysicalPx} 物理像素（把 ${processedMaster.width}px 图放大了 ${previewScaleRatio.toFixed(1)}×）；点下方「1:1 实寸」可按 1 图片像素 = 1 屏幕物理像素查看`}
                         >
-                          预览放大 {previewScaleRatio.toFixed(1)}×
+                          物理放大 {previewScaleRatio.toFixed(1)}×
                         </span>
                       </>
                     )}
@@ -746,6 +751,19 @@ export function ConceptStage({
                       >
                         <button
                           type="button"
+                          aria-pressed={previewZoom === 'actual'}
+                          onClick={() => setPreviewZoom('actual')}
+                          title={`按真实物理像素 1:1 预览（你的屏幕倍率 ${deviceDpr}×，${processConfig.targetSize}px 图片对应屏幕物理 ${processConfig.targetSize}×${processConfig.targetSize} 像素点，零插值拉伸）`}
+                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                            previewZoom === 'actual'
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          1:1 实寸
+                        </button>
+                        <button
+                          type="button"
                           aria-pressed={previewZoom === 'fit'}
                           onClick={() => setPreviewZoom('fit')}
                           className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
@@ -755,19 +773,6 @@ export function ConceptStage({
                           }`}
                         >
                           适应框
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={previewZoom === 'actual'}
-                          onClick={() => setPreviewZoom('actual')}
-                          title="按实际输出像素大小预览（避免把 128px 强行放大误判为模糊）"
-                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
-                            previewZoom === 'actual'
-                              ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          1:1 实寸
                         </button>
                       </div>
                     )}
