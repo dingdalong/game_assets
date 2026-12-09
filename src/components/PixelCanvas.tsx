@@ -29,11 +29,11 @@ export const PixelCanvas = memo(function PixelCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const offscreenRef = useRef<HTMLCanvasElement | null>(null)
 
+  // L-013: Always back canvas with physical device pixels on HiDPI/Retina displays
+  // so HD 2D avoids 2x stretch blur and Pixel Art snaps cleanly to integer physical multiples (zero mixels).
   const dpr =
-    smooth && typeof window !== 'undefined'
-      ? Math.max(1, Math.min(3, window.devicePixelRatio || 1))
-      : 1
-  const backingSize = Math.round(displaySize * dpr)
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const backingSize = Math.max(1, Math.round(displaySize * dpr))
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -61,16 +61,18 @@ export const PixelCanvas = memo(function PixelCanvas({
     if (smooth) {
       ctx.imageSmoothingQuality = 'high'
     }
-    const scale = Math.min(canvas.width / buffer.width, canvas.height / buffer.height)
-    const drawW = Math.floor(buffer.width * scale)
-    const drawH = Math.floor(buffer.height * scale)
+    const rawScale = Math.min(canvas.width / buffer.width, canvas.height / buffer.height)
+    // Snap pixel-art upscaling to exact integer physical pixel multiples so every logical pixel is uniform
+    const scale = !smooth && rawScale >= 1 ? Math.floor(rawScale) : rawScale
+    const drawW = Math.max(1, Math.round(buffer.width * scale))
+    const drawH = Math.max(1, Math.round(buffer.height * scale))
     const ox = Math.floor((canvas.width - drawW) / 2)
     const oy = Math.floor((canvas.height - drawH) / 2)
     ctx.drawImage(off, ox, oy, drawW, drawH)
 
-    if (showGrid && !smooth && scale >= 4) {
+    if (showGrid && !smooth && scale >= 4 * dpr) {
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)'
-      ctx.lineWidth = 1
+      ctx.lineWidth = Math.max(1, Math.round(dpr * 0.5))
       for (let x = 0; x <= buffer.width; x++) {
         const px = ox + Math.round(x * scale) + 0.5
         ctx.beginPath()

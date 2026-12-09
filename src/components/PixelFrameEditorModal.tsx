@@ -61,7 +61,9 @@ export function PixelFrameEditorModal({
     }
   }, [open, buffer, offset, palette])
 
-  const canvasPx = 384
+  const editorDpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const canvasPx = Math.max(Math.round(360 * editorDpr), draft?.width || 384)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -82,11 +84,11 @@ export function PixelFrameEditorModal({
     ctx.imageSmoothingEnabled = false
     ctx.drawImage(off, 0, 0, canvasPx, canvasPx)
 
-    // Draw crisp pixel grid only when cells are large enough (>= 6px per logical pixel)
+    // Draw crisp pixel grid only when cells are large enough (>= 6 CSS px per logical pixel)
     const cell = canvasPx / draft.width
-    if (cell >= 6) {
+    if (cell >= 6 * editorDpr) {
       ctx.strokeStyle = 'rgba(255,255,255,0.09)'
-      ctx.lineWidth = 1
+      ctx.lineWidth = Math.max(1, Math.round(editorDpr * 0.5))
       for (let i = 0; i <= draft.width; i++) {
         const p = Math.round(i * cell) + 0.5
         ctx.beginPath()
@@ -99,7 +101,7 @@ export function PixelFrameEditorModal({
         ctx.stroke()
       }
     }
-  }, [draft])
+  }, [draft, canvasPx, editorDpr])
 
   if (!open || !draft) return null
 

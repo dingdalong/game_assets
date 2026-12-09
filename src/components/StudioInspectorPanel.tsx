@@ -219,11 +219,14 @@ export function StudioInspectorPanel({
   const isHdSmooth = processConfig.outputMode === 'hd_smooth'
   const sizeOptions: SpriteSize[] = isHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
 
-  // L-005: Always compute both width and height from one unified scale factor to preserve aspect ratio
+  // L-005 & L-013: Always compute both width and height from one unified scale factor,
+  // and never upscale HD 2D sprite sheets past 1:1 physical device pixels on Retina displays.
+  const deviceDpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
   const previewScale = Math.min(
     240 / Math.max(1, masterSheet.height),
     360 / Math.max(1, masterSheet.width),
-    2
+    isHdSmooth ? 1 / deviceDpr : 2
   )
 
   return (

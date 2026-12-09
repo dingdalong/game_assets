@@ -185,6 +185,9 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
   smooth?: boolean
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
+  const dpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const backingSize = Math.max(1, Math.round(size * dpr))
 
   useEffect(() => {
     const el = ref.current
@@ -194,15 +197,22 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
 
     let idx = 0
     const draw = () => {
-      ctx.clearRect(0, 0, size, size)
+      ctx.clearRect(0, 0, backingSize, backingSize)
       const src = canvases[idx % Math.max(1, canvases.length)]
       if (!src || src.width === 0 || src.height === 0) return
       ctx.imageSmoothingEnabled = smooth
       if (smooth) ctx.imageSmoothingQuality = 'high'
-      const s = Math.min(size / src.width, size / src.height)
-      const dw = Math.floor(src.width * s)
-      const dh = Math.floor(src.height * s)
-      ctx.drawImage(src, Math.floor((size - dw) / 2), Math.floor((size - dh) / 2), dw, dh)
+      const rawScale = Math.min(backingSize / src.width, backingSize / src.height)
+      const s = !smooth && rawScale >= 1 ? Math.floor(rawScale) : rawScale
+      const dw = Math.max(1, Math.round(src.width * s))
+      const dh = Math.max(1, Math.round(src.height * s))
+      ctx.drawImage(
+        src,
+        Math.floor((backingSize - dw) / 2),
+        Math.floor((backingSize - dh) / 2),
+        dw,
+        dh
+      )
     }
 
     draw()
@@ -214,13 +224,13 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
       draw()
     }, ms)
     return () => window.clearInterval(timer)
-  }, [canvases, playing, fps, size, smooth])
+  }, [canvases, playing, fps, backingSize, smooth])
 
   return (
     <canvas
       ref={ref}
-      width={size}
-      height={size}
+      width={backingSize}
+      height={backingSize}
       className={`${smooth ? '' : 'pixel-crisp '}block`}
       style={{ width: size, height: size }}
     />
@@ -482,10 +492,17 @@ export function AnimationStudioStage({
   const [live3dScrub, setLive3dScrub] = useState<number | null>(null)
   const [live3dTime, setLive3dTime] = useState<{ t: number; dur: number }>({ t: 0, dur: 1 })
   const isHdSmooth = processConfig.outputMode === 'hd_smooth'
+  const arenaDpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const ARENA_W = 640
+  const ARENA_H = 360
+  const defaultArenaScale = (sz: number, smoothMode: boolean): number => {
+    if (smoothMode) return 1
+    const logicalMult = sz >= 128 ? 1 : sz >= 64 ? 2 : sz >= 48 ? 3 : 4
+    return Math.max(1, Math.round(logicalMult * arenaDpr))
+  }
   const [theme, setTheme] = useState<ArenaTheme>('meadow')
-  const [scale, setScale] = useState<number>(() =>
-    frameSize >= 512 ? 0.5 : frameSize >= 256 ? 1 : frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
-  )
+  const [scale, setScale] = useState<number>(() => defaultArenaScale(frameSize, isHdSmooth))
   const [showShadow, setShowShadow] = useState(true)
   const [showHitbox, setShowHitbox] = useState(false)
   const [currentDir, setCurrentDir] = useState<Direction8>('S')
@@ -504,10 +521,8 @@ export function AnimationStudioStage({
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {
-    setScale(
-      frameSize >= 512 ? 0.5 : frameSize >= 256 ? 1 : frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
-    )
-  }, [frameSize])
+    setScale(defaultArenaScale(frameSize, isHdSmooth))
+  }, [frameSize, isHdSmooth])
 
   // Pre-render static sandbox arena background once per theme
   const arenaBgCanvas = useMemo(() => {
@@ -845,12 +860,15 @@ export function AnimationStudioStage({
       const nextDir = VECTOR_TO_DIR(dx, dy)
       if (nextDir) dirRef.current = nextDir
 
+      const drawW = (frameSize * scale) / arenaDpr
+      const drawH = (frameSize * scale) / arenaDpr
+
       let moving = false
       let sprinting = activeAction === 'run'
       if (sandboxModeRef.current === 'treadmill') {
         moving = treadmillWalkingRef.current
-        posRef.current.x = canvas.width / 2
-        posRef.current.y = Math.round(canvas.height * 0.64)
+        posRef.current.x = ARENA_W / 2
+        posRef.current.y = Math.round(ARENA_H * 0.72)
         if (moving) {
           animTimeRef.current += dt * fps
         } else {
@@ -876,9 +894,9 @@ export function AnimationStudioStage({
         } else {
           animTimeRef.current = 1
         }
-        const pad = Math.round((frameSize * scale) / 2)
-        posRef.current.x = Math.max(pad, Math.min(canvas.width - pad, posRef.current.x))
-        posRef.current.y = Math.max(pad + 12, Math.min(canvas.height - 18, posRef.current.y))
+        const padX = Math.round(drawW / 2)
+        posRef.current.x = Math.max(padX, Math.min(ARENA_W - padX, posRef.current.x))
+        posRef.current.y = Math.max(Math.round(drawH * 0.65), Math.min(ARENA_H - 18, posRef.current.y))
       }
 
       if (moving !== lastMovingState) {
@@ -890,7 +908,9 @@ export function AnimationStudioStage({
         setCurrentDir(dirRef.current)
       }
 
-      ctx.drawImage(arenaBgCanvas, 0, 0)
+      ctx.setTransform(arenaDpr, 0, 0, arenaDpr, 0, 0)
+      ctx.imageSmoothingEnabled = false
+      ctx.drawImage(arenaBgCanvas, 0, 0, ARENA_W, ARENA_H)
 
       const activePool =
         sandboxModeRef.current === 'free' && sprinting && runFrameCanvases
@@ -910,10 +930,9 @@ export function AnimationStudioStage({
       }
       const sprite = dirFrames[frameIdx]
 
-      const drawW = frameSize * scale
-      const drawH = frameSize * scale
-      const drawX = Math.round(posRef.current.x - drawW / 2)
-      const drawY = Math.round(posRef.current.y - drawH + 4 * scale)
+      const footPadLogical = (isHdSmooth && frameSize >= 256 ? 4 : 2) * (drawH / Math.max(1, frameSize))
+      const drawX = Math.round((posRef.current.x - drawW / 2) * arenaDpr) / arenaDpr
+      const drawY = Math.round((posRef.current.y - drawH + footPadLogical) * arenaDpr) / arenaDpr
 
       if (showShadow) {
         const liftNorm =
@@ -987,6 +1006,7 @@ export function AnimationStudioStage({
     frameCount,
     fps,
     scale,
+    arenaDpr,
     isHdSmooth,
     arenaBgCanvas,
     showShadow,
@@ -1920,9 +1940,9 @@ export function AnimationStudioStage({
               <div className="overflow-hidden rounded-lg border border-slate-800 bg-black">
                 <canvas
                   ref={canvasRef}
-                  width={640}
-                  height={360}
-                  className={`${isHdSmooth ? '' : 'pixel-crisp '}block h-auto w-full`}
+                  width={Math.round(ARENA_W * arenaDpr)}
+                  height={Math.round(ARENA_H * arenaDpr)}
+                  className={`${isHdSmooth ? '' : 'pixel-crisp '}block aspect-video w-full`}
                 />
               </div>
             )}
@@ -2170,18 +2190,32 @@ export function AnimationStudioStage({
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex justify-between text-xs">
+                      <div className="flex items-center justify-between gap-1 text-xs">
                         <label htmlFor="sandbox-scale" className="text-slate-400">
                           预览缩放
                         </label>
-                        <span className="font-mono text-cyan-300 tabular-nums">{scale}x</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-cyan-300 tabular-nums">
+                            {scale === 1 ? '1x (1:1)' : `${scale}x`}
+                          </span>
+                          {scale !== 1 && (
+                            <button
+                              type="button"
+                              onClick={() => setScale(1)}
+                              title="切回真实物理像素 1:1 实寸（零放大模糊）"
+                              className="cursor-pointer rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 transition-colors duration-150 hover:border-emerald-400/50"
+                            >
+                              1:1
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <input
                         id="sandbox-scale"
                         type="range"
-                        min={frameSize >= 256 ? 0.5 : 1}
-                        max={frameSize >= 256 ? 2 : 5}
-                        step={frameSize >= 256 ? 0.25 : 1}
+                        min={isHdSmooth ? 0.5 : 1}
+                        max={isHdSmooth ? 2 : Math.max(6, Math.round(5 * arenaDpr))}
+                        step={isHdSmooth ? 0.25 : 1}
                         value={scale}
                         aria-valuetext={`${scale} 倍`}
                         onChange={(e) => setScale(Number(e.target.value))}

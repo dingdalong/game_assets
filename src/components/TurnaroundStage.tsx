@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -95,6 +95,7 @@ export function TurnaroundStage({
   onNextStage,
 }: TurnaroundStageProps) {
   const [showRawSheet, setShowRawSheet] = useState(false)
+  const [tileZoom, setTileZoom] = useState<'actual' | 'fit'>(() => (smooth ? 'actual' : 'fit'))
   const [rawSheetNaturalSize, setRawSheetNaturalSize] = useState<{
     width: number
     height: number
@@ -102,11 +103,16 @@ export function TurnaroundStage({
   const importRef = useRef<HTMLInputElement>(null)
   const rawSheetBytes = estimateDataUrlBytes(rawTurnaroundSheetUrl)
 
+  useEffect(() => {
+    setTileZoom(smooth ? 'actual' : 'fit')
+  }, [smooth])
+
   const spriteSize = processConfig.targetSize
   const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
   const deviceDpr =
     typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
-  const tileDisplaySize = smooth ? Math.max(32, Math.min(136, spriteSize / deviceDpr)) : 136
+  const tileDisplaySize =
+    tileZoom === 'actual' ? Math.max(16, Math.min(136, spriteSize / deviceDpr)) : 136
   const postSizeOptions: SpriteSize[] = postIsHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
   const singleImageCostUsd = estimateImageUnitUsd(imageSize)
   const singleCostLabel = formatUsdApprox(singleImageCostUsd)
@@ -323,6 +329,42 @@ export function TurnaroundStage({
                     {sz}px
                   </button>
                 ))}
+              </div>
+              <div
+                role="group"
+                aria-label="罗盘预览比例"
+                className="ml-0.5 inline-flex items-center rounded border border-slate-800 bg-[#111622] p-0.5 text-[10px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={tileZoom === 'actual'}
+                  onClick={() => setTileZoom('actual')}
+                  title={`按真实物理像素 1:1 预览（${spriteSize}px 对应物理 ${spriteSize}×${spriteSize} 像素点，单格上限 136pt）`}
+                  className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                    tileZoom === 'actual'
+                      ? smooth
+                        ? 'bg-emerald-500/20 text-emerald-200'
+                        : 'bg-cyan-500/20 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  1:1 实寸
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={tileZoom === 'fit'}
+                  onClick={() => setTileZoom('fit')}
+                  title={smooth ? '放大填满罗盘格' : '整数倍放大罗盘格（无像素大小不均）'}
+                  className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                    tileZoom === 'fit'
+                      ? smooth
+                        ? 'bg-emerald-500/20 text-emerald-200'
+                        : 'bg-cyan-500/20 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {smooth ? '适应格' : '整数放大'}
+                </button>
               </div>
             </div>
 

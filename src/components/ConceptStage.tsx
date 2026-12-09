@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -105,11 +105,17 @@ export function ConceptStage({
   onNextStage,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
-  const [previewZoom, setPreviewZoom] = useState<'actual' | 'fit'>('actual')
+  const [previewZoom, setPreviewZoom] = useState<'actual' | 'fit'>(() =>
+    smooth ? 'actual' : 'fit'
+  )
   const [editPrompt, setEditPrompt] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [bibleOpen, setBibleOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    setPreviewZoom(smooth ? 'actual' : 'fit')
+  }, [smooth])
 
   const isHd2dArt = config.sourceRenderMode === 'hd_2d_art'
   const isPixelDensityHd = config.spriteSize >= 64
@@ -129,8 +135,8 @@ export function ConceptStage({
   const deviceDpr =
     typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
   const previewDisplaySize =
-    smooth && previewZoom === 'actual'
-      ? Math.max(32, Math.min(360, processConfig.targetSize / deviceDpr))
+    previewZoom === 'actual'
+      ? Math.max(16, Math.min(360, processConfig.targetSize / deviceDpr))
       : 288
   const previewPhysicalPx = Math.round(previewDisplaySize * deviceDpr)
   const previewScaleRatio =
@@ -743,39 +749,46 @@ export function ConceptStage({
                         </button>
                       ))}
                     </div>
-                    {smooth && (
-                      <div
-                        role="group"
-                        aria-label="高清预览比例"
-                        className="ml-1 inline-flex items-center rounded border border-slate-800 bg-[#111622] p-0.5 text-[10px]"
+                    <div
+                      role="group"
+                      aria-label="预览比例"
+                      className="ml-1 inline-flex items-center rounded border border-slate-800 bg-[#111622] p-0.5 text-[10px]"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={previewZoom === 'actual'}
+                        onClick={() => setPreviewZoom('actual')}
+                        title={`按真实物理像素 1:1 预览（你的屏幕倍率 ${deviceDpr}×，${processConfig.targetSize}px 图片对应屏幕物理 ${processConfig.targetSize}×${processConfig.targetSize} 像素点，零插值拉伸）`}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                          previewZoom === 'actual'
+                            ? smooth
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
                       >
-                        <button
-                          type="button"
-                          aria-pressed={previewZoom === 'actual'}
-                          onClick={() => setPreviewZoom('actual')}
-                          title={`按真实物理像素 1:1 预览（你的屏幕倍率 ${deviceDpr}×，${processConfig.targetSize}px 图片对应屏幕物理 ${processConfig.targetSize}×${processConfig.targetSize} 像素点，零插值拉伸）`}
-                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
-                            previewZoom === 'actual'
+                        1:1 实寸
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={previewZoom === 'fit'}
+                        onClick={() => setPreviewZoom('fit')}
+                        title={
+                          smooth
+                            ? '拉大到统一预览框方便检查构图（小尺寸会平滑放大）'
+                            : '按物理整数倍放大方便逐像素检查（无大小像素不均）'
+                        }
+                        className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
+                          previewZoom === 'fit'
+                            ? smooth
                               ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          1:1 实寸
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={previewZoom === 'fit'}
-                          onClick={() => setPreviewZoom('fit')}
-                          className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors duration-150 ${
-                            previewZoom === 'fit'
-                              ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          适应框
-                        </button>
-                      </div>
-                    )}
+                              : 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {smooth ? '适应框' : '整数放大'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (

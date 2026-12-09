@@ -49,3 +49,11 @@ Verified · Seen: 1× (2026-12-08)
 Express `res.sendFile()` 默认 `dotfiles: 'ignore'`，任何位于 `.cache/` 等点号开头的本地缓存目录内的静态文件（如 3D 木偶参考 MP4）都会被 `send` 模块直接拒绝并返回 `404 Not Found`；更隐蔽的是，若在调用 `res.sendFile()` 之前先 `res.setHeader('Cache-Control', 'public, max-age=3600')`，浏览器还会把这次 404 响应按 1 小时写进磁盘缓存，导致后端修好后前端继续命中 404。应将缓存头和类型一并放进 `res.sendFile(filePath, { dotfiles: 'allow', maxAge: '1h', headers: { 'Content-Type': ... } })` 选项中（仅在成功响应时下发），并在浏览器实测验证冷门未缓存动作也能返回 `200`/`206` 正常起播。 [server/index.ts](../../server/index.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-013"></a>
+
+### L-013 高分屏（Retina）`<canvas>` 预览必须按 `devicePixelRatio` 同时换算画布物理分辨率与 `1:1` CSS 尺寸，像素风放大须吸附物理整数倍
+
+在 macOS Retina（`devicePixelRatio = 2`）屏幕上，CSS `128px` 实际占 `256×256` 物理像素：若 `<canvas>` 未乘 `dpr` 建底图，高清 2D 图（甚至 `512px`）会先被压扁再放大发糊；反之若只给画布乘了 `dpr` 却仍用 CSS `targetSize` 当「1:1 实寸」，实际仍在暗中放大 `2×` 发虚；而像素风按小数倍缩放（如 `288/64=4.5`、`136/96=1.42`）会产生大小像素不均（mixels）。所有精灵预览 `<canvas>`（第 1 步定妆、第 2 步罗盘、第 3 步舞台与缩略图/总表）统一用 `Math.round(displayCss * dpr)` 建物理画布，高清 2D 默认按 `targetSize / dpr` 显示真实 1:1 物理像素（不超 1:1 拉伸），像素风放大时按 `Math.floor(rawScale)` 吸附物理整数倍并支持切 1:1，改动后需在 2× Retina 浏览器实测 `canvas.width === targetSize` 且 CSS 宽高为 `targetSize / dpr`。 [PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [ConceptStage.tsx](../../src/components/ConceptStage.tsx) · [TurnaroundStage.tsx](../../src/components/TurnaroundStage.tsx) · [AnimationStudioStage.tsx](../../src/components/AnimationStudioStage.tsx)
+
+Verified · Seen: 1× (2026-12-10)
