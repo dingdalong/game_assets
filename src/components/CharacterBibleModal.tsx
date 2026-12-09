@@ -175,68 +175,86 @@ export function CharacterBibleModal({
             </div>
           ) : (
             <>
-              {/* Row 1: Name + Asymmetry + Video Chroma */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                <div className="space-y-1 sm:col-span-6">
-                  <label htmlFor="bible-name" className="block text-[11px] font-medium text-slate-300">
-                    角色名称
-                  </label>
-                  <input
-                    id="bible-name"
-                    type="text"
-                    value={bible.name}
-                    onChange={(e) => updateField('name', e.target.value)}
-                    className="w-full rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 transition-colors duration-150 focus:border-cyan-400"
-                  />
-                </div>
+              {/* Row 1: Character Name */}
+              <div className="space-y-1">
+                <label htmlFor="bible-name" className="block text-[11px] font-medium text-slate-300">
+                  角色名称
+                </label>
+                <input
+                  id="bible-name"
+                  type="text"
+                  value={bible.name}
+                  onChange={(e) => updateField('name', e.target.value)}
+                  className="w-full rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 transition-colors duration-150 focus:border-cyan-400"
+                />
+              </div>
 
-                <div className="space-y-1 sm:col-span-6">
-                  <span className="block text-[11px] font-medium text-slate-300">
-                    第 3 步视频纯色幕（防色键串色）
+              {/* Asymmetry Toggle + Universal Anatomical Left/Right Lock */}
+              <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                  <span className="flex items-center gap-2 text-slate-200">
+                    <AlertTriangle
+                      className="h-3.5 w-3.5 shrink-0 text-amber-400"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      角色含左右非对称特征
+                      <span className="ml-1.5 text-[11px] text-slate-400">
+                        （武器、盾牌、眼罩、单肩甲、偏分马尾等；开启后第 2 步自动提醒用「独立 8 方向」）
+                      </span>
+                    </span>
                   </span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {CHROMA_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.hex}
-                        type="button"
-                        aria-pressed={bible.recommendedChromaHex === opt.hex}
-                        onClick={() => updateField('recommendedChromaHex', opt.hex)}
-                        className={`flex cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] transition-colors duration-150 ${
-                          bible.recommendedChromaHex === opt.hex
-                            ? 'border-cyan-400/65 bg-cyan-500/18 text-cyan-100'
-                            : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-xs border border-white/25"
-                          style={{ backgroundColor: opt.hex }}
-                          aria-hidden="true"
-                        />
-                        <span>{opt.label.split(' ')[0]}</span>
-                      </button>
-                    ))}
+                  <input
+                    type="checkbox"
+                    checked={bible.isAsymmetrical}
+                    onChange={(e) => updateField('isAsymmetrical', e.target.checked)}
+                    className="h-4 w-4 shrink-0 cursor-pointer accent-amber-400"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 gap-2.5 border-t border-slate-800/80 pt-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="bible-modal-right-side"
+                      className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-400"
+                        aria-hidden="true"
+                      />
+                      <span>角色自身右侧（正面图在画面左半边）</span>
+                    </label>
+                    <textarea
+                      id="bible-modal-right-side"
+                      rows={2}
+                      value={bible.characterRightSide || ''}
+                      onChange={(e) => updateField('characterRightSide', e.target.value)}
+                      placeholder="例如：右手握蓝晶长枪、右侧单肩甲、右眼伤疤…（定妆出图或点「AI 看图重写」自动填入）"
+                      className="w-full resize-y rounded-lg border border-slate-700/80 bg-[#111622] p-2 text-xs leading-relaxed text-slate-200 placeholder-slate-500 transition-colors duration-150 focus:border-amber-400"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="bible-modal-left-side"
+                      className="flex items-center gap-1.5 text-[11px] font-medium text-sky-200"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-slate-500 ring-1 ring-sky-300/60"
+                        aria-hidden="true"
+                      />
+                      <span>角色自身左侧（正面图在画面右半边）</span>
+                    </label>
+                    <textarea
+                      id="bible-modal-left-side"
+                      rows={2}
+                      value={bible.characterLeftSide || ''}
+                      onChange={(e) => updateField('characterLeftSide', e.target.value)}
+                      placeholder="例如：左手空手拳套、左侧马尾飘落、左眼眼罩…（转身到 8 方位会自动投影到对应侧）"
+                      className="w-full resize-y rounded-lg border border-slate-700/80 bg-[#111622] p-2 text-xs leading-relaxed text-slate-200 placeholder-slate-500 transition-colors duration-150 focus:border-cyan-400"
+                    />
                   </div>
                 </div>
               </div>
-
-              {/* Asymmetry Toggle */}
-              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#0D111A] px-3.5 py-2.5 text-xs">
-                <span className="flex items-center gap-2 text-slate-200">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
-                  <span>
-                    角色含左右非对称装备
-                    <span className="ml-1.5 text-[11px] text-slate-400">
-                      （开启后第 2 步会提醒可切换「独立 8 方向」保留左右手区别）
-                    </span>
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={bible.isAsymmetrical}
-                  onChange={(e) => updateField('isAsymmetrical', e.target.checked)}
-                  className="h-4 w-4 shrink-0 cursor-pointer accent-amber-400"
-                />
-              </label>
 
               {/* Editable Color Palette */}
               <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
@@ -362,16 +380,43 @@ export function CharacterBibleModal({
                 />
               </div>
 
-              {/* Advanced Underlying English Prompt & Negative Constraints */}
+              {/* Advanced Underlying English Prompt, Negative Constraints & Video Chroma Key */}
               <details className="group rounded-lg border border-slate-800 bg-[#0D111A] px-3.5 py-2.5">
                 <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-slate-300 select-none">
-                  <span>高级：编辑发给生图模型的底层英文主提示词与禁画约束</span>
+                  <span>高级：底层英文主提示词、禁画约束与第 3 步视频纯色幕</span>
                   <ChevronDown
                     className="h-4 w-4 text-slate-500 transition-transform duration-150 group-open:rotate-180"
                     aria-hidden="true"
                   />
                 </summary>
                 <div className="mt-3 space-y-3 border-t border-slate-800/80 pt-3">
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-slate-400">
+                      第 3 步 Omni 视频纯色幕（仅 MP4 视频抠图时使用，第 1/2 步透明图不用）
+                    </span>
+                    <div className="grid max-w-sm grid-cols-3 gap-1.5">
+                      {CHROMA_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.hex}
+                          type="button"
+                          aria-pressed={bible.recommendedChromaHex === opt.hex}
+                          onClick={() => updateField('recommendedChromaHex', opt.hex)}
+                          className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 font-mono text-[10px] transition-colors duration-150 ${
+                            bible.recommendedChromaHex === opt.hex
+                              ? 'border-cyan-400/65 bg-cyan-500/18 text-cyan-100'
+                              : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-xs border border-white/25"
+                            style={{ backgroundColor: opt.hex }}
+                            aria-hidden="true"
+                          />
+                          <span>{opt.label.split(' ')[0]}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="space-y-1">
                     <label
                       htmlFor="bible-modal-en-prompt"

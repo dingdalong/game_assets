@@ -30,6 +30,10 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
+import {
+  inferHandPropsFromBible,
+  renderTurnaroundMannequinProxyBase64,
+} from './mannequinRasterizer.js'
 import { generateOmniWalkStrip } from './videoWalkPipeline.js'
 
 const IMAGE_MODEL = 'gemini-nano-banana-3' as const
@@ -98,7 +102,16 @@ export async function generateMasterConcept(
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const mediumNoun = getMediumNoun(renderMode)
 
-  const prompt = `Create ONE single full-body ${mediumNoun} standing in a neutral idle pose, ${DIRECTION_ANGLES_EN.S}.
+  const handProps = inferHandPropsFromBible(bible)
+  const front3dPoseBase64 = renderTurnaroundMannequinProxyBase64({
+    direction: 'S',
+    perspective: config.perspective,
+    size: 384,
+    rightProp: handProps.rightProp,
+    leftProp: handProps.leftProp,
+  })
+
+  const prompt = `Create ONE single full-body ${mediumNoun} standing in a strict 0-degree orthographic front-facing neutral turnaround idle pose, ${DIRECTION_ANGLES_EN.S}.
 
 CHARACTER DESIGN:
 - Character: ${bible.englishPrompt}
@@ -107,6 +120,11 @@ CHARACTER DESIGN:
 - Proportions: ${bible.proportionsNote}
 - Locked Palette Hex Reference: ${bible.colorPalette.join(', ')}
 
+STANDARD TURNAROUND MASTER POSE (CRITICAL — DO NOT DRAW AN ANGLED 3/4 STANCE!):
+- Match the EXACT dead-straight 0-degree front-facing body orientation, level horizontal shoulders, level front-facing chest/hips, and symmetrically planted forward-pointing feet shown in the 3D pose proxy mannequin — ZERO 3/4 body twist, ZERO angled hip stance! (So South front view is clearly distinct from SW/SE diagonal views.)
+- Keep arms slightly separated from the torso in a clean natural A-pose idle stance (holding any weapon/gear cleanly in the exact hand shown on the 3D proxy).
+- Replace the grey 3D clay mannequin, joints, and placeholder weapon rod 100% with the finished character and real detailed weapon/gear in the target art style — ZERO grey clay mannequin parts or dashed lines in the output!
+
 STYLE & CAMERA:
 - Visual Theme: ${styleDesc}
 - Perspective: ${perspDesc}
@@ -114,16 +132,30 @@ STYLE & CAMERA:
 - Framing: Centered horizontally, feet resting near 84% down from the top edge, head clear of top edge with comfortable padding (~14% margin all around). Full body visible from head to boots.
 
 ${buildTransparentBackgroundRules(renderMode)}
-- Avoid: ${bible.negativeConstraints}, multiple characters, cropped feet, cropped head, grid lines.`
+- Avoid: ${bible.negativeConstraints}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
 
   const input: Array<Record<string, unknown>> = []
   if (config.referenceImageDataUrl) {
     const rawRef = parseDataUrl(config.referenceImageDataUrl)
     const ref = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
+    if (front3dPoseBase64) {
+      input.push({ type: 'image', data: front3dPoseBase64, mime_type: 'image/png' })
+      input.push({
+        type: 'text',
+        text: `Image 1 is the visual character inspiration (preserve colors, costume, hairstyle, identity). Image 2 is the strict 0-degree orthographic front turnaround 3D pose mannequin (copy ONLY its straight-on flat-shoulder symmetric facing angle, arm clearance, and framing — replace the grey mannequin 100% with the finished character!):\n\n${prompt}`,
+      })
+    } else {
+      input.push({
+        type: 'text',
+        text: `Use the attached image as visual character inspiration while strictly rendering a clean game-ready ${mediumNoun} according to these exact specifications:\n\n${prompt}`,
+      })
+    }
+  } else if (front3dPoseBase64) {
+    input.push({ type: 'image', data: front3dPoseBase64, mime_type: 'image/png' })
     input.push({
       type: 'text',
-      text: `Use the attached image as visual character inspiration while strictly rendering a clean game-ready ${mediumNoun} according to these exact specifications:\n\n${prompt}`,
+      text: `Use the attached 3D clay mannequin image strictly as the 0-degree orthographic front turnaround pose, symmetric flat-shoulder alignment, hand-prop placement, and vertical framing template (replace the grey 3D mannequin and placeholder rod 100% with the finished character):\n\n${prompt}`,
     })
   } else {
     input.push({ type: 'text', text: prompt })
@@ -286,7 +318,72 @@ export async function generateTurnaroundSheet(params: {
 }
 
 /**
- * Generate or regenerate a single standing direction anchor (dedicated 1:1 1024x1024 canvas).
+ * Universal 3D anatomical-chirality projection rule for ANY character (weapons, shields, eye-patches,
+ * single pauldrons, hair sweeps/ponytails, scars, prosthetics, asymmetrical capes).
+ * Maps the character's OWN anatomical right/left sides (verified on front-view Image 1) to exact
+ * 2D screen side AND camera depth layer at any of the 8 compass angles, matching the AMBER (right)
+ * vs DARK SLATE (left) color-coded mannequin in `renderTurnaroundGuideBase64`.
+ */
+export function buildAnatomicalSideProjectionRule(
+  direction: Direction8,
+  bible: CharacterBible
+): string {
+  const rightDesc = bible.characterRightSide?.trim()
+  const leftDesc = bible.characterLeftSide?.trim()
+  const gearFallback =
+    bible.accessoriesAndWeapons && bible.accessoriesAndWeapons !== 'None'
+      ? bible.accessoriesAndWeapons
+      : ''
+
+  const sideInventory =
+    rightDesc || leftDesc
+      ? `LOCKED ANATOMICAL SIDES (verified from front-view Image 1 — DO NOT SWAP LEFT & RIGHT!):
+  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in Image 2): ${rightDesc || 'matches viewer-left half of Image 1'}
+  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in Image 2): ${leftDesc || 'matches viewer-right half of Image 1'}`
+      : `LOCKED ANATOMICAL SIDES (derived from front-view Image 1 — DO NOT SWAP LEFT & RIGHT!):
+  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in Image 2)
+  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in Image 2)${gearFallback ? `\n  * Gear reference: ${gearFallback}` : ''}`
+
+  const rightIsExplicitlyEmpty = Boolean(
+    rightDesc &&
+      (/\bright\s+(?:hand|arm|gauntlet)\b[^.;]*\b(empty|free|unarmed|nothing|none)\b/i.test(
+        rightDesc
+      ) ||
+        /\b(empty|free|unarmed)\b[^.;]*\bright\s+(?:hand|arm|gauntlet)\b/i.test(rightDesc))
+  )
+  const leftIsExplicitlyEmpty = Boolean(
+    leftDesc &&
+      (/\bleft\s+(?:hand|arm|gauntlet)\b[^.;]*\b(empty|free|unarmed|nothing|none)\b/i.test(
+        leftDesc
+      ) ||
+        /\b(empty|free|unarmed)\b[^.;]*\bleft\s+(?:hand|arm|gauntlet)\b/i.test(leftDesc))
+  )
+
+  const eSideRule = rightIsExplicitlyEmpty
+    ? `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (AMBER in Image 2) — keep this foreground arm empty/relaxed matching characterRightSide (${rightDesc}). The character's OWN LEFT ARM (${leftDesc || 'characterLeftSide'}) is on the far side behind the chest.`
+    : `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (the 90-degree forward-bent BRIGHT AMBER arm in Image 2). Follow Image 2's EXACT single-arm silhouette: bend THAT visible foreground right arm 90 degrees forward at the elbow across the front of the waist/chest so THIS foreground right gauntlet directly holds/carries [${rightDesc || gearFallback || 'characterRightSide'}] out in front of her! There is ZERO arm hanging down at her hip — the single visible near arm bends forward to grip! ${leftIsExplicitlyEmpty ? `Her empty left arm (${leftDesc}) is completely hidden behind the far side of her chest and torso.` : `Her far-side left arm (${leftDesc || 'characterLeftSide'}) stays behind the far side of her torso.`}`
+
+  const wSideRule = leftIsExplicitlyEmpty
+    ? `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (DARK BLUE-SLATE foreground arm in Image 2) — keep this foreground left arm relaxed/empty at her side matching characterLeftSide (${leftDesc}). Her OWN RIGHT ARM (${rightDesc || gearFallback || 'characterRightSide'}) is on the far side behind the chest, extending cleanly from behind the far side of her torso.`
+    : `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (the 90-degree forward-bent DARK BLUE-SLATE arm in Image 2). Bend THAT visible foreground left arm 90 degrees forward at the elbow so THIS foreground left gauntlet directly holds/carries [${leftDesc || 'characterLeftSide'}] in the foreground! ${rightIsExplicitlyEmpty ? `Her empty right arm (${rightDesc}) stays hidden behind the far side of her torso.` : `Her far-side right arm (${rightDesc || gearFallback || 'characterRightSide'}) stays on the far side behind the torso.`}`
+
+  const projectionByDir: Record<Direction8, string> = {
+    S: 'At S (front): place the character\'s RIGHT side (AMBER) on VIEWER\'S LEFT, and LEFT side (SLATE) on VIEWER\'S RIGHT.',
+    SE: 'At SE (front-right 3/4): place the character\'s RIGHT side (AMBER) on VIEWER\'S LEFT in the FOREGROUND (closer to camera), and LEFT side (SLATE) on VIEWER\'S RIGHT slightly recessed.',
+    E: eSideRule,
+    NE: 'At NE (back-right 3/4): the character turned away toward upper-right — place the character\'s OWN RIGHT SIDE (AMBER in Image 2) on VIEWER\'S RIGHT in the FOREGROUND (closer to camera), and LEFT side (SLATE in Image 2) on VIEWER\'S LEFT in the background behind the torso/cape.',
+    N: 'CRITICAL BACK-VIEW CHIRALITY AT N (pure facing AWAY): because the character turned 180° away from the viewer, screen left and right REVERSE relative to Image 1! Place the character\'s OWN RIGHT SIDE (AMBER in Image 2) strictly on VIEWER\'S RIGHT, and the character\'s OWN LEFT SIDE (SLATE in Image 2) strictly on VIEWER\'S LEFT!',
+    NW: 'CRITICAL BACK-LEFT CHIRALITY AT NW (facing AWAY toward upper-left): because the character turned 135° away from the viewer, screen left and right REVERSE relative to Image 1! The character\'s OWN RIGHT SIDE (BRIGHT AMBER in Image 2) MUST rotate onto VIEWER\'S RIGHT (the far/right side of the torso — NEVER leave right-side weapons/items on the viewer\'s left like Image 1!), while the character\'s OWN LEFT SIDE (DARK SLATE in Image 2) is on VIEWER\'S LEFT in the FOREGROUND closest to the camera!',
+    W: wSideRule,
+    SW: 'At SW (front-left 3/4): place the character\'s OWN LEFT SIDE (SLATE in Image 2) on VIEWER\'S RIGHT in the FOREGROUND (closer to camera), and the character\'s OWN RIGHT SIDE (AMBER in Image 2) on VIEWER\'S LEFT on the leading far side.',
+  }
+
+  return `${sideInventory}\n- 3D ANGLE PROJECTION (${direction}): ${projectionByDir[direction]}`
+}
+
+/**
+ * Generate or regenerate a single standing direction anchor (dedicated 1:1 canvas) guided by our
+ * true 3D skinned clay mannequin turnaround proxy with hand-bone-locked 3D placeholder props.
  */
 export async function generateSingleDirectionAnchor(params: {
   masterDataUrl: string
@@ -300,15 +397,35 @@ export async function generateSingleDirectionAnchor(params: {
   const { masterDataUrl, direction, config, bible, settings } = params
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
-  const dirGuideBase64 = renderTurnaroundGuideBase64([direction])
+  const handProps = inferHandPropsFromBible(bible)
+  const proxy3dBase64 = renderTurnaroundMannequinProxyBase64({
+    direction,
+    perspective: config.perspective,
+    size: 384,
+    rightProp: handProps.rightProp,
+    leftProp: handProps.leftProp,
+  })
+  const dirGuideBase64 = proxy3dBase64 || renderTurnaroundGuideBase64([direction])
+  const used3dProxy = Boolean(proxy3dBase64)
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const singleNoun = getMediumNoun(renderMode)
+  const chiralityRule = buildAnatomicalSideProjectionRule(direction, bible)
 
-  const prompt = `Redraw ONE single isolated ${singleNoun} matching Image 1, now rotated to a neutral standing idle pose ${DIRECTION_ANGLES_EN[direction]}.
+  const guideInstruction = used3dProxy
+    ? `- Image 2: TRUE 3D STUDIO CLAY PROXY MANNEQUIN already rotated to the exact target camera angle (${direction}) and already holding a 3D placeholder weapon/prop bound to the EXACT anatomically correct hand!
+  * FOLLOW IMAGE 2'S 3D POSE, FACING ANGLE, ARM BEND, AND WEAPON-HOLDING HAND PIXEL-FOR-PIXEL!
+  * If Image 2 shows the foreground arm bent forward gripping the 3D placeholder pole/item directly in front of the torso (with zero hanging arm at the hip), you MUST draw THAT EXACT foreground arm bent forward gripping the real weapon from Image 1 in the exact same position!
+  * Replace the grey 3D clay mannequin, dark joints, dashed guide lines, and plain 3D placeholder stick/block 100% with the finished character and real detailed weapon from Image 1 — ZERO grey clay parts or placeholder sticks left in your output!`
+    : `- Image 2: Single-panel 3D facing & anatomical-side blueprint for ${direction}: the cyan arrow shows the exact required facing direction, BRIGHT AMBER limbs mark the character's OWN ANATOMICAL RIGHT side (= viewer's LEFT in Image 1), and DARK BLUE-SLATE limbs mark the character's OWN ANATOMICAL LEFT side (= viewer's RIGHT in Image 1), drawn in true near-vs-far depth order. Follow BOTH the facing angle AND the AMBER/SLATE anatomical side placement STRICTLY — NEVER draw any mannequin, amber/slate dummy limbs, grid box, or arrows in your output!`
+
+  const prompt = `Redraw ONE single isolated ${singleNoun} matching the exact character identity in Image 1, re-posed and rotated to match the exact 3D body angle, arm pose, and hand placement of Image 2 (${DIRECTION_ANGLES_EN[direction]}).
 
 INPUT IMAGES:
-- Image 1: Master character reference (copy exact identity, armor, hairstyle, weapon, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
-- Image 2: Single-panel facing-angle blueprint showing the exact required camera rotation (${direction}) with a cyan arrow pointing in the direction the character MUST face, plus foot baseline height. Follow Image 2's facing direction STRICTLY — do NOT copy Image 1's front-facing pose if Image 2 points right, left, or away! NEVER draw any grey mannequin, grid box, or arrows in your output.
+- Image 1: Approved Front-facing (South) Master character reference (copy exact face, hairstyle, armor/outfit, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
+${guideInstruction}
+
+ANATOMICAL LEFT/RIGHT CONSISTENCY (STRICT 3D ROTATION):
+- ${chiralityRule}
 
 CRITICAL CONSISTENCY:
 - Draw STRICTLY ONE single character centered in the frame — ZERO duplicate silhouettes, ZERO ghost afterimages behind the body, ZERO split panels.
@@ -333,6 +450,69 @@ CRITICAL CONSISTENCY:
   const img = extractImageFromInteraction(interaction)
   if (!img) {
     throw new Error(`生成 ${direction} 方向锚点失败：模型未返回图像。`)
+  }
+
+  return {
+    interactionId: (interaction as { id?: string }).id || '',
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, anchorSize),
+  }
+}
+
+/**
+ * Surgical conversational edit on ONE single direction anchor (Step 2 fallback):
+ * Keeps the current direction angle & character identity locked to Image 1 (current anchor)
+ * and Image 2 (South master reference) while applying the user's targeted edit instruction.
+ */
+export async function editSingleDirectionAnchor(params: {
+  currentAnchorDataUrl: string
+  masterDataUrl: string
+  direction: Direction8
+  editInstruction: string
+  config: CharacterConfig
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  settings: ModelSettings
+}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+  const ai = createGeminiClient()
+  const { currentAnchorDataUrl, masterDataUrl, direction, editInstruction, config, bible, settings } =
+    params
+  const rawAnchor = parseDataUrl(currentAnchorDataUrl)
+  const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 1024)
+  const rawMaster = parseDataUrl(masterDataUrl)
+  const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const singleNoun = getMediumNoun(renderMode)
+  const chiralityRule = buildAnatomicalSideProjectionRule(direction, bible)
+  const anchorSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
+
+  const prompt = `Edit the ${singleNoun} in Image 1 (${DIRECTION_ANGLES_EN[direction]}) according to this targeted user fix: "${editInstruction}".
+
+INPUT IMAGES:
+- Image 1: Current ${direction}-facing direction anchor to modify. Keep its exact camera angle (${direction}), character scale, foot baseline, and clean framing while applying ONLY the requested fix!
+- Image 2: Approved front-facing Master reference (keep exact face, armor, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
+
+ANATOMICAL CONSISTENCY:
+- ${chiralityRule}
+- Outfit: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
+- ${buildTransparentBackgroundRules(renderMode)}
+- ZERO duplicate characters, ZERO text labels, ZERO floor shadows.`
+
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
+        { type: 'image', data: master.data, mime_type: master.mime_type },
+        { type: 'text', text: prompt },
+      ]) as never,
+      response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
+    })
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`微调 ${direction} 方向锚点失败：模型未返回图像。`)
   }
 
   return {

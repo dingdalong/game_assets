@@ -919,10 +919,15 @@ export function buildOmniWalkPrompt(params: {
     ? `\n- AIRBORNE JUMP ARC: The character MUST physically leave the ground and rise high into the empty upper ${chromaHex} sky above their starting head height at the jump apex, then descend cleanly back onto the starting ground baseline. NEVER pan or tilt the camera upward to follow the jump!`
     : ''
 
+  const chiralityLockLine =
+    bible.characterRightSide || bible.characterLeftSide
+      ? `\n- NEVER swap left and right hands/sides mid-animation! Character's RIGHT side: ${bible.characterRightSide || 'matches starting frame'}. Character's LEFT side: ${bible.characterLeftSide || 'matches starting frame'}.`
+      : ''
+
   return `${opener}${identityRefLine}${motionRefLine}
 
 CHARACTER & ANGLE LOCK:
-- Exact character: "${bible.name}" (${bible.englishPrompt}).
+- Exact character: "${bible.name}" (${bible.englishPrompt}).${chiralityLockLine}
 - Keep ONLY ONE single character in the center of the frame, STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER move across the screen!
 - The character stays centered at the exact same horizontal screen position (performing the action in place) at the exact same scale.
 

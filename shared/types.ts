@@ -357,7 +357,7 @@ export interface CharacterConfig {
   referenceImageDataUrl?: string | null
 }
 
-/** Structured character sheet locked by Gemini 4 Hydrogen before image generation */
+/** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
 export interface CharacterBible {
   name: string
   englishPrompt: string
@@ -365,6 +365,10 @@ export interface CharacterBible {
   colorPalette: string[]
   outfitDetails: string
   accessoriesAndWeapons: string
+  /** Everything on the character's OWN anatomical right side (viewer's LEFT in front view S): weapon, shoulder armor, hair sweep, scar, cape clasp, etc. */
+  characterRightSide?: string
+  /** Everything on the character's OWN anatomical left side (viewer's RIGHT in front view S): shield/empty hand, eye-patch, pouch, ponytail tail, prosthetic, etc. */
+  characterLeftSide?: string
   proportionsNote: string
   isAsymmetrical: boolean
   recommendedChromaHex: ChromaKeyColor

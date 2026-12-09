@@ -97,6 +97,8 @@ interface AnimationStudioStageProps {
   onMotionsChanged: () => Promise<void>
   activeAction: ActionType
   activeActionHasFrames: boolean
+  /** Directions that already have persisted/generated raw frames for `activeAction` (survives reload!) */
+  readyActionDirs?: Direction8[]
   onActionChange: (action: ActionType) => void
   actionReadyCounts: Record<string, number>
   hasRunFrames: boolean
@@ -409,6 +411,7 @@ export function AnimationStudioStage({
   onMotionsChanged,
   activeAction,
   activeActionHasFrames,
+  readyActionDirs = [],
   onActionChange,
   actionReadyCounts,
   hasRunFrames,
@@ -479,11 +482,27 @@ export function AnimationStudioStage({
   const omniRawCellPx =
     config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
 
-  const completedInSession = canonicalDirs.filter((d) => dirProgress[d]?.status === 'done')
-  const remainingDirs =
-    completedInSession.length > 0 && completedInSession.length < canonicalDirs.length
-      ? canonicalDirs.filter((d) => dirProgress[d]?.status !== 'done')
-      : canonicalDirs
+  const readyCanonicalSet = useMemo(() => {
+    const s = new Set<Direction8>()
+    for (const d of readyActionDirs) s.add(d)
+    for (const d of canonicalDirs) {
+      if (dirProgress[d]?.status === 'done') s.add(d)
+    }
+    return s
+  }, [readyActionDirs, canonicalDirs, dirProgress])
+
+  const completedCanonicalDirs = canonicalDirs.filter((d) => readyCanonicalSet.has(d))
+  const missingCanonicalDirs = canonicalDirs.filter((d) => !readyCanonicalSet.has(d))
+  const hasPartialProgress =
+    completedCanonicalDirs.length > 0 && missingCanonicalDirs.length > 0
+  const allCanonicalReady =
+    completedCanonicalDirs.length === canonicalDirs.length && canonicalDirs.length > 0
+  const remainingDirs = hasPartialProgress ? missingCanonicalDirs : canonicalDirs
+  const skipSummaryLabel =
+    completedCanonicalDirs.length <= 2
+      ? `跳过 ${completedCanonicalDirs.join('/')}`
+      : `跳过已生成 ${completedCanonicalDirs.length} 向`
+  const isEastReady = readyCanonicalSet.has('E')
 
   const anyProgressVisible = canonicalDirs.some(
     (d) => dirProgress[d] && dirProgress[d]!.status !== 'idle'
@@ -1185,11 +1204,17 @@ export function AnimationStudioStage({
                 type="button"
                 disabled={busy}
                 onClick={() => void onGenerateDirections(['E'])}
-                title={`${engineKindLabel}：先低成本试跑侧面 E（预估 ${perDirCostLabel}），满意再补齐其余方向`}
+                title={
+                  isEastReady
+                    ? `${engineKindLabel}：侧面 E 已生成，点击将单独重刷 E 方向（预估 ${perDirCostLabel}）`
+                    : `${engineKindLabel}：先低成本试跑侧面 E（预估 ${perDirCostLabel}），满意后右侧按钮会自动跳过 E 只补齐其余方向`
+                }
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="tabular-nums">试跑侧面 E ({perDirCostLabel})</span>
+                <span className="tabular-nums">
+                  {isEastReady ? `重刷侧面 E (${perDirCostLabel})` : `试跑侧面 E (${perDirCostLabel})`}
+                </span>
               </button>
             )}
 
@@ -1200,7 +1225,11 @@ export function AnimationStudioStage({
               title={
                 demoMode
                   ? '重新加载当前范例动作帧'
-                  : `${engineKindLabel}（${isOmniEngine ? 'Gemini Omni 1.2 Flash' : 'Nano Banana 3'}）：生成 ${remainingDirs.length} 个主方向，预估总费用 ${formatUsdApprox(remainingDirs.length * perDirCostUsd)}`
+                  : hasPartialProgress
+                    ? `${engineKindLabel}：自动跳过已生成的 ${completedCanonicalDirs.join(' / ')}，本次实际仅生成其余 ${remainingDirs.length} 向（${remainingDirs.join(' / ')}），预估总费用 ${formatUsdApprox(remainingDirs.length * perDirCostUsd)}`
+                    : allCanonicalReady
+                      ? `${engineKindLabel}：全部 ${canonicalDirs.length} 个主方向均已生成，点击将全量重刷（${canonicalDirs.join(' / ')}），预估 ${formatUsdApprox(canonicalDirs.length * perDirCostUsd)}；若只想微调单个方向请点下方单行「重刷」`
+                      : `${engineKindLabel}（${isOmniEngine ? 'Gemini Omni 1.2 Flash' : 'Nano Banana 3'}）：本次生成 ${canonicalDirs.length} 个主方向（${canonicalDirs.join(' / ')}）${config.directionMode === 'mirror_5' ? '并免费镜像其余 3 向' : ''}，预估总费用 ${formatUsdApprox(canonicalDirs.length * perDirCostUsd)}`
               }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -1215,9 +1244,13 @@ export function AnimationStudioStage({
                   <span className="tabular-nums">
                     {demoMode
                       ? '重新加载范例'
-                      : remainingDirs.length < canonicalDirs.length
-                        ? `补齐其余 ${remainingDirs.length} 向 (${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
-                        : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`}
+                      : hasPartialProgress
+                        ? `补齐剩余 ${remainingDirs.length} 向 (${skipSummaryLabel} · ${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
+                        : allCanonicalReady
+                          ? `重刷全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
+                          : config.directionMode === 'mirror_5'
+                            ? `生成 5 主向+镜像3向 (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
+                            : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`}
                   </span>
                 </>
               )}

@@ -10,8 +10,10 @@ import {
   FlipHorizontal2,
   Loader2,
   Palette,
+  Pencil,
   RefreshCw,
   Upload,
+  X,
 } from 'lucide-react'
 import {
   CANONICAL_5,
@@ -58,6 +60,7 @@ interface TurnaroundStageProps {
   regeneratingDir: Direction8 | null
   onGenerateTurnaround: () => Promise<void>
   onRegenerateSingleDir: (dir: Direction8) => Promise<void>
+  onEditSingleDir?: (dir: Direction8, instruction: string) => Promise<void>
   onImportExternalTurnaround: (file: File, cols: 4 | 8) => Promise<void>
   onPrevStage: () => void
   onNextStage: () => void
@@ -97,12 +100,15 @@ export function TurnaroundStage({
   regeneratingDir,
   onGenerateTurnaround,
   onRegenerateSingleDir,
+  onEditSingleDir,
   onImportExternalTurnaround,
   onPrevStage,
   onNextStage,
 }: TurnaroundStageProps) {
   const [showRawSheet, setShowRawSheet] = useState(false)
   const [tileZoom, setTileZoom] = useState<'actual' | 'fit'>(() => (smooth ? 'actual' : 'fit'))
+  const [editingDir, setEditingDir] = useState<Direction8 | null>(null)
+  const [dirEditPrompt, setDirEditPrompt] = useState('')
   const [rawSheetNaturalSize, setRawSheetNaturalSize] = useState<{
     width: number
     height: number
@@ -274,7 +280,9 @@ export function TurnaroundStage({
               title={
                 demoMode
                   ? '加载当前范例的 8 方位锚点'
-                  : `调用 Nano Banana 3 (${imageSize}) 生成 ${batchImageCount} 张转向锚点，预估费用 ${batchCostLabel}`
+                  : directionMode === 'mirror_5'
+                    ? `正面 S 直接复用第 1 步定妆图 ($0)；本次仅调用 Nano Banana 3 (${imageSize}) 生成 SE/E/NE/N 共 4 张主方向并免费镜像其余 3 向，预估费用 ${batchCostLabel}`
+                    : `正面 S 直接复用第 1 步定妆图 ($0)；本次仅调用 Nano Banana 3 (${imageSize}) 生成 SE/E/NE/N/NW/W/SW 共 7 张，预估费用 ${batchCostLabel}`
               }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -291,9 +299,13 @@ export function TurnaroundStage({
                       ? hasAllAnchors
                         ? '重新加载全部锚点'
                         : '加载 8 向范例锚点'
-                      : hasAllAnchors
-                        ? `重新生成全部锚点 (${batchCostLabel})`
-                        : `一键生成 8 向锚点 (${batchCostLabel})`}
+                      : directionMode === 'mirror_5'
+                        ? hasAllAnchors
+                          ? `重刷其余 4 主向 (${batchCostLabel})`
+                          : `补齐 4 主向+镜像3向 (${batchCostLabel})`
+                        : hasAllAnchors
+                          ? `重刷其余 7 向锚点 (${batchCostLabel})`
+                          : `补齐其余 7 向锚点 (${batchCostLabel})`}
                   </span>
                 </>
               )}
@@ -315,13 +327,13 @@ export function TurnaroundStage({
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800/80 bg-[#0D111A]/85 px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
           <span className="font-sans font-medium text-slate-500">本步链路</span>
           <span>
-            输入 定妆 AI 原图 ({rawAnchorSize ? `${rawAnchorSize.width}px` : `${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px`}，发模型 512px) + 朝向蓝图
+            复用正面 S ({rawAnchorSize ? `${rawAnchorSize.width}px` : `${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px`} · $0，发模型 512px) + 真 3D 素模代理
           </span>
           <span aria-hidden="true" className="text-slate-600">
             →
           </span>
           <span className="text-cyan-300">
-            AI 输出 {batchImageCount} 张 1:1 透明 PNG ({imageSize} · {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)
+            AI 仅生成其余 {batchImageCount} 张 1:1 透明 PNG ({imageSize} · {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)
           </span>
           <span aria-hidden="true" className="text-slate-600">
             →
@@ -545,8 +557,11 @@ export function TurnaroundStage({
                       {DIRECTION_LABELS_ZH[slot].split(' ')[0]}
                     </span>
                     {isMasterSouth && (
-                      <span className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                        定妆基准
+                      <span
+                        title="正面南向 S 直接复用第 1 步定妆图，批量生成时不重复计费 ($0)"
+                        className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                      >
+                        复用定妆 · $0
                       </span>
                     )}
                   </div>
@@ -560,27 +575,53 @@ export function TurnaroundStage({
                       <span>镜像 {mirroredFrom}</span>
                     </span>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={busy || isRegen || demoMode}
-                      onClick={() => void onRegenerateSingleDir(slot)}
-                      aria-label={`单独重刷 ${slot} 方向`}
-                      title={
-                        demoMode
-                          ? '切换到顶部「AI 实时」模式可单独重刷某个方向'
-                          : `调用 Nano Banana 3 (${imageSize}) 单独重新生成 ${slot} 方向底片，预估费用 ${singleCostLabel}`
-                      }
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {isRegen ? (
-                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onEditSingleDir && buf && !demoMode && (
+                        <button
+                          type="button"
+                          disabled={busy || isRegen}
+                          onClick={() => {
+                            if (editingDir === slot) {
+                              setEditingDir(null)
+                            } else {
+                              setEditingDir(slot)
+                              setDirEditPrompt('')
+                            }
+                          }}
+                          aria-label={`局部微调 ${slot} 方向`}
+                          title={`基于当前 ${slot} 锚点定向局部微调（如改左右手、调披风/武器位置），预估 ${singleCostLabel}`}
+                          className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
+                            editingDir === slot
+                              ? 'border-amber-400/60 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-700/80 bg-[#111622] text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                          }`}
+                        >
+                          <Pencil className="h-3 w-3" aria-hidden="true" />
+                          <span>微调</span>
+                        </button>
                       )}
-                      <span className="tabular-nums">
-                        {isRegen ? '重刷中…' : demoMode ? '重刷' : `重刷 ${singleCostLabel}`}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        disabled={busy || isRegen || demoMode}
+                        onClick={() => void onRegenerateSingleDir(slot)}
+                        aria-label={`单独重刷 ${slot} 方向`}
+                        title={
+                          demoMode
+                            ? '切换到顶部「AI 实时」模式可单独重刷某个方向'
+                            : `调用 Nano Banana 3 (${imageSize}) 单独重新生成 ${slot} 方向底片，预估费用 ${singleCostLabel}`
+                        }
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {isRegen ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span className="tabular-nums">
+                          {isRegen ? '重刷中…' : demoMode ? '重刷' : `重刷 ${singleCostLabel}`}
+                        </span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -597,6 +638,53 @@ export function TurnaroundStage({
                     <span className="text-xs text-slate-500">待生成</span>
                   )}
                 </div>
+
+                {editingDir === slot && onEditSingleDir && !demoMode && (
+                  <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800/80 pt-2">
+                    <input
+                      type="text"
+                      aria-label={`${slot} 方向局部微调指令`}
+                      value={dirEditPrompt}
+                      disabled={busy || isRegen}
+                      onChange={(e) => setDirEditPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          const cmd = dirEditPrompt.trim()
+                          if (!cmd || busy || isRegen) return
+                          setEditingDir(null)
+                          setDirEditPrompt('')
+                          void onEditSingleDir(slot, cmd)
+                        }
+                      }}
+                      placeholder="如：改用前景右手握枪，左手收于胸后…"
+                      className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#111622] px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || isRegen || !dirEditPrompt.trim()}
+                      onClick={() => {
+                        const cmd = dirEditPrompt.trim()
+                        if (!cmd) return
+                        setEditingDir(null)
+                        setDirEditPrompt('')
+                        void onEditSingleDir(slot, cmd)
+                      }}
+                      className="shrink-0 cursor-pointer rounded-md border border-amber-400/50 bg-amber-500/18 px-2 py-1 font-mono text-[10px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/28 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      应用 {singleCostLabel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingDir(null)}
+                      aria-label="取消微调"
+                      className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
               </div>
             )
           })}

@@ -27,6 +27,7 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
+import { buildAnatomicalSideProjectionRule } from '../../../server/services/spriteGenerator'
 import {
   buildOmniWalkPrompt,
   composeIdentityRefSheetPngBuffer,
@@ -46,8 +47,10 @@ import {
   skinMannequinFrame,
 } from '../../../shared/mannequinMesh'
 import {
+  inferHandPropsFromBible,
   loadSharedMannequinMesh,
   renderSkinnedMannequinFrame,
+  renderTurnaroundMannequinProxyPng,
 } from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
 import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
@@ -1452,5 +1455,125 @@ Frame Time: 0.1
     const compactedPng = PNG.sync.read(Buffer.from(compacted.data, 'base64'))
     expect(compactedPng.width).toBe(1024)
     expect(compactedPng.height).toBe(512)
+
+    // 7. Universal anatomical-chirality turnaround guide (AMBER=Right, SLATE=Left) & 3D projection prompt
+    const measureSideX = (dir: Direction8) => {
+      const png = PNG.sync.read(Buffer.from(renderTurnaroundGuideBase64([dir]), 'base64'))
+      let amberSumX = 0
+      let amberCnt = 0
+      let slateSumX = 0
+      let slateCnt = 0
+      for (let y = 0; y < png.height; y++) {
+        for (let x = 0; x < png.width; x++) {
+          const p = (y * png.width + x) * 4
+          const r = png.data[p]
+          const g = png.data[p + 1]
+          const b = png.data[p + 2]
+          if (r > 220 && g > 130 && b < 40) {
+            amberSumX += x
+            amberCnt++
+          } else if (r > 30 && r < 60 && g > 48 && g < 76 && b > 78 && b < 108) {
+            slateSumX += x
+            slateCnt++
+          }
+        }
+      }
+      return {
+        amberMeanX: amberCnt > 0 ? amberSumX / amberCnt : -1,
+        amberCnt,
+        slateMeanX: slateCnt > 0 ? slateSumX / slateCnt : -1,
+        slateCnt,
+      }
+    }
+
+    const sGuide = measureSideX('S')
+    const nGuide = measureSideX('N')
+    const nwGuide = measureSideX('NW')
+    const eGuide = measureSideX('E')
+    const wGuide = measureSideX('W')
+    // S (front): character's right (amber) on viewer's LEFT; left (slate) on viewer's RIGHT
+    expect(sGuide.amberMeanX).toBeLessThan(128)
+    expect(sGuide.slateMeanX).toBeGreaterThan(128)
+    // N & NW (back / back-left): character's right (amber) flips to viewer's RIGHT; left (slate) on viewer's LEFT
+    expect(nGuide.amberMeanX).toBeGreaterThan(128)
+    expect(nGuide.slateMeanX).toBeLessThan(128)
+    expect(nwGuide.amberMeanX).toBeGreaterThan(128)
+    expect(nwGuide.slateMeanX).toBeLessThan(128)
+    // E (facing right): right (amber) is foreground on top of torso -> more visible pixels than occluded slate
+    expect(eGuide.amberCnt).toBeGreaterThan(eGuide.slateCnt)
+    // W (facing left): left (slate) is foreground on top of torso -> more visible pixels than occluded amber
+    expect(wGuide.slateCnt).toBeGreaterThan(wGuide.amberCnt)
+
+    const customAsymBible: CharacterBible = {
+      name: 'Sky Ranger',
+      englishPrompt: 'Asymmetrical ranger',
+      silhouetteSummary: 'Bow and eye-patch',
+      colorPalette: ['#223344'],
+      outfitDetails: 'Green cloak',
+      accessoriesAndWeapons: 'Left hand recurve bow, right hand empty',
+      characterRightSide: 'Right eye-patch, leather quiver strap, empty gloved right hand',
+      characterLeftSide: 'Left hand holding glowing wooden bow, single spiked left pauldron',
+      proportionsNote: '6-head',
+      isAsymmetrical: true,
+      recommendedChromaHex: '#FF00FF',
+      negativeConstraints: 'blur',
+    }
+    const eRule = buildAnatomicalSideProjectionRule('E', customAsymBible)
+    expect(eRule).toContain('Right eye-patch')
+    expect(eRule).toContain('single spiked left pauldron')
+    expect(eRule).toContain('OWN ANATOMICAL RIGHT ARM')
+    expect(eRule).toContain('empty/relaxed')
+    const wRule = buildAnatomicalSideProjectionRule('W', customAsymBible)
+    expect(wRule).toContain('DARK BLUE-SLATE')
+    expect(wRule).toContain('90 degrees forward')
+    const nwRule = buildAnatomicalSideProjectionRule('NW', customAsymBible)
+    expect(nwRule).toContain("VIEWER'S RIGHT")
+    expect(nwRule).toContain("VIEWER'S LEFT in the FOREGROUND")
+
+    // 8. Universal 3D mannequin turnaround proxy & hand-prop inference
+    expect(inferHandPropsFromBible(customAsymBible)).toEqual({
+      rightProp: 'none',
+      leftProp: 'bow',
+    })
+    expect(
+      inferHandPropsFromBible({
+        ...customAsymBible,
+        characterRightSide: 'Right hand grips tall glowing spear',
+        characterLeftSide: 'Left hand holds iron kite shield',
+      })
+    ).toEqual({ rightProp: 'polearm', leftProp: 'shield' })
+
+    const proxyS = renderTurnaroundMannequinProxyPng({
+      direction: 'S',
+      size: 256,
+      rightProp: 'polearm',
+      leftProp: 'none',
+    })
+    const proxyN = renderTurnaroundMannequinProxyPng({
+      direction: 'N',
+      size: 256,
+      rightProp: 'polearm',
+      leftProp: 'none',
+    })
+    expect(proxyS?.width).toBe(256)
+    expect(proxyN?.height).toBe(256)
+    // Warm-clay right-hand polearm pixels appear on viewer's LEFT at S, and physically rotate to viewer's RIGHT at N!
+    const meanWarmPropX = (png: PNG) => {
+      let sumX = 0
+      let cnt = 0
+      for (let y = 0; y < png.height; y++) {
+        for (let x = 0; x < png.width; x++) {
+          const p = (y * png.width + x) * 4
+          // Warm right-hand clay has R clearly above B (whereas neutral mannequin/bg has B >= R)
+          if (png.data[p] - png.data[p + 2] > 18) {
+            sumX += x
+            cnt++
+          }
+        }
+      }
+      return cnt > 0 ? sumX / cnt : -1
+    }
+    expect(meanWarmPropX(proxyS!)).toBeLessThan(128)
+    expect(meanWarmPropX(proxyN!)).toBeGreaterThan(128)
   })
 })

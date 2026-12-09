@@ -300,8 +300,120 @@ function drawLayeredMannequinCell(
 }
 
 /**
+ * Render a mathematically exact anatomical-chirality standing mannequin cell for turnaround guidance:
+ * - BRIGHT AMBER = ALWAYS the character's ANATOMICAL RIGHT arm/shoulder/leg (viewer's LEFT in front view S)
+ * - DARK BLUE-SLATE = ALWAYS the character's ANATOMICAL LEFT arm/shoulder/leg (viewer's RIGHT in front view S)
+ * Painter's depth order follows the true 2D cross product `rightVec = (-vy, +vx)` so near-camera vs
+ * far-camera limbs are 100% physically accurate across all 8 compass angles (eliminates E/W/NW flips!).
+ */
+function drawAnatomicalTurnaroundCell(
+  png: PNG,
+  cellX: number,
+  cellY: number,
+  cellSize: number,
+  direction: Direction8
+): void {
+  const cx = cellX + cellSize / 2
+  const floorY = cellY + cellSize * 0.85
+  const s = cellSize / 256
+
+  // Subtle cell boundary
+  for (let x = cellX; x < cellX + cellSize; x++) {
+    setPx(png, x, cellY, GUIDE_GRID)
+    setPx(png, x, cellY + cellSize - 1, GUIDE_GRID)
+  }
+  for (let y = cellY; y < cellY + cellSize; y++) {
+    setPx(png, cellX, y, GUIDE_GRID)
+    setPx(png, cellX + cellSize - 1, y, GUIDE_GRID)
+  }
+
+  // Foot baseline & head-crown reference guide lines
+  const headLineY = cellY + cellSize * 0.19
+  for (let x = cellX + 18 * s; x < cellX + cellSize - 18 * s; x += 6) {
+    fillRect(png, x, floorY, 3, 2, GUIDE_FLOOR)
+    fillRect(png, x, headLineY, 3, 1, GUIDE_GRID)
+  }
+
+  const { vx, vy } = DIR_VECTOR[direction]
+  const vLen = Math.hypot(vx, vy) || 1
+  const nx = vx / vLen
+  const ny = vy / vLen
+  // Character's anatomical RIGHT unit vector in screen-space (+x right, +y toward camera = closer!)
+  const rx = -ny
+  const ry = nx
+  const isPureSide = Math.abs(rx) < 0.15
+
+  const hipY = floorY - 62 * s
+  const shoulderY = floorY - 116 * s
+  const headY = floorY - 148 * s
+
+  const shHalf = 24 * s
+  const hipHalf = 14 * s
+
+  const drawAnatomicalSide = (side: 'right' | 'left', isNear: boolean) => {
+    const sign = side === 'right' ? 1 : -1
+    const sx = rx * sign
+    const limbC = side === 'right' ? NEAR_LIMB : FAR_LIMB
+    const bootC = side === 'right' ? NEAR_BOOT : FAR_BOOT
+
+    // On pure side views (E/W), pose the NEAR foreground arm clearly bent ~90deg horizontally
+    // forward out in front of the chest (so the near shoulder's arm unmistakably IS the forward-
+    // reaching foreground arm with NO arm hanging straight down to the thigh), while tucking the
+    // FAR background arm completely behind the torso!
+    const shX = isPureSide ? cx + (isNear ? -4 * s * nx : 0) : cx + sx * shHalf
+    const handX = isPureSide
+      ? cx + (isNear ? 34 * s * nx : 2 * s * nx)
+      : cx + sx * (shHalf + 5 * s)
+    const handY = isPureSide
+      ? isNear
+        ? shoulderY + 34 * s
+        : hipY + 8 * s
+      : hipY + (isNear ? 12 * s : 8 * s)
+    const hipX = isPureSide ? cx + (isNear ? -2 * s * nx : 6 * s * nx) : cx + sx * hipHalf
+    const footX = isPureSide ? cx + (isNear ? -3 * s * nx : 9 * s * nx) : cx + sx * hipHalf
+    const legThick = (isNear ? 13 : 11) * s
+    const armThick = (isNear ? 12 : 8) * s
+
+    // Leg + boot
+    drawCapsule(png, hipX, hipY, footX, floorY - 4 * s, legThick, limbC)
+    fillRect(png, footX - 9 * s, floorY - 7 * s, 18 * s, 9 * s, bootC)
+    // Shoulder cap + arm (sharp 90-degree forward elbow bend for foreground side-view arm)
+    fillCircle(png, shX, shoulderY + 6 * s, (isNear ? 8 : 5.5) * s, limbC)
+    if (isPureSide && isNear) {
+      const elbowX = cx - 6 * s * nx
+      const elbowY = shoulderY + 36 * s
+      drawCapsule(png, shX, shoulderY + 6 * s, elbowX, elbowY, armThick, limbC)
+      drawCapsule(png, elbowX, elbowY, handX, handY, armThick, limbC)
+      fillCircle(png, handX, handY, 7 * s, limbC)
+    } else {
+      drawCapsule(png, shX, shoulderY + 6 * s, handX, handY, armThick, limbC)
+    }
+  }
+
+  const torsoW = Math.round((isPureSide ? 28 : Math.abs(rx) > 0.85 ? 44 : 36) * s)
+  const rightIsNear = ry >= 0
+
+  // 1. Far side (behind torso)
+  drawAnatomicalSide(rightIsNear ? 'left' : 'right', false)
+  // 2. Torso
+  fillRect(png, cx - torsoW / 2, shoulderY, torsoW, 56 * s, GUIDE_TORSO)
+  // 3. Near side (in front of torso)
+  drawAnatomicalSide(rightIsNear ? 'right' : 'left', true)
+
+  // Head + Cyan Facing Arrow
+  fillCircle(png, cx, headY, 23 * s, GUIDE_HEAD)
+  const arrowStartX = cx + vx * 8 * s
+  const arrowStartY = headY + vy * 8 * s
+  const arrowEndX = cx + vx * 36 * s
+  const arrowEndY = headY + vy * 24 * s
+  drawCapsule(png, arrowStartX, arrowStartY, arrowEndX, arrowEndY, 6 * s, GUIDE_FACE_ARROW)
+  fillCircle(png, arrowEndX, arrowEndY, 6 * s, GUIDE_FACE_ARROW)
+}
+
+/**
  * Render a clean horizontal turnaround layout guide (1:1, 4:1, or 8:1) showing equal cells,
- * foot baseline, head crown line, and facing direction arrows for Nano Banana 2.1 guidance.
+ * foot baseline, head crown line, facing direction arrows, AND true anatomical right (AMBER) vs
+ * left (DARK BLUE-SLATE) body-side depth coding for Nano Banana 3 guidance.
  */
 export function renderTurnaroundGuideBase64(directions: readonly Direction8[]): string {
   const cellSize = 256
@@ -310,11 +422,7 @@ export function renderTurnaroundGuideBase64(directions: readonly Direction8[]): 
   const png = createCanvas(width, height, GUIDE_BG)
 
   directions.forEach((dir, idx) => {
-    drawLayeredMannequinCell(png, idx * cellSize, 0, cellSize, dir, {
-      stride: 0,
-      passingLift: 0,
-      bob: 0,
-    })
+    drawAnatomicalTurnaroundCell(png, idx * cellSize, 0, cellSize, dir)
   })
 
   return PNG.sync.write(png).toString('base64')

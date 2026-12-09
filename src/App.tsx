@@ -32,6 +32,7 @@ import {
   apiDeleteProjectHistory,
   apiDuplicateProject,
   apiEditMaster,
+  apiEditSingleAnchor,
   apiEvaluateQA,
   apiGenerateMaster,
   apiGenerateSingleAnchor,
@@ -1399,13 +1400,19 @@ export default function App() {
       })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setMasterInteractionId(res.interactionId)
+      if (res.bible) {
+        setBible(res.bible)
+      }
       setRawMasterBuf(buf)
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors((prev) => ({ ...prev, S: buf }))
       setRawAnchorsDataUrl((prev) => ({ ...prev, S: res.imageDataUrl }))
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      addCost({ imageCalls: 1, textCalls: res.bible ? 1 : 0, estimatedUsd: res.estimatedCostUsd })
 
-      const projId = await ensurePersistentProject({ nextInteractionId: res.interactionId })
+      const projId = await ensurePersistentProject({
+        nextInteractionId: res.interactionId,
+        nextBible: res.bible ?? bible,
+      })
       if (projId) {
         const previewPx = processSpriteBatch([buf], resolvedProcessConfig).frames[0]
         const updated = await apiSaveProjectMaster(projId, {
@@ -1532,6 +1539,54 @@ export default function App() {
           await apiSaveProjectMaster(projId, {
             imageDataUrl: res.imageDataUrl,
             label: '单向重刷南向 S 前留档',
+          })
+        }
+        applySavedManifestMeta(updated)
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRegeneratingDir(null)
+    }
+  }
+
+  // --- Step 2B-2: Surgical Conversational Edit on a Single Direction Anchor ---
+  const handleEditSingleDir = async (dir: Direction8, instruction: string) => {
+    const currentUrl = rawAnchorsDataUrl[dir] || (dir === 'S' ? rawMasterDataUrl : undefined)
+    if (!currentUrl || !rawMasterDataUrl || !bible || !instruction.trim()) return
+    setErrorBanner(null)
+    setRegeneratingDir(dir)
+    try {
+      const res = await apiEditSingleAnchor({
+        currentAnchorDataUrl: currentUrl,
+        masterDataUrl: rawMasterDataUrl,
+        direction: dir,
+        editInstruction: instruction.trim(),
+        config,
+        bible,
+        chromaHex,
+        models,
+      })
+      const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
+      setRawAnchors((prev) => ({ ...prev, [dir]: buf }))
+      setRawAnchorsDataUrl((prev) => ({ ...prev, [dir]: res.imageDataUrl }))
+      if (dir === 'S') {
+        setRawMasterBuf(buf)
+        setRawMasterDataUrl(res.imageDataUrl)
+      }
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+
+      const projId = await ensurePersistentProject()
+      if (projId) {
+        const updated = await apiSaveProjectAnchor(projId, {
+          direction: dir,
+          imageDataUrl: res.imageDataUrl,
+          label: `单向微调 ${dir}「${instruction.trim().slice(0, 12)}」前留档`,
+        })
+        if (dir === 'S') {
+          await apiSaveProjectMaster(projId, {
+            imageDataUrl: res.imageDataUrl,
+            label: `单向微调南向 S「${instruction.trim().slice(0, 12)}」前留档`,
           })
         }
         applySavedManifestMeta(updated)
@@ -2029,6 +2084,7 @@ export default function App() {
             regeneratingDir={regeneratingDir}
             onGenerateTurnaround={handleGenerateTurnaround}
             onRegenerateSingleDir={handleRegenerateSingleDir}
+            onEditSingleDir={handleEditSingleDir}
             onImportExternalTurnaround={handleImportExternalTurnaround}
             onPrevStage={() => setActiveStep('concept')}
             onNextStage={() => setActiveStep('studio')}
@@ -2050,6 +2106,9 @@ export default function App() {
             onMotionsChanged={refreshMotionLibrary}
             activeAction={activeAction}
             activeActionHasFrames={activeActionHasFrames}
+            readyActionDirs={DIRECTIONS_8.filter(
+              (d) => (rawActionFrames[activeAction]?.[d]?.length || 0) > 0
+            )}
             onActionChange={setActiveAction}
             actionReadyCounts={actionReadyCounts}
             hasRunFrames={hasRunFrames}

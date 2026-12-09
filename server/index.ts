@@ -11,9 +11,14 @@ import {
   updateModelSettings,
 } from './config.js'
 import { formatGeminiError, testGeminiConnection } from './services/geminiClient.js'
-import { buildCharacterBible, evaluateSpriteSheetQA } from './services/characterDirector.js'
+import {
+  buildCharacterBible,
+  evaluateSpriteSheetQA,
+  syncBibleFromMasterImage,
+} from './services/characterDirector.js'
 import {
   editMasterConcept,
+  editSingleDirectionAnchor,
   generateMasterConcept,
   generateSingleDirectionAnchor,
   generateTurnaroundSheet,
@@ -162,9 +167,21 @@ app.post('/api/generate/master', async (req, res) => {
       return
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
-    const bible = existingBible || (await buildCharacterBible(config, settings))
-    const master = await generateMasterConcept(config, bible, settings)
-    res.json(master)
+    const initialBible = existingBible || (await buildCharacterBible(config, settings))
+    const master = await generateMasterConcept(config, initialBible, settings)
+    // Workflow-level visual ground-truth lock: inspect actual rendered master portrait to lock
+    // true palette + anatomical right/left side details (non-fatal fallback to initialBible).
+    let lockedBible = master.bible
+    try {
+      lockedBible = await syncBibleFromMasterImage(master.bible, master.imageDataUrl, settings)
+    } catch {
+      // Non-fatal: keep initialBible if vision sync hits transient latency
+    }
+    res.json({
+      ...master,
+      bible: lockedBible,
+      estimatedCostUsd: Number((master.estimatedCostUsd + 0.001).toFixed(4)),
+    })
   } catch (err) {
     res.status(500).json({ error: formatGeminiError(err) })
   }
@@ -200,7 +217,22 @@ app.post('/api/generate/edit-master', async (req, res) => {
       chromaHex,
       settings,
     })
-    res.json(result)
+    let lockedBible = bible
+    try {
+      lockedBible = await syncBibleFromMasterImage(
+        bible,
+        result.imageDataUrl,
+        settings,
+        editInstruction
+      )
+    } catch {
+      // Non-fatal: keep existing bible if vision sync fails
+    }
+    res.json({
+      ...result,
+      bible: lockedBible,
+      estimatedCostUsd: Number((result.estimatedCostUsd + 0.001).toFixed(4)),
+    })
   } catch (err) {
     res.status(500).json({ error: formatGeminiError(err) })
   }
@@ -247,6 +279,48 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
     const result = await generateSingleDirectionAnchor({
       masterDataUrl,
       direction,
+      config,
+      bible,
+      chromaHex,
+      settings,
+    })
+    res.json(result)
+  } catch (err) {
+    res.status(500).json({ error: formatGeminiError(err) })
+  }
+})
+
+app.post('/api/generate/edit-anchor', async (req, res) => {
+  try {
+    const {
+      currentAnchorDataUrl,
+      masterDataUrl,
+      direction,
+      editInstruction,
+      config,
+      bible,
+      chromaHex,
+      models,
+    } = req.body as {
+      currentAnchorDataUrl: string
+      masterDataUrl: string
+      direction: Direction8
+      editInstruction: string
+      config: CharacterConfig
+      bible: CharacterBible
+      chromaHex: ChromaKeyColor
+      models?: Partial<ModelSettings>
+    }
+    if (!currentAnchorDataUrl || !masterDataUrl || !editInstruction?.trim()) {
+      res.status(400).json({ error: '缺少当前方向锚点图或微调指令。' })
+      return
+    }
+    const settings = { ...getModelSettings(), ...(models || {}) }
+    const result = await editSingleDirectionAnchor({
+      currentAnchorDataUrl,
+      masterDataUrl,
+      direction,
+      editInstruction,
       config,
       bible,
       chromaHex,

@@ -88,7 +88,12 @@ export async function apiEditMaster(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
-}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+}): Promise<{
+  interactionId: string
+  imageDataUrl: string
+  bible?: CharacterBible
+  estimatedCostUsd: number
+}> {
   return postJson('/api/generate/edit-master', params)
 }
 
@@ -111,6 +116,19 @@ export async function apiGenerateSingleAnchor(params: {
   models?: Partial<ModelSettings>
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   return postJson('/api/generate/direction-anchor', params)
+}
+
+export async function apiEditSingleAnchor(params: {
+  currentAnchorDataUrl: string
+  masterDataUrl: string
+  direction: Direction8
+  editInstruction: string
+  config: CharacterConfig
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  models?: Partial<ModelSettings>
+}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+  return postJson('/api/generate/edit-anchor', params)
 }
 
 export async function apiGenerateWalkStrip(params: {

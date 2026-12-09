@@ -64,13 +64,24 @@ const CHARACTER_BIBLE_SCHEMA = {
       type: 'string',
       description: 'Held items/weapons/gear with explicit left-hand/right-hand or back placement, or "None"',
     },
+    characterRightSide: {
+      type: 'string',
+      description:
+        "Everything on the character's OWN ANATOMICAL RIGHT side (which appears on the VIEWER'S LEFT half of a front-facing S portrait): right-hand held item or empty hand, right shoulder/pauldron, hair parting/sweep, eye-patch/scar, prosthetic, cape clasp, belt pouch, etc.",
+    },
+    characterLeftSide: {
+      type: 'string',
+      description:
+        "Everything on the character's OWN ANATOMICAL LEFT side (which appears on the VIEWER'S RIGHT half of a front-facing S portrait): left-hand held item or empty hand, left shoulder/pauldron, ponytail/braid drape, eye-patch/scar, prosthetic, cape clasp, belt pouch, etc.",
+    },
     proportionsNote: {
       type: 'string',
       description: 'Head-to-body ratio and pixel proportions suited to the target sprite resolution',
     },
     isAsymmetrical: {
       type: 'boolean',
-      description: 'True if the character has clearly different left vs right elements (e.g. sword in right hand, shield in left)',
+      description:
+        'True if the character has ANY clearly different left vs right element (single-hand weapon/shield, eye-patch, single shoulder pad, side ponytail, scar, prosthetic limb, asymmetrical cape/sash)',
     },
     recommendedChromaHex: {
       type: 'string',
@@ -90,6 +101,8 @@ const CHARACTER_BIBLE_SCHEMA = {
     'colorPalette',
     'outfitDetails',
     'accessoriesAndWeapons',
+    'characterRightSide',
+    'characterLeftSide',
     'proportionsNote',
     'isAsymmetrical',
     'recommendedChromaHex',
@@ -136,7 +149,8 @@ Rules:
 3. Choose recommendedChromaHex that has MAXIMUM contrast against the character's palette AND prevents background color-bounce tinting onto the character:
    - Prefer "#00FF00" (chroma green) whenever the character wears purple, magenta, pink, deep indigo/violet clothing/armor, or uses cyberpunk/neon themes (prevents magenta neon glow or purple haze from bleeding onto dark indigo shoulders!).
    - Otherwise prefer "#FF00FF" unless the character wears bright green/lime (in which case pick "#00FFFF").
-4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.`
+4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.
+5. ANATOMICAL LEFT/RIGHT CHIRALITY LOCK: Always populate characterRightSide and characterLeftSide strictly in the character's OWN body anatomy (NEVER confuse viewer screen sides with character body sides! In a front-facing S portrait, the VIEWER'S LEFT half of the image IS the character's RIGHT side, and the VIEWER'S RIGHT half IS the character's LEFT side). Record EVERY left/right difference — held weapons, shields, empty hands, single pauldrons, hair sweep/ponytail tail, eye-patches, scars, prosthetics, sash/belt buckles.`
 
   const input: Array<Record<string, unknown>> = []
   if (masterImageDataUrl) {
@@ -149,7 +163,10 @@ Rules:
     })
     input.push({
       type: 'text',
-      text: `${directive}\n\nIMPORTANT: The attached image is the ACTUAL approved front-facing (South) master character sprite! Inspect the image pixel-by-pixel and extract its EXACT visible hairstyle, face, armor/outfit colors, weapon hand/design, proportions, and asymmetry into the Character Bible JSON so Step 2 (8-direction turnaround) and Step 3 (animation) match this exact artwork without drift. Infer cohesive side and back details consistent with the visible front design.`,
+      text: `${directive}\n\nIMPORTANT: The attached image is the ACTUAL approved front-facing (South) master character sprite! Inspect the image pixel-by-pixel:
+- Everything visible on the VIEWER'S LEFT half of the portrait belongs to characterRightSide (the character's OWN anatomical right arm/hand/shoulder/side).
+- Everything visible on the VIEWER'S RIGHT half of the portrait belongs to characterLeftSide (the character's OWN anatomical left arm/hand/shoulder/side).
+Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes from the image), held items/empty hand per side, proportions, and ALL left/right asymmetries into the Character Bible JSON so Step 2 (8-direction turnaround) and Step 3 (animation) match this exact artwork without flipping left and right. Infer cohesive side and back details consistent with the visible front design.`,
     })
   } else if (config.referenceImageDataUrl) {
     const rawRef = parseDataUrl(config.referenceImageDataUrl)
@@ -196,6 +213,8 @@ Rules:
         : ['#1E293B', '#E2E8F0', '#38BDF8', '#F59E0B', '#92400E', '#FDE68A'],
     outfitDetails: parsed.outfitDetails || parsed.englishPrompt || config.prompt,
     accessoriesAndWeapons: parsed.accessoriesAndWeapons || 'None',
+    characterRightSide: parsed.characterRightSide || '',
+    characterLeftSide: parsed.characterLeftSide || '',
     proportionsNote:
       parsed.proportionsNote ||
       (isHd2dArt
@@ -208,6 +227,118 @@ Rules:
       (isHd2dArt
         ? 'cast shadow, ground shadow, fake checkerboard, background scenery, pixelation, text labels, UI frame'
         : 'cast shadow, ground shadow, checkerboard, gradient background, anti-aliased blur, text labels, UI frame'),
+  }
+}
+
+const MASTER_VISION_LOCK_SCHEMA = {
+  type: 'object',
+  properties: {
+    colorPalette: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '6 to 10 exact #RRGGBB hex codes actually present in this rendered character sprite',
+    },
+    characterRightSide: {
+      type: 'string',
+      description:
+        "Everything visible on the character's OWN ANATOMICAL RIGHT side (= VIEWER'S LEFT half of this front-facing portrait): right-hand held item or empty hand, right shoulder/armor, hair sweep, eye-patch/scar, prosthetic, cape clasp, etc.",
+    },
+    characterLeftSide: {
+      type: 'string',
+      description:
+        "Everything visible on the character's OWN ANATOMICAL LEFT side (= VIEWER'S RIGHT half of this front-facing portrait): left-hand held item or empty hand, left shoulder/armor, ponytail/braid drape, eye-patch/scar, prosthetic, cape clasp, etc.",
+    },
+    accessoriesAndWeapons: {
+      type: 'string',
+      description: 'Concise summary of held items/weapons/gear clearly naming anatomical right hand vs left hand',
+    },
+    outfitDetails: {
+      type: 'string',
+      description: 'Front, side, and consistent inferred back outfit details matching the actual rendered artwork',
+    },
+    silhouetteSummary: {
+      type: 'string',
+      description: 'Key silhouette landmarks visible in the actual rendered artwork',
+    },
+    isAsymmetrical: {
+      type: 'boolean',
+      description: 'True if characterRightSide and characterLeftSide differ in ANY visible way',
+    },
+  },
+  required: [
+    'colorPalette',
+    'characterRightSide',
+    'characterLeftSide',
+    'accessoriesAndWeapons',
+    'outfitDetails',
+    'silhouetteSummary',
+    'isAsymmetrical',
+  ],
+}
+
+/**
+ * Lightweight post-master workflow vision lock (<$0.001):
+ * Inspects the ACTUAL rendered front-facing (South) master image and locks true palette colors
+ * plus anatomical characterRightSide / characterLeftSide details back into the CharacterBible
+ * so downstream Step 2 (8-dir turnaround) & Step 3 (animation) stay 100% faithful to the real sprite.
+ */
+export async function syncBibleFromMasterImage(
+  currentBible: CharacterBible,
+  masterImageDataUrl: string,
+  settings: ModelSettings,
+  editInstruction?: string
+): Promise<CharacterBible> {
+  const ai = createGeminiClient()
+  const rawMaster = parseDataUrl(masterImageDataUrl)
+  const compact = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const editNote = editInstruction
+    ? `\nThe user just edited this sprite with instruction: "${editInstruction}". Make sure the updated details reflect the new image accurately.`
+    : ''
+
+  const interaction = await ai.interactions.create({
+    model: settings.textModel,
+    input: toUserInput([
+      {
+        type: 'image',
+        data: compact.data,
+        mime_type: compact.mime_type,
+      },
+      {
+        type: 'text',
+        text: `Inspect this ACTUAL front-facing (South) 2D game character master sprite for "${currentBible.name}" and lock its exact visual ground truth for downstream 8-direction turnaround and animation generation.${editNote}
+
+STRICT ANATOMY RULE (DO NOT CONFUSE SCREEN SIDES WITH CHARACTER BODY SIDES!):
+- The character is facing TOWARD the viewer (South).
+- Everything on the VIEWER'S LEFT half of the image = characterRightSide (the character's OWN anatomical right hand/arm/shoulder/hair/gear).
+- Everything on the VIEWER'S RIGHT half of the image = characterLeftSide (the character's OWN anatomical left hand/arm/shoulder/hair/gear).
+
+Record EVERY visible detail on each side (weapons, shields, empty hands, single pauldrons, hair parting or ponytail direction, eye-patches, scars, prosthetics, cape drape, belt pouches) and extract the 6–10 true #RRGGBB hex colors actually rendered on the character. Keep side/back outfit details cohesive with the front.`,
+      },
+    ]) as never,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: MASTER_VISION_LOCK_SCHEMA,
+    } as never,
+    store: false,
+  })
+
+  const rawText = extractTextFromInteraction(interaction)
+  const patch = JSON.parse(rawText) as Partial<CharacterBible>
+
+  return {
+    ...currentBible,
+    colorPalette:
+      Array.isArray(patch.colorPalette) && patch.colorPalette.length > 0
+        ? patch.colorPalette.map(normalizeHexColor)
+        : currentBible.colorPalette,
+    characterRightSide: patch.characterRightSide || currentBible.characterRightSide || '',
+    characterLeftSide: patch.characterLeftSide || currentBible.characterLeftSide || '',
+    accessoriesAndWeapons: patch.accessoriesAndWeapons || currentBible.accessoriesAndWeapons,
+    outfitDetails: patch.outfitDetails || currentBible.outfitDetails,
+    silhouetteSummary: patch.silhouetteSummary || currentBible.silhouetteSummary,
+    isAsymmetrical:
+      typeof patch.isAsymmetrical === 'boolean' ? patch.isAsymmetrical : currentBible.isAsymmetrical,
   }
 }
 
