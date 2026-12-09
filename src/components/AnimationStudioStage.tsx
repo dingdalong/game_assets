@@ -32,6 +32,9 @@ import {
   DIRECTIONS_8,
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
+  estimateImageUnitUsd,
+  estimateVideoUnitUsd,
+  formatUsdApprox,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
   MOTION_RENDER_STYLE_LABELS_ZH,
@@ -78,6 +81,7 @@ export interface CachedDirVideo {
 interface AnimationStudioStageProps {
   config: CharacterConfig
   onConfigChange: (next: CharacterConfig) => void
+  imageSize?: '1K' | '2K'
   onJumpToTurnaround: () => void
   motionCatalog: MotionClipMeta[]
   pinnedActions: ActionType[]
@@ -169,11 +173,13 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
   playing,
   fps,
   size = 48,
+  smooth = false,
 }: {
   canvases: HTMLCanvasElement[]
   playing: boolean
   fps: number
   size?: number
+  smooth?: boolean
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
 
@@ -188,7 +194,8 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
       ctx.clearRect(0, 0, size, size)
       const src = canvases[idx % Math.max(1, canvases.length)]
       if (!src || src.width === 0 || src.height === 0) return
-      ctx.imageSmoothingEnabled = false
+      ctx.imageSmoothingEnabled = smooth
+      if (smooth) ctx.imageSmoothingQuality = 'high'
       const s = Math.min(size / src.width, size / src.height)
       const dw = Math.floor(src.width * s)
       const dh = Math.floor(src.height * s)
@@ -204,14 +211,14 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
       draw()
     }, ms)
     return () => window.clearInterval(timer)
-  }, [canvases, playing, fps, size])
+  }, [canvases, playing, fps, size, smooth])
 
   return (
     <canvas
       ref={ref}
       width={size}
       height={size}
-      className="pixel-crisp block"
+      className={`${smooth ? '' : 'pixel-crisp '}block`}
       style={{ width: size, height: size }}
     />
   )
@@ -354,6 +361,7 @@ function TemplateVideoPlayer({
 export function AnimationStudioStage({
   config,
   onConfigChange,
+  imageSize = '1K',
   onJumpToTurnaround,
   motionCatalog,
   pinnedActions,
@@ -414,13 +422,16 @@ export function AnimationStudioStage({
     (ACTION_LABELS_ZH[activeAction] ? ACTION_LABELS_ZH[activeAction].split(' ')[0] : activeAction)
   const slug = slugifyName(characterName)
 
+  const singleImageCostUsd = estimateImageUnitUsd(imageSize)
+  const video720CostLabel = formatUsdApprox(estimateVideoUnitUsd('720p', 3))
+  const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3))
   const perDirCostUsd = isOmniEngine
-    ? (config.videoResolution || '720p') === '360p'
-      ? 0.069
-      : 0.21
+    ? estimateVideoUnitUsd(config.videoResolution || '720p', 3)
     : config.walkFrameCount === 4
-      ? 0.067
-      : 0.05
+      ? estimateImageUnitUsd('1K') * 2
+      : singleImageCostUsd
+  const perDirCostLabel = formatUsdApprox(perDirCostUsd)
+  const engineKindLabel = isOmniEngine ? 'AI 生视频' : 'AI 生图'
 
   const completedInSession = canonicalDirs.filter((d) => dirProgress[d]?.status === 'done')
   const remainingDirs =
@@ -447,9 +458,10 @@ export function AnimationStudioStage({
   const [live3dTurntable, setLive3dTurntable] = useState(false)
   const [live3dScrub, setLive3dScrub] = useState<number | null>(null)
   const [live3dTime, setLive3dTime] = useState<{ t: number; dur: number }>({ t: 0, dur: 1 })
+  const isHdSmooth = processConfig.outputMode === 'hd_smooth'
   const [theme, setTheme] = useState<ArenaTheme>('meadow')
   const [scale, setScale] = useState<number>(() =>
-    frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
+    frameSize >= 512 ? 0.5 : frameSize >= 256 ? 1 : frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
   )
   const [showShadow, setShowShadow] = useState(true)
   const [showHitbox, setShowHitbox] = useState(false)
@@ -469,7 +481,9 @@ export function AnimationStudioStage({
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {
-    setScale(frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4)
+    setScale(
+      frameSize >= 512 ? 0.5 : frameSize >= 256 ? 1 : frameSize >= 96 ? 2 : frameSize >= 48 ? 3 : 4
+    )
   }, [frameSize])
 
   // Pre-render static sandbox arena background once per theme
@@ -604,6 +618,34 @@ export function AnimationStudioStage({
       setTreadmillWalking(true)
     }
   }
+
+  // Track which directions actually contain visible pixels for the current action
+  const populatedDirs = useMemo(() => {
+    const out: Direction8[] = []
+    for (const dir of DIRECTIONS_8) {
+      const frames = framesByDir[dir]
+      if (frames && frames.some((f) => getOpaqueBBox(f) !== null)) {
+        out.push(dir)
+      }
+    }
+    return out
+  }, [framesByDir])
+  const populatedDirsKey = populatedDirs.join(',')
+
+  // When switching character or action, if the currently focused direction is empty
+  // while another direction has visible frames (e.g. single-direction E trial run),
+  // automatically focus a populated direction so the stage never looks blank.
+  useEffect(() => {
+    if (populatedDirs.length === 0) return
+    if (populatedDirs.includes(dirRef.current)) return
+    const preferred: Direction8 = populatedDirs.includes('S')
+      ? 'S'
+      : populatedDirs.includes('E')
+        ? 'E'
+        : populatedDirs[0]
+    dirRef.current = preferred
+    setCurrentDir(preferred)
+  }, [activeAction, characterName, populatedDirsKey])
 
   // Video viewer derived state
   const motionRenderStyle: MotionRenderStyle = config.motionRenderStyle || 'clay_mannequin'
@@ -826,7 +868,8 @@ export function AnimationStudioStage({
       }
 
       if (sprite) {
-        ctx.imageSmoothingEnabled = false
+        ctx.imageSmoothingEnabled = isHdSmooth
+        if (isHdSmooth) ctx.imageSmoothingQuality = 'high'
         ctx.drawImage(sprite, drawX, drawY, drawW, drawH)
       }
 
@@ -877,6 +920,7 @@ export function AnimationStudioStage({
     frameCount,
     fps,
     scale,
+    isHdSmooth,
     arenaBgCanvas,
     showShadow,
     showHitbox,
@@ -900,8 +944,8 @@ export function AnimationStudioStage({
   const activeTrimVideo = trimmingDir ? cachedVideos[trimmingDir] : undefined
 
   const genSummaryText = isOmniEngine
-    ? `${frameCount}帧 · ${config.videoResolution || '720p'} · ${MOTION_RENDER_STYLE_LABELS_ZH[motionRenderStyle]}`
-    : `${frameCount}帧 · 关键帧`
+    ? `Omni · ${config.videoResolution || '720p'} · ${frameCount}帧`
+    : `NB3 (${config.walkFrameCount === 4 ? '1K×2' : imageSize}) · ${frameCount}帧`
 
   const centerPadLabel =
     sandboxMode === 'live3d'
@@ -1025,7 +1069,7 @@ export function AnimationStudioStage({
               }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>生成设置</span>
+              <span>{isOmniEngine ? 'AI 生视频设置' : 'AI 生图设置'}</span>
               <span className="hidden font-mono text-[11px] text-slate-400 tabular-nums md:inline">
                 · {genSummaryText}
               </span>
@@ -1041,13 +1085,11 @@ export function AnimationStudioStage({
                 type="button"
                 disabled={busy}
                 onClick={() => void onGenerateDirections(['E'])}
-                title={`先低成本试跑侧面 E（约 $${perDirCostUsd.toFixed(2)}），满意再补齐其余方向`}
+                title={`${engineKindLabel}：先低成本试跑侧面 E（预估 ${perDirCostLabel}），满意再补齐其余方向`}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="tabular-nums">
-                  试跑侧面 E (~${perDirCostUsd.toFixed(2)})
-                </span>
+                <span className="tabular-nums">试跑侧面 E ({perDirCostLabel})</span>
               </button>
             )}
 
@@ -1055,6 +1097,11 @@ export function AnimationStudioStage({
               type="button"
               disabled={busy}
               onClick={() => void onGenerateDirections(remainingDirs)}
+              title={
+                demoMode
+                  ? '重新加载当前范例动作帧'
+                  : `${engineKindLabel}（${isOmniEngine ? 'Gemini Omni 1.2 Flash' : 'Nano Banana 3'}）：生成 ${remainingDirs.length} 个主方向，预估总费用 ${formatUsdApprox(remainingDirs.length * perDirCostUsd)}`
+              }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy ? (
@@ -1069,8 +1116,8 @@ export function AnimationStudioStage({
                     {demoMode
                       ? '重新加载范例'
                       : remainingDirs.length < canonicalDirs.length
-                        ? `补齐其余 ${remainingDirs.length} 向 (~$${(remainingDirs.length * perDirCostUsd).toFixed(2)})`
-                        : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (~$${(canonicalDirs.length * perDirCostUsd).toFixed(2)})`}
+                        ? `补齐其余 ${remainingDirs.length} 向 (${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
+                        : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`}
                   </span>
                 </>
               )}
@@ -1099,19 +1146,31 @@ export function AnimationStudioStage({
           </div>
         )}
 
-        {/* Progressive-Disclosure Generation Settings & Tools Drawer */}
+        {/* Progressive-Disclosure AI Generation Settings & Tools Drawer */}
         {genSettingsOpen && (
           <div className="space-y-3 border-t border-slate-800/80 pt-3">
+            {/* Explicit Scope Banner: AI Generation vs Local $0 Post-Processing */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-1.5 text-[11px]">
+              <span className="font-mono font-semibold text-cyan-200">
+                {isOmniEngine
+                  ? 'AI 生视频参数 · Gemini Omni 1.2 Flash'
+                  : `AI 关键帧生图参数 · Nano Banana 3 (${config.walkFrameCount === 4 ? '1K×2' : imageSize})`}
+              </span>
+              <span className="text-slate-300">
+                仅点击「试跑 / 生成 / 重刷」时调用 AI 计费；改输出尺寸、抠图、锁色请用右侧「后期精修 ($0)」
+              </span>
+            </div>
+
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5">
               {/* Frame Count & Engine */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium text-slate-400">帧数与引擎</span>
+                <span className="text-xs font-medium text-slate-400">动作生成引擎</span>
                 <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5">
                   {(
                     [
-                      { count: 8 as WalkFrameCount, label: '8帧 · 视频' },
-                      { count: 6 as WalkFrameCount, label: '6帧 · 关键帧' },
-                      { count: 4 as WalkFrameCount, label: '4帧 · 复古' },
+                      { count: 8 as WalkFrameCount, label: '8帧 · AI 生视频 (Omni)' },
+                      { count: 6 as WalkFrameCount, label: '6帧 · AI 生图 (NB3)' },
+                      { count: 4 as WalkFrameCount, label: '4帧 · AI 生图 (NB3)' },
                     ] as const
                   ).map((opt) => {
                     const active = config.walkFrameCount === opt.count
@@ -1140,21 +1199,21 @@ export function AnimationStudioStage({
                 </div>
                 {activeAction !== 'walk' && config.walkFrameCount !== 8 && (
                   <span className="text-[11px] text-amber-300">
-                    「{actionLabelShort}」固定走视频引擎并抽 {frameCount} 帧
+                    「{actionLabelShort}」固定走 AI 生视频引擎并抽 {frameCount} 帧
                   </span>
                 )}
               </div>
 
-              {/* Video Quality + Free Constraints */}
-              {isOmniEngine && (
+              {/* AI Video Parameters (Omni) vs AI Keyframe Image Note (Nano Banana 3) */}
+              {isOmniEngine ? (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-slate-400">视频画质</span>
+                    <span className="text-xs font-medium text-slate-400">AI 生视频画质</span>
                     <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5">
                       {(
                         [
-                          { id: '720p', label: '720p 高清', sub: '~$0.21' },
-                          { id: '360p', label: '360p 省流', sub: '~$0.07' },
+                          { id: '720p', label: '720p 高清', sub: `${video720CostLabel}/向` },
+                          { id: '360p', label: '360p 省流', sub: `${video360CostLabel}/向` },
                         ] as const
                       ).map((opt) => {
                         const active = (config.videoResolution || '720p') === opt.id
@@ -1187,7 +1246,7 @@ export function AnimationStudioStage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-slate-400">免费辅助约束</span>
+                    <span className="text-xs font-medium text-slate-400">视频引导约束 ($0)</span>
                     <button
                       type="button"
                       disabled={busy}
@@ -1198,7 +1257,7 @@ export function AnimationStudioStage({
                           useMultiViewVideoRef: !(config.useMultiViewVideoRef ?? true),
                         })
                       }
-                      title="自动附加正/侧/背三视图锁人设，减少细节漂移"
+                      title="免费附加正/侧/背三视图锁人设，减少细节漂移"
                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
                         (config.useMultiViewVideoRef ?? true)
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
@@ -1219,7 +1278,7 @@ export function AnimationStudioStage({
                           useMotionTemplate: !(config.useMotionTemplate ?? true),
                         })
                       }
-                      title="自动附加 3 秒 3D 木偶动作模板，统一 8 向步频与姿态"
+                      title="免费附加 3 秒 3D 木偶动作模板，统一 8 向步频与姿态"
                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
                         (config.useMotionTemplate ?? true)
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
@@ -1257,6 +1316,17 @@ export function AnimationStudioStage({
                     )}
                   </div>
                 </>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                  <span className="rounded border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 font-mono text-[11px] tabular-nums">
+                    {config.walkFrameCount === 4
+                      ? `AI 生图 · 每向 2 张 1K 透明关键帧 (${perDirCostLabel}/向)`
+                      : `AI 生图 · 每向 1 张 ${imageSize} 透明精灵条带 (${perDirCostLabel}/向)`}
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    不调用视频模型；生成后同样可在右侧 $0 实时调后期
+                  </span>
+                </div>
               )}
             </div>
 
@@ -1266,8 +1336,8 @@ export function AnimationStudioStage({
                 <span>
                   当前模式：{DIRECTION_MODE_LABELS_ZH[config.directionMode]}
                   {activeMotionMeta ? ` · ${MOTION_LOOP_LABELS_ZH[activeMotionMeta.loopMode]}` : ''}
-                  {config.sourceRenderMode === 'hd_cel'
-                    ? ` · ${SOURCE_RENDER_LABELS_ZH.hd_cel}`
+                  {config.sourceRenderMode && config.sourceRenderMode !== 'native_pixel'
+                    ? ` · ${SOURCE_RENDER_LABELS_ZH[config.sourceRenderMode]}`
                     : ''}
                 </span>
                 <button
@@ -1285,10 +1355,10 @@ export function AnimationStudioStage({
                   type="button"
                   onClick={() => triggerVideoImport(effectiveVideoDir)}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-slate-600 hover:text-white"
-                  title="导入外部生成的 MP4 视频，在本地免费自动抽帧"
+                  title="本地免费 ($0) 导入外部生成的 MP4 视频并自动抽帧"
                 >
                   <Upload className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                  <span>导入本地 MP4 ({effectiveVideoDir})</span>
+                  <span>导入本地 MP4 ({effectiveVideoDir} · $0)</span>
                 </button>
 
                 <button
@@ -1298,7 +1368,7 @@ export function AnimationStudioStage({
                   title={
                     demoMode
                       ? '切换到顶部「AI 实时」模式可运行 AI 视觉质检'
-                      : '检查 8 方位外观一致性与轮廓清晰度'
+                      : '调用 Gemini 4 视觉检查 8 方位外观一致性与轮廓清晰度（预估 <$0.01）'
                   }
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors duration-150 hover:border-amber-400/50 disabled:cursor-not-allowed disabled:opacity-45"
                 >
@@ -1307,7 +1377,9 @@ export function AnimationStudioStage({
                   ) : (
                     <ShieldCheck className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
                   )}
-                  <span>{qaBusy ? '质检中…' : 'AI 视觉质检'}</span>
+                  <span className="tabular-nums">
+                    {qaBusy ? '质检中…' : demoMode ? 'AI 视觉质检' : 'AI 视觉质检 (<$0.01)'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1362,9 +1434,10 @@ export function AnimationStudioStage({
                     <button
                       type="button"
                       onClick={() => void onGenerateDirections([dir])}
-                      className="ml-1 cursor-pointer rounded bg-rose-500/25 px-1.5 py-0.5 text-[11px] font-semibold text-rose-100 transition-colors duration-150 hover:bg-rose-500/40"
+                      title={`使用 ${engineKindLabel} 重试 ${dir} 方向（预估 ${perDirCostLabel}）`}
+                      className="ml-1 cursor-pointer rounded bg-rose-500/25 px-1.5 py-0.5 text-[11px] font-semibold text-rose-100 tabular-nums transition-colors duration-150 hover:bg-rose-500/40"
                     >
-                      重试
+                      重试 ({perDirCostLabel})
                     </button>
                   )}
                 </div>
@@ -1485,7 +1558,7 @@ export function AnimationStudioStage({
                   }`}
                 >
                   <Film className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>原始视频</span>
+                  <span>AI 原视频</span>
                   {cachedVideoDirs.length > 0 && (
                     <span className="rounded bg-emerald-500/20 px-1 py-0.5 font-mono text-[10px] leading-none text-emerald-300 tabular-nums">
                       {cachedVideoDirs.length}/{canonicalDirs.length}
@@ -1770,7 +1843,7 @@ export function AnimationStudioStage({
                   ref={canvasRef}
                   width={640}
                   height={360}
-                  className="pixel-crisp block h-auto w-full"
+                  className={`${isHdSmooth ? '' : 'pixel-crisp '}block h-auto w-full`}
                 />
               </div>
             )}
@@ -1996,8 +2069,9 @@ export function AnimationStudioStage({
                       <input
                         id="sandbox-scale"
                         type="range"
-                        min={1}
-                        max={5}
+                        min={frameSize >= 256 ? 0.5 : 1}
+                        max={frameSize >= 256 ? 2 : 5}
+                        step={frameSize >= 256 ? 0.25 : 1}
                         value={scale}
                         aria-valuetext={`${scale} 倍`}
                         onChange={(e) => setScale(Number(e.target.value))}
@@ -2113,15 +2187,18 @@ export function AnimationStudioStage({
             </div>
           </section>
 
-          {/* 2. 8-Direction x N-Frame Sequence Matrix */}
+          {/* 2. 8-Direction x N-Frame Sequence Matrix (Post-Processed Sprites) */}
           <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-baseline gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-semibold text-white">
                   8 方向 × {frameCount} 帧序列
                 </h2>
+                <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 tabular-nums">
+                  本地后期 {frameSize}px · $0
+                </span>
                 <span className="text-xs text-slate-400">
-                  点左侧缩略图切朝向，点任意单帧进像素修补
+                  点缩略图切朝向，点单帧修补；调分辨率/抠图请用右侧「后期精修 ($0)」
                 </span>
               </div>
               <button
@@ -2158,7 +2235,7 @@ export function AnimationStudioStage({
                     }`}
                   >
                     {/* Animated Preview + Row Actions */}
-                    <div className="flex w-46 shrink-0 items-center gap-2">
+                    <div className="flex w-52 shrink-0 items-center gap-2">
                       <button
                         type="button"
                         onClick={() => focusSandboxDirection(dir)}
@@ -2175,6 +2252,7 @@ export function AnimationStudioStage({
                           playing={matrixPlaying}
                           fps={fps}
                           size={48}
+                          smooth={isHdSmooth}
                         />
                       </button>
 
@@ -2200,6 +2278,7 @@ export function AnimationStudioStage({
                                 type="button"
                                 disabled={busy || isRunning}
                                 onClick={() => void onGenerateDirections([dir])}
+                                title={`调用 ${engineKindLabel} 单独重新生成 ${dir} 方向（预估 ${perDirCostLabel}）`}
                                 className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700/80 bg-[#111622] px-1.5 py-0.5 text-[10px] text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
                               >
                                 {isRunning ? (
@@ -2207,7 +2286,9 @@ export function AnimationStudioStage({
                                 ) : (
                                   <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
                                 )}
-                                <span>重刷</span>
+                                <span className="tabular-nums">
+                                  {isRunning ? '生成中…' : `重刷 ${perDirCostLabel}`}
+                                </span>
                               </button>
                             )}
 
@@ -2217,7 +2298,7 @@ export function AnimationStudioStage({
                                   type="button"
                                   onClick={() => openVideoViewer(dir, 'ai')}
                                   className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-cyan-500/40 bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20"
-                                  title={`在上方播放 ${dir} 方向原视频`}
+                                  title={`在上方播放 ${dir} 方向 AI 原视频`}
                                 >
                                   <Film className="h-2.5 w-2.5" aria-hidden="true" />
                                   <span>原视频</span>
@@ -2225,11 +2306,11 @@ export function AnimationStudioStage({
                                 <button
                                   type="button"
                                   onClick={() => setTrimmingDir(dir)}
-                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 text-[10px] font-medium text-slate-200 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200"
-                                  title="免费从已缓存视频重新截取循环区间"
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 transition-colors duration-150 hover:bg-emerald-500/20"
+                                  title="本地免费 ($0) 从已缓存 AI 原视频重新截取循环区间，不重新生视频"
                                 >
                                   <Scissors className="h-2.5 w-2.5" aria-hidden="true" />
-                                  <span>重抽</span>
+                                  <span>重抽 $0</span>
                                 </button>
                               </>
                             ) : (
@@ -2272,6 +2353,7 @@ export function AnimationStudioStage({
                             <PixelCanvas
                               buffer={frameBuf}
                               displaySize={frameCount >= 8 ? 42 : 50}
+                              smooth={isHdSmooth}
                             />
                             <span className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
                               F{fIdx + 1}

@@ -12,12 +12,14 @@ import {
 import {
   DIRECTION_LABELS_ZH,
   DIRECTIONS_8,
+  OUTPUT_RENDER_LABELS_ZH,
   VERTICAL_ALIGN_LABELS_ZH,
   type ActionType,
   type CharacterBible,
   type ChromaKeyColor,
   type Direction8,
   type MotionClipMeta,
+  type OutputRenderMode,
   type PixelProcessConfig,
   type SpriteSize,
   type SyncExportConfig,
@@ -162,7 +164,8 @@ export function StudioInspectorPanel({
   const handleExportGif = () => {
     setExporting('gif')
     try {
-      const blob = encodeAnimatedGifBlob(framesByDir[gifDir] || [], fps, 4)
+      const gifScale = frameSize >= 256 ? 1 : frameSize >= 128 ? 2 : 4
+      const blob = encodeAnimatedGifBlob(framesByDir[gifDir] || [], fps, gifScale)
       triggerDownloadBlob(blob, `${slug}_${activeAction}_${gifDir.toLowerCase()}.gif`)
     } finally {
       setExporting(null)
@@ -213,6 +216,9 @@ export function StudioInspectorPanel({
     }
   }
 
+  const isHdSmooth = processConfig.outputMode === 'hd_smooth'
+  const sizeOptions: SpriteSize[] = isHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
+
   // L-005: Always compute both width and height from one unified scale factor to preserve aspect ratio
   const previewScale = Math.min(
     240 / Math.max(1, masterSheet.height),
@@ -257,7 +263,10 @@ export function StudioInspectorPanel({
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>像素精修</span>
+            <span>后期精修</span>
+            <span className="rounded bg-emerald-500/15 px-1 py-0.5 font-mono text-[10px] leading-none text-emerald-300">
+              $0
+            </span>
           </button>
         </div>
 
@@ -274,14 +283,15 @@ export function StudioInspectorPanel({
                   8×{frameCount} 透明精灵总表
                 </h2>
                 <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {masterSheet.width}×{masterSheet.height}px · {palette.length} 色
+                  {masterSheet.width}×{masterSheet.height}px ·{' '}
+                  {isHdSmooth ? '高清柔边真彩' : `${palette.length} 色`}
                 </span>
               </div>
 
               <div className="studio-scroll flex max-h-[272px] items-center justify-center overflow-auto rounded-lg border border-slate-800 pixel-checker p-3">
                 <canvas
                   ref={sheetPreviewRef}
-                  className="pixel-crisp block rounded border border-white/10"
+                  className={`${isHdSmooth ? '' : 'pixel-crisp '}block rounded border border-white/10`}
                   style={{
                     width: Math.round(masterSheet.width * previewScale),
                     height: Math.round(masterSheet.height * previewScale),
@@ -494,15 +504,76 @@ export function StudioInspectorPanel({
             </div>
           </div>
         ) : (
-          /* Tab 2: Real-Time True-Pixel Post-Processing Engine (flattened sections) */
+          /* Tab 2: Real-Time Local Post-Processing Engine ($0, never modifies AI raw assets) */
           <div
             role="tabpanel"
             aria-labelledby="inspector-tab-pixel"
             className="space-y-4"
           >
-            <p className="text-xs text-slate-400">
-              所有调节都在本地实时生效（零费用），左侧预览与序列帧会同步更新。
-            </p>
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-xs">
+              <div className="font-semibold text-emerald-200">
+                本地后期处理（$0 · 实时重算）
+              </div>
+              <p className="mt-0.5 leading-relaxed text-slate-300">
+                仅对已生成的 AI 原图 / 原视频做缩放、抠图、锁色与对齐，绝不会重新调用 AI 或修改原始底片，左侧预览与导出同步生效。
+              </p>
+            </div>
+
+            {/* Section 0: Output Pipeline Mode (Pixel Grid vs Smooth Non-Pixel HD 2D) */}
+            <div className="space-y-2 border-t border-slate-800/80 pt-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-100">后期输出模式</span>
+                <span className="text-[11px] text-slate-500">随时免费互切</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['pixel', 'hd_smooth'] as OutputRenderMode[]).map((mode) => {
+                  const active = (processConfig.outputMode || 'pixel') === mode
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        onProcessConfigChange(
+                          mode === 'hd_smooth'
+                            ? {
+                                ...processConfig,
+                                outputMode: 'hd_smooth',
+                                quantizeToGrid: false,
+                                lockGlobalPalette: false,
+                                addOutline: false,
+                                targetSize:
+                                  processConfig.targetSize >= 128 ? processConfig.targetSize : 256,
+                                footMarginPx: processConfig.targetSize >= 256 ? 4 : 2,
+                              }
+                            : {
+                                ...processConfig,
+                                outputMode: 'pixel',
+                                quantizeToGrid: true,
+                                lockGlobalPalette: true,
+                                targetSize:
+                                  processConfig.targetSize <= 128 ? processConfig.targetSize : 96,
+                                footMarginPx: 2,
+                              }
+                        )
+                      }
+                      className={`cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-colors duration-150 ${
+                        active
+                          ? mode === 'hd_smooth'
+                            ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-100'
+                            : 'border-cyan-400/70 bg-cyan-500/18 text-cyan-100'
+                          : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{OUTPUT_RENDER_LABELS_ZH[mode]}</div>
+                      <div className="mt-0.5 text-[10px] opacity-80">
+                        {mode === 'hd_smooth' ? '保留柔边真彩 · 128~512px' : '像素网格锁色 · 32~128px'}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
 
             {/* Section 1: Chroma Key & Despill */}
             <div className="space-y-3 border-t border-slate-800/80 pt-3.5">
@@ -605,11 +676,15 @@ export function StudioInspectorPanel({
             <div className="space-y-3 border-t border-slate-800/80 pt-3.5">
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-100">输出像素分辨率</span>
-                  <span className="text-[11px] text-slate-500">本地实时重采样</span>
+                  <span className="text-xs font-semibold text-slate-100">
+                    {isHdSmooth ? '输出高清尺寸' : '输出像素分辨率'}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {isHdSmooth ? '预乘 Alpha 平滑缩放' : '本地实时重采样'}
+                  </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {([32, 48, 64, 96, 128] as SpriteSize[]).map((sz) => (
+                <div className={`grid gap-1.5 ${isHdSmooth ? 'grid-cols-3' : 'grid-cols-5'}`}>
+                  {sizeOptions.map((sz) => (
                     <button
                       key={sz}
                       type="button"
@@ -623,40 +698,42 @@ export function StudioInspectorPanel({
                           : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {sz}
+                      {sz}px
                     </button>
                   ))}
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-slate-400">缩放采样方式</span>
-                <div className="flex gap-1">
-                  {(
-                    [
-                      { id: 'majority', label: '多数投票' },
-                      { id: 'median', label: '中值' },
-                      { id: 'center', label: '中心' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      aria-pressed={processConfig.sampleMethod === m.id}
-                      onClick={() =>
-                        onProcessConfigChange({ ...processConfig, sampleMethod: m.id })
-                      }
-                      className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] transition-colors duration-150 ${
-                        processConfig.sampleMethod === m.id
-                          ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
-                          : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+              {!isHdSmooth && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-slate-400">缩放采样方式</span>
+                  <div className="flex gap-1">
+                    {(
+                      [
+                        { id: 'majority', label: '多数投票' },
+                        { id: 'median', label: '中值' },
+                        { id: 'center', label: '中心' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        aria-pressed={processConfig.sampleMethod === m.id}
+                        onClick={() =>
+                          onProcessConfigChange({ ...processConfig, sampleMethod: m.id })
+                        }
+                        className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] transition-colors duration-150 ${
+                          processConfig.sampleMethod === m.id
+                            ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
+                            : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               <label className="flex cursor-pointer items-center justify-between pt-1 text-xs font-medium text-slate-200">
                 <span>统一核心身高与脚底对齐</span>
@@ -743,85 +820,91 @@ export function StudioInspectorPanel({
               )}
             </div>
 
-            {/* Section 3: Global Palette Lock + 1px Auto Outline */}
-            <div className="space-y-3 border-t border-slate-800/80 pt-3.5">
-              <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-100">
-                <span>全 8 方向统一锁色</span>
-                <input
-                  type="checkbox"
-                  checked={processConfig.lockGlobalPalette}
-                  onChange={(e) =>
-                    onProcessConfigChange({
-                      ...processConfig,
-                      lockGlobalPalette: e.target.checked,
-                    })
-                  }
-                  className="h-4 w-4 cursor-pointer accent-cyan-400"
-                />
-              </label>
-
-              {processConfig.lockGlobalPalette && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-xs">
-                    <label htmlFor="pixel-max-colors" className="text-slate-400">
-                      最大颜色数
-                    </label>
-                    <span className="font-mono text-cyan-300 tabular-nums">
-                      {processConfig.maxColors} 色
-                    </span>
-                  </div>
+            {/* Section 3: Global Palette Lock + 1px Auto Outline (Pixel mode only) */}
+            {isHdSmooth ? (
+              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-2.5 text-[11px] leading-relaxed text-emerald-200/90">
+                当前为「高清柔边 2D」模式：保留完整 24-bit 真彩与连续透明通道（Nano Banana 3 原生 RGBA + Omni 视频柔边去溢色），跳过像素锁色与 1px 硬描边。
+              </div>
+            ) : (
+              <div className="space-y-3 border-t border-slate-800/80 pt-3.5">
+                <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-100">
+                  <span>全 8 方向统一锁色</span>
                   <input
-                    id="pixel-max-colors"
-                    type="range"
-                    min={8}
-                    max={64}
-                    step={2}
-                    value={processConfig.maxColors}
-                    aria-valuetext={`${processConfig.maxColors} 色`}
+                    type="checkbox"
+                    checked={processConfig.lockGlobalPalette}
                     onChange={(e) =>
                       onProcessConfigChange({
                         ...processConfig,
-                        maxColors: Number(e.target.value),
+                        lockGlobalPalette: e.target.checked,
                       })
                     }
+                    className="h-4 w-4 cursor-pointer accent-cyan-400"
                   />
-                </div>
-              )}
+                </label>
 
-              <label className="flex cursor-pointer items-center justify-between text-xs font-medium text-slate-200">
-                <span>自动补齐 1px 硬轮廓描边</span>
-                <input
-                  type="checkbox"
-                  checked={processConfig.addOutline}
-                  onChange={(e) =>
-                    onProcessConfigChange({
-                      ...processConfig,
-                      addOutline: e.target.checked,
-                    })
-                  }
-                  className="h-4 w-4 cursor-pointer accent-cyan-400"
-                />
-              </label>
+                {processConfig.lockGlobalPalette && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <label htmlFor="pixel-max-colors" className="text-slate-400">
+                        最大颜色数
+                      </label>
+                      <span className="font-mono text-cyan-300 tabular-nums">
+                        {processConfig.maxColors} 色
+                      </span>
+                    </div>
+                    <input
+                      id="pixel-max-colors"
+                      type="range"
+                      min={8}
+                      max={64}
+                      step={2}
+                      value={processConfig.maxColors}
+                      aria-valuetext={`${processConfig.maxColors} 色`}
+                      onChange={(e) =>
+                        onProcessConfigChange({
+                          ...processConfig,
+                          maxColors: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                )}
 
-              {palette.length > 0 && (
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex justify-between text-[11px] text-slate-400">
-                    <span>当前生效调色板</span>
-                    <span className="font-mono tabular-nums">{palette.length} 色</span>
+                <label className="flex cursor-pointer items-center justify-between text-xs font-medium text-slate-200">
+                  <span>自动补齐 1px 硬轮廓描边</span>
+                  <input
+                    type="checkbox"
+                    checked={processConfig.addOutline}
+                    onChange={(e) =>
+                      onProcessConfigChange({
+                        ...processConfig,
+                        addOutline: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 cursor-pointer accent-cyan-400"
+                  />
+                </label>
+
+                {palette.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex justify-between text-[11px] text-slate-400">
+                      <span>当前生效调色板</span>
+                      <span className="font-mono tabular-nums">{palette.length} 色</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {palette.slice(0, 48).map((hex) => (
+                        <span
+                          key={hex}
+                          title={hex}
+                          className="h-3.5 w-3.5 rounded-xs border border-white/15"
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-1">
-                    {palette.slice(0, 48).map((hex) => (
-                      <span
-                        key={hex}
-                        title={hex}
-                        className="h-3.5 w-3.5 rounded-xs border border-white/15"
-                        style={{ backgroundColor: hex }}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

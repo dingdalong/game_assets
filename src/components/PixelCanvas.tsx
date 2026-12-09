@@ -8,12 +8,14 @@ interface PixelCanvasProps {
   showGrid?: boolean
   showBaseline?: boolean
   footMarginPx?: number
+  /** Enable smooth anti-aliased scaling for non-pixel HD 2D sprites */
+  smooth?: boolean
 }
 
 /**
- * Razor-sharp pixel-art renderer that draws a PixelBuffer onto a scaled canvas
- * with `imageSmoothingEnabled = false` and optional pixel-grid + foot-baseline overlays.
- * Memoized and reuses a persistent offscreen canvas to avoid GC churn.
+ * Dual-mode sprite renderer that draws a PixelBuffer onto a scaled canvas:
+ * - Pixel mode (`!smooth`): `imageSmoothingEnabled = false` + optional pixel grid
+ * - Non-pixel HD 2D mode (`smooth`): high-quality anti-aliased rendering with continuous alpha
  */
 export const PixelCanvas = memo(function PixelCanvas({
   buffer,
@@ -22,6 +24,7 @@ export const PixelCanvas = memo(function PixelCanvas({
   showGrid = false,
   showBaseline = false,
   footMarginPx = 2,
+  smooth = false,
 }: PixelCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const offscreenRef = useRef<HTMLCanvasElement | null>(null)
@@ -48,7 +51,10 @@ export const PixelCanvas = memo(function PixelCanvas({
       0
     )
 
-    ctx.imageSmoothingEnabled = false
+    ctx.imageSmoothingEnabled = smooth
+    if (smooth) {
+      ctx.imageSmoothingQuality = 'high'
+    }
     const scale = Math.min(canvas.width / buffer.width, canvas.height / buffer.height)
     const drawW = Math.floor(buffer.width * scale)
     const drawH = Math.floor(buffer.height * scale)
@@ -56,7 +62,7 @@ export const PixelCanvas = memo(function PixelCanvas({
     const oy = Math.floor((canvas.height - drawH) / 2)
     ctx.drawImage(off, ox, oy, drawW, drawH)
 
-    if (showGrid && scale >= 4) {
+    if (showGrid && !smooth && scale >= 4) {
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)'
       ctx.lineWidth = 1
       for (let x = 0; x <= buffer.width; x++) {
@@ -87,14 +93,14 @@ export const PixelCanvas = memo(function PixelCanvas({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [buffer, displaySize, showGrid, showBaseline, footMarginPx])
+  }, [buffer, displaySize, showGrid, showBaseline, footMarginPx, smooth])
 
   return (
     <canvas
       ref={canvasRef}
       width={displaySize}
       height={displaySize}
-      className={`pixel-crisp block ${className}`}
+      className={`${smooth ? '' : 'pixel-crisp '}block ${className}`}
       style={{ width: displaySize, height: displaySize }}
     />
   )

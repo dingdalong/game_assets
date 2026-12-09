@@ -48,7 +48,7 @@ export const DIRECTION_ANGLES_EN: Record<Direction8, string> = {
   SE: 'three-quarter front-right view facing down-right (South-East)',
 }
 
-export type SpriteSize = 32 | 48 | 64 | 96 | 128
+export type SpriteSize = 32 | 48 | 64 | 96 | 128 | 256 | 512
 export type PixelTier = 'retro' | 'hd'
 export type PerspectiveMode = 'topdown_34' | 'isometric' | 'rpg_classic'
 
@@ -66,6 +66,34 @@ export type PixelArtStyle =
   | 'cyberpunk_neon'
   | 'chibi_cute'
   | 'gameboy_retro'
+  | 'anime_cel'
+  | 'hand_painted'
+  | 'chibi_vector'
+  | 'ink_wuxia'
+
+export const HD_2D_ART_STYLES: readonly PixelArtStyle[] = [
+  'anime_cel',
+  'hand_painted',
+  'chibi_vector',
+  'ink_wuxia',
+] as const
+
+export const PIXEL_ART_STYLES: readonly PixelArtStyle[] = [
+  'snes_16bit',
+  'gba_modern',
+  'hd_2d',
+  'dark_fantasy',
+  'cyberpunk_neon',
+  'chibi_cute',
+  'gameboy_retro',
+] as const
+
+export type OutputRenderMode = 'pixel' | 'hd_smooth'
+
+export const OUTPUT_RENDER_LABELS_ZH: Record<OutputRenderMode, string> = {
+  pixel: '像素化输出',
+  hd_smooth: '高清柔边 2D',
+}
 
 export type DirectionMode = 'mirror_5' | 'full_8'
 
@@ -76,13 +104,14 @@ export const DIRECTION_MODE_LABELS_ZH: Record<DirectionMode, string> = {
 
 export type WalkFrameCount = 4 | 6 | 8
 export type WalkEngineMode = 'video_omni' | 'keyframe_image'
-export type SourceRenderMode = 'native_pixel' | 'hd_cel'
+export type SourceRenderMode = 'native_pixel' | 'hd_cel' | 'hd_2d_art'
 export type MotionRenderStyle = 'clay_mannequin' | 'openpose'
 export type VerticalAlignMode = 'auto' | 'lock_feet' | 'preserve_arc'
 
 export const SOURCE_RENDER_LABELS_ZH: Record<SourceRenderMode, string> = {
   native_pixel: '原生像素直出',
   hd_cel: '高清平涂转像素',
+  hd_2d_art: '高清非像素 2D',
 }
 
 export const MOTION_RENDER_STYLE_LABELS_ZH: Record<MotionRenderStyle, string> = {
@@ -185,10 +214,7 @@ export const MOTION_LOOP_LABELS_ZH: Record<MotionLoopMode, string> = {
 
 export type ChromaKeyColor = '#FF00FF' | '#00FF00' | '#00FFFF'
 
-export type GeminiImageModel =
-  | 'gemini-nano-banana-2.1'
-  | 'gemini-3-pro-image'
-  | 'gemini-3.1-flash-lite-image'
+export type GeminiImageModel = 'gemini-nano-banana-3'
 
 export type GeminiTextModel =
   | 'gemini-4-hydrogen'
@@ -203,6 +229,74 @@ export interface ModelSettings {
   textModel: GeminiTextModel
   videoModel: GeminiVideoModel
   imageSize: '1K' | '2K'
+}
+
+/** Official unit price (USD) for a single gemini-nano-banana-3 image call */
+export function estimateImageUnitUsd(imageSize: '1K' | '2K'): number {
+  return imageSize === '2K' ? 0.0504 : 0.0336
+}
+
+/** Official unit price (USD) for a gemini-omni-1.2-flash video call */
+export function estimateVideoUnitUsd(
+  resolution: '360p' | '720p' | '1080p',
+  durationSec = 3
+): number {
+  const perSec = resolution === '360p' ? 0.023 : resolution === '1080p' ? 0.104 : 0.07
+  return Number((perSec * durationSec).toFixed(4))
+}
+
+/** Concise approximate USD label for generation buttons (e.g. "~$0.03", "~$0.21", "<$0.01") */
+export function formatUsdApprox(usd: number): string {
+  if (usd <= 0) return '$0'
+  if (usd < 0.01) return '<$0.01'
+  return `~$${usd.toFixed(2)}`
+}
+
+/** Normalize an AI-returned hex color (e.g. "F2F4F8", " #1E1C2A ") into canonical "#RRGGBB" */
+export function normalizeHexColor(raw: string): string {
+  const cleaned = raw.trim().replace(/^#+/, '')
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned) || /^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    return `#${cleaned.toUpperCase()}`
+  }
+  return raw.trim()
+}
+
+export interface HydratedProjectView {
+  step: 'concept' | 'turnaround' | 'studio'
+  action: ActionType
+  pinnedActions: ActionType[]
+}
+
+/**
+ * Pick the most meaningful studio step, pinned action tabs, and active action
+ * when loading a saved project so users always land on assets that actually exist.
+ */
+export function pickHydratedProjectView(manifest: ProjectManifest): HydratedProjectView {
+  const actionsWithFrames = Object.entries(manifest.assets?.actions || {})
+    .filter(([, dirMap]) => Object.keys(dirMap || {}).length > 0)
+    .map(([act]) => act)
+
+  const basePinned =
+    manifest.pinnedActions && manifest.pinnedActions.length > 0
+      ? [...manifest.pinnedActions]
+      : [...DEFAULT_STUDIO_ACTIONS]
+  const pinnedActions = [...basePinned]
+  for (const act of actionsWithFrames) {
+    if (!pinnedActions.includes(act)) pinnedActions.push(act)
+  }
+
+  const firstPopulatedPinned = pinnedActions.find((act) => actionsWithFrames.includes(act))
+  const action = firstPopulatedPinned || actionsWithFrames[0] || pinnedActions[0] || 'walk'
+
+  const anchors = manifest.assets?.anchors || {}
+  const hasTurnaround = Boolean(
+    manifest.assets?.hasTurnaround || (anchors.S && anchors.N && anchors.E)
+  )
+
+  const step: HydratedProjectView['step'] =
+    actionsWithFrames.length > 0 ? 'studio' : hasTurnaround ? 'turnaround' : 'concept'
+
+  return { step, action, pinnedActions }
 }
 
 export interface CharacterConfig {
@@ -243,7 +337,9 @@ export interface CharacterBible {
 }
 
 export interface PixelProcessConfig {
-  /** Enable automatic chroma-key floodfill background removal */
+  /** Post-processing pipeline mode: crisp retro/HD pixel grid vs smooth anti-aliased non-pixel 2D sprite */
+  outputMode?: OutputRenderMode
+  /** Enable automatic chroma-key floodfill background removal (skipped automatically for native transparent PNGs) */
   removeBackground: boolean
   /** Hex color used for background removal (or 'auto' to sample corners) */
   chromaHex: ChromaKeyColor | 'auto'

@@ -1,9 +1,10 @@
-import type {
-  CharacterBible,
-  CharacterConfig,
-  ChromaKeyColor,
-  ModelSettings,
-  QAFrameReport,
+import {
+  normalizeHexColor,
+  type CharacterBible,
+  type CharacterConfig,
+  type ChromaKeyColor,
+  type ModelSettings,
+  type QAFrameReport,
 } from '../../shared/types.js'
 import {
   createGeminiClient,
@@ -20,6 +21,14 @@ const STYLE_LABELS: Record<CharacterConfig['style'], string> = {
   cyberpunk_neon: 'cyberpunk sci-fi pixel art with sharp neon accent pixels and sleek silhouettes',
   chibi_cute: 'cute 2.5-head chibi JRPG pixel art (like Stardew Valley / MapleStory classic) with readable charm',
   gameboy_retro: 'authentic 8-bit/16-bit retro handheld pixel art with tight limited color palette and bold forms',
+  anime_cel:
+    'crisp 2D hand-drawn Japanese anime cel-shaded game character art (like Hades / Hollow Knight / Granblue Fantasy) with clean uniform dark ink outlines, vibrant 2-tone cel shading, expressive eyes, and unmistakable silhouette clarity',
+  hand_painted:
+    'rich stylized hand-painted 2D fantasy game character illustration (like Torchlight / Don\'t Starve / Vanillaware) with expressive painterly brushwork, volumetric soft shading, tactile armor/fabric textures, and clean crisp outer silhouette',
+  chibi_vector:
+    'polished 2.5-head cute chibi 2D vector game character art (modern mobile action RPG style) with smooth bold curved outlines, clean glossy highlights, vibrant cohesive colors, and charming readable silhouette',
+  ink_wuxia:
+    'elegant Chinese wuxia ink-wash and cel-shaded 2D game character art with fluid calligraphic brush linework, flowing silk robes, refined mineral pigment tones, and crisp readable outer contour',
 }
 
 const PERSPECTIVE_LABELS: Record<CharacterConfig['perspective'], string> = {
@@ -93,17 +102,22 @@ export async function buildCharacterBible(
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
 
+  const isHd2dArt = config.sourceRenderMode === 'hd_2d_art'
   const isHdCel = config.sourceRenderMode === 'hd_cel'
   const isHdPixel = config.spriteSize >= 64
-  const densityNote = isHdCel
-    ? `Source Render Mode: HIGH-RES 2D CEL-SHADED ANIME SPRITE ART (to be quantized cleanly into ${config.spriteSize}x${config.spriteSize} HD pixels downstream) — bold crisp uniform dark ink outlines, flat solid ungraded color fills, hard 2-tone cel shading (ZERO soft painterly airbrush gradients, ZERO thin sketchy pencil lines, ZERO intricate noisy filigree that turns muddy at ${config.spriteSize}px), 3.5 to 4-head heroic proportions, strong unmistakable silhouette, and 12 to 24 cohesive flat colors.`
-    : isHdPixel
-      ? `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical HD pixels (high-detail HD-2D / 32-bit modern indie pixel art like Octopath Traveler, Blasphemous, Metal Slug, or Owlboy — use 3.5 to 4-head heroic proportions, layered cloth folds, multi-tone metallic/hair shading ramps, expressive eyes/face, ornate weapon/armor trim, and 16 to 32 rich cohesive colors while keeping every pixel edge crisp with zero blur).`
-      : `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical retro pixels (classic compact 16-bit SNES/GBA silhouette — bold, iconic, readable forms with 8 to 16 tight colors; avoid microscopic noise that dissolves at ${config.spriteSize}px).`
+  const densityNote = isHd2dArt
+    ? `Source Render Mode: HIGH-RESOLUTION NON-PIXEL 2D GAME SPRITE ART (target ${config.spriteSize}x${config.spriteSize} smooth anti-aliased RGBA PNG — NO pixel art, NO pixel blocks, NO retro quantization!). Preserve rich expressive facial features, smooth crisp lineart or painterly brushwork matching the chosen theme, clean readable outer silhouette for transparent-background compositing, and ZERO ground shadows or background haze.`
+    : isHdCel
+      ? `Source Render Mode: HIGH-RES 2D CEL-SHADED ANIME SPRITE ART (to be quantized cleanly into ${config.spriteSize}x${config.spriteSize} HD pixels downstream) — bold crisp uniform dark ink outlines, flat solid ungraded color fills, hard 2-tone cel shading (ZERO soft painterly airbrush gradients, ZERO thin sketchy pencil lines, ZERO intricate noisy filigree that turns muddy at ${config.spriteSize}px), 3.5 to 4-head heroic proportions, strong unmistakable silhouette, and 12 to 24 cohesive flat colors.`
+      : isHdPixel
+        ? `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical HD pixels (high-detail HD-2D / 32-bit modern indie pixel art like Octopath Traveler, Blasphemous, Metal Slug, or Owlboy — use 3.5 to 4-head heroic proportions, layered cloth folds, multi-tone metallic/hair shading ramps, expressive eyes/face, ornate weapon/armor trim, and 16 to 32 rich cohesive colors while keeping every pixel edge crisp with zero blur).`
+        : `Target Game Sprite Resolution: ${config.spriteSize}x${config.spriteSize} logical retro pixels (classic compact 16-bit SNES/GBA silhouette — bold, iconic, readable forms with 8 to 16 tight colors; avoid microscopic noise that dissolves at ${config.spriteSize}px).`
 
-  const artRole = isHdCel
-    ? 'Principal 2D Cel-Shaded Game Character Art Director designing a clean anime sprite optimized for crisp pixel downsampling'
-    : 'Principal Pixel Art Director designing a game-ready 8-directional character sprite'
+  const artRole = isHd2dArt
+    ? 'Principal 2D Game Character Art Director designing a high-resolution non-pixel 8-directional character sprite'
+    : isHdCel
+      ? 'Principal 2D Cel-Shaded Game Character Art Director designing a clean anime sprite optimized for crisp pixel downsampling'
+      : 'Principal Pixel Art Director designing a game-ready 8-directional character sprite'
 
   const directive = `You are a ${artRole}.
 Convert the user's request into a strict, locked Character Bible JSON so an image generation model can reproduce the EXACT same character across all 8 compass angles and walk animation frames without drift.
@@ -163,16 +177,22 @@ Rules:
     silhouetteSummary: parsed.silhouetteSummary || 'Clear full-body pixel character silhouette',
     colorPalette:
       Array.isArray(parsed.colorPalette) && parsed.colorPalette.length > 0
-        ? parsed.colorPalette
+        ? parsed.colorPalette.map(normalizeHexColor)
         : ['#1E293B', '#E2E8F0', '#38BDF8', '#F59E0B', '#92400E', '#FDE68A'],
     outfitDetails: parsed.outfitDetails || parsed.englishPrompt || config.prompt,
     accessoriesAndWeapons: parsed.accessoriesAndWeapons || 'None',
-    proportionsNote: parsed.proportionsNote || `Readable proportions tailored for ${config.spriteSize}x${config.spriteSize} pixel grid`,
+    proportionsNote:
+      parsed.proportionsNote ||
+      (isHd2dArt
+        ? `Clean heroic 2D game proportions tailored for ${config.spriteSize}x${config.spriteSize} HD sprites`
+        : `Readable proportions tailored for ${config.spriteSize}x${config.spriteSize} pixel grid`),
     isAsymmetrical: Boolean(parsed.isAsymmetrical),
     recommendedChromaHex: validChroma,
     negativeConstraints:
       parsed.negativeConstraints ||
-      'cast shadow, ground shadow, checkerboard, gradient background, anti-aliased blur, text labels, UI frame',
+      (isHd2dArt
+        ? 'cast shadow, ground shadow, fake checkerboard, background scenery, pixelation, text labels, UI frame'
+        : 'cast shadow, ground shadow, checkerboard, gradient background, anti-aliased blur, text labels, UI frame'),
   }
 }
 
@@ -220,9 +240,9 @@ export async function evaluateSpriteSheetQA(
       },
       {
         type: 'text',
-        text: `Inspect this 8-direction pixel art walk sprite sheet (rows top-to-bottom are S, SW, W, NW, N, NE, E, SE; columns are walk animation frames) for character "${bible.name}".
+        text: `Inspect this 8-direction 2D game character animation sprite sheet (rows top-to-bottom are S, SW, W, NW, N, NE, E, SE; columns are animation frames) for character "${bible.name}".
 Expected character design: ${bible.englishPrompt}. Outfit: ${bible.outfitDetails}.
-Evaluate visual consistency, direction accuracy, walk motion smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
+Evaluate visual consistency, direction accuracy, animation smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
       },
     ]) as never,
     response_format: {

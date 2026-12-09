@@ -17,13 +17,17 @@ import {
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
   DIRECTIONS_8,
+  estimateImageUnitUsd,
+  formatUsdApprox,
   MIRROR_SOURCE,
   PERSPECTIVE_LABELS_ZH,
   SOURCE_RENDER_LABELS_ZH,
   type Direction8,
   type DirectionMode,
   type PerspectiveMode,
+  type PixelProcessConfig,
   type SourceRenderMode,
+  type SpriteSize,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { PixelCanvas } from './PixelCanvas'
@@ -33,10 +37,13 @@ interface TurnaroundStageProps {
   onDirectionModeChange: (mode: DirectionMode) => void
   perspective: PerspectiveMode
   sourceRenderMode: SourceRenderMode
+  imageSize?: '1K' | '2K'
   isAsymmetrical?: boolean
   rawTurnaroundSheetUrl: string | null
   processedAnchors: Partial<Record<Direction8, PixelBuffer>>
-  spriteSize: number
+  processConfig: PixelProcessConfig
+  onProcessConfigChange: (next: PixelProcessConfig) => void
+  smooth?: boolean
   demoMode: boolean
   busy: boolean
   busyLabel: string
@@ -66,10 +73,13 @@ export function TurnaroundStage({
   onDirectionModeChange,
   perspective,
   sourceRenderMode,
+  imageSize = '1K',
   isAsymmetrical = false,
   rawTurnaroundSheetUrl,
   processedAnchors,
-  spriteSize,
+  processConfig,
+  onProcessConfigChange,
+  smooth = false,
   demoMode,
   busy,
   busyLabel,
@@ -83,6 +93,14 @@ export function TurnaroundStage({
   const [showRawSheet, setShowRawSheet] = useState(false)
   const importRef = useRef<HTMLInputElement>(null)
 
+  const spriteSize = processConfig.targetSize
+  const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
+  const postSizeOptions: SpriteSize[] = postIsHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
+  const singleImageCostUsd = estimateImageUnitUsd(imageSize)
+  const singleCostLabel = formatUsdApprox(singleImageCostUsd)
+  const batchImageCount = directionMode === 'mirror_5' ? 4 : 7
+  const batchCostLabel = formatUsdApprox(batchImageCount * singleImageCostUsd)
+
   const canonicalDirs: Direction8[] =
     directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
   const readyCanonicalCount = canonicalDirs.filter((d) => Boolean(processedAnchors[d])).length
@@ -91,12 +109,15 @@ export function TurnaroundStage({
 
   return (
     <div className="space-y-4">
-      {/* Compact Stage Header & Controls */}
+      {/* Compact Stage Header & AI Image Generation Controls */}
       <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-base font-semibold text-white">8 方位站立锚点</h1>
+              <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-200 tabular-nums">
+                AI 生图 · Nano Banana 3 ({imageSize})
+              </span>
               <span
                 className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
                   hasAllAnchors
@@ -107,15 +128,15 @@ export function TurnaroundStage({
                 {hasAllAnchors && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
                 {readyTotalCount}/8 就绪
               </span>
-              <span className="rounded-md border border-slate-800 bg-[#0D111A] px-2 py-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-                {spriteSize}px · {PERSPECTIVE_LABELS_ZH[perspective].split(' ')[0]} ·{' '}
+              <span className="rounded-md border border-slate-800 bg-[#0D111A] px-2 py-0.5 font-mono text-[11px] text-slate-400">
+                {PERSPECTIVE_LABELS_ZH[perspective].split(' ')[0]} ·{' '}
                 {SOURCE_RENDER_LABELS_ZH[sourceRenderMode]}
               </span>
             </div>
             <p className="text-xs text-slate-400">
               {directionMode === 'mirror_5'
-                ? '生成 5 个主方向（S / SE / E / NE / N）并自动水平镜像左侧 3 向；任意单向不满意可单独重刷。'
-                : '8 个方向全部独立生成，保留左右手持武器与肩甲差异；任意单向不满意可单独重刷。'}
+                ? '复用正面 S 底片，调用 AI 生图生成 4 个主方向（SE / E / NE / N）并免费镜像其余 3 向；仅点「生成 / 重刷」时计费。'
+                : '复用正面 S 底片，调用 AI 生图独立生成其余 7 个方向，保留左右手武器与肩甲差异；仅点「生成 / 重刷」时计费。'}
             </p>
           </div>
 
@@ -123,7 +144,7 @@ export function TurnaroundStage({
             {/* Direction Mode Switch */}
             <div
               role="group"
-              aria-label="方位生成策略"
+              aria-label="AI 方位生图策略"
               className="flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
             >
               <button
@@ -131,7 +152,7 @@ export function TurnaroundStage({
                 disabled={busy}
                 aria-pressed={directionMode === 'mirror_5'}
                 onClick={() => onDirectionModeChange('mirror_5')}
-                title="生成 5 个主方向并水平镜像出其余 3 向，更省额度"
+                title={`AI 生成 4 张主方向并免费镜像 3 向，预估 ${formatUsdApprox(4 * singleImageCostUsd)}`}
                 className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
                   directionMode === 'mirror_5'
                     ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
@@ -139,13 +160,14 @@ export function TurnaroundStage({
                 }`}
               >
                 {DIRECTION_MODE_LABELS_ZH.mirror_5}
+                <span className="ml-1 font-mono text-[10px] opacity-75">4张</span>
               </button>
               <button
                 type="button"
                 disabled={busy}
                 aria-pressed={directionMode === 'full_8'}
                 onClick={() => onDirectionModeChange('full_8')}
-                title="8 个方向全部独立生成，适合非对称武器或肩甲"
+                title={`AI 独立生成其余 7 向（含非对称细节），预估 ${formatUsdApprox(7 * singleImageCostUsd)}`}
                 className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
                   directionMode === 'full_8'
                     ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
@@ -153,6 +175,7 @@ export function TurnaroundStage({
                 }`}
               >
                 {DIRECTION_MODE_LABELS_ZH.full_8}
+                <span className="ml-1 font-mono text-[10px] opacity-75">7张</span>
               </button>
             </div>
 
@@ -171,7 +194,7 @@ export function TurnaroundStage({
               type="button"
               onClick={() => importRef.current?.click()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-slate-600 hover:text-white"
-              title="导入外部生成的 4:1 或 8:1 横排转向图"
+              title="免费 ($0) 导入外部生成的 4:1 或 8:1 横排转向图"
             >
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
               <span>导入转向图</span>
@@ -181,6 +204,11 @@ export function TurnaroundStage({
               type="button"
               disabled={busy}
               onClick={() => void onGenerateTurnaround()}
+              title={
+                demoMode
+                  ? '加载当前范例的 8 方位锚点'
+                  : `调用 Nano Banana 3 (${imageSize}) 生成 ${batchImageCount} 张转向锚点，预估费用 ${batchCostLabel}`
+              }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy ? (
@@ -191,7 +219,15 @@ export function TurnaroundStage({
               ) : (
                 <>
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{hasAllAnchors ? '重新生成全部锚点' : '一键生成 8 向锚点'}</span>
+                  <span className="tabular-nums">
+                    {demoMode
+                      ? hasAllAnchors
+                        ? '重新加载全部锚点'
+                        : '加载 8 向范例锚点'
+                      : hasAllAnchors
+                        ? `重新生成全部锚点 (${batchCostLabel})`
+                        : `一键生成 8 向锚点 (${batchCostLabel})`}
+                  </span>
                 </>
               )}
             </button>
@@ -228,36 +264,81 @@ export function TurnaroundStage({
         )}
       </section>
 
-      {/* Main Full-Width 3x3 Compass Workspace */}
+      {/* Main Full-Width 3x3 Compass Workspace (Local $0 Post-Processed Preview) */}
       <section className="rounded-xl border border-slate-800/90 bg-[#111622] p-4 sm:p-5">
-        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-white">8 方位罗盘检视</h2>
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-white">8 方位罗盘预览</h2>
+            <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 tabular-nums">
+              本地后期成品 · $0
+            </span>
             <span className="text-xs text-slate-400">
-              检查正、侧、背轮廓与身高比例是否一致
+              基于 AI 转向底片实时缩放对齐（不改原图）
             </span>
           </div>
-          {rawTurnaroundSheetUrl && (
-            <button
-              type="button"
-              onClick={() => setShowRawSheet((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1 text-xs font-medium text-cyan-300 transition-colors duration-150 hover:border-slate-700 hover:text-cyan-200"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{showRawSheet ? '收起原始转向图' : '查看 AI 原始转向图'}</span>
-            </button>
-          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Local $0 Post-Processing Size Bar */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1">
+              <span className="text-[11px] text-slate-400">
+                后期输出尺寸 <span className="text-slate-500">($0)</span>
+              </span>
+              <div className="flex items-center gap-1">
+                {postSizeOptions.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    aria-pressed={processConfig.targetSize === sz}
+                    onClick={() =>
+                      onProcessConfigChange({
+                        ...processConfig,
+                        targetSize: sz,
+                        footMarginPx: postIsHdSmooth && sz >= 256 ? 4 : 2,
+                        maxColors:
+                          sz >= 64
+                            ? Math.max(processConfig.maxColors, 40)
+                            : Math.min(processConfig.maxColors, 24),
+                      })
+                    }
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors duration-150 ${
+                      processConfig.targetSize === sz
+                        ? postIsHdSmooth
+                          ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-200'
+                          : 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
+                        : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {sz}px
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {rawTurnaroundSheetUrl && (
+              <button
+                type="button"
+                onClick={() => setShowRawSheet((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1 text-xs font-medium text-cyan-300 transition-colors duration-150 hover:border-slate-700 hover:text-cyan-200"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{showRawSheet ? '收起 AI 原图底片' : '查看 AI 原图底片'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {showRawSheet && rawTurnaroundSheetUrl && (
           <div className="mb-4 overflow-x-auto rounded-lg border border-slate-800 bg-[#0D111A] p-3">
             <img
               src={rawTurnaroundSheetUrl}
-              alt="AI 原始转向条带"
+              alt="AI 原始转向条带底片"
               width={640}
               height={160}
-              className="mx-auto max-h-40 w-auto rounded object-contain pixel-crisp"
+              className={`mx-auto max-h-40 w-auto rounded object-contain ${smooth ? '' : 'pixel-crisp'}`}
             />
+            <p className="mt-2 text-center font-mono text-[11px] text-slate-400">
+              AI 原始转向底片（Nano Banana 3 生图原件，未受上方本地后期尺寸影响）
+            </p>
           </div>
         )}
 
@@ -274,10 +355,10 @@ export function TurnaroundStage({
                     主方向 {readyCanonicalCount}/{canonicalDirs.length} 已就绪
                   </div>
                   <p className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
-                    {spriteSize}×{spriteSize}px · {DIRECTION_MODE_LABELS_ZH[directionMode]}
+                    后期 {spriteSize}×{spriteSize}px · {DIRECTION_MODE_LABELS_ZH[directionMode]}
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    已自动统一身高与脚底基线
+                    已自动统一身高与脚底基线（本地 $0）
                   </p>
                 </div>
               )
@@ -329,7 +410,7 @@ export function TurnaroundStage({
                       title={
                         demoMode
                           ? '切换到顶部「AI 实时」模式可单独重刷某个方向'
-                          : `单独重新生成 ${slot} 方向`
+                          : `调用 Nano Banana 3 (${imageSize}) 单独重新生成 ${slot} 方向底片，预估费用 ${singleCostLabel}`
                       }
                       className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -338,14 +419,16 @@ export function TurnaroundStage({
                       ) : (
                         <RefreshCw className="h-3 w-3" aria-hidden="true" />
                       )}
-                      <span>{isRegen ? '重刷中…' : '重刷'}</span>
+                      <span className="tabular-nums">
+                        {isRegen ? '重刷中…' : demoMode ? '重刷' : `重刷 ${singleCostLabel}`}
+                      </span>
                     </button>
                   )}
                 </div>
 
                 <div className="flex h-40 w-full items-center justify-center rounded-lg pixel-checker-sm">
                   {buf ? (
-                    <PixelCanvas buffer={buf} displaySize={136} showBaseline footMarginPx={2} />
+                    <PixelCanvas buffer={buf} displaySize={136} showBaseline footMarginPx={2} smooth={smooth} />
                   ) : (
                     <span className="text-xs text-slate-500">待生成</span>
                   )}

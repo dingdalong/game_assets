@@ -50,12 +50,23 @@ import {
 } from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
 import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
+import { estimateImageCostUsd, estimateVideoCostUsd } from '../../../server/config'
 import {
   parseBvhSkeleton,
   parseGlbSkeleton,
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
-import type { CharacterBible, Direction8, PixelProcessConfig } from '@shared/types'
+import {
+  estimateImageUnitUsd,
+  estimateVideoUnitUsd,
+  formatUsdApprox,
+  normalizeHexColor,
+  pickHydratedProjectView,
+  type CharacterBible,
+  type Direction8,
+  type PixelProcessConfig,
+  type ProjectManifest,
+} from '@shared/types'
 
 function fillRect(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -1199,5 +1210,205 @@ Frame Time: 0.1
       fs.rmSync(tmpRoot, { recursive: true, force: true })
       fs.rmSync(tmpExport, { recursive: true, force: true })
     }
+  })
+
+  it('supports Nano Banana 3 native transparent RGBA compositing and non-pixel HD 2D soft-alpha smooth pipeline', () => {
+    // 1. Nano Banana 3 pricing check
+    expect(estimateImageCostUsd('gemini-nano-banana-3', '1K')).toBeCloseTo(0.0336, 4)
+    expect(estimateImageCostUsd('gemini-nano-banana-3', '2K')).toBeCloseTo(0.0504, 4)
+
+    // 2. Soft-alpha chroma matting preserves smooth intermediate alpha & unmixes green spill
+    const greenShot = createPixelBuffer(64, 64)
+    for (let i = 0; i < 64 * 64 * 4; i += 4) {
+      greenShot.data[i] = 0
+      greenShot.data[i + 1] = 255
+      greenShot.data[i + 2] = 0
+      greenShot.data[i + 3] = 255
+    }
+    // Draw solid dark hair core (22..42) surrounded by a 1px 50%-green blended anti-aliased edge
+    for (let y = 16; y <= 48; y++) {
+      for (let x = 22; x <= 42; x++) {
+        const isEdge = x === 22 || x === 42 || y === 16 || y === 48
+        const p = (y * 64 + x) * 4
+        greenShot.data[p] = isEdge ? 18 : 36
+        greenShot.data[p + 1] = isEdge ? 142 : 34
+        greenShot.data[p + 2] = isEdge ? 20 : 40
+        greenShot.data[p + 3] = 255
+      }
+    }
+    const softMatted = removeChromaBackground(greenShot, '#00FF00', 72, 70, { softEdge: true })
+    expect(softMatted.data[3]).toBe(0) // corner transparent
+    const centerP = (32 * 64 + 32) * 4
+    expect(softMatted.data[centerP + 3]).toBe(255) // interior fully opaque
+    const edgeP = (32 * 64 + 22) * 4
+    expect(softMatted.data[edgeP + 3]).toBeGreaterThan(0)
+    expect(softMatted.data[edgeP + 3]).toBeLessThan(255) // smooth continuous alpha preserved!
+    expect(softMatted.data[edgeP + 1]).toBeLessThan(90) // green spill unmixed!
+
+    // 3. Non-pixel HD 2D batch pipeline (`outputMode: 'hd_smooth'`, 256px) preserves native RGBA soft alpha
+    const nativeRgba = createPixelBuffer(512, 512)
+    for (let y = 80; y < 440; y++) {
+      for (let x = 180; x < 332; x++) {
+        const edgeDist = Math.min(x - 180, 331 - x, y - 80, 439 - y)
+        const alpha = edgeDist < 3 ? Math.round(((edgeDist + 1) / 4) * 255) : 255
+        const p = (y * 512 + x) * 4
+        nativeRgba.data[p] = 200
+        nativeRgba.data[p + 1] = 80 + ((y - 80) % 120)
+        nativeRgba.data[p + 2] = 110
+        nativeRgba.data[p + 3] = alpha
+      }
+    }
+    const hdRes = processSpriteBatch([nativeRgba], {
+      outputMode: 'hd_smooth',
+      removeBackground: true,
+      chromaHex: '#00FF00',
+      chromaTolerance: 72,
+      despillStrength: 65,
+      quantizeToGrid: false,
+      targetSize: 256,
+      sampleMethod: 'majority',
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: true,
+      footMarginPx: 4,
+      addOutline: false,
+      outlineColor: '#1E1C2A',
+    })
+    const out256 = hdRes.frames[0]
+    expect(out256.width).toBe(256)
+    expect(out256.height).toBe(256)
+    let softPx = 0
+    for (let i = 3; i < out256.data.length; i += 4) {
+      if (out256.data[i] > 0 && out256.data[i] < 255) softPx++
+    }
+    expect(softPx).toBeGreaterThan(50) // continuous soft alpha edges preserved after 512 -> 256 downscale!
+
+    // 4. Padding a native transparent PNG onto 16:9 solid chroma for Gemini Omni produces pure chroma outside
+    const pngNative = new PNG({ width: 64, height: 64 })
+    for (let y = 16; y < 48; y++) {
+      for (let x = 20; x < 44; x++) {
+        const p = (y * 64 + x) * 4
+        pngNative.data[p] = 220
+        pngNative.data[p + 1] = 40
+        pngNative.data[p + 2] = 60
+        pngNative.data[p + 3] = 255
+      }
+    }
+    const nativeUrl = `data:image/png;base64,${PNG.sync.write(pngNative).toString('base64')}`
+    const padded = PNG.sync.read(padSquareAnchorTo16x9PngBuffer(nativeUrl, '#00FF00', 320, 180))
+    expect(padded.data[0]).toBe(0)
+    expect(padded.data[1]).toBe(255)
+    expect(padded.data[2]).toBe(0)
+    expect(padded.data[3]).toBe(255)
+    const midP = (90 * 320 + 160) * 4
+    expect(padded.data[midP]).toBeGreaterThan(180)
+    expect(padded.data[midP + 1]).toBeLessThan(80)
+
+    // 5. Non-pixel HD 2D Omni prompt explicitly preserves smooth 2D style and forbids pixelation
+    const hdPrompt = buildOmniWalkPrompt({
+      direction: 'E',
+      bible: {
+        name: 'Valkyrie',
+        englishPrompt: 'Anime cel-shaded valkyrie',
+        silhouetteSummary: 'Tall spear, flowing silver hair',
+        colorPalette: ['#D92638', '#F8FAFC', '#F59E0B'],
+        outfitDetails: 'Crimson armor and white cloak',
+        accessoriesAndWeapons: 'Golden spear',
+        proportionsNote: '6-head anime game sprite proportions',
+        isAsymmetrical: true,
+        recommendedChromaHex: '#00FF00',
+        negativeConstraints: 'pixelation',
+      },
+      chromaHex: '#00FF00',
+      actionType: 'walk',
+      style: 'anime_cel',
+      sourceRenderMode: 'hd_2d_art',
+      hasMotionTemplateVideo: true,
+    })
+    expect(hdPrompt).toContain('high-resolution non-pixel 2D game character')
+    expect(hdPrompt).toContain('ZERO pixelation')
+  })
+
+  it('computes unified Nano Banana 3 & Omni 1.2 Flash unit costs and approx labels across frontend and backend', () => {
+    expect(estimateImageUnitUsd('1K')).toBe(0.0336)
+    expect(estimateImageUnitUsd('2K')).toBe(0.0504)
+    expect(estimateImageCostUsd('gemini-nano-banana-3', '1K')).toBe(estimateImageUnitUsd('1K'))
+    expect(estimateImageCostUsd('gemini-nano-banana-3', '2K')).toBe(estimateImageUnitUsd('2K'))
+
+    expect(estimateVideoUnitUsd('720p', 3)).toBe(0.21)
+    expect(estimateVideoUnitUsd('360p', 3)).toBe(0.069)
+    expect(estimateVideoCostUsd('720p', 3)).toBe(estimateVideoUnitUsd('720p', 3))
+    expect(estimateVideoCostUsd('360p', 3)).toBe(estimateVideoUnitUsd('360p', 3))
+
+    expect(formatUsdApprox(0)).toBe('$0')
+    expect(formatUsdApprox(0.002)).toBe('<$0.01')
+    expect(formatUsdApprox(estimateImageUnitUsd('1K'))).toBe('~$0.03')
+    expect(formatUsdApprox(4 * estimateImageUnitUsd('1K'))).toBe('~$0.13')
+    expect(formatUsdApprox(7 * estimateImageUnitUsd('1K'))).toBe('~$0.24')
+    expect(formatUsdApprox(estimateVideoUnitUsd('720p', 3))).toBe('~$0.21')
+    expect(formatUsdApprox(5 * estimateVideoUnitUsd('720p', 3))).toBe('~$1.05')
+  })
+
+  it('picks populated studio step/action when hydrating saved projects and normalizes hex colors', () => {
+    expect(normalizeHexColor('F2F4F8')).toBe('#F2F4F8')
+    expect(normalizeHexColor(' #1e1c2a ')).toBe('#1E1C2A')
+    expect(normalizeHexColor('#abc')).toBe('#ABC')
+
+    const baseManifest = {
+      version: 2,
+      id: 'test',
+      name: 'Test',
+      tags: [],
+      createdAt: '2026-12-09T00:00:00Z',
+      updatedAt: '2026-12-09T00:00:00Z',
+      config: {} as ProjectManifest['config'],
+      bible: null,
+      chromaHex: '#FF00FF',
+      processConfig: {} as ProjectManifest['processConfig'],
+      pinnedActions: ['walk', 'run'],
+      actionFps: { walk: 10, run: 14 },
+      actionOffsets: {},
+      history: [],
+    } satisfies Omit<ProjectManifest, 'assets'>
+
+    // 1. Master-only project (e.g. HD 2D Valkyrie) routes straight to Step 1 concept
+    const masterOnly = pickHydratedProjectView({
+      ...baseManifest,
+      assets: { hasMaster: true, hasTurnaround: false, anchors: { S: 'anchors/S.png' }, actions: {}, overrides: {} },
+    })
+    expect(masterOnly.step).toBe('concept')
+    expect(masterOnly.action).toBe('walk')
+
+    // 2. Turnaround-ready project without actions routes to Step 2 turnaround
+    const turnaroundOnly = pickHydratedProjectView({
+      ...baseManifest,
+      assets: {
+        hasMaster: true,
+        hasTurnaround: true,
+        anchors: { S: 'anchors/S.png', E: 'anchors/E.png', N: 'anchors/N.png' },
+        actions: {},
+        overrides: {},
+      },
+    })
+    expect(turnaroundOnly.step).toBe('turnaround')
+
+    // 3. Action project with only custom jump_start routes to Step 3, selects jump_start, and pins it
+    const jumpOnly = pickHydratedProjectView({
+      ...baseManifest,
+      assets: {
+        hasMaster: false,
+        hasTurnaround: false,
+        anchors: {},
+        actions: {
+          jump_start: {
+            E: { file: 'actions/jump_start/E_strip.png', cols: 8, rows: 1, frameCount: 8 },
+          },
+        },
+        overrides: {},
+      },
+    })
+    expect(jumpOnly.step).toBe('studio')
+    expect(jumpOnly.action).toBe('jump_start')
+    expect(jumpOnly.pinnedActions).toContain('jump_start')
   })
 })

@@ -14,12 +14,14 @@ import {
   type MotionLoopMode,
   type MotionRenderStyle,
   type PerspectiveMode,
+  type PixelArtStyle,
   type SourceRenderMode,
   type WalkFrameCount,
   type WalkStripResult,
 } from '../../shared/types.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { estimateVideoCostUsd } from '../config.js'
+import { getStylePromptText } from './characterDirector.js'
 import {
   createGeminiClient,
   extractVideoFromInteraction,
@@ -176,10 +178,106 @@ export function normalizeOuterChromaDataUrl(dataUrl: string, chromaHex: ChromaKe
   return `data:image/png;base64,${PNG.sync.write(norm).toString('base64')}`
 }
 
+function hasNativeTransparentAlphaBorder(png: PNG): boolean {
+  const w = png.width
+  const h = png.height
+  let total = 0
+  let transparent = 0
+  const stepX = Math.max(1, Math.floor(w / 24))
+  const stepY = Math.max(1, Math.floor(h / 24))
+  const check = (x: number, y: number) => {
+    total++
+    if (png.data[(y * w + x) * 4 + 3] < 24) transparent++
+  }
+  for (let x = 0; x < w; x += stepX) {
+    check(x, 0)
+    check(x, h - 1)
+  }
+  for (let y = 0; y < h; y += stepY) {
+    check(0, y)
+    check(w - 1, y)
+  }
+  return total > 0 && transparent / total > 0.5
+}
+
 /**
- * Pad a square (1:1) direction anchor PNG into an exact 16:9 solid chroma-key frame (default 1280x720)
- * with generous headroom/footroom so Gemini Omni 1.2 Flash never stretches the character or clips tall
- * weapons / boots during vertical walking bob.
+ * Composite a square PNG (either native RGBA transparent PNG from Nano Banana 3 OR legacy chroma PNG)
+ * cleanly onto a target solid chroma canvas using premultiplied-alpha area resampling.
+ */
+function compositeSquareOntoSolidChroma(
+  rawPng: PNG,
+  chromaHex: ChromaKeyColor,
+  dst: PNG,
+  offsetX: number,
+  offsetY: number,
+  innerSide: number
+): void {
+  const isTransparent = hasNativeTransparentAlphaBorder(rawPng)
+  const src = isTransparent ? rawPng : normalizeOuterChromaToSolid(rawPng, chromaHex)
+  const bg = getChromaRgb(chromaHex)
+  const scaleX = src.width / innerSide
+  const scaleY = src.height / innerSide
+
+  for (let y = 0; y < innerSide; y++) {
+    const sy0 = y * scaleY
+    const sy1 = (y + 1) * scaleY
+    const iy0 = Math.max(0, Math.floor(sy0))
+    const iy1 = Math.min(src.height - 1, Math.ceil(sy1) - 1)
+    for (let x = 0; x < innerSide; x++) {
+      const sx0 = x * scaleX
+      const sx1 = (x + 1) * scaleX
+      const ix0 = Math.max(0, Math.floor(sx0))
+      const ix1 = Math.min(src.width - 1, Math.ceil(sx1) - 1)
+      let wSum = 0
+      let aSum = 0
+      let prSum = 0
+      let pgSum = 0
+      let pbSum = 0
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0)
+        if (wy <= 0) continue
+        const rowOff = sy * src.width
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0)
+          if (wx <= 0) continue
+          const w = wx * wy
+          const sp = (rowOff + sx) * 4
+          const a = src.data[sp + 3] / 255
+          wSum += w
+          aSum += w * a
+          prSum += w * src.data[sp] * a
+          pgSum += w * src.data[sp + 1] * a
+          pbSum += w * src.data[sp + 2] * a
+        }
+      }
+      const dp = ((offsetY + y) * dst.width + (offsetX + x)) * 4
+      if (wSum <= 0 || aSum <= 1e-4) continue
+      const alpha = Math.min(1, aSum / wSum)
+      if (alpha < 0.06) continue
+      const fr = prSum / aSum
+      const fg = pgSum / aSum
+      const fb = pbSum / aSum
+      if (alpha >= 0.96 || !isTransparent) {
+        dst.data[dp] = Math.min(255, Math.round(fr))
+        dst.data[dp + 1] = Math.min(255, Math.round(fg))
+        dst.data[dp + 2] = Math.min(255, Math.round(fb))
+        dst.data[dp + 3] = 255
+      } else {
+        // Clean alpha blend over solid chroma so Omni sees natural smooth contours with zero dark halo
+        const inv = 1 - alpha
+        dst.data[dp] = Math.min(255, Math.round(fr * alpha + bg.r * inv))
+        dst.data[dp + 1] = Math.min(255, Math.round(fg * alpha + bg.g * inv))
+        dst.data[dp + 2] = Math.min(255, Math.round(fb * alpha + bg.b * inv))
+        dst.data[dp + 3] = 255
+      }
+    }
+  }
+}
+
+/**
+ * Pad a square (1:1) direction anchor PNG (native transparent RGBA or chroma-key) into an exact 16:9
+ * solid chroma-key frame (default 1280x720) with generous headroom/footroom so Gemini Omni 1.2 Flash
+ * never stretches the character or clips tall weapons / boots during vertical walking bob.
  */
 export function padSquareAnchorTo16x9PngBuffer(
   anchorDataUrl: string,
@@ -188,7 +286,7 @@ export function padSquareAnchorTo16x9PngBuffer(
   outH = 720,
   options?: { airborneHeadroom?: boolean }
 ): Buffer {
-  const src = normalizeOuterChromaToSolid(decodePngDataUrl(anchorDataUrl), chromaHex)
+  const rawPng = decodePngDataUrl(anchorDataUrl)
   const bg = getChromaRgb(chromaHex)
   const out = new PNG({ width: outW, height: outH })
 
@@ -208,21 +306,7 @@ export function padSquareAnchorTo16x9PngBuffer(
     ? Math.max(0, Math.round(outH * 0.9 - innerSide))
     : Math.floor((outH - innerSide) / 2)
 
-  for (let y = 0; y < innerSide; y++) {
-    const sy = Math.min(src.height - 1, Math.floor((y * src.height) / innerSide))
-    for (let x = 0; x < innerSide; x++) {
-      const sx = Math.min(src.width - 1, Math.floor((x * src.width) / innerSide))
-      const sp = (sy * src.width + sx) * 4
-      const dp = ((offsetY + y) * outW + (offsetX + x)) * 4
-      if (src.data[sp + 3] >= 128) {
-        out.data[dp] = src.data[sp]
-        out.data[dp + 1] = src.data[sp + 1]
-        out.data[dp + 2] = src.data[sp + 2]
-        out.data[dp + 3] = 255
-      }
-    }
-  }
-
+  compositeSquareOntoSolidChroma(rawPng, chromaHex, out, offsetX, offsetY, innerSide)
   return PNG.sync.write(out)
 }
 
@@ -272,23 +356,10 @@ export function composeIdentityRefSheetPngBuffer(params: {
   const pad = Math.floor((cellSize - innerSide) / 2)
 
   picked.forEach((item, colIdx) => {
-    const src = normalizeOuterChromaToSolid(decodePngDataUrl(item.dataUrl), chromaHex)
+    const rawPng = decodePngDataUrl(item.dataUrl)
     const xBase = colIdx * cellSize + pad
     const yBase = pad
-    for (let y = 0; y < innerSide; y++) {
-      const sy = Math.min(src.height - 1, Math.floor((y * src.height) / innerSide))
-      for (let x = 0; x < innerSide; x++) {
-        const sx = Math.min(src.width - 1, Math.floor((x * src.width) / innerSide))
-        const sp = (sy * src.width + sx) * 4
-        const dp = ((yBase + y) * outW + (xBase + x)) * 4
-        if (src.data[sp + 3] >= 128) {
-          out.data[dp] = src.data[sp]
-          out.data[dp + 1] = src.data[sp + 1]
-          out.data[dp + 2] = src.data[sp + 2]
-          out.data[dp + 3] = 255
-        }
-      }
-    }
+    compositeSquareOntoSolidChroma(rawPng, chromaHex, out, xBase, yBase, innerSide)
   })
 
   return {
@@ -715,6 +786,7 @@ export function buildOmniWalkPrompt(params: {
   motionLabel?: string
   motionPromptHint?: string
   identityRefDirs?: Direction8[]
+  style?: PixelArtStyle
   sourceRenderMode?: SourceRenderMode
   hasMotionTemplateVideo?: boolean
   motionRenderStyle?: MotionRenderStyle
@@ -734,6 +806,7 @@ export function buildOmniWalkPrompt(params: {
     motionLabel,
     motionPromptHint,
     identityRefDirs = [],
+    style,
     sourceRenderMode = 'native_pixel',
     hasMotionTemplateVideo = false,
     motionRenderStyle = 'clay_mannequin',
@@ -743,6 +816,7 @@ export function buildOmniWalkPrompt(params: {
   const isFront = direction === 'S'
   const isBack = direction === 'N'
   const isSide = direction === 'E' || direction === 'W'
+  const isHd2dArt = sourceRenderMode === 'hd_2d_art'
   const isHdCel = sourceRenderMode === 'hd_cel'
   const isRun = actionType === 'run'
   const isWalk = actionType === 'walk'
@@ -780,9 +854,12 @@ export function buildOmniWalkPrompt(params: {
           ? `${actionType} seamless loop`
           : `${actionType} one-shot action`
   const loopPrefix = isLoop ? 'seamless looping' : 'crisp one-shot'
-  const styleHeader = isHdCel
-    ? `${loopPrefix} 2D hand-drawn cel-shaded anime game sprite ${actionNoun} animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)`
-    : `${loopPrefix} 2D HD-2D pixel art RPG ${actionNoun} sprite animation`
+  const styleDesc = style ? getStylePromptText(style) : ''
+  const styleHeader = isHd2dArt
+    ? `${loopPrefix} high-resolution non-pixel 2D game character ${actionNoun} animation (${styleDesc || 'crisp hand-drawn 2D game art with smooth clean contours and rich shading'})`
+    : isHdCel
+      ? `${loopPrefix} 2D hand-drawn cel-shaded anime game sprite ${actionNoun} animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)`
+      : `${loopPrefix} 2D HD-2D pixel art RPG ${actionNoun} sprite animation`
 
   const identityRefLine =
     identityRefDirs.length > 1
@@ -803,13 +880,17 @@ export function buildOmniWalkPrompt(params: {
         : ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the exact limb trajectories, body lean, weight shift, ${preserveVerticalArc ? 'airborne vertical jump height, ' : ''}and timing to the character from Image 1 — ${refForbidden}`
     : ''
 
-  const craftRule = isHdCel
-    ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
-    : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
+  const craftRule = isHd2dArt
+    ? `Preserve exact smooth high-resolution non-pixel 2D art style from Image 1 (ZERO pixelation, ZERO retro pixel blocks, ZERO motion blur, ZERO depth-of-field blur, ZERO background bloom/fog), keeping outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), facial clarity, and exact colors consistent across every frame.`
+    : isHdCel
+      ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
+      : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
 
-  const qualityCue = isHdCel
-    ? `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.`
-    : `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).`
+  const qualityCue = isHd2dArt
+    ? `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} fluid, crisp, and production-ready like Hades / Hollow Knight / Vanillaware 2D hand-animated game sprites with ZERO motion blur and ZERO pixelation.`
+    : isHdCel
+      ? `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} crisp, clean, and animation-cel sharp (like Dead Cells / Hades / crisp Japanese 2D frame-by-frame anime sprite animation) with ZERO motion blur.`
+      : `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} steady, crisp, and game-ready (like Octopath Traveler / Sea of Stars HD-2D sprite animation).`
 
   const loopCycles = clipDurationSec !== undefined ? computeTemplateLoopCycles(clipDurationSec) : isRun ? 4 : 2
   const cycleCountLine = isRun
@@ -875,6 +956,7 @@ export async function generateOmniWalkStrip(params: {
   motionRenderStyle?: MotionRenderStyle
   actionType?: ActionType
   perspective?: PerspectiveMode
+  style?: PixelArtStyle
   sourceRenderMode?: SourceRenderMode
   direction: Direction8
   bible: CharacterBible
@@ -895,6 +977,7 @@ export async function generateOmniWalkStrip(params: {
     motionRenderStyle = 'clay_mannequin',
     actionType = 'walk',
     perspective = 'topdown_34',
+    style,
     sourceRenderMode = 'native_pixel',
     direction,
     bible,
@@ -943,6 +1026,7 @@ export async function generateOmniWalkStrip(params: {
       motionLabel: motionEntry?.meta.labelZh,
       motionPromptHint: motionEntry?.meta.promptHint,
       identityRefDirs: identityRef?.directionsIncluded ?? [],
+      style,
       sourceRenderMode,
       hasMotionTemplateVideo: Boolean(templateUri),
       motionRenderStyle,

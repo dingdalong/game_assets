@@ -29,18 +29,30 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
-import { generateOmniWalkStrip, normalizeOuterChromaDataUrl } from './videoWalkPipeline.js'
+import { generateOmniWalkStrip } from './videoWalkPipeline.js'
 
-const CHROMA_NAMES: Record<ChromaKeyColor, string> = {
-  '#FF00FF': 'pure flat solid bright magenta (#FF00FF)',
-  '#00FF00': 'pure flat solid bright chroma-key lime green (#00FF00)',
-  '#00FFFF': 'pure flat solid bright cyan (#00FFFF)',
+const IMAGE_MODEL = 'gemini-nano-banana-3' as const
+
+function transparentImageResponseFormat(
+  imageSize: '1K' | '2K',
+  aspectRatio: '1:1' | '3:2' = '1:1'
+): Record<string, unknown> {
+  return {
+    type: 'image',
+    mime_type: 'image/png',
+    aspect_ratio: aspectRatio,
+    image_size: imageSize,
+    background: 'transparent',
+  }
 }
 
-function buildPixelDensityRule(
+function buildDensityRule(
   spriteSize: number,
   sourceRenderMode: SourceRenderMode = 'native_pixel'
 ): string {
+  if (sourceRenderMode === 'hd_2d_art') {
+    return `Source Render Craft (High-Resolution Non-Pixel 2D Game Sprite, target ${spriteSize}x${spriteSize} RGBA): Smooth, crisp, production-grade 2D game character art with refined expressive facial features, clean anti-aliased contours, cohesive lighting, and rich outfit detail — ZERO pixelation, ZERO retro pixel blocks, ZERO photographic blur, ZERO soft floating fog or glowing aura extending into the background.`
+  }
   if (sourceRenderMode === 'hd_cel') {
     return `Source Render Craft (HD Cel-Shaded Anime -> ${spriteSize}px Pixel Pipeline): Clean 2D hand-drawn Japanese anime game sprite art with bold crisp dark ink outlines (thick enough to survive ${spriteSize}x${spriteSize} quantization), flat solid ungraded color fills, crisp 2-tone hard cel-shading edges, strong readable facial features and eyes, ZERO painterly gradients, ZERO soft airbrush shadows, ZERO bloom or glow haze.`
   }
@@ -53,19 +65,24 @@ function buildPixelDensityRule(
   return `Logical Sprite Density: Crisp, bold retro 16-bit pixel forms tailored for compact ${spriteSize}x${spriteSize} game sprite readability.`
 }
 
-function buildBackgroundRules(
-  chromaHex: ChromaKeyColor,
-  sourceRenderMode: SourceRenderMode = 'native_pixel'
-): string {
+function buildTransparentBackgroundRules(sourceRenderMode: SourceRenderMode = 'native_pixel'): string {
   const craftLine =
-    sourceRenderMode === 'hd_cel'
-      ? `2D CEL-SHADED CRAFT: Bold crisp dark ink outlines, flat solid color regions with hard cel-shaded shadow boundaries (NO soft gradients, NO airbrushed bloom, NO semi-transparent aura), readable silhouette designed for ${chromaHex === '#FF00FF' ? 'clean chroma-key sprite extraction (no magenta/pink fringe on the character)' : 'clean chroma-key sprite extraction'}, no text or labels.`
-      : `PIXEL ART CRAFT: Authentic crisp hard-edged pixel art with clean 1-pixel dark colored outlines, distinct square pixel blocks, readable silhouette designed for ${chromaHex === '#FF00FF' ? 'game sprites (no magenta/pink fringe on the character)' : 'game sprites'}, no blur, no painterly anti-aliasing, no text or labels.`
+    sourceRenderMode === 'hd_2d_art'
+      ? `HIGH-RES 2D GAME SPRITE CRAFT: Clean, crisp, anti-aliased outer silhouette with intact hair tips and equipment edges ready for direct RGBA compositing in game engines (NO pixelation, NO semi-transparent smoke/mist halos, NO text or labels).`
+      : sourceRenderMode === 'hd_cel'
+        ? `2D CEL-SHADED CRAFT: Bold crisp dark ink outlines, flat solid color regions with hard cel-shaded shadow boundaries (NO soft gradients, NO airbrushed bloom, NO semi-transparent aura), readable silhouette designed for clean pixel downsampling, no text or labels.`
+        : `PIXEL ART CRAFT: Authentic crisp hard-edged pixel art with clean 1-pixel dark colored outlines, distinct square pixel blocks, readable silhouette designed for game sprites, no blur, no painterly anti-aliasing, no text or labels.`
   return [
-    `BACKGROUND REQUIREMENT: Place the sprite on a 100% uniform, completely flat, unshaded ${CHROMA_NAMES[chromaHex]} background across the ENTIRE canvas with ZERO left-to-right color drift, ZERO pastel lightening, ZERO gradients, ZERO floor, ZERO drop shadow, ZERO cast shadow, ZERO checkerboard pattern, ZERO vignette, and ZERO border lines.`,
-    `ANTI-SPILL LIGHTING LOCK: Illuminate the character ONLY with clean neutral studio white key light — ZERO background color bounce, ZERO ambient chroma tint, ZERO neon glow/mist/fog from the background bleeding onto the character's shoulders, cloak, hair, or boots.`,
+    `BACKGROUND REQUIREMENT: Output on a 100% NATIVE TRANSPARENT alpha background (RGBA PNG) with ZERO solid colored backdrop, ZERO fake grey/white checkerboard pattern, ZERO floor, ZERO drop shadow, ZERO cast shadow, ZERO vignette, and ZERO border lines.`,
+    `LIGHTING LOCK: Illuminate the character with clean neutral studio white key light — ZERO colored environmental bounce, ZERO background glow/mist/fog around the silhouette.`,
     craftLine,
   ].join('\n')
+}
+
+function getMediumNoun(renderMode: SourceRenderMode): string {
+  if (renderMode === 'hd_2d_art') return 'high-resolution 2D game character sprite'
+  if (renderMode === 'hd_cel') return '2D cel-shaded anime game character sprite'
+  return 'pixel art game character sprite'
 }
 
 export async function generateMasterConcept(
@@ -78,10 +95,7 @@ export async function generateMasterConcept(
   const styleDesc = getStylePromptText(config.style)
   const perspDesc = getPerspectivePromptText(config.perspective)
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
-  const mediumNoun =
-    renderMode === 'hd_cel'
-      ? '2D cel-shaded anime game character sprite'
-      : 'pixel art game character sprite'
+  const mediumNoun = getMediumNoun(renderMode)
 
   const prompt = `Create ONE single full-body ${mediumNoun} standing in a neutral idle pose, ${DIRECTION_ANGLES_EN.S}.
 
@@ -95,10 +109,10 @@ CHARACTER DESIGN:
 STYLE & CAMERA:
 - Visual Theme: ${styleDesc}
 - Perspective: ${perspDesc}
-- ${buildPixelDensityRule(config.spriteSize, renderMode)}
+- ${buildDensityRule(config.spriteSize, renderMode)}
 - Framing: Centered horizontally, feet resting near 84% down from the top edge, head clear of top edge with comfortable padding (~14% margin all around). Full body visible from head to boots.
 
-${buildBackgroundRules(chromaHex, renderMode)}
+${buildTransparentBackgroundRules(renderMode)}
 - Avoid: ${bible.negativeConstraints}, multiple characters, cropped feet, cropped head, grid lines.`
 
   const input: Array<Record<string, unknown>> = []
@@ -107,7 +121,7 @@ ${buildBackgroundRules(chromaHex, renderMode)}
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
     input.push({
       type: 'text',
-      text: `Use the attached image as visual character inspiration while strictly rendering a clean game-ready pixel art sprite according to these exact specifications:\n\n${prompt}`,
+      text: `Use the attached image as visual character inspiration while strictly rendering a clean game-ready ${mediumNoun} according to these exact specifications:\n\n${prompt}`,
     })
   } else {
     input.push({ type: 'text', text: prompt })
@@ -115,14 +129,9 @@ ${buildBackgroundRules(chromaHex, renderMode)}
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
-      model: settings.imageModel,
+      model: IMAGE_MODEL,
       input: toUserInput(input) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: '1:1',
-        image_size: settings.imageSize,
-      } as never,
+      response_format: transparentImageResponseFormat(settings.imageSize, '1:1') as never,
     })
   )
 
@@ -133,10 +142,10 @@ ${buildBackgroundRules(chromaHex, renderMode)}
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: normalizeOuterChromaDataUrl(toDataUrl(img.data, img.mimeType), chromaHex),
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
     bible,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
   }
 }
 
@@ -149,56 +158,41 @@ export async function editMasterConcept(params: {
   settings: ModelSettings
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { previousInteractionId, currentMasterDataUrl, editInstruction, chromaHex, settings } = params
+  const { previousInteractionId, currentMasterDataUrl, editInstruction, settings } = params
 
-  const textPrompt = `Modify the pixel art character sprite according to this user edit instruction: "${editInstruction}".
-Keep the exact same pose (facing straight forward South), camera perspective, pixel art style, proportions, framing, and 100% flat solid ${CHROMA_NAMES[chromaHex]} background with NO shadow and NO borders.`
+  const textPrompt = `Modify the 2D game character sprite according to this user edit instruction: "${editInstruction}".
+Keep the exact same pose (facing straight forward South), camera perspective, art rendering style, proportions, framing, and 100% NATIVE TRANSPARENT alpha background with NO floor shadow, NO fake checkerboard, and NO borders.`
 
+  const format = transparentImageResponseFormat(settings.imageSize, '1:1')
   let interaction: unknown
   if (previousInteractionId) {
     try {
       interaction = await ai.interactions.create({
-        model: settings.imageModel,
+        model: IMAGE_MODEL,
         previous_interaction_id: previousInteractionId,
         input: textPrompt,
-        response_format: {
-          type: 'image',
-          mime_type: 'image/png',
-          aspect_ratio: '1:1',
-          image_size: settings.imageSize,
-        } as never,
+        response_format: format as never,
       })
     } catch {
-      // Fallback to explicit image-to-image if server-side interaction expired
       const parsed = parseDataUrl(currentMasterDataUrl)
       interaction = await ai.interactions.create({
-        model: settings.imageModel,
+        model: IMAGE_MODEL,
         input: toUserInput([
           { type: 'image', data: parsed.data, mime_type: parsed.mime_type },
           { type: 'text', text: textPrompt },
         ]) as never,
-        response_format: {
-          type: 'image',
-          mime_type: 'image/png',
-          aspect_ratio: '1:1',
-          image_size: settings.imageSize,
-        } as never,
+        response_format: format as never,
       })
     }
   } else {
     const parsed = parseDataUrl(currentMasterDataUrl)
     interaction = await ai.interactions.create({
-      model: settings.imageModel,
+      model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: parsed.data, mime_type: parsed.mime_type },
         { type: 'text', text: textPrompt },
       ]) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: '1:1',
-        image_size: settings.imageSize,
-      } as never,
+      response_format: format as never,
     })
   }
 
@@ -210,7 +204,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, pi
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
   }
 }
 
@@ -240,7 +234,7 @@ export async function generateTurnaroundSheet(params: {
 
   for (const dir of sheetDirections) {
     if (dir === 'S') {
-      tileByDir.S = normalizeOuterChromaDataUrl(masterDataUrl, chromaHex)
+      tileByDir.S = masterDataUrl
     } else {
       dirsToGenerate.push(dir)
     }
@@ -272,7 +266,7 @@ export async function generateTurnaroundSheet(params: {
   await Promise.all(workers)
 
   const orderedTiles = sheetDirections.map((d) => tileByDir[d] || masterDataUrl)
-  const cellSize = config.spriteSize >= 96 ? 512 : 384
+  const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
   const sheetDataUrl = stitchHorizontalPngsToDataUrl(orderedTiles, cellSize)
 
   return {
@@ -297,12 +291,12 @@ export async function generateSingleDirectionAnchor(params: {
   settings: ModelSettings
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { masterDataUrl, direction, config, bible, chromaHex, settings } = params
+  const { masterDataUrl, direction, config, bible, settings } = params
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const dirGuideBase64 = renderTurnaroundGuideBase64([direction])
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
-  const singleNoun = renderMode === 'hd_cel' ? '2D cel-shaded anime character' : 'pixel art character'
+  const singleNoun = getMediumNoun(renderMode)
 
   const prompt = `Redraw ONE single isolated ${singleNoun} matching Image 1, now rotated to a neutral standing idle pose ${DIRECTION_ANGLES_EN[direction]}.
 
@@ -313,24 +307,19 @@ INPUT IMAGES:
 CRITICAL CONSISTENCY:
 - Draw STRICTLY ONE single character centered in the frame — ZERO duplicate silhouettes, ZERO ghost afterimages behind the body, ZERO split panels.
 - Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}).
-- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, crisp sharp edges over shoulders, collar, cloak, and boots (ZERO foggy/blurry color smudges!).
+- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, cloak, and boots (ZERO foggy/blurry color smudges!).
 - Perspective: ${getPerspectivePromptText(config.perspective)}.
-- ${buildBackgroundRules(chromaHex, renderMode)}`
+- ${buildTransparentBackgroundRules(renderMode)}`
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
-      model: settings.imageModel,
+      model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: master.data, mime_type: master.mime_type },
         { type: 'image', data: dirGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: '1:1',
-        image_size: settings.imageSize,
-      } as never,
+      response_format: transparentImageResponseFormat(settings.imageSize, '1:1') as never,
     })
   )
 
@@ -341,8 +330,8 @@ CRITICAL CONSISTENCY:
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: normalizeOuterChromaDataUrl(toDataUrl(img.data, img.mimeType), chromaHex),
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
   }
 }
 
@@ -370,8 +359,6 @@ async function generateContrastiveWalkKeyframe(params: {
     phase,
     config,
     bible,
-    chromaHex,
-    settings,
     extraEmphasis = false,
   } = params
 
@@ -386,6 +373,9 @@ async function generateContrastiveWalkKeyframe(params: {
   const backWord = isFacingLeft ? 'RIGHT' : 'LEFT'
   const keyframeSize: '1K' | '2K' = '1K'
 
+  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const keyframeNoun = getMediumNoun(renderMode)
+
   const inputParts: Array<
     | { type: 'image'; data: string; mime_type: string }
     | { type: 'text'; text: string }
@@ -397,7 +387,7 @@ async function generateContrastiveWalkKeyframe(params: {
     const poseInstruction = isFrontOrBack
       ? `POSE — WALK STEP A (VIEWER'S-LEFT LEG PLANTED, VIEWER'S-RIGHT KNEE LIFTED HIGH):
 - Keep the viewer's-LEFT leg straight and firmly planted DOWN on the ground line.
-- Bend the viewer's-RIGHT knee sharply UP so the viewer's-RIGHT boot is lifted clearly HIGH off the ground — leaving a visible, unmistakable empty gap of ${CHROMA_NAMES[chromaHex]} beneath the lifted viewer's-RIGHT boot (clearly higher than the viewer's-LEFT boot!).
+- Bend the viewer's-RIGHT knee sharply UP so the viewer's-RIGHT boot is lifted clearly HIGH off the ground — leaving a visible, unmistakable empty transparent gap beneath the lifted viewer's-RIGHT boot (clearly higher than the viewer's-LEFT boot!).
 - Swing any free arm naturally in counter-motion and sway the cape/skirt hem slightly.`
       : isBackDiagonal
         ? `POSE — WALK STEP A (BACK-DIAGONAL: FAR/${fwdWord} LEG PLANTED FORWARD, NEAR/${backWord} BOOT KICKED BACK WITH SOLE UP):
@@ -410,20 +400,20 @@ async function generateContrastiveWalkKeyframe(params: {
 - DEPTH SHADING RULE: Shade the FAR background leg noticeably darker/shadowed behind the torso/tabard and keep the NEAR foreground leg bright in front!
 - Swing any free foreground arm WIDE BACKWARD behind the hip and let the cape billow dynamically.`
 
-    prompt = `Edit the standing pixel art sprite in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step A**) facing ${DIRECTION_ANGLES_EN[direction]}.
+    prompt = `Edit the standing ${keyframeNoun} in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step A**) facing ${DIRECTION_ANGLES_EN[direction]}.
 
 INPUT IMAGES:
-- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon position/style, viewing angle, character height, pixel block scale, and locked palette (${bible.colorPalette.join(', ')}).
+- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon position/style, viewing angle, character height, rendering style, and locked palette (${bible.colorPalette.join(', ')}).
 - Image 2: Single-frame depth-layered pose blueprint (AMBER = foreground/viewer-left limb, DARK SLATE = background/viewer-right limb). Follow ONLY the leg stride and arm swing posture from Image 2 — NEVER draw any mannequin, amber/slate dummy shapes, lines, or arrows!
 
 ${poseInstruction}
 
 STRICT RULES:
 1. Keep the character strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same scale and horizontal framing as Image 1 (only legs, hip armor/tassets, boots, arms, and trailing cape move!).
-2. Keep head, hair, face, chestplate, and weapon crisp and razor-sharp — ZERO motion blur, ZERO floating/duplicated limbs.
+2. Keep head, hair, face, chestplate, and weapon crisp and sharp — ZERO motion blur, ZERO floating/duplicated limbs.
 3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
-4. ${buildBackgroundRules(chromaHex)}
-5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+4. ${buildTransparentBackgroundRules(renderMode)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows.`
   } else {
     // For Front/Back (S/N), showing Step A as Image 2 works brilliantly to trigger exact left/right reversal.
     // For Side/Diagonal (E/SE/NE/W/SW/NW), DO NOT pass Step A image so the model never copy-pastes Step A's
@@ -441,31 +431,31 @@ STRICT RULES:
       inputParts.push({ type: 'image', data: stepA.data, mime_type: stepA.mime_type })
       inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
 
-      prompt = `Edit the standing pixel art sprite in Image 1 into **Walk Step B** — the **EXACT OPPOSITE STRIDE** of Image 2 — facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
+      prompt = `Edit the standing ${keyframeNoun} in Image 1 into **Walk Step B** — the **EXACT OPPOSITE STRIDE** of Image 2 — facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
 
 INPUT IMAGES:
-- Image 1: Neutral Standing Anchor facing ${direction} (lock exact character identity, head, hair, armor, weapon, height, and pixel style).
+- Image 1: Neutral Standing Anchor facing ${direction} (lock exact character identity, head, hair, armor, weapon, height, and rendering style).
 - Image 2: Walk Step A (ALREADY GENERATED). Your output MUST be the exact opposite half of the walk cycle from Image 2 so alternating Image 2 and your output shows genuine left-right-left-right stepping!
 - Image 3: Single-frame pose blueprint for Walk Step B (AMBER = viewer-left limb, DARK SLATE = viewer-right limb). Match Image 3's swapped leg/arm pose — NEVER draw any mannequin, lines, or arrows!
 
 REQUIRED OPPOSITE POSE — WALK STEP B (STRICT LEFT-RIGHT REVERSE OF IMAGE 2!):
 - LOOK AT IMAGE 2: In Image 2, the viewer's-LEFT boot is planted LOW on the ground and the viewer's-RIGHT boot is lifted HIGH.
-- YOU MUST COMPLETELY SWAP THEM: Now plant the viewer's-RIGHT leg straight and firmly LOW on the ground baseline, and bend the viewer's-LEFT knee (even if that side holds the weapon/spear!) sharply UP so the **viewer's-LEFT boot is lifted clearly HIGH off the ground**, leaving a big unmistakable empty gap of ${CHROMA_NAMES[chromaHex]} beneath the viewer's-LEFT boot (visibly MUCH higher than the viewer's-RIGHT boot!).
+- YOU MUST COMPLETELY SWAP THEM: Now plant the viewer's-RIGHT leg straight and firmly LOW on the ground baseline, and bend the viewer's-LEFT knee (even if that side holds the weapon/spear!) sharply UP so the **viewer's-LEFT boot is lifted clearly HIGH off the ground**, leaving a big unmistakable empty transparent gap beneath the viewer's-LEFT boot (visibly MUCH higher than the viewer's-RIGHT boot!).
 - Reverse the arm swing and subtle hip/cape sway compared to Image 2. NEVER copy Image 2's leg pose!
 
 STRICT RULES:
-1. Stay strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and crisp pixel-art sharpness as Image 1.
+1. Stay strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and art style sharpness as Image 1.
 2. ZERO motion blur, ZERO floating/duplicated limbs, ZERO broken weapon shafts.
 3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}; locked palette: ${bible.colorPalette.join(', ')}.
-4. ${buildBackgroundRules(chromaHex)}
-5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+4. ${buildTransparentBackgroundRules(renderMode)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows.`
     } else {
       inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
 
       const sideStepBDesc = isBackDiagonal
         ? `POSE — WALK STEP B (BACK-DIAGONAL OPPOSITE STEP: VIEWER'S-${backWord} LEG PLANTED LOW, VIEWER'S-${fwdWord} BOOT LIFTED HIGH SHOWING SOLE!):
 - Plant the viewer's-${backWord} leg straight and firmly DOWN on the ground baseline (supporting all body weight beneath the cape!).
-- Bend the viewer's-${fwdWord} leg (the weapon/spear side!) sharply UP at the knee so the **viewer's-${fwdWord} boot is lifted clearly HIGH off the ground** showing the dark boot sole (leaving a clear empty ${CHROMA_NAMES[chromaHex]} height gap underneath the viewer's-${fwdWord} boot, visibly MUCH higher than the grounded viewer's-${backWord} boot!).
+- Bend the viewer's-${fwdWord} leg (the weapon/spear side!) sharply UP at the knee so the **viewer's-${fwdWord} boot is lifted clearly HIGH off the ground** showing the dark boot sole (leaving a clear empty transparent height gap underneath the viewer's-${fwdWord} boot, visibly MUCH higher than the grounded viewer's-${backWord} boot!).
 - Shift the cape hem slightly outward to expose the lifted viewer's-${fwdWord} boot cleanly.`
         : isFrontDiagonal
           ? `POSE — WALK STEP B (3/4 FRONT-DIAGONAL: FREE FOREGROUND ARM SWUNG WIDE FORWARD, NEAR/${backWord} LEG KICKED BACK WITH HIGH LIFTED HEEL, FAR/${fwdWord} LEG STEPPING FORWARD!):
@@ -477,20 +467,20 @@ STRICT RULES:
 - **FAR BACKGROUND LEG (DARK SLATE in Image 2 — MUST BE CLEARLY SHADED DARKER!)**: Extend the FAR background leg **WIDE FORWARD toward the ${fwdWord}** ahead of the torso/hip, emerging from BEHIND the foreground hip armor and shaded in **visibly darker slate/shadow armor tones** with its boot planted firmly ahead on the ground baseline!
 - **WEAPON / ARM & CAPE COUNTER-SWING**: Push the weapon/foreground hand slightly further FORWARD toward the ${fwdWord} (arm slightly straighter) and whip the crimson cape higher behind the bent foreground leg so the silhouette is unmistakably different from a near-leg-forward stride!`
 
-      prompt = `Edit the standing pixel art sprite in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step B — Opposite Far-Leg Forward Stride**) facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
+      prompt = `Edit the standing ${keyframeNoun} in Image 1 into a SINGLE 1:1 walk-cycle keyframe (**Walk Step B — Opposite Far-Leg Forward Stride**) facing ${DIRECTION_ANGLES_EN[direction]}.${emphasisBanner}
 
 INPUT IMAGES:
-- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon style, viewing angle, character height, pixel block scale, and locked palette (${bible.colorPalette.join(', ')}).
+- Image 1: The approved Standing Idle Anchor facing ${direction}. STRICTLY preserve the EXACT same head, face, hairstyle, armor/outfit, weapon style, viewing angle, character height, rendering style, and locked palette (${bible.colorPalette.join(', ')}).
 - Image 2: Single-frame depth-layered pose blueprint for Walk Step B (**AMBER = BRIGHT FOREGROUND NEAR-SIDE leg & arm**, **DARK BLUE-SLATE = SHADOWED BACKGROUND FAR-SIDE leg & arm**). Look closely at Image 2: the AMBER foreground leg kicks FAR BACK with lifted heel, the AMBER foreground arm swings FORWARD, and the DARK SLATE background leg steps FAR FORWARD! Follow this EXACT posture — NEVER draw any mannequin, amber/slate dummy shapes, lines, or arrows!
 
 ${sideStepBDesc}
 
 STRICT RULES:
-1. Keep the character strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and crisp pixel-art sharpness as Image 1.
+1. Keep the character strictly facing ${DIRECTION_ANGLES_EN[direction]} at the EXACT same character height, head scale, and art style sharpness as Image 1.
 2. ZERO motion blur, ZERO floating/duplicated limbs, ZERO broken weapon shafts.
 3. Outfit continuity: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
-4. ${buildBackgroundRules(chromaHex)}
-5. ZERO grid borders, ZERO text, ZERO floor shadows, ZERO anti-aliased chroma fringe.`
+4. ${buildTransparentBackgroundRules(renderMode)}
+5. ZERO grid borders, ZERO text, ZERO floor shadows.`
     }
   }
 
@@ -498,14 +488,9 @@ STRICT RULES:
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
-      model: settings.imageModel,
+      model: IMAGE_MODEL,
       input: toUserInput(inputParts) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: '1:1',
-        image_size: keyframeSize,
-      } as never,
+      response_format: transparentImageResponseFormat(keyframeSize, '1:1') as never,
     })
   )
 
@@ -517,7 +502,7 @@ STRICT RULES:
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, keyframeSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, keyframeSize),
   }
 }
 
@@ -554,7 +539,7 @@ export async function generateWalkStrip(params: {
   // All non-walk actions (run / idle / attack / cast / roll / hit / death / custom 3D motions)
   // as well as 8-frame / explicit video_omni walk cycles use the Gemini Omni 1.2 Flash 3D puppet pipeline!
   if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType !== 'walk') {
-    const cellSize = config.spriteSize >= 96 ? 384 : 256
+    const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
     const omni = await generateOmniWalkStrip({
       anchorDataUrl,
       masterDataUrl,
@@ -564,6 +549,7 @@ export async function generateWalkStrip(params: {
       motionRenderStyle: config.motionRenderStyle || 'clay_mannequin',
       actionType,
       perspective: config.perspective,
+      style: config.style,
       sourceRenderMode: config.sourceRenderMode || 'native_pixel',
       direction,
       bible,
@@ -640,7 +626,7 @@ export async function generateWalkStrip(params: {
       }
     }
 
-    const cellSize = config.spriteSize >= 96 ? 384 : 256
+    const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
     const stripDataUrl = stitchHorizontalPngsToDataUrl(
       [stepA.imageDataUrl, anchorDataUrl, stepB.imageDataUrl, anchorDataUrl],
       cellSize
@@ -678,10 +664,13 @@ export async function generateWalkStrip(params: {
 - Frame 5 (Bottom-Center): Down/Recoil B — weight settles onto Far/Right leg.
 - Frame 6 (Bottom-Right): Passing B — tall upright stance (+2px), legs crossing cleanly back into Frame 1.`
 
-  const prompt = `Create a crisp pixel art WALK CYCLE sprite sheet for the character facing ${DIRECTION_ANGLES_EN[direction]}.
+  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const sheetNoun = getMediumNoun(renderMode)
+
+  const prompt = `Create a crisp ${sheetNoun} WALK CYCLE sprite sheet for the character facing ${DIRECTION_ANGLES_EN[direction]}.
 
 REFERENCE IMAGES:
-- Image 1: South-facing Master Character reference (locks exact identity, armor/outfit, weapon, colors, and pixel style).
+- Image 1: South-facing Master Character reference (locks exact identity, armor/outfit, weapon, colors, and rendering style).
 - Image 2: Standing Idle Anchor specifically facing ${direction} (STRICTLY preserve this exact viewing angle, character height, proportions, and weapon appearance!).
 - Image 3: Depth-layered gait blueprint showing the ${cols}x${rows} cell spacing, horizontal head-crown & foot-baseline height guides, and limb depth coding (AMBER = foreground near-side leg & arm, DARK BLUE-SLATE = background far-side shadowed leg & arm). Follow Image 3's EXACT alternating leg stride and arm swing in every cell — NEVER draw grey mannequins, amber/slate dummy limbs, grid lines, or arrows in your output!
 
@@ -691,26 +680,21 @@ ${frameDesc}
 STRICT SPRITE SHEET RULES:
 1. EVERY frame MUST stay strictly facing ${DIRECTION_ANGLES_EN[direction]} (do NOT rotate to other compass angles!).
 2. ANTI-HOPPING GUARANTEE: Row 1 and Row 2 MUST clearly alternate left vs right legs and opposite arm swings so the character walks smoothly on BOTH feet instead of hopping on one foot!
-3. LOCKED SCALE & BASELINE: Keep the EXACT same head size, body height, pixel block density, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and locked palette (${bible.colorPalette.join(', ')}) matching Image 2 in every single cell.
+3. LOCKED SCALE & BASELINE: Keep the EXACT same head size, body height, rendering density, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and locked palette (${bible.colorPalette.join(', ')}) matching Image 2 in every single cell.
 4. Center each frame inside its equal ${cols}x${rows} cell with clean margin between sprites.
-5. ${buildBackgroundRules(chromaHex)}
-6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows, ZERO anti-aliased magenta/purple fringe along the dark outlines.`
+5. ${buildTransparentBackgroundRules(renderMode)}
+6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows.`
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
-      model: settings.imageModel,
+      model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: master.data, mime_type: master.mime_type },
         { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
         { type: 'image', data: gaitGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]) as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: aspectRatio,
-        image_size: settings.imageSize,
-      } as never,
+      response_format: transparentImageResponseFormat(settings.imageSize, aspectRatio) as never,
     })
   )
 
@@ -727,7 +711,7 @@ STRICT SPRITE SHEET RULES:
     rows,
     frameCount: config.walkFrameCount,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(settings.imageModel, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
   }
 }
 

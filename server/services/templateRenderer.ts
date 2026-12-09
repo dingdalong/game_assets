@@ -387,25 +387,79 @@ function decodePngDataUrl(dataUrl: string): PNG {
 }
 
 /**
- * Stitch N square (1:1) PNG data URLs horizontally into one crisp uniform horizontal sprite strip
- * using exact nearest-neighbor sampling (zero interpolation blur).
+ * Downscale a PNG into a target size using premultiplied-alpha box/area filtering
+ * so transparent RGBA edges remain razor-clean with zero dark fringe or nearest-neighbor aliasing.
+ */
+function resizePngPremultipliedArea(src: PNG, dstW: number, dstH: number): PNG {
+  const dst = new PNG({ width: dstW, height: dstH })
+  const scaleX = src.width / dstW
+  const scaleY = src.height / dstH
+  for (let y = 0; y < dstH; y++) {
+    const sy0 = y * scaleY
+    const sy1 = (y + 1) * scaleY
+    const iy0 = Math.max(0, Math.floor(sy0))
+    const iy1 = Math.min(src.height - 1, Math.ceil(sy1) - 1)
+    for (let x = 0; x < dstW; x++) {
+      const sx0 = x * scaleX
+      const sx1 = (x + 1) * scaleX
+      const ix0 = Math.max(0, Math.floor(sx0))
+      const ix1 = Math.min(src.width - 1, Math.ceil(sx1) - 1)
+      let wSum = 0
+      let aSum = 0
+      let prSum = 0
+      let pgSum = 0
+      let pbSum = 0
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0)
+        if (wy <= 0) continue
+        const rowOff = sy * src.width
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0)
+          if (wx <= 0) continue
+          const w = wx * wy
+          const sp = (rowOff + sx) * 4
+          const a = src.data[sp + 3] / 255
+          wSum += w
+          aSum += w * a
+          prSum += w * src.data[sp] * a
+          pgSum += w * src.data[sp + 1] * a
+          pbSum += w * src.data[sp + 2] * a
+        }
+      }
+      const dp = (y * dstW + x) * 4
+      if (wSum > 0 && aSum > 1e-4) {
+        dst.data[dp] = Math.min(255, Math.round(prSum / aSum))
+        dst.data[dp + 1] = Math.min(255, Math.round(pgSum / aSum))
+        dst.data[dp + 2] = Math.min(255, Math.round(pbSum / aSum))
+        dst.data[dp + 3] = Math.min(255, Math.round((aSum / wSum) * 255))
+      }
+    }
+  }
+  return dst
+}
+
+/**
+ * Stitch N square (1:1) PNG data URLs horizontally into one clean uniform horizontal sprite strip
+ * using premultiplied-alpha area resampling (preserves native transparent RGBA smoothly).
  */
 export function stitchHorizontalPngsToDataUrl(frameDataUrls: string[], cellSize = 384): string {
   const frames = frameDataUrls.map(decodePngDataUrl)
   const out = new PNG({ width: frames.length * cellSize, height: cellSize })
 
   frames.forEach((src, frameIdx) => {
+    const resized =
+      src.width === cellSize && src.height === cellSize
+        ? src
+        : resizePngPremultipliedArea(src, cellSize, cellSize)
     const xOffset = frameIdx * cellSize
     for (let y = 0; y < cellSize; y++) {
-      const sy = Math.min(src.height - 1, Math.floor((y * src.height) / cellSize))
       for (let x = 0; x < cellSize; x++) {
-        const sx = Math.min(src.width - 1, Math.floor((x * src.width) / cellSize))
-        const sp = (sy * src.width + sx) * 4
+        const sp = (y * cellSize + x) * 4
         const dp = (y * out.width + (xOffset + x)) * 4
-        out.data[dp] = src.data[sp]
-        out.data[dp + 1] = src.data[sp + 1]
-        out.data[dp + 2] = src.data[sp + 2]
-        out.data[dp + 3] = src.data[sp + 3]
+        out.data[dp] = resized.data[sp]
+        out.data[dp + 1] = resized.data[sp + 1]
+        out.data[dp + 2] = resized.data[sp + 2]
+        out.data[dp + 3] = resized.data[sp + 3]
       }
     }
   })
@@ -488,19 +542,7 @@ export function compactReferencePngBase64(base64Data: string, mimeType: string, 
     const scale = maxSide / Math.max(src.width, src.height)
     const dstW = Math.max(1, Math.round(src.width * scale))
     const dstH = Math.max(1, Math.round(src.height * scale))
-    const dst = new PNG({ width: dstW, height: dstH })
-    for (let y = 0; y < dstH; y++) {
-      const sy = Math.min(src.height - 1, Math.floor((y * src.height) / dstH))
-      for (let x = 0; x < dstW; x++) {
-        const sx = Math.min(src.width - 1, Math.floor((x * src.width) / dstW))
-        const sp = (sy * src.width + sx) * 4
-        const dp = (y * dstW + x) * 4
-        dst.data[dp] = src.data[sp]
-        dst.data[dp + 1] = src.data[sp + 1]
-        dst.data[dp + 2] = src.data[sp + 2]
-        dst.data[dp + 3] = src.data[sp + 3]
-      }
-    }
+    const dst = resizePngPremultipliedArea(src, dstW, dstH)
     return { data: PNG.sync.write(dst).toString('base64'), mime_type: 'image/png' }
   } catch {
     return { data: base64Data, mime_type: mimeType }

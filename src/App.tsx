@@ -5,6 +5,8 @@ import {
   DEFAULT_STUDIO_ACTIONS,
   DIRECTIONS_8,
   MIRROR_SOURCE,
+  normalizeHexColor,
+  pickHydratedProjectView,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -55,6 +57,7 @@ import { loadRealAiDemoSuite, REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
 import {
   composeSpriteSheet,
   createPixelBuffer,
+  hasNativeTransparentBorder,
   mirrorHorizontal,
   processSpriteBatch,
   type PixelBuffer,
@@ -105,6 +108,7 @@ const DEFAULT_CONFIG: CharacterConfig = {
 }
 
 const DEFAULT_PROCESS_CONFIG: PixelProcessConfig = {
+  outputMode: 'pixel',
   removeBackground: true,
   chromaHex: 'auto',
   chromaTolerance: 72,
@@ -126,7 +130,7 @@ export default function App() {
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
-    imageModel: 'gemini-nano-banana-2.1',
+    imageModel: 'gemini-nano-banana-3',
     textModel: 'gemini-4-hydrogen',
     videoModel: 'gemini-omni-1.2-flash',
     imageSize: '1K',
@@ -150,6 +154,7 @@ export default function App() {
   const hydratingRef = useRef(false)
   const activeProjectIdRef = useRef<string | null>(null)
   activeProjectIdRef.current = activeProjectId
+  const creatingProjectPromiseRef = useRef<Promise<string | null> | null>(null)
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -230,7 +235,10 @@ export default function App() {
     }
   }
 
-  const hydrateProjectFromManifest = async (manifest: ProjectManifest) => {
+  const hydrateProjectFromManifest = async (
+    manifest: ProjectManifest,
+    opts?: { autoSelectStep?: boolean }
+  ) => {
     hydratingRef.current = true
     try {
       const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
@@ -339,6 +347,15 @@ export default function App() {
       }
       await Promise.all(overrideTasks)
 
+      const hydratedView = pickHydratedProjectView(manifest)
+      const normalizedBible = manifest.bible
+        ? {
+            ...manifest.bible,
+            colorPalette: (manifest.bible.colorPalette || []).map(normalizeHexColor),
+          }
+        : null
+
+      activeProjectIdRef.current = manifest.id
       setActiveProjectId(manifest.id)
       setActiveProjectName(manifest.name)
       setActiveHistory(manifest.history || [])
@@ -347,14 +364,15 @@ export default function App() {
       setLastSyncResult(null)
       setActivePresetId('')
       setConfig(manifest.config)
-      setBible(manifest.bible)
+      setBible(normalizedBible)
       setChromaHex(manifest.chromaHex)
       setMasterInteractionId(manifest.masterInteractionId)
       setProcessConfig(manifest.processConfig)
-      setPinnedActions(
-        manifest.pinnedActions?.length ? manifest.pinnedActions : [...DEFAULT_STUDIO_ACTIONS]
-      )
-      setActiveAction(manifest.pinnedActions?.[0] || 'walk')
+      setPinnedActions(hydratedView.pinnedActions)
+      setActiveAction(hydratedView.action)
+      if (opts?.autoSelectStep) {
+        setActiveStep(hydratedView.step)
+      }
       setActionFps({ walk: 10, run: 14, ...(manifest.actionFps || {}) })
       setActionOffsets({ walk: {}, run: {}, ...(manifest.actionOffsets || {}) })
       setRawMasterBuf(masterBuf)
@@ -404,7 +422,7 @@ export default function App() {
           projects.some((p) => p.id === wsCfg.lastOpenedProjectId)
         ) {
           const loaded = await apiLoadProject(wsCfg.lastOpenedProjectId)
-          await hydrateProjectFromManifest(loaded)
+          await hydrateProjectFromManifest(loaded, { autoSelectStep: true })
           return
         }
       } catch {
@@ -460,21 +478,47 @@ export default function App() {
     actionOffsets,
   ])
 
-  // Keep targetSize & default playback FPS synced when config changes across steps
+  // Decouple AI generation config (`config`) from real-time post-processing (`processConfig`):
+  // Only align default post-processing pipeline when switching top-level tier (HD 2D <-> Pixel);
+  // changing AI pixel composition density (`config.spriteSize`) never overwrites the user's post-processing size.
   const handleConfigChange = (next: CharacterConfig) => {
-    setConfig(next)
-    if (next.spriteSize !== processConfig.targetSize) {
-      setProcessConfig((p) => ({
-        ...p,
-        targetSize: next.spriteSize,
-        maxColors: next.spriteSize >= 64 ? Math.max(p.maxColors, 40) : Math.min(p.maxColors, 24),
-      }))
+    const prevIsHd2d = config.sourceRenderMode === 'hd_2d_art'
+    const nextIsHd2d = next.sourceRenderMode === 'hd_2d_art'
+    const normalizedNext: CharacterConfig =
+      nextIsHd2d && !prevIsHd2d ? { ...next, videoResolution: '720p' } : next
+    setConfig(normalizedNext)
+
+    if (nextIsHd2d !== prevIsHd2d) {
+      setProcessConfig((p) =>
+        nextIsHd2d
+          ? {
+              ...p,
+              outputMode: 'hd_smooth',
+              quantizeToGrid: false,
+              lockGlobalPalette: false,
+              addOutline: false,
+              targetSize: p.targetSize >= 128 ? p.targetSize : 256,
+              footMarginPx: 4,
+            }
+          : {
+              ...p,
+              outputMode: 'pixel',
+              quantizeToGrid: true,
+              lockGlobalPalette: true,
+              targetSize: p.targetSize <= 128 ? p.targetSize : 96,
+              footMarginPx: 2,
+            }
+      )
     }
-    if (next.walkFrameCount !== config.walkFrameCount) {
-      setActionFps((prev) => ({ ...prev, walk: next.walkFrameCount >= 8 ? 10 : 8 }))
+    if (normalizedNext.walkFrameCount !== config.walkFrameCount) {
+      setActionFps((prev) => ({ ...prev, walk: normalizedNext.walkFrameCount >= 8 ? 10 : 8 }))
       // Procedural demos regenerate exact frame counts; real AI demo suites subsample evenly in-place
       if (demoMode && !REAL_AI_DEMO_IDS.has(activePresetId)) {
-        void loadDemoCharacter(activePresetId, next.walkFrameCount, next.spriteSize)
+        void loadDemoCharacter(
+          activePresetId,
+          normalizedNext.walkFrameCount,
+          processConfig.targetSize
+        )
       }
     }
   }
@@ -539,12 +583,16 @@ export default function App() {
           style: m.config.style,
           perspective: m.config.perspective,
           spriteSize: m.config.spriteSize,
+          sourceRenderMode: 'native_pixel',
           directionMode: m.config.directionMode,
           walkFrameCount: m.config.walkFrameCount,
           walkEngine: m.config.walkFrameCount === 8 ? 'video_omni' : m.config.walkEngine,
         }))
         setProcessConfig((prev) => ({
           ...prev,
+          outputMode: 'pixel',
+          quantizeToGrid: true,
+          lockGlobalPalette: true,
           targetSize: m.config.spriteSize,
           maxColors: m.recommendedMaxColors,
         }))
@@ -578,11 +626,15 @@ export default function App() {
       prompt: pack.preset.prompt,
       style: pack.preset.style,
       spriteSize: pack.preset.recommendedSize,
+      sourceRenderMode: 'native_pixel',
       walkFrameCount: pack.preset.recommendedFrames,
       walkEngine: pack.preset.recommendedFrames === 8 ? 'video_omni' : 'keyframe_image',
     }))
     setProcessConfig((prev) => ({
       ...prev,
+      outputMode: 'pixel',
+      quantizeToGrid: true,
+      lockGlobalPalette: true,
       targetSize: pack.preset.recommendedSize,
       maxColors: pack.preset.recommendedMaxColors,
     }))
@@ -630,6 +682,7 @@ export default function App() {
   const hasActionFrames = (action: ActionType): boolean =>
     Object.values(rawActionFrames[action] || {}).some((arr) => arr && arr.length > 0)
 
+  const hasWalkFrames = useMemo(() => hasActionFrames('walk'), [rawActionFrames])
   const hasRunFrames = useMemo(() => hasActionFrames('run'), [rawActionFrames])
   const activeActionHasFrames = useMemo(
     () => hasActionFrames(activeAction),
@@ -688,14 +741,18 @@ export default function App() {
 
   // Real-time processed 8-Direction Matrices for Walk & Run actions (cached across step & mode switches!)
   const processedWalk = useMemo(() => {
-    if (!shouldComputeDownstream) {
-      const empty = createPixelBuffer(
+    if (!hasWalkFrames || !shouldComputeDownstream) {
+      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+      const blank = createPixelBuffer(
         resolvedProcessConfig.targetSize,
         resolvedProcessConfig.targetSize
       )
-      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-      for (const d of DIRECTIONS_8) framesByDir[d] = []
-      return { framesByDir, masterSheet: empty, palette: [] as string[] }
+      for (const d of DIRECTIONS_8) {
+        const anchor = processedAnchors[d] || blank
+        framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
+      }
+      const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
+      return { framesByDir, masterSheet, palette: [] as string[] }
     }
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.walk,
@@ -706,7 +763,9 @@ export default function App() {
       manualOverrides: actionManualOverrides.walk,
     })
   }, [
+    hasWalkFrames,
     shouldComputeDownstream,
+    processedAnchors,
     rawActionFrames.walk,
     walkEffectiveMode,
     config.walkFrameCount,
@@ -882,39 +941,100 @@ export default function App() {
     }))
   }
 
-  // Ensure a real `projects/<id>/` folder exists before persisting paid AI generations or edits
+  // Ensure a real `projects/<id>/` folder exists before persisting paid AI generations or edits.
+  // Deduplicates concurrent Step 3 workers AND seeds existing canvas master/anchors/walk so
+  // generating straight from a demo preset never leaves Step 1/2 empty when reopening later.
   const ensurePersistentProject = async (opts?: {
     suggestedName?: string
     nextBible?: CharacterBible | null
     nextChroma?: ChromaKeyColor
     nextInteractionId?: string
+    seedExistingAssets?: boolean
   }): Promise<string | null> => {
     if (activeProjectIdRef.current) return activeProjectIdRef.current
-    try {
-      const name = opts?.suggestedName || opts?.nextBible?.name || activeProjectName || '未命名角色'
-      const created = await apiCreateProject({
-        name,
-        config,
-        bible: opts?.nextBible !== undefined ? opts.nextBible : bible,
-        chromaHex: opts?.nextChroma || chromaHex,
-        masterInteractionId: opts?.nextInteractionId ?? masterInteractionId,
-        processConfig,
-        pinnedActions,
-        actionFps,
-      })
-      activeProjectIdRef.current = created.id
-      setActiveProjectId(created.id)
-      setActiveProjectName(created.name)
-      setActiveHistory(created.history)
-      setLastSavedAt(created.updatedAt)
-      setSaveState('saved')
-      setActivePresetId('')
-      void refreshSavedProjects()
-      return created.id
-    } catch {
-      setSaveState('error')
-      return null
-    }
+    if (creatingProjectPromiseRef.current) return creatingProjectPromiseRef.current
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        const name = opts?.suggestedName || opts?.nextBible?.name || activeProjectName || '未命名角色'
+        const created = await apiCreateProject({
+          name,
+          config,
+          bible: opts?.nextBible !== undefined ? opts.nextBible : bible,
+          chromaHex: opts?.nextChroma || chromaHex,
+          masterInteractionId: opts?.nextInteractionId ?? masterInteractionId,
+          processConfig,
+          pinnedActions,
+          actionFps,
+        })
+        let latest = created
+        if (opts?.seedExistingAssets !== false) {
+          if (rawMasterDataUrl) {
+            const previewDataUrl = processedMaster ? pixelBufferToDataUrl(processedMaster) : undefined
+            latest = await apiSaveProjectMaster(created.id, {
+              imageDataUrl: rawMasterDataUrl,
+              previewDataUrl,
+              skipHistory: true,
+            })
+          }
+          if (rawTurnaroundSheetUrl) {
+            latest = await apiSaveProjectTurnaround(created.id, rawTurnaroundSheetUrl)
+          }
+          for (const dir of DIRECTIONS_8) {
+            const url = rawAnchorsDataUrl[dir]
+            if (url) {
+              latest = await apiSaveProjectAnchor(created.id, {
+                direction: dir,
+                imageDataUrl: url,
+                skipHistory: true,
+              })
+            }
+          }
+          for (const [act, dirMap] of Object.entries(rawActionFrames)) {
+            for (const [dir, frames] of Object.entries(dirMap || {}) as [
+              Direction8,
+              PixelBuffer[],
+            ][]) {
+              if (!frames || frames.length === 0) continue
+              const stripUrl = pixelBufferToDataUrl(composeSpriteSheet([frames]))
+              const cachedVid = actionCachedVideos[act]?.[dir]
+              const videoDataUrl = cachedVid?.videoUrl?.startsWith('data:')
+                ? cachedVid.videoUrl
+                : undefined
+              latest = await apiSaveProjectActionDir(created.id, {
+                actionType: act,
+                direction: dir,
+                stripDataUrl: stripUrl,
+                cols: frames.length,
+                rows: 1,
+                frameCount: frames.length,
+                videoDataUrl,
+                startNorm: cachedVid?.startNorm,
+                periodNorm: cachedVid?.periodNorm,
+                skipHistory: true,
+              })
+            }
+          }
+        }
+        activeProjectIdRef.current = latest.id
+        setActiveProjectId(latest.id)
+        setActiveProjectName(latest.name)
+        setActiveHistory(latest.history)
+        setLastSavedAt(latest.updatedAt)
+        setSaveState('saved')
+        setActivePresetId('')
+        void refreshSavedProjects()
+        return latest.id
+      } catch {
+        setSaveState('error')
+        return null
+      } finally {
+        creatingProjectPromiseRef.current = null
+      }
+    })()
+
+    creatingProjectPromiseRef.current = task
+    return task
   }
 
   const applySavedManifestMeta = (manifest: ProjectManifest) => {
@@ -1037,7 +1157,7 @@ export default function App() {
     setErrorBanner(null)
     try {
       const manifest = await apiLoadProject(id)
-      await hydrateProjectFromManifest(manifest)
+      await hydrateProjectFromManifest(manifest, { autoSelectStep: true })
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     }
@@ -1072,7 +1192,7 @@ export default function App() {
       if (id === activeProjectId) {
         if (remaining[0]) {
           const next = await apiLoadProject(remaining[0].id)
-          await hydrateProjectFromManifest(next)
+          await hydrateProjectFromManifest(next, { autoSelectStep: true })
         } else {
           setActiveProjectId(null)
           setActiveHistory([])
@@ -1168,7 +1288,7 @@ export default function App() {
     }
 
     setBusy(true)
-    setBusyLabel('Gemini 4 编排设定卡 → Nano Banana 2.1 生成正面定妆...')
+    setBusyLabel('Gemini 4 编排设定卡 → Nano Banana 3 生成原生透明底定妆...')
     try {
       const res = await apiGenerateMaster({ config, models })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
@@ -1194,6 +1314,7 @@ export default function App() {
         nextBible: res.bible,
         nextChroma: res.chromaHex,
         nextInteractionId: res.interactionId,
+        seedExistingAssets: false,
       })
       if (projId) {
         const previewPx = processSpriteBatch([buf], {
@@ -1225,7 +1346,7 @@ export default function App() {
     if (!rawMasterDataUrl || !bible) return
     setErrorBanner(null)
     setBusy(true)
-    setBusyLabel('Nano Banana 2.1 正在局部微调定妆图...')
+    setBusyLabel('Nano Banana 3 正在局部微调定妆图...')
     try {
       const res = await apiEditMaster({
         previousInteractionId: masterInteractionId,
@@ -1281,8 +1402,8 @@ export default function App() {
     setBusy(true)
     setBusyLabel(
       config.directionMode === 'mirror_5'
-        ? 'Nano Banana 2.1 正在并行生成 4 张独立 1:1 高清方向锚点（SE/E/NE/N）...'
-        : 'Nano Banana 2.1 正在并行生成 7 张独立 1:1 高清方向锚点...'
+        ? 'Nano Banana 3 正在并行生成 4 张透明底 1:1 方向锚点（SE/E/NE/N）...'
+        : 'Nano Banana 3 正在并行生成 7 张透明底 1:1 方向锚点...'
     )
     try {
       const res = await apiGenerateTurnaround({
@@ -1818,8 +1939,13 @@ export default function App() {
             bible={bible}
             onBibleChange={setBible}
             rawMasterDataUrl={rawMasterDataUrl}
+            rawMasterHasAlpha={Boolean(rawMasterBuf && hasNativeTransparentBorder(rawMasterBuf))}
             processedMaster={processedMaster}
+            processConfig={processConfig}
+            onProcessConfigChange={setProcessConfig}
             chromaHex={chromaHex}
+            imageSize={models.imageSize}
+            smooth={processConfig.outputMode === 'hd_smooth'}
             demoMode={demoMode}
             busy={busy}
             busyLabel={busyLabel}
@@ -1835,10 +1961,13 @@ export default function App() {
             onDirectionModeChange={(mode) => setConfig((c) => ({ ...c, directionMode: mode }))}
             perspective={config.perspective}
             sourceRenderMode={config.sourceRenderMode || 'native_pixel'}
+            imageSize={models.imageSize}
             isAsymmetrical={Boolean(bible?.isAsymmetrical)}
             rawTurnaroundSheetUrl={rawTurnaroundSheetUrl}
             processedAnchors={processedAnchors}
-            spriteSize={processConfig.targetSize}
+            processConfig={processConfig}
+            onProcessConfigChange={setProcessConfig}
+            smooth={processConfig.outputMode === 'hd_smooth'}
             demoMode={demoMode}
             busy={busy}
             busyLabel={busyLabel}
@@ -1855,6 +1984,7 @@ export default function App() {
           <AnimationStudioStage
             config={config}
             onConfigChange={handleConfigChange}
+            imageSize={models.imageSize}
             onJumpToTurnaround={() => setActiveStep('turnaround')}
             motionCatalog={motionCatalog}
             pinnedActions={pinnedActions}

@@ -1,7 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import dotenv from 'dotenv'
-import type { GeminiImageModel, GeminiTextModel, GeminiVideoModel, ModelSettings } from '../shared/types.js'
+import {
+  estimateImageUnitUsd,
+  estimateVideoUnitUsd,
+  type GeminiImageModel,
+  type GeminiTextModel,
+  type GeminiVideoModel,
+  type ModelSettings,
+} from '../shared/types.js'
 
 const ROOT_DIR = process.cwd()
 const ENV_PATH = path.join(ROOT_DIR, '.env')
@@ -21,7 +28,7 @@ let runtimeKeySource: 'env' | 'local_file' | 'none' = runtimeApiKey
   : 'none'
 
 let runtimeModels: ModelSettings = {
-  imageModel: (process.env.GEMINI_IMAGE_MODEL as GeminiImageModel) || 'gemini-nano-banana-2.1',
+  imageModel: 'gemini-nano-banana-3',
   textModel: (process.env.GEMINI_TEXT_MODEL as GeminiTextModel) || 'gemini-4-hydrogen',
   videoModel: (process.env.GEMINI_VIDEO_MODEL as GeminiVideoModel) || 'gemini-omni-1.2-flash',
   imageSize: '1K',
@@ -59,6 +66,7 @@ export function updateModelSettings(patch: Partial<ModelSettings>): ModelSetting
   runtimeModels = {
     ...runtimeModels,
     ...patch,
+    imageModel: 'gemini-nano-banana-3',
   }
   return { ...runtimeModels }
 }
@@ -85,22 +93,13 @@ export function saveApiKeyToLocalEnv(newKey: string): void {
   fs.writeFileSync(ENV_LOCAL_PATH, lines.join('\n') + (lines.length ? '\n' : ''), 'utf-8')
 }
 
-export function estimateImageCostUsd(model: GeminiImageModel, imageSize: '1K' | '2K'): number {
-  if (model === 'gemini-3.1-flash-lite-image') {
-    return imageSize === '2K' ? 0.025 : 0.015
-  }
-  if (model === 'gemini-3-pro-image') {
-    return imageSize === '2K' ? 0.134 : 0.08
-  }
-  // gemini-nano-banana-2.1 official standard pricing: $0.0336 (1K) / $0.0504 (2K)
-  return imageSize === '2K' ? 0.0504 : 0.0336
+export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: '1K' | '2K'): number {
+  return estimateImageUnitUsd(imageSize)
 }
 
 export function estimateVideoCostUsd(
   resolution: '360p' | '720p' | '1080p',
   durationSec: number
 ): number {
-  // gemini-omni-1.2-flash official pricing: $0.023/s (360p), $0.07/s (720p), $0.104/s (1080p)
-  const perSec = resolution === '360p' ? 0.023 : resolution === '1080p' ? 0.104 : 0.07
-  return Number((perSec * durationSec).toFixed(4))
+  return estimateVideoUnitUsd(resolution, durationSec)
 }

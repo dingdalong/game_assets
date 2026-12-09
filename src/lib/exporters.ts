@@ -100,7 +100,7 @@ export function buildAtlasJson(params: {
     frames,
     animations,
     meta: {
-      app: 'PixelForge Studio (Gemini Omni + Nano Banana 2.1)',
+      app: 'PixelForge Studio (Gemini Omni + Nano Banana 3)',
       version: '2.0',
       character: characterName,
       action: actionType,
@@ -384,7 +384,8 @@ export async function exportFullAssetBundleZip(params: {
         )
       }
       if (dirFrames.length > 0) {
-        const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, 4)
+        const gifScale = frameSize >= 256 ? 1 : frameSize >= 128 ? 2 : 4
+        const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, gifScale)
         gifsFolder?.file(`${slug}_${act.actionType}_${dir.toLowerCase()}.gif`, gifBlob)
       }
     }
@@ -520,7 +521,8 @@ export async function buildSyncExportFiles(params: {
           })
         }
         if (dirFrames.length > 0) {
-          const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, 4)
+          const gifScale = frameSize >= 256 ? 1 : frameSize >= 128 ? 2 : 4
+          const gifBlob = encodeAnimatedGifBlob(dirFrames, act.fps, gifScale)
           files.push({
             relativePath: `gifs/${slug}_${act.actionType}_${dir.toLowerCase()}.gif`,
             encoding: 'base64',

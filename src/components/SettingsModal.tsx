@@ -210,7 +210,7 @@ export function SettingsModal({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <label htmlFor="img-model" className="text-xs font-semibold text-slate-200">
-                生图模型（Nano Banana 系列）
+                生图模型（Nano Banana 3）
               </label>
               <select
                 id="img-model"
@@ -220,14 +220,8 @@ export function SettingsModal({
                 }
                 className="w-full rounded-lg border border-slate-700 bg-[#0B0E14] px-3 py-2 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
               >
-                <option value="gemini-nano-banana-2.1">
-                  gemini-nano-banana-2.1（推荐主力 · $0.034/1K）
-                </option>
-                <option value="gemini-3-pro-image">
-                  gemini-3-pro-image（Nano Banana Pro · 强推理高精）
-                </option>
-                <option value="gemini-3.1-flash-lite-image">
-                  gemini-3.1-flash-lite-image（极速低价版）
+                <option value="gemini-nano-banana-3">
+                  gemini-nano-banana-3（原生透明底 RGBA · $0.034/1K）
                 </option>
               </select>
             </div>

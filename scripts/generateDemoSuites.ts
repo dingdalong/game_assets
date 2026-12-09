@@ -1,6 +1,6 @@
 /**
  * Generates real AI-created 8-direction pixel character demo suites using PixelForge's
- * live Google Gemini pipeline (gemini-4-hydrogen + gemini-nano-banana-2.1) and saves
+ * live Google Gemini pipeline (gemini-4-hydrogen + gemini-nano-banana-3) and saves
  * the assets under `public/demo/<suiteId>/`.
  *
  * Usage:
@@ -173,7 +173,7 @@ async function main() {
 
   const settings: ModelSettings = {
     ...getModelSettings(),
-    imageModel: 'gemini-nano-banana-2.1',
+    imageModel: 'gemini-nano-banana-3',
     textModel: 'gemini-4-hydrogen',
     imageSize: '1K',
   }
