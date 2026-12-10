@@ -13,6 +13,7 @@ import {
   Layers,
   Loader2,
   Pencil,
+  Ruler,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -34,6 +35,7 @@ import {
   type UiAssetCategory,
   type UiHudThemeBinding,
   type UiOutputMode,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { UiStep } from './HeaderBar'
 import {
@@ -60,6 +62,7 @@ interface UiWorkshopStageProps {
   activeScene: SceneProject
   activeCharacterRuntime: PlayableCharacterRuntime
   activeCharacterPreviewUrl?: string | null
+  worldMetrics?: WorldMetricsSpec
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
   demoMode: boolean
@@ -185,6 +188,7 @@ export function UiWorkshopStage({
   activeScene,
   activeCharacterRuntime,
   activeCharacterPreviewUrl,
+  worldMetrics,
   imageSize,
   onImageSizeChange,
   demoMode,
@@ -495,6 +499,20 @@ export function UiWorkshopStage({
                 步骤 1 / 3
               </span>
             </div>
+
+            {worldMetrics && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-950/20 px-3 py-1.5 text-[11px] text-sky-200">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Ruler className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+                  <span>
+                    L3 屏幕空间标尺：{worldMetrics.uiRefWidth}×{worldMetrics.uiRefHeight}
+                  </span>
+                </span>
+                <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                  图标安全区 {Math.round(worldMetrics.iconFillRatio * 100)}% · 与世界 PPU 独立解耦
+                </span>
+              </div>
+            )}
 
             {/* 4-Category Selector */}
             <div

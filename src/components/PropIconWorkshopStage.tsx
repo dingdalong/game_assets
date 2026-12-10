@@ -14,6 +14,7 @@ import {
   Loader2,
   Package,
   Pencil,
+  Ruler,
   ShieldCheck,
   Sparkles,
   Swords,
@@ -25,6 +26,7 @@ import {
   formatUsdApprox,
   PROP_ICON_CATEGORY_META,
   PROP_ICON_PRESETS,
+  WORLD_PROP_HEIGHT_PRESETS,
   type GeminiImageSize,
   type ModularEquipmentPart,
   type PropIconAsset,
@@ -35,6 +37,7 @@ import {
   type SkillIconFraming,
   type StylePackSummary,
   type SyncExportFilePayload,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { PropStep } from './HeaderBar'
 import {
@@ -65,6 +68,7 @@ interface PropIconWorkshopStageProps {
   scenes: SceneProjectSummary[]
   activeScene: SceneProject
   activeCharacterRuntime: PlayableCharacterRuntime
+  worldMetrics?: WorldMetricsSpec
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
   demoMode: boolean
@@ -75,6 +79,7 @@ interface PropIconWorkshopStageProps {
     category: PropIconCategory
     framing?: SkillIconFraming
     rarityHint?: PropRarityTier
+    worldHeightRatio?: number
     prompt: string
     paletteNote?: string
     stylePackId?: string | null
@@ -89,7 +94,7 @@ interface PropIconWorkshopStageProps {
   onAuditProp: (id: string) => Promise<PropIconAsset | null>
   onUpdateProp: (
     id: string,
-    patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint'>>
+    patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'worldHeightRatio'>>
   ) => Promise<PropIconAsset | null>
   onDeleteProp: (id: string) => Promise<void>
   onDeleteVariant: (id: string, variantId: string) => Promise<PropIconAsset | null>
@@ -142,6 +147,7 @@ export function PropIconWorkshopStage({
   scenes,
   activeScene,
   activeCharacterRuntime,
+  worldMetrics,
   imageSize,
   onImageSizeChange,
   demoMode,
@@ -178,6 +184,7 @@ export function PropIconWorkshopStage({
   const [category, setCategory] = useState<PropIconCategory>('inventory_icon')
   const [framing, setFraming] = useState<SkillIconFraming>('full_bleed')
   const [rarityHint, setRarityHint] = useState<PropRarityTier>('rare')
+  const [worldHeightRatio, setWorldHeightRatio] = useState<number>(0.55)
   const [propName, setPropName] = useState('')
   const [propPrompt, setPropPrompt] = useState('')
   const [paletteNote, setPaletteNote] = useState('')
@@ -442,21 +449,47 @@ export function PropIconWorkshopStage({
   }, [scaleBackdropUrl, worldBackdropChoices])
 
   const worldPropCandidates = useMemo(() => {
-    const list: { id: string; name: string; imageUrl: string; variants: PropIconAsset['variants'] }[] =
-      []
+    const list: {
+      id: string
+      name: string
+      imageUrl: string
+      variants: PropIconAsset['variants']
+      worldHeightRatio?: number
+      isLibraryProp: boolean
+    }[] = []
     for (const p of propsList) {
       if (p.category === 'world_prop' && p.imageUrl) {
-        list.push({ id: p.id, name: p.name, imageUrl: p.imageUrl, variants: p.variants })
+        list.push({
+          id: p.id,
+          name: p.name,
+          imageUrl: p.imageUrl,
+          variants: p.variants,
+          worldHeightRatio: p.worldHeightRatio ?? 0.55,
+          isLibraryProp: true,
+        })
       }
     }
     for (const p of propsList) {
       if (p.category !== 'world_prop' && p.imageUrl) {
-        list.push({ id: p.id, name: `${p.name}（${PROP_ICON_CATEGORY_META[p.category].shortLabel}）`, imageUrl: p.imageUrl, variants: p.variants })
+        list.push({
+          id: p.id,
+          name: `${p.name}（${PROP_ICON_CATEGORY_META[p.category].shortLabel}）`,
+          imageUrl: p.imageUrl,
+          variants: p.variants,
+          worldHeightRatio: p.worldHeightRatio,
+          isLibraryProp: true,
+        })
       }
     }
     for (const sp of activeScene.props || []) {
       if (sp.imageUrl) {
-        list.push({ id: `scene:${sp.id}`, name: `${sp.name}（场景物件）`, imageUrl: sp.imageUrl, variants: [] })
+        list.push({
+          id: `scene:${sp.id}`,
+          name: `${sp.name}（场景物件）`,
+          imageUrl: sp.imageUrl,
+          variants: [],
+          isLibraryProp: false,
+        })
       }
     }
     return list
@@ -466,6 +499,9 @@ export function PropIconWorkshopStage({
     if (!scalePropId && worldPropCandidates.length > 0) {
       setScalePropId(worldPropCandidates[0].id)
       setScaleUseVariantId(null)
+      if (typeof worldPropCandidates[0].worldHeightRatio === 'number') {
+        setPropScaleMult(worldPropCandidates[0].worldHeightRatio)
+      }
     }
   }, [scalePropId, worldPropCandidates])
 
@@ -703,6 +739,7 @@ export function PropIconWorkshopStage({
       category,
       framing: category === 'skill_icon' ? framing : 'transparent_emblem',
       rarityHint,
+      worldHeightRatio: category === 'world_prop' ? worldHeightRatio : undefined,
       prompt: propPrompt.trim(),
       paletteNote: paletteNote.trim() || undefined,
       stylePackId: filterStylePackId || null,
@@ -970,6 +1007,41 @@ export function PropIconWorkshopStage({
                 className="w-full resize-none rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-2 text-xs leading-relaxed text-slate-100 outline-none focus:border-rose-400"
               />
             </div>
+
+            {/* World Prop Target Physical Height Ratio (persisted to prop.json & bundle manifest!) */}
+            {category === 'world_prop' && (
+              <div className="space-y-1.5 rounded-lg border border-amber-500/25 bg-amber-950/12 p-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="inline-flex items-center gap-1 font-medium text-amber-200">
+                    <Ruler className="h-3 w-3" aria-hidden="true" />
+                    <span>物件实景目标身高（相对 1.0H 成人）</span>
+                  </span>
+                  <span className="font-mono text-emerald-300 tabular-nums">
+                    {worldHeightRatio.toFixed(2)}H
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+                  {WORLD_PROP_HEIGHT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={Math.abs(worldHeightRatio - preset.ratio) < 0.03}
+                      onClick={() => setWorldHeightRatio(preset.ratio)}
+                      className={`cursor-pointer rounded border px-2 py-1 text-left text-[10px] transition-colors ${
+                        Math.abs(worldHeightRatio - preset.ratio) < 0.03
+                          ? 'border-amber-400/70 bg-amber-500/18 text-amber-100'
+                          : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="font-semibold">{preset.label}</div>
+                      <div className="font-mono text-[9px] opacity-80 tabular-nums">
+                        {preset.ratio.toFixed(2)}H
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Palette + Series Co-Reference */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1890,15 +1962,20 @@ export function PropIconWorkshopStage({
                   <label htmlFor="scale-prop-select" className="text-xs text-slate-300">
                     检验物件
                   </label>
-                  <select
-                    id="scale-prop-select"
-                    value={scalePropId}
-                    onChange={(e) => {
-                      setScalePropId(e.target.value)
-                      setScaleUseVariantId(null)
-                    }}
-                    className="w-full cursor-pointer rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100"
-                  >
+                    <select
+                      id="scale-prop-select"
+                      value={scalePropId}
+                      onChange={(e) => {
+                        const nextId = e.target.value
+                        setScalePropId(nextId)
+                        setScaleUseVariantId(null)
+                        const found = worldPropCandidates.find((p) => p.id === nextId)
+                        if (found && typeof found.worldHeightRatio === 'number') {
+                          setPropScaleMult(found.worldHeightRatio)
+                        }
+                      }}
+                      className="w-full cursor-pointer rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100"
+                    >
                     {worldPropCandidates.length === 0 ? (
                       <option value="">（请先在第 1 步生成地图物件）</option>
                     ) : (
@@ -1933,20 +2010,53 @@ export function PropIconWorkshopStage({
                 <div className="space-y-2.5 text-xs">
                   <label className="block space-y-1">
                     <div className="flex justify-between">
-                      <span className="text-slate-300">物件大小比例</span>
+                      <span className="text-slate-300">物件相对成人身高 (1.0H)</span>
                       <span className="font-mono text-rose-300 tabular-nums">
-                        {propScaleMult.toFixed(2)}x
+                        {propScaleMult.toFixed(2)}H · 约{' '}
+                        {Math.round(
+                          (activeCharacterRuntime.canonicalBodyPx || 160) * propScaleMult
+                        )}
+                        px
                       </span>
                     </div>
                     <input
                       type="range"
-                      min={0.25}
-                      max={1.5}
+                      min={0.2}
+                      max={2.2}
                       step={0.05}
                       value={propScaleMult}
                       onChange={(e) => setPropScaleMult(Number(e.target.value))}
                     />
                   </label>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {WORLD_PROP_HEIGHT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setPropScaleMult(preset.ratio)}
+                        className="cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-amber-400/50 hover:text-amber-200"
+                      >
+                        {preset.label.split(' ')[0]} {preset.ratio}H
+                      </button>
+                    ))}
+                  </div>
+                  {selectedScaleProp?.isLibraryProp && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void onUpdateProp(selectedScaleProp.id, {
+                          worldHeightRatio: Number(propScaleMult.toFixed(2)),
+                        })
+                      }
+                      className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        保存 {propScaleMult.toFixed(2)}H 为该物件标准比例（写入整包清单）
+                      </span>
+                    </button>
+                  )}
 
                   <label className="block space-y-1">
                     <div className="flex justify-between">

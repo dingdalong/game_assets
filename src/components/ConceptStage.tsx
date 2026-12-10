@@ -11,6 +11,7 @@ import {
   MessageSquarePlus,
   Palette,
   RefreshCw,
+  Ruler,
   Shirt,
   SlidersHorizontal,
   Sparkles,
@@ -19,11 +20,13 @@ import {
   Wand2,
 } from 'lucide-react'
 import {
+  CHARACTER_SCALE_CLASS_OPTIONS,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
+  getCharacterScaleClassMeta,
   getModularPartSlotMeta,
   getStyleMediumMeta,
   HD_2D_ART_STYLES,
@@ -34,6 +37,7 @@ import {
   SOURCE_RENDER_LABELS_ZH,
   type CharacterBible,
   type CharacterConfig,
+  type CharacterScaleClass,
   type ChromaKeyColor,
   type GeminiImageSize,
   type PerspectiveMode,
@@ -43,6 +47,7 @@ import {
   type SpriteSize,
   type StylePack,
   type StylePackSummary,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
@@ -80,6 +85,9 @@ interface ConceptStageProps {
   onOpenModularWorkshop?: (preferSwap?: boolean) => void
   savedProjects?: SavedProjectSummary[]
   activeProjectId?: string | null
+  worldMetrics?: WorldMetricsSpec
+  canonicalBodyPx?: number
+  standardBodyPx?: number
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -134,15 +142,32 @@ export function ConceptStage({
   onOpenModularWorkshop,
   savedProjects = [],
   activeProjectId = null,
+  worldMetrics,
+  canonicalBodyPx,
+  standardBodyPx,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
   const [previewZoom, setPreviewZoom] = useState<'actual' | 'fit'>(() =>
     smooth ? 'actual' : 'fit'
   )
+  const [showRuler, setShowRuler] = useState(false)
   const [editPrompt, setEditPrompt] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+  const activeHeightScale =
+    typeof config.heightScale === 'number' && Number.isFinite(config.heightScale)
+      ? Math.max(0.35, Math.min(2.0, config.heightScale))
+      : 1.0
+  const activeScaleClass: CharacterScaleClass = config.scaleClass || 'standard'
+  const activeScaleMeta = getCharacterScaleClassMeta(activeScaleClass)
+  const effectiveStdBodyPx =
+    standardBodyPx ??
+    Math.round(
+      processConfig.targetSize *
+        (worldMetrics?.heroBodyFillRatio ?? (smooth ? 0.625 : 0.667))
+    )
+  const effectiveBodyPx = canonicalBodyPx ?? Math.round(effectiveStdBodyPx * activeHeightScale)
 
   useEffect(() => {
     setPreviewZoom(smooth ? 'actual' : 'fit')
@@ -921,6 +946,73 @@ export function ConceptStage({
         </div>
         )}
 
+        {/* Unified World Metric Height Class & Scale (Strictly local $0, locks Master + 8-Dir + ALL Actions!) */}
+        <div className="space-y-2 border-t border-slate-800/80 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <Ruler className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              <span>体型身高标尺</span>
+              <span className="text-[10px] font-normal text-slate-500">(锁全动作 · 本地 $0)</span>
+            </span>
+            <span className="font-mono text-[11px] text-emerald-300 tabular-nums">
+              {activeHeightScale.toFixed(2)}H · 净高 {effectiveBodyPx}px
+            </span>
+          </div>
+          <div className="grid grid-cols-5 gap-1">
+            {CHARACTER_SCALE_CLASS_OPTIONS.map((cls) => {
+              const active = activeScaleClass === cls.id
+              return (
+                <button
+                  key={cls.id}
+                  type="button"
+                  title={`${cls.label}：${cls.desc}`}
+                  aria-pressed={active}
+                  onClick={() =>
+                    onConfigChange({
+                      ...config,
+                      scaleClass: cls.id,
+                      heightScale: cls.heightScale,
+                    })
+                  }
+                  className={`cursor-pointer rounded-md border px-1.5 py-1 text-center text-[10px] font-medium transition-colors ${
+                    active
+                      ? 'border-amber-400/70 bg-amber-500/18 text-amber-200'
+                      : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  <div>{cls.label.split(' ')[0]}</div>
+                  <div className="font-mono text-[9px] opacity-80 tabular-nums">
+                    {cls.heightScale.toFixed(2)}×
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <input
+              type="range"
+              min={0.35}
+              max={1.8}
+              step={0.05}
+              aria-label="精细调节角色身高倍率"
+              value={activeHeightScale}
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                const nearest = CHARACTER_SCALE_CLASS_OPTIONS.reduce((best, cur) =>
+                  Math.abs(cur.heightScale - v) < Math.abs(best.heightScale - v) ? cur : best
+                )
+                onConfigChange({
+                  ...config,
+                  scaleClass: nearest.id,
+                  heightScale: v,
+                })
+              }}
+              className="flex-1 accent-amber-400"
+            />
+            <span className="shrink-0 text-[10px] text-slate-400">{activeScaleMeta.desc.split('（')[0]}</span>
+          </div>
+        </div>
+
         {/* Primary Generation CTA — always above the fold */}
         <button
           type="button"
@@ -1106,11 +1198,24 @@ export function ConceptStage({
                       showBaseline
                       footMarginPx={smooth && processedMaster.width >= 256 ? 4 : 2}
                       smooth={smooth}
+                      rulerOverlay={
+                        showRuler
+                          ? {
+                              targetBodyPx: effectiveBodyPx,
+                              standardBodyPx: effectiveStdBodyPx,
+                              label: `${activeHeightScale.toFixed(2)}H`,
+                            }
+                          : null
+                      }
                       className="rounded-lg border border-white/10 shadow-xl"
                     />
                     <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
                       <span>
                         后期输出 {processedMaster.width}×{processedMaster.height}px RGBA
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-emerald-300">
+                        锁身高 {effectiveBodyPx}px ({activeHeightScale.toFixed(2)}H)
                       </span>
                       {smooth && previewScaleRatio > 1.15 && (
                         <>
@@ -1286,6 +1391,22 @@ export function ConceptStage({
                         {smooth ? '适应框' : '整数放大'}
                       </button>
                     </div>
+                  )}
+                  {viewMode === 'pixel' && (
+                    <button
+                      type="button"
+                      aria-pressed={showRuler}
+                      onClick={() => setShowRuler((v) => !v)}
+                      title="叠加世界标尺线（0.0H 脚底基线 / 1.0H 标准成人身高线），核对全角色与全动作净高是否一致"
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                        showRuler
+                          ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Ruler className="h-3 w-3" aria-hidden="true" />
+                      <span>标尺线</span>
+                    </button>
                   )}
                 </div>
               </div>

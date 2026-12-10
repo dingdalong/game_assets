@@ -140,6 +140,14 @@ export type ActionType = string
 
 export type MotionLoopMode = 'loop' | 'oneshot_return' | 'oneshot_hold'
 export type MotionCategory = 'locomotion' | 'combat' | 'reaction' | 'emote' | 'custom'
+/** Motion displacement tier driving Gemini Omni prompt restraint & frame-selection loss */
+export type MotionAmplitudeTier = 'micro' | 'moderate' | 'dynamic'
+/** 16:9 camera safety envelope profile before Omni video generation */
+export type ActionFramingProfile = 'standard' | 'airborne' | 'wide_attack'
+/** User-selectable micro-idle restraint preset */
+export type IdleMotionPreset = 'micro_calm' | 'gentle_breeze'
+/** Global studio production quality tier: fast 1K+720p iteration vs 2K+1080p final delivery */
+export type StudioQualityTier = 'preview_1k' | 'production_2k'
 
 export interface MotionClipMeta {
   id: string
@@ -154,6 +162,10 @@ export interface MotionClipMeta {
   description: string
   promptHint: string
   tags?: string[]
+  /** Motion amplitude tier: micro (idle/sit), moderate (walk/jog), dynamic (run/attack/jump) */
+  amplitudeTier?: MotionAmplitudeTier
+  /** 16:9 framing envelope: standard (0.84), airborne (0.62 tall headroom), wide_attack (0.64 wide weapon clearance) */
+  framingProfile?: ActionFramingProfile
   /** When true (e.g. full airborne jump), pixel processing & 16:9 framing preserve true off-ground lift instead of locking every frame's feet to floor */
   preserveVerticalArc?: boolean
   durationSec: number
@@ -385,6 +397,14 @@ export interface CharacterConfig {
   palettePreference?: string
   /** Optional Phase 2 modular dressing recipe (Base Body + equipped modular parts that produced this character) */
   modularRecipe?: ModularRecipe | null
+  /** Relative body-height tier on the shared StylePack World Ruler (default 'standard' = 1.0x) */
+  scaleClass?: CharacterScaleClass
+  /** Exact height multiplier relative to standard adult hero (0.35..2.0, default 1.0) */
+  heightScale?: number
+  /** Micro-idle amplitude restraint preset ('micro_calm' recommended default vs 'gentle_breeze') */
+  idleMotionPreset?: IdleMotionPreset
+  /** Optional per-action expanded square canvas multiplier (e.g. attack: 1.5 -> 384px cell while keeping body height locked!) */
+  actionCanvasScales?: Record<string, 1 | 1.5>
 }
 
 /** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
@@ -421,7 +441,8 @@ export interface PixelProcessConfig {
   /** Downsample high-res AI output into crisp logical pixel grid */
   quantizeToGrid: boolean
   /** Target pixel sprite canvas size */
-  targetSize: SpriteSize
+  /** Logical grid target size (supports standard SpriteSize plus 1.5x expanded wide-action canvases) */
+  targetSize: number
   /** Sampling strategy when collapsing cells to target pixels */
   sampleMethod: 'majority' | 'median' | 'center'
   /** Lock all 8 directions to a shared unified color palette */
@@ -505,6 +526,8 @@ export interface WalkCycleMeta {
   selectedIndices: number[]
   seamError: number
   halfCycleDiff: number
+  /** Max silhouette divergence vs frame 0 across selected frames (0..1; flags windy cape drift on micro idles) */
+  maxSilhouetteDrift?: number
 }
 
 export interface WalkStripResult {
@@ -521,6 +544,8 @@ export interface WalkStripResult {
   videoDataUrl?: string
   /** Automatic SSM single-cycle detection metadata when extracted from video */
   cycleMeta?: WalkCycleMeta
+  /** Framing profile actually applied when padding/decoding the video */
+  framingProfile?: ActionFramingProfile
   /** Whether multi-view turnaround / master identity reference image was attached during video generation */
   usedIdentityRef?: boolean
   /** Whether a built-in motion reference video template was attached during Omni video generation */
@@ -573,6 +598,8 @@ export interface StudioWorkspaceConfig {
   paperDollRig?: PaperDollRigConfig
   uiHudBinding?: UiHudThemeBinding
   lastBundleAudit?: CrossAssetStyleAudit | null
+  /** Global two-tier quality preset: fast 1K+720p preview vs 2K+1080p production */
+  qualityTier?: StudioQualityTier
   /** Keyed by StylePack ID (or `'__all__'` for mixed-style workspace) */
   styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
@@ -962,11 +989,136 @@ export interface StyleBible {
   excludedContentTags: string[]
 }
 
+export type CharacterScaleClass = 'tiny' | 'small' | 'standard' | 'tall' | 'boss'
+
+export interface CharacterScaleClassMeta {
+  id: CharacterScaleClass
+  label: string
+  shortLabel: string
+  heightScale: number
+  desc: string
+}
+
+export const CHARACTER_SCALE_CLASS_OPTIONS: readonly CharacterScaleClassMeta[] = [
+  { id: 'tiny', label: '小型 / 宠物', shortLabel: '小型 0.45×', heightScale: 0.45, desc: '史莱姆、随行宠物、小型妖精' },
+  { id: 'small', label: '娇小 / 少年', shortLabel: '娇小 0.75×', heightScale: 0.75, desc: '矮人、哥布林、少年或 Q 版体格' },
+  { id: 'standard', label: '标准成人', shortLabel: '标准 1.00×', heightScale: 1.0, desc: '标准主角与常驻 NPC 基准身高' },
+  { id: 'tall', label: '高大 / 精英', shortLabel: '高大 1.18×', heightScale: 1.18, desc: '重甲骑士、高精灵、精英战将' },
+  { id: 'boss', label: '巨型 Boss', shortLabel: '巨型 1.50×', heightScale: 1.5, desc: '大型首领/魔像（建议配合大画布保 PPU 一致）' },
+] as const
+
+export function getCharacterScaleClassMeta(
+  scaleClass?: CharacterScaleClass | null
+): CharacterScaleClassMeta {
+  return (
+    CHARACTER_SCALE_CLASS_OPTIONS.find((c) => c.id === scaleClass) ||
+    CHARACTER_SCALE_CLASS_OPTIONS[2]
+  )
+}
+
+export function defaultScaleClassForBodyType(bodyType: ModularBodyType): {
+  scaleClass: CharacterScaleClass
+  heightScale: number
+} {
+  if (bodyType === 'agile_youth') return { scaleClass: 'small', heightScale: 0.85 }
+  if (bodyType === 'heavy_warrior') return { scaleClass: 'tall', heightScale: 1.15 }
+  return { scaleClass: 'standard', heightScale: 1.0 }
+}
+
+/** Unified 3-Layer Studio World & UI Metric Ruler stored inside StylePack.techSpecs */
+export interface WorldMetricsSpec {
+  /** L1: 1 world tile / meter in pixels (Engine PPU) */
+  tileUnitPx: number
+  /** L1: Standard adult hero (1.0x) net body height in tiles (HD default 2.5, Pixel default 2.0) */
+  heroHeightTiles: number
+  /** L1: Standard hero net body height ratio inside a standard sprite cell (HD 0.625 = 160/256; Pixel 0.667 = 64/96) */
+  heroBodyFillRatio: number
+  /** L2: How many standard hero heights fit vertically in a standard 16:9 scene master frame (default 4.5) */
+  sceneHeightHeroes: number
+  /** L2: How many world tiles one seamless ground tile covers along each axis (default 4 -> 4x4 grid) */
+  tileSpanUnits: number
+  /** L3: Screen-space UI reference width (decoupled from world PPU) */
+  uiRefWidth: number
+  /** L3: Screen-space UI reference height (decoupled from world PPU) */
+  uiRefHeight: number
+  /** L3: Standard content fill ratio inside inventory/equipment/skill icon slots (default 0.78) */
+  iconFillRatio: number
+}
+
+export const DEFAULT_HD_WORLD_METRICS: WorldMetricsSpec = {
+  tileUnitPx: 64,
+  heroHeightTiles: 2.5,
+  heroBodyFillRatio: 0.625,
+  sceneHeightHeroes: 4.5,
+  tileSpanUnits: 4,
+  uiRefWidth: 1920,
+  uiRefHeight: 1080,
+  iconFillRatio: 0.78,
+}
+
+export const DEFAULT_PIXEL_WORLD_METRICS: WorldMetricsSpec = {
+  tileUnitPx: 32,
+  heroHeightTiles: 2.0,
+  heroBodyFillRatio: 0.667,
+  sceneHeightHeroes: 5.0,
+  tileSpanUnits: 4,
+  uiRefWidth: 480,
+  uiRefHeight: 270,
+  iconFillRatio: 0.8,
+}
+
 export interface StyleTechSpecs {
   perspective: PerspectiveMode
   sourceRenderMode: SourceRenderMode
   defaultSpriteSize: SpriteSize
   tileUnitPx: number
+  /** Unified 3-Layer Studio World & UI Metric Ruler */
+  worldMetrics?: WorldMetricsSpec
+}
+
+export function resolveWorldMetrics(
+  stylePack?: Pick<StylePack, 'fusion' | 'techSpecs'> | null,
+  isPixelFallback = false
+): WorldMetricsSpec {
+  const isPixel = stylePack ? stylePack.fusion.artRoute === 'pixel' : isPixelFallback
+  const base = isPixel ? DEFAULT_PIXEL_WORLD_METRICS : DEFAULT_HD_WORLD_METRICS
+  const wm = stylePack?.techSpecs?.worldMetrics
+  const tileUnitPx = Math.max(
+    16,
+    Math.min(256, Math.round(wm?.tileUnitPx || stylePack?.techSpecs?.tileUnitPx || base.tileUnitPx))
+  )
+  return {
+    tileUnitPx,
+    heroHeightTiles: Number(
+      Math.max(1.0, Math.min(4.0, wm?.heroHeightTiles ?? base.heroHeightTiles)).toFixed(2)
+    ),
+    heroBodyFillRatio: Number(
+      Math.max(0.42, Math.min(0.82, wm?.heroBodyFillRatio ?? base.heroBodyFillRatio)).toFixed(3)
+    ),
+    sceneHeightHeroes: Number(
+      Math.max(2.5, Math.min(9.0, wm?.sceneHeightHeroes ?? base.sceneHeightHeroes)).toFixed(2)
+    ),
+    tileSpanUnits: Math.max(1, Math.min(8, Math.round(wm?.tileSpanUnits ?? base.tileSpanUnits))),
+    uiRefWidth: Math.max(320, Math.min(3840, Math.round(wm?.uiRefWidth ?? base.uiRefWidth))),
+    uiRefHeight: Math.max(180, Math.min(2160, Math.round(wm?.uiRefHeight ?? base.uiRefHeight))),
+    iconFillRatio: Number(
+      Math.max(0.55, Math.min(0.92, wm?.iconFillRatio ?? base.iconFillRatio)).toFixed(2)
+    ),
+  }
+}
+
+/**
+ * Compute the exact locked head-to-foot body height (in pixels) for ANY character & action
+ * inside a `baseSpriteSize` grid cell. Ensures Master, Anchors, Walk, Idle, Attack, and Jump
+ * NEVER drift in body height!
+ */
+export function computeCanonicalBodyPx(
+  baseSpriteSize: number,
+  metrics: Pick<WorldMetricsSpec, 'heroBodyFillRatio'>,
+  heightScale = 1.0
+): number {
+  const clampedScale = Math.max(0.35, Math.min(2.0, Number(heightScale) || 1.0))
+  return Math.max(12, Math.round(baseSpriteSize * metrics.heroBodyFillRatio * clampedScale))
 }
 
 export interface StyleBenchmarkSample {
@@ -1035,6 +1187,7 @@ export const DEFAULT_STYLE_TECH_SPECS: StyleTechSpecs = {
   sourceRenderMode: 'hd_2d_art',
   defaultSpriteSize: 256,
   tileUnitPx: 64,
+  worldMetrics: { ...DEFAULT_HD_WORLD_METRICS },
 }
 
 export function getStyleMediumMeta(id: StyleMediumId) {
@@ -1273,6 +1426,8 @@ export interface ModularBaseBody {
   skinTone?: string
   hairStyle?: string
   sourceSummary?: string
+  scaleClass?: CharacterScaleClass
+  heightScale?: number
   imageFile: string
   imageUrl?: string
   createdAt: string
@@ -1466,6 +1621,10 @@ export interface SceneProject {
   aspectRatio: SceneAspectRatio
   masterPrompt: string
   tilePrompt: string
+  /** Optional scene-specific vertical hero capacity override (defaults to StylePack worldMetrics.sceneHeightHeroes) */
+  sceneHeightHeroes?: number
+  /** Optional tile coverage span in world tiles (defaults to StylePack worldMetrics.tileSpanUnits) */
+  tileSpanUnits?: number
   masterFile?: string
   masterUrl?: string
   tileFile?: string
@@ -1500,6 +1659,20 @@ export type PropIconCategory = 'world_prop' | 'inventory_icon' | 'skill_icon'
 export type SkillIconFraming = 'full_bleed' | 'transparent_emblem'
 
 export type PropRarityTier = 'none' | 'common' | 'rare' | 'epic' | 'legendary'
+
+export interface WorldPropHeightPreset {
+  id: string
+  label: string
+  ratio: number
+  desc: string
+}
+
+export const WORLD_PROP_HEIGHT_PRESETS: readonly WorldPropHeightPreset[] = [
+  { id: 'pickup', label: '小型拾取 (0.28H)', ratio: 0.28, desc: '药水瓶、金币袋、宝石、地上卷轴' },
+  { id: 'interactable', label: '交互中件 (0.55H)', ratio: 0.55, desc: '宝箱、木桶、火盆、营地篝火' },
+  { id: 'human_scale', label: '齐人设施 (1.05H)', ratio: 1.05, desc: '路标牌、石碑、水晶柱、工作台' },
+  { id: 'landmark', label: '建筑地标 (2.20H)', ratio: 2.2, desc: '风化石柱、古树、祭坛拱门、雕像' },
+] as const
 
 export const PROP_ICON_CATEGORY_META: Record<
   PropIconCategory,
@@ -1706,6 +1879,8 @@ export interface PropIconAsset {
   stylePackId: string | null
   perspective: PerspectiveMode
   isPixelStyle: boolean
+  /** For `world_prop`: persisted target height relative to standard adult hero (1.0H), e.g. 0.55 for chest, 2.2 for pillar */
+  worldHeightRatio?: number
   file: string
   imageUrl?: string
   variants: PropIconVariant[]

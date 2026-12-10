@@ -56,6 +56,7 @@ export interface CreatePropAssetInput {
   category: PropIconCategory
   framing?: SkillIconFraming
   rarityHint?: PropRarityTier
+  worldHeightRatio?: number
   prompt: string
   paletteNote?: string
   stylePackId?: string | null
@@ -69,6 +70,7 @@ export interface UpdatePropAssetPatch {
   name?: string
   rarityHint?: PropRarityTier
   stylePackId?: string | null
+  worldHeightRatio?: number
   lastAudit?: PropIconReadabilityAudit | null
 }
 
@@ -140,6 +142,12 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
         category,
         framing,
         rarityHint,
+        worldHeightRatio:
+          typeof parsed.worldHeightRatio === 'number' && Number.isFinite(parsed.worldHeightRatio)
+            ? Math.max(0.15, Math.min(3.5, parsed.worldHeightRatio))
+            : category === 'world_prop'
+              ? 0.55
+              : undefined,
         prompt: String(parsed.prompt || ''),
         paletteNote: parsed.paletteNote ? String(parsed.paletteNote) : undefined,
         stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
@@ -211,6 +219,12 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
           ? input.framing || 'full_bleed'
           : 'transparent_emblem',
       rarityHint: input.rarityHint || 'rare',
+      worldHeightRatio:
+        typeof input.worldHeightRatio === 'number' && Number.isFinite(input.worldHeightRatio)
+          ? Math.max(0.15, Math.min(3.5, input.worldHeightRatio))
+          : input.category === 'world_prop'
+            ? 0.55
+            : undefined,
       prompt: input.prompt.trim(),
       paletteNote: input.paletteNote?.trim() || undefined,
       stylePackId: input.stylePackId ?? null,
@@ -234,6 +248,10 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
       name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
       rarityHint: patch.rarityHint !== undefined ? patch.rarityHint : existing.rarityHint,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : existing.stylePackId,
+      worldHeightRatio:
+        patch.worldHeightRatio !== undefined
+          ? Math.max(0.15, Math.min(3.5, Number(patch.worldHeightRatio) || 0.55))
+          : existing.worldHeightRatio,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,
     }
     return writeAsset(dir, merged)

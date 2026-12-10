@@ -80,6 +80,29 @@ export async function sliceDataUrlToBuffers(
   return sliceGridBuffer(buf, cols, rows)
 }
 
+/** Center-horizontally and bottom-align a smaller static anchor onto an expanded (e.g. 1.5x attack) square canvas */
+function padAnchorFootAligned(src: PixelBuffer, targetSize: number): PixelBuffer {
+  if (src.width === targetSize && src.height === targetSize) return src
+  const out = createPixelBuffer(targetSize, targetSize)
+  const ox = Math.round((targetSize - src.width) / 2)
+  const oy = targetSize - src.height
+  for (let y = 0; y < src.height; y++) {
+    const ty = oy + y
+    if (ty < 0 || ty >= targetSize) continue
+    for (let x = 0; x < src.width; x++) {
+      const tx = ox + x
+      if (tx < 0 || tx >= targetSize) continue
+      const sp = (y * src.width + x) * 4
+      const dp = (ty * targetSize + tx) * 4
+      out.data[dp] = src.data[sp]
+      out.data[dp + 1] = src.data[sp + 1]
+      out.data[dp + 2] = src.data[sp + 2]
+      out.data[dp + 3] = src.data[sp + 3]
+    }
+  }
+  return out
+}
+
 /**
  * Given raw per-direction walk strips (or already-sliced raw frame buffers),
  * run the full true-pixel pipeline across ALL 8 directions with shared height & palette lock,
@@ -91,6 +114,8 @@ export function buildProcessed8DirWalk(params: {
   frameCount: number
   processConfig: PixelProcessConfig
   actionPreserveVerticalArc?: boolean
+  /** Absolute head-to-foot body height lock in pixels (prevents cross-action size drift) */
+  fixedTargetBodyPx?: number
   /** Static processed 8-direction anchors used to fill any ungenerated directions (prevents blank cells/preview) */
   fallbackAnchors?: Partial<Record<Direction8, PixelBuffer>>
   /** Skip allocating the 8xN composed master sprite sheet when only per-frame preview buffers are needed */
@@ -101,6 +126,7 @@ export function buildProcessed8DirWalk(params: {
   framesByDir: Record<Direction8, PixelBuffer[]>
   masterSheet: PixelBuffer
   palette: string[]
+  scaleClamped: boolean
 } {
   const {
     rawFramesByDir,
@@ -108,6 +134,7 @@ export function buildProcessed8DirWalk(params: {
     frameCount,
     processConfig,
     actionPreserveVerticalArc = false,
+    fixedTargetBodyPx,
     fallbackAnchors,
     skipMasterSheet = false,
     offsets,
@@ -139,23 +166,32 @@ export function buildProcessed8DirWalk(params: {
     }
   }
 
-  const { frames: processedFlat, palette } =
+  const {
+    frames: processedFlat,
+    palette,
+    scaleClamped = false,
+  } =
     flatRaw.length > 0
       ? processSpriteBatch(flatRaw, processConfig, groupIds, {
           actionPreserveVerticalArc,
+          fixedTargetBodyPx,
         })
-      : { frames: [] as PixelBuffer[], palette: [] as string[] }
+      : { frames: [] as PixelBuffer[], palette: [] as string[], scaleClamped: false }
 
   const framesByDir = {} as Record<Direction8, PixelBuffer[]>
   const emptyFrame = createPixelBuffer(processConfig.targetSize, processConfig.targetSize)
   const resolveStaticFallback = (dir: Direction8): PixelBuffer => {
     const candidate = fallbackAnchors?.[dir] || fallbackAnchors?.S
-    if (
-      candidate &&
-      candidate.width === processConfig.targetSize &&
-      candidate.height === processConfig.targetSize
-    ) {
-      return candidate
+    if (candidate) {
+      if (
+        candidate.width === processConfig.targetSize &&
+        candidate.height === processConfig.targetSize
+      ) {
+        return candidate
+      }
+      if (candidate.width <= processConfig.targetSize && candidate.height <= processConfig.targetSize) {
+        return padAnchorFootAligned(candidate, processConfig.targetSize)
+      }
     }
     return emptyFrame
   }
@@ -180,8 +216,8 @@ export function buildProcessed8DirWalk(params: {
     const hasIndependentRaw = hasRawDir.has(targetDir)
     const hasStaticTargetAnchor = Boolean(
       fallbackAnchors?.[targetDir] &&
-        fallbackAnchors[targetDir]!.width === processConfig.targetSize &&
-        fallbackAnchors[targetDir]!.height === processConfig.targetSize
+        fallbackAnchors[targetDir]!.width <= processConfig.targetSize &&
+        fallbackAnchors[targetDir]!.height <= processConfig.targetSize
     )
     if (directionMode === 'mirror_5' || (!hasIndependentRaw && !hasStaticTargetAnchor)) {
       framesByDir[targetDir] = framesByDir[sourceDir].map((f) => mirrorHorizontal(f))
@@ -206,5 +242,5 @@ export function buildProcessed8DirWalk(params: {
     ? emptyFrame
     : composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
 
-  return { framesByDir, masterSheet, palette }
+  return { framesByDir, masterSheet, palette, scaleClamped }
 }

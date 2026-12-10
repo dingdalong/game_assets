@@ -21,6 +21,8 @@ import {
   X,
 } from 'lucide-react'
 import {
+  CHARACTER_SCALE_CLASS_OPTIONS,
+  defaultScaleClassForBodyType,
   estimateImageUnitUsd,
   formatUsdApprox,
   getModularBodyTypeMeta,
@@ -28,6 +30,7 @@ import {
   MODULAR_BODY_TYPE_OPTIONS,
   MODULAR_PART_SLOT_OPTIONS,
   MODULAR_PART_SLOTS,
+  type CharacterScaleClass,
   type GeminiImageSize,
   type ModularBaseBody,
   type ModularBodyType,
@@ -39,6 +42,7 @@ import {
   type ModularRecipe,
   type SavedProjectSummary,
   type StylePackSummary,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { ModularStep } from './HeaderBar'
 import {
@@ -77,12 +81,15 @@ interface ModularWorkshopStageProps {
   onGenerateBody: (params: {
     name?: string
     bodyType: ModularBodyType
+    scaleClass?: CharacterScaleClass
+    heightScale?: number
     prompt?: string
     skinTone?: string
     hairStyle?: string
     stylePackId?: string | null
     imageSize: GeminiImageSize
   }) => Promise<ModularBaseBody | null>
+  worldMetrics?: WorldMetricsSpec
   onPromoteStyleAnchorToBody: (params: {
     stylePackId: string
     name?: string
@@ -162,6 +169,7 @@ export function ModularWorkshopStage({
   composeSeed,
   onConsumeComposeSeed,
   onGenerateBody,
+  worldMetrics,
   onPromoteStyleAnchorToBody,
   onRenameBody,
   onDeleteBody,
@@ -209,6 +217,8 @@ export function ModularWorkshopStage({
 
   // --- Step 1: Base Body Creation State ---
   const [bodyType, setBodyType] = useState<ModularBodyType>('female_standard')
+  const [bodyScaleClass, setBodyScaleClass] = useState<CharacterScaleClass>('standard')
+  const [bodyHeightScale, setBodyHeightScale] = useState<number>(1.0)
   const [bodyName, setBodyName] = useState('')
   const [skinTone, setSkinTone] = useState('')
   const [hairStyle, setHairStyle] = useState('')
@@ -314,10 +324,29 @@ export function ModularWorkshopStage({
       return
     }
     const url = selectedPart.imageUrl
+    const iconFill = worldMetrics?.iconFillRatio ?? 0.78
     Promise.all([
-      renderEquipmentIconDataUrl({ imageUrl: url, size: 128, rarity: iconRarity, pixelCrisp: isPixelStyle }),
-      renderEquipmentIconDataUrl({ imageUrl: url, size: 64, rarity: iconRarity, pixelCrisp: isPixelStyle }),
-      renderEquipmentIconDataUrl({ imageUrl: url, size: 32, rarity: iconRarity, pixelCrisp: isPixelStyle }),
+      renderEquipmentIconDataUrl({
+        imageUrl: url,
+        size: 128,
+        rarity: iconRarity,
+        pixelCrisp: isPixelStyle,
+        fillRatio: iconFill,
+      }),
+      renderEquipmentIconDataUrl({
+        imageUrl: url,
+        size: 64,
+        rarity: iconRarity,
+        pixelCrisp: isPixelStyle,
+        fillRatio: iconFill,
+      }),
+      renderEquipmentIconDataUrl({
+        imageUrl: url,
+        size: 32,
+        rarity: iconRarity,
+        pixelCrisp: isPixelStyle,
+        fillRatio: iconFill,
+      }),
     ])
       .then(([s128, s64, s32]) => {
         if (!cancelled) setIconPreviews({ s128, s64, s32 })
@@ -328,7 +357,7 @@ export function ModularWorkshopStage({
     return () => {
       cancelled = true
     }
-  }, [activeStep, selectedPart?.imageUrl, iconRarity, isPixelStyle])
+  }, [activeStep, selectedPart?.imageUrl, iconRarity, isPixelStyle, worldMetrics?.iconFillRatio])
 
   const filteredGalleryParts = useMemo(
     () =>
@@ -370,6 +399,8 @@ export function ModularWorkshopStage({
     const created = await onGenerateBody({
       name: bodyName.trim() || meta.label,
       bodyType,
+      scaleClass: bodyScaleClass,
+      heightScale: bodyHeightScale,
       prompt: bodyPrompt.trim(),
       skinTone: skinTone.trim() || undefined,
       hairStyle: hairStyle.trim() || undefined,
@@ -625,7 +656,12 @@ export function ModularWorkshopStage({
                       key={opt.id}
                       type="button"
                       aria-pressed={selected}
-                      onClick={() => setBodyType(opt.id)}
+                      onClick={() => {
+                        setBodyType(opt.id)
+                        const def = defaultScaleClassForBodyType(opt.id)
+                        setBodyScaleClass(def.scaleClass)
+                        setBodyHeightScale(def.heightScale)
+                      }}
                       className={`cursor-pointer rounded-lg border p-2.5 text-left transition-colors ${
                         selected
                           ? 'border-violet-400/70 bg-violet-500/15 text-white'
@@ -639,6 +675,39 @@ export function ModularWorkshopStage({
                     </button>
                   )
                 })}
+              </div>
+            </div>
+
+            {/* Body Height Scale Class (synced to WorldMetrics 1.0H ruler & inherited by fused characters!) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-slate-300">体模身高档位 (相对 1.0H 成人)</span>
+                <span className="font-mono text-amber-300 tabular-nums">
+                  {bodyHeightScale.toFixed(2)}H
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {CHARACTER_SCALE_CLASS_OPTIONS.map((cls) => (
+                  <button
+                    key={cls.id}
+                    type="button"
+                    aria-pressed={bodyScaleClass === cls.id}
+                    onClick={() => {
+                      setBodyScaleClass(cls.id)
+                      setBodyHeightScale(cls.heightScale)
+                    }}
+                    className={`cursor-pointer rounded border px-1 py-1 text-center text-[10px] font-medium transition-colors ${
+                      bodyScaleClass === cls.id
+                        ? 'border-amber-400/70 bg-amber-500/18 text-amber-200'
+                        : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <div>{cls.label.split(' ')[0]}</div>
+                    <div className="font-mono text-[9px] opacity-80 tabular-nums">
+                      {cls.heightScale.toFixed(2)}×
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -789,36 +858,54 @@ export function ModularWorkshopStage({
                 </p>
               </div>
             ) : showBodyLineup ? (
-              <div className="relative flex min-h-[320px] items-end justify-center gap-6 overflow-x-auto rounded-lg border border-slate-800 bg-[#1B2130] px-6 pt-8 pb-6">
+              <div className="relative flex min-h-[340px] items-end justify-center gap-6 overflow-x-auto rounded-lg border border-slate-800 bg-[#1B2130] px-6 pt-10 pb-6">
+                {/* 0.0H Ground baseline */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 border-b border-dashed border-cyan-400/55"
-                  style={{ bottom: `${68 + Math.round(192 * 0.11)}px` }}
-                />
+                  className="pointer-events-none absolute inset-x-0 border-b border-dashed border-cyan-400/70"
+                  style={{ bottom: '68px' }}
+                >
+                  <span className="ml-2 inline-block -translate-y-4 rounded bg-slate-950/85 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
+                    0.0H 地面基线
+                  </span>
+                </div>
+                {/* 1.0H Standard Adult Reference Line (192px) */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 border-b border-dashed border-amber-400/40"
-                  style={{ bottom: `${68 + Math.round(192 * 0.81)}px` }}
-                />
-                {visibleBodies.map((b) => (
-                  <div key={b.id} className="relative flex shrink-0 flex-col items-center">
-                    <img
-                      src={b.imageUrl}
-                      alt={b.name}
-                      className={`h-48 w-48 object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] ${
-                        isPixelStyle ? 'pixel-crisp' : ''
-                      }`}
-                    />
-                    <div className="mt-2 flex h-10 flex-col items-center justify-center rounded-md border border-slate-800 bg-slate-950/85 px-2.5 text-center">
-                      <span className="max-w-[130px] truncate text-[11px] font-semibold text-white">
-                        {b.name}
-                      </span>
-                      <span className="text-[10px] text-slate-400">
-                        {getModularBodyTypeMeta(b.bodyType).label}
-                      </span>
+                  className="pointer-events-none absolute inset-x-0 border-b border-dashed border-amber-400/65"
+                  style={{ bottom: `${68 + 192}px` }}
+                >
+                  <span className="ml-2 inline-block -translate-y-4 rounded bg-slate-950/85 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                    1.0H 标准成人身高
+                  </span>
+                </div>
+                {visibleBodies.map((b) => {
+                  const hs =
+                    typeof b.heightScale === 'number' && Number.isFinite(b.heightScale)
+                      ? Math.max(0.35, Math.min(2.0, b.heightScale))
+                      : defaultScaleClassForBodyType(b.bodyType).heightScale
+                  const pxH = Math.max(72, Math.min(280, Math.round(192 * hs)))
+                  return (
+                    <div key={b.id} className="relative flex shrink-0 flex-col items-center">
+                      <img
+                        src={b.imageUrl}
+                        alt={b.name}
+                        style={{ height: `${pxH}px`, width: `${pxH}px` }}
+                        className={`object-contain object-bottom drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] ${
+                          isPixelStyle ? 'pixel-crisp' : ''
+                        }`}
+                      />
+                      <div className="mt-2 flex h-11 flex-col items-center justify-center rounded-md border border-slate-800 bg-slate-950/85 px-2.5 text-center">
+                        <span className="max-w-[130px] truncate text-[11px] font-semibold text-white">
+                          {b.name}
+                        </span>
+                        <span className="font-mono text-[10px] text-amber-300 tabular-nums">
+                          {getModularBodyTypeMeta(b.bodyType).label} · {hs.toFixed(2)}H
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">

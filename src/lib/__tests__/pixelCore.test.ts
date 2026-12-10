@@ -82,15 +82,19 @@ import {
 } from '../../../server/services/styleDirector'
 import { estimateImageCostUsd, estimateVideoCostUsd } from '../../../server/config'
 import {
+  inferMotionAmplitudeTier,
   parseBvhSkeleton,
   parseGlbSkeleton,
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
 import {
   buildStyleBibleFromFusion,
+  computeCanonicalBodyPx,
   CORE_STUDIO_ACTIONS,
+  DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
+  defaultScaleClassForBodyType,
   DIRECTIONS_8,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
@@ -101,11 +105,19 @@ import {
   normalizeHexColor,
   normalizePinnedActions,
   pickHydratedProjectView,
+  resolveWorldMetrics,
   type CharacterBible,
   type Direction8,
   type PixelProcessConfig,
   type ProjectManifest,
 } from '@shared/types'
+import { selectRecommendedIndicesFromPool } from '../videoFrameExtractor'
+import { createModularStore } from '../../../server/storage/modularStore'
+import { createSceneStore } from '../../../server/storage/sceneStore'
+import { createPropStore } from '../../../server/storage/propStore'
+import { buildMasterScenePrompt } from '../../../server/services/sceneDirector'
+import { buildWorldPropPrompt } from '../../../server/services/propDirector'
+import { buildGameBundleManifest } from '../bundleExport'
 import {
   createInitialPreviewState,
   resolveAnimatedDirections,
@@ -3328,6 +3340,308 @@ Frame Time: 0.1
       expect(stripsTres).toContain('"loop": true')
       expect(stripsTres).toContain('"name": &"attack_e"')
       expect(stripsTres).toContain('"loop": false')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces micro-idle restraint, steady micro-loop selection, cross-action fixedTargetBodyPx lock, 1.5x attack canvas, and 3-layer WorldMetrics across all workshops', () => {
+    // 1. All 25 built-in motions carry amplitudeTier & framingProfile, and auto-inference matches idle vs walk vs attack
+    const catalog = listMotionLibrary().filter((m) => m.source === 'builtin_cc0')
+    expect(catalog).toHaveLength(25)
+    for (const m of catalog) {
+      expect(['micro', 'moderate', 'dynamic']).toContain(m.amplitudeTier)
+    }
+    expect(catalog.find((m) => m.id === 'idle')?.amplitudeTier).toBe('micro')
+    expect(catalog.find((m) => m.id === 'sword_idle')?.amplitudeTier).toBe('micro')
+    expect(catalog.find((m) => m.id === 'walk')?.amplitudeTier).toBe('moderate')
+    expect(catalog.find((m) => m.id === 'attack')?.amplitudeTier).toBe('dynamic')
+    expect(catalog.find((m) => m.id === 'attack')?.framingProfile).toBe('wide_attack')
+    expect(catalog.find((m) => m.id === 'jump')?.framingProfile).toBe('airborne')
+
+    const idleClip = parseGlbSkeleton(new Uint8Array(fs.readFileSync('assets/motions/idle.glb'))).clips[0]
+    const attackClip = parseGlbSkeleton(new Uint8Array(fs.readFileSync('assets/motions/attack.glb'))).clips[0]
+    expect(inferMotionAmplitudeTier(idleClip)).toBe('micro')
+    expect(inferMotionAmplitudeTier(attackClip)).toBe('dynamic')
+
+    // 2. Prompt restraint for micro-idle (`micro_calm`) & wide_attack clearance
+    const sampleBible: CharacterBible = {
+      name: 'Valkyrie',
+      englishPrompt: 'Armored valkyrie holding a silver spear',
+      silhouetteSummary: 'Armored valkyrie holding a silver spear',
+      outfitDetails: 'Silver plate armor with white cloak draped down back',
+      accessoriesAndWeapons: 'silver spear in right hand, winged tiara',
+      proportionsNote: '4.5 head heroic proportions',
+      negativeConstraints: 'no text, no watermark',
+      colorPalette: ['#E2E8F0', '#2563EB', '#F59E0B'],
+      isAsymmetrical: true,
+      recommendedChromaHex: '#00FF00',
+    }
+    const microPrompt = buildOmniWalkPrompt({
+      bible: sampleBible,
+      direction: 'E',
+      style: 'anime_cel',
+      sourceRenderMode: 'hd_2d_art',
+      chromaHex: '#00FF00',
+      hasMotionTemplateVideo: true,
+      actionType: 'idle',
+      amplitudeTier: 'micro',
+      idleMotionPreset: 'micro_calm',
+      framingProfile: 'standard',
+    })
+    expect(microPrompt).toContain('MICRO-MOTION RESTRAINT')
+    expect(microPrompt).toContain('STRICTLY ZERO wind')
+    expect(microPrompt).toContain('ZERO billowing or whipping cape')
+    expect(microPrompt).not.toContain('secondary hair/cloak motion')
+
+    const widePrompt = buildOmniWalkPrompt({
+      bible: sampleBible,
+      direction: 'E',
+      style: 'anime_cel',
+      sourceRenderMode: 'hd_2d_art',
+      chromaHex: '#00FF00',
+      hasMotionTemplateVideo: true,
+      actionType: 'attack',
+      amplitudeTier: 'dynamic',
+      framingProfile: 'wide_attack',
+    })
+    expect(widePrompt).toContain('WIDE WEAPON CLEARANCE')
+
+    // 3. Steady Micro-Loop Selector (both backend & browser Filmstrip Picker) avoids billowing-cape bursts
+    const makeSynthPng = (capeWidth: number, breathShift: number) => {
+      const png = new PNG({ width: 64, height: 64 })
+      for (let y = 0; y < 64; y++) {
+        for (let x = 0; x < 64; x++) {
+          const p = (y * 64 + x) * 4
+          png.data[p] = 0
+          png.data[p + 1] = 255
+          png.data[p + 2] = 0
+          png.data[p + 3] = 255
+        }
+      }
+      const paint = (x0: number, y0: number, w: number, h: number, r: number, g: number, b: number) => {
+        for (let y = Math.max(0, y0); y < Math.min(64, y0 + h); y++) {
+          for (let x = Math.max(0, x0); x < Math.min(64, x0 + w); x++) {
+            const p = (y * 64 + x) * 4
+            png.data[p] = r
+            png.data[p + 1] = g
+            png.data[p + 2] = b
+            png.data[p + 3] = 255
+          }
+        }
+      }
+      // Stationary core character body + tiny vertical chest shift
+      paint(24, 14 + breathShift, 16, 40, 220, 225, 235)
+      // Cape extending to the left: 2px when calm, 22px when hurricane wind blows!
+      if (capeWidth > 0) paint(24 - capeWidth, 18, capeWidth, 32, 30, 64, 175)
+      return png
+    }
+
+    // Frames 0..15 = calm subtle breathing (capeWidth = 2), Frames 16..27 = huge billowing cape (capeWidth = 22)
+    const mixedPngs = Array.from({ length: 28 }, (_, i) => {
+      const calm = i < 16
+      const breath = i % 4 === 2 ? 1 : 0
+      return makeSynthPng(calm ? 2 : 22, breath)
+    })
+    const microSel = selectBestWalkCycleIndices(mixedPngs, 8, '#00FF00', 'idle', undefined, {
+      amplitudeTier: 'micro',
+    })
+    expect(microSel.selectedIndices).toHaveLength(8)
+    expect(microSel.selectedIndices.every((idx) => idx < 16)).toBe(true)
+    expect(microSel.maxSilhouetteDrift).toBeLessThan(0.15)
+
+    // Browser Filmstrip Picker `selectRecommendedIndicesFromPool` produces the same calm-window guarantee
+    const mixedBufs = mixedPngs.map((p) => ({
+      width: p.width,
+      height: p.height,
+      data: new Uint8ClampedArray(p.data),
+    }))
+    const filmstripPick = selectRecommendedIndicesFromPool(mixedBufs, 8, '#00FF00', 'micro')
+    expect(filmstripPick.indices.length).toBeGreaterThanOrEqual(4)
+    expect(filmstripPick.indices.every((idx) => idx < 16)).toBe(true)
+    expect(filmstripPick.anchorDrifts[20]).toBeGreaterThan(0.25)
+    expect(filmstripPick.anchorDrifts[4]).toBeLessThan(0.12)
+
+    // Wide-attack anchor framing gives generous horizontal padding without clipping
+    const squareAnchor = new PNG({ width: 128, height: 128 })
+    for (let y = 16; y < 112; y++) {
+      for (let x = 44; x < 84; x++) {
+        const p = (y * 128 + x) * 4
+        squareAnchor.data[p] = 200
+        squareAnchor.data[p + 1] = 80
+        squareAnchor.data[p + 2] = 60
+        squareAnchor.data[p + 3] = 255
+      }
+    }
+    const anchorDataUrl = `data:image/png;base64,${PNG.sync.write(squareAnchor).toString('base64')}`
+    const widePadded = PNG.sync.read(
+      padSquareAnchorTo16x9PngBuffer(anchorDataUrl, '#00FF00', 320, 180, {
+        framingProfile: 'wide_attack',
+      })
+    )
+    expect(widePadded.width).toBe(320)
+    expect(widePadded.height).toBe(180)
+
+    // 4. Absolute Cross-Action Body Height Lock (`fixedTargetBodyPx`) + 1.5x Expanded Attack Canvas
+    const makeCharacterRaw = (opts: { bodyW: number; bodyH: number; spearAbove: number; swordReach: number }) => {
+      const b = createPixelBuffer(512, 512)
+      // Transparent background; draw core body centered around x=256, boots at y=460
+      const bx0 = Math.round(256 - opts.bodyW / 2)
+      const by0 = 460 - opts.bodyH
+      fillRect(b, bx0, by0, opts.bodyW, opts.bodyH, '#3B82F6')
+      if (opts.spearAbove > 0) {
+        // Thin vertical spear extending above head (ignored by core body measurement, expands totalBBox)
+        fillRect(b, 254, Math.max(4, by0 - opts.spearAbove), 4, opts.spearAbove, '#E2E8F0')
+      }
+      if (opts.swordReach > 0) {
+        // Wide horizontal slash reaching far to the right
+        fillRect(b, bx0 + opts.bodyW, by0 + 80, opts.swordReach, 14, '#F59E0B')
+      }
+      return b
+    }
+
+    const idleRaw = makeCharacterRaw({ bodyW: 72, bodyH: 320, spearAbove: 0, swordReach: 0 })
+    const walkRaw = makeCharacterRaw({ bodyW: 260, bodyH: 320, spearAbove: 110, swordReach: 0 })
+    const wideAttackRaw = makeCharacterRaw({ bodyW: 110, bodyH: 320, spearAbove: 0, swordReach: 230 })
+
+    const hdCfg: PixelProcessConfig = {
+      outputMode: 'hd_smooth',
+      removeBackground: true,
+      chromaHex: '#00FF00',
+      chromaTolerance: 70,
+      despillStrength: 60,
+      quantizeToGrid: false,
+      targetSize: 256,
+      sampleMethod: 'majority',
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: true,
+      footMarginPx: 4,
+      addOutline: false,
+      outlineColor: '#1E1C2A',
+    }
+
+    // Without fixedTargetBodyPx, narrow Idle jumps way taller than wide Walk (reproducing the original +14% bug!)
+    const unlockedIdle = processSpriteBatch([idleRaw], hdCfg)
+    const unlockedWalk = processSpriteBatch([walkRaw], hdCfg)
+    const unlockedIdleH = measureCoreBodySpan(unlockedIdle.frames[0])!.bodyHeight
+    const unlockedWalkH = measureCoreBodySpan(unlockedWalk.frames[0])!.bodyHeight
+    expect(unlockedIdleH - unlockedWalkH).toBeGreaterThan(15)
+
+    // With WorldMetrics `fixedTargetBodyPx = 160` (256 * 0.625), Idle, Walk, AND 1.5x Expanded Attack all lock to ~160px!
+    const hdWm = resolveWorldMetrics(null, false)
+    const lockedBodyPx = computeCanonicalBodyPx(256, hdWm, 1.0)
+    expect(lockedBodyPx).toBe(160)
+    expect(computeCanonicalBodyPx(96, resolveWorldMetrics(null, true), 1.0)).toBe(64)
+
+    const lockedIdle = processSpriteBatch([idleRaw], hdCfg, ['E'], { fixedTargetBodyPx: lockedBodyPx })
+    const lockedWalk = processSpriteBatch([walkRaw], hdCfg, ['E'], { fixedTargetBodyPx: lockedBodyPx })
+    const lockedAttack15x = processSpriteBatch(
+      [wideAttackRaw],
+      { ...hdCfg, targetSize: 384 },
+      ['E'],
+      { fixedTargetBodyPx: lockedBodyPx }
+    )
+
+    const idleH = measureCoreBodySpan(lockedIdle.frames[0])!.bodyHeight
+    const walkH = measureCoreBodySpan(lockedWalk.frames[0])!.bodyHeight
+    const attack15xH = measureCoreBodySpan(lockedAttack15x.frames[0])!.bodyHeight
+    expect(Math.abs(idleH - lockedBodyPx)).toBeLessThanOrEqual(2)
+    expect(Math.abs(walkH - lockedBodyPx)).toBeLessThanOrEqual(2)
+    expect(Math.abs(idleH - walkH)).toBeLessThanOrEqual(2)
+    expect(Math.abs(attack15xH - walkH)).toBeLessThanOrEqual(2)
+    expect(lockedAttack15x.scaleClamped).toBe(false)
+    // On standard 256px canvas, a massive 340px-wide sword slash triggers scaleClamped warning (totalW * 0.5 = 170 < 252 so test 490px total width!)
+    const giantSlashRaw = makeCharacterRaw({ bodyW: 110, bodyH: 320, spearAbove: 0, swordReach: 380 })
+    const clampedRes = processSpriteBatch([giantSlashRaw], hdCfg, ['E'], {
+      fixedTargetBodyPx: lockedBodyPx,
+    })
+    expect(clampedRes.scaleClamped).toBe(true)
+    const unclampedWide = processSpriteBatch(
+      [giantSlashRaw],
+      { ...hdCfg, targetSize: 384 },
+      ['E'],
+      { fixedTargetBodyPx: lockedBodyPx }
+    )
+    expect(unclampedWide.scaleClamped).toBe(false)
+
+    // 5. Persistence & prompt hooks across Modular / Scene / Prop / Project / Bundle `worldRuler`
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-ruler-'))
+    try {
+      const pStore = createProjectStore(path.join(tmpRoot, 'projects'))
+      pStore.updateStudioConfig({ qualityTier: 'production_2k' })
+      expect(pStore.getStudioConfig().qualityTier).toBe('production_2k')
+
+      const mStore = createModularStore(path.join(tmpRoot, 'modular'))
+      const tinyPngUrl = `data:image/png;base64,${PNG.sync.write(new PNG({ width: 8, height: 8 })).toString('base64')}`
+      const heavyBody = mStore.saveBaseBody(
+        { name: '重装体模', bodyType: 'heavy_warrior', prompt: 'heavy armor base' },
+        tinyPngUrl
+      )
+      expect(heavyBody.scaleClass).toBe(defaultScaleClassForBodyType('heavy_warrior').scaleClass)
+      expect(heavyBody.heightScale).toBeCloseTo(1.15, 2)
+
+      const sStore = createSceneStore(path.join(tmpRoot, 'scenes'))
+      const sc = sStore.createScene({
+        name: '王城广场',
+        sceneHeightHeroes: 5.0,
+        tileSpanUnits: 6,
+      })
+      expect(sc.sceneHeightHeroes).toBe(5.0)
+      expect(sc.tileSpanUnits).toBe(6)
+      const scenePrompt = buildMasterScenePrompt({
+        prompt: 'Ancient sunlit courtyard',
+        aspectRatio: '16:9',
+        sceneHeightHeroes: 5.0,
+      })
+      expect(scenePrompt).toContain('WORLD SCALE ANCHOR')
+      expect(scenePrompt).toContain('20% of the vertical frame height')
+
+      const prStore = createPropStore(path.join(tmpRoot, 'props'))
+      const chest = prStore.createProp({
+        name: '黄金宝箱',
+        category: 'world_prop',
+        worldHeightRatio: 0.55,
+        prompt: 'Golden ornate treasure chest',
+        imageDataUrl: tinyPngUrl,
+      })
+      expect(chest.worldHeightRatio).toBe(0.55)
+      const updatedChest = prStore.updateProp(chest.id, { worldHeightRatio: 0.72 })
+      expect(updatedChest.worldHeightRatio).toBe(0.72)
+      const propPrompt = buildWorldPropPrompt({
+        prompt: 'Ornate wooden chest',
+        worldHeightRatio: 0.55,
+      })
+      expect(propPrompt).toContain('0.55× standard adult hero height')
+
+      const manifest = buildGameBundleManifest({
+        selection: {
+          includeCharacters: true,
+          includeModularRig: true,
+          includeScenes: true,
+          includeProps: true,
+          includeUi: true,
+          includeColorGrading: true,
+          bakeColorGradeIntoPngs: false,
+          targetEngine: 'all',
+        },
+        stylePack: null,
+        colorGrade: { ...DEFAULT_COLOR_GRADE_CONFIG },
+        counts: {
+          characters: 1,
+          modularBodies: 1,
+          modularParts: 0,
+          scenes: 1,
+          props: 1,
+          uiAssets: 0,
+        },
+        files: ['characters/hero/master.png'],
+      })
+      expect(manifest.worldRuler.ppu).toBe(64)
+      expect(manifest.worldRuler.canonicalBodyPx).toBe(160)
+      expect(manifest.worldRuler.sceneHeightHeroes).toBe(4.5)
+      expect(manifest.worldRuler.uiReferenceResolution).toEqual({ width: 1920, height: 1080 })
+      expect(manifest.worldRuler.iconFillRatio).toBe(0.78)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }

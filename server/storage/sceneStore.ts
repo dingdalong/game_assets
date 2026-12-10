@@ -59,6 +59,8 @@ export interface CreateSceneInput {
   stylePackId?: string | null
   perspective?: PerspectiveMode
   aspectRatio?: SceneAspectRatio
+  sceneHeightHeroes?: number
+  tileSpanUnits?: number
   masterPrompt?: string
   tilePrompt?: string
 }
@@ -68,6 +70,8 @@ export interface UpdateScenePatch {
   stylePackId?: string | null
   perspective?: PerspectiveMode
   aspectRatio?: SceneAspectRatio
+  sceneHeightHeroes?: number
+  tileSpanUnits?: number
   masterPrompt?: string
   tilePrompt?: string
   lastAudit?: SceneReadabilityAudit | null
@@ -132,6 +136,14 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
         perspective: (parsed.perspective as PerspectiveMode) || 'topdown_34',
         aspectRatio: parsed.aspectRatio === '1:1' ? '1:1' : '16:9',
+        sceneHeightHeroes:
+          typeof parsed.sceneHeightHeroes === 'number' && Number.isFinite(parsed.sceneHeightHeroes)
+            ? Math.max(2.0, Math.min(10.0, parsed.sceneHeightHeroes))
+            : undefined,
+        tileSpanUnits:
+          typeof parsed.tileSpanUnits === 'number' && Number.isFinite(parsed.tileSpanUnits)
+            ? Math.max(1, Math.min(12, Math.round(parsed.tileSpanUnits)))
+            : undefined,
         masterPrompt: String(parsed.masterPrompt || ''),
         tilePrompt: String(parsed.tilePrompt || ''),
         masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
@@ -209,6 +221,8 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       stylePackId: input.stylePackId ?? null,
       perspective: input.perspective || 'topdown_34',
       aspectRatio: input.aspectRatio === '1:1' ? '1:1' : '16:9',
+      sceneHeightHeroes: input.sceneHeightHeroes,
+      tileSpanUnits: input.tileSpanUnits,
       masterPrompt: input.masterPrompt || '',
       tilePrompt: input.tilePrompt || '',
       layers: [],
@@ -230,6 +244,14 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : existing.stylePackId,
       perspective: patch.perspective ?? existing.perspective,
       aspectRatio: patch.aspectRatio ?? existing.aspectRatio,
+      sceneHeightHeroes:
+        patch.sceneHeightHeroes !== undefined
+          ? Math.max(2.0, Math.min(10.0, Number(patch.sceneHeightHeroes) || 4.5))
+          : existing.sceneHeightHeroes,
+      tileSpanUnits:
+        patch.tileSpanUnits !== undefined
+          ? Math.max(1, Math.min(12, Math.round(Number(patch.tileSpanUnits) || 4)))
+          : existing.tileSpanUnits,
       masterPrompt: patch.masterPrompt ?? existing.masterPrompt,
       tilePrompt: patch.tilePrompt ?? existing.tilePrompt,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,

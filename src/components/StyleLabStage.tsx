@@ -26,10 +26,12 @@ import {
 } from 'lucide-react'
 import {
   buildStyleBibleFromFusion,
+  computeCanonicalBodyPx,
   estimateImageUnitUsd,
   formatUsdApprox,
   getStyleMediumMeta,
   PERSPECTIVE_LABELS_ZH,
+  resolveWorldMetrics,
   STYLE_ACCENT_OPTIONS,
   STYLE_GENRE_OPTIONS,
   STYLE_LIGHTING_OPTIONS,
@@ -45,6 +47,7 @@ import {
   type StyleFusionSpec,
   type StylePack,
   type StyleTechSpecs,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { StyleLabStep } from './HeaderBar'
 
@@ -861,14 +864,22 @@ export function StyleLabStage({
 
                 <div className="space-y-1">
                   <label htmlFor="style-tile-unit" className="text-[11px] text-slate-400">
-                    场景地砖比例尺
+                    场景地砖比例尺 (PPU)
                   </label>
                   <select
                     id="style-tile-unit"
                     value={pack.techSpecs.tileUnitPx}
-                    onChange={(e) =>
-                      patchFusionAndCompile({}, { tileUnitPx: Number(e.target.value) })
-                    }
+                    onChange={(e) => {
+                      const nextTile = Number(e.target.value)
+                      const curWm = resolveWorldMetrics(pack, pack.fusion.artRoute === 'pixel')
+                      patchFusionAndCompile(
+                        {},
+                        {
+                          tileUnitPx: nextTile,
+                          worldMetrics: { ...curWm, tileUnitPx: nextTile },
+                        }
+                      )
+                    }}
                     className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus-visible:border-cyan-400"
                   >
                     {tileUnitOptions.map((u) => (
@@ -879,6 +890,113 @@ export function StyleLabStage({
                   </select>
                 </div>
               </div>
+
+              {/* Unified 3-Layer World & UI Metric Ruler (Single Source of Truth across ALL Workshops) */}
+              {(() => {
+                const isPix = pack.fusion.artRoute === 'pixel'
+                const wm = resolveWorldMetrics(pack, isPix)
+                const stdBodyPx = computeCanonicalBodyPx(pack.techSpecs.defaultSpriteSize, wm, 1.0)
+                const patchWm = (partial: Partial<WorldMetricsSpec>) => {
+                  const nextWm: WorldMetricsSpec = { ...wm, ...partial }
+                  patchFusionAndCompile(
+                    {},
+                    {
+                      tileUnitPx: nextWm.tileUnitPx,
+                      worldMetrics: nextWm,
+                    }
+                  )
+                }
+                return (
+                  <div className="space-y-2.5 rounded-lg border border-amber-500/25 bg-amber-950/12 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-amber-200">
+                        统一世界标尺（三层联动：角色 / 场景道具 / UI 屏幕独立）
+                      </span>
+                      <span className="font-mono text-[10px] text-emerald-300 tabular-nums">
+                        1.0H 成人净高 = {stdBodyPx}px（占 {pack.techSpecs.defaultSpriteSize}px 格{' '}
+                        {Math.round(wm.heroBodyFillRatio * 100)}%）
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="space-y-1">
+                        <label htmlFor="wm-fill-ratio" className="text-[10px] text-slate-400">
+                          单帧人物净高占比
+                        </label>
+                        <select
+                          id="wm-fill-ratio"
+                          value={String(wm.heroBodyFillRatio)}
+                          onChange={(e) => patchWm({ heroBodyFillRatio: Number(e.target.value) })}
+                          className="w-full cursor-pointer rounded border border-slate-800 bg-[#111622] px-1.5 py-1 font-mono text-[11px] text-slate-200"
+                        >
+                          <option value="0.55">55%（留足大武器余量）</option>
+                          <option value="0.625">62.5%（高清推荐）</option>
+                          <option value="0.667">66.7%（像素推荐）</option>
+                          <option value="0.72">72%（紧凑满格）</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="wm-scene-heroes" className="text-[10px] text-slate-400">
+                          场景纵深（标准人高）
+                        </label>
+                        <select
+                          id="wm-scene-heroes"
+                          value={String(wm.sceneHeightHeroes)}
+                          onChange={(e) => patchWm({ sceneHeightHeroes: Number(e.target.value) })}
+                          className="w-full cursor-pointer rounded border border-slate-800 bg-[#111622] px-1.5 py-1 font-mono text-[11px] text-slate-200"
+                        >
+                          <option value="3.5">3.5×H（近景特写）</option>
+                          <option value="4.5">4.5×H（标准 RPG）</option>
+                          <option value="6">6.0×H（大地图俯视）</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="wm-tile-span" className="text-[10px] text-slate-400">
+                          单块地砖跨格数
+                        </label>
+                        <select
+                          id="wm-tile-span"
+                          value={String(wm.tileSpanUnits)}
+                          onChange={(e) => patchWm({ tileSpanUnits: Number(e.target.value) })}
+                          className="w-full cursor-pointer rounded border border-slate-800 bg-[#111622] px-1.5 py-1 font-mono text-[11px] text-slate-200"
+                        >
+                          <option value="2">2×2 地砖</option>
+                          <option value="4">4×4 地砖（推荐）</option>
+                          <option value="6">6×6 大地砖</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="wm-icon-fill" className="text-[10px] text-slate-400">
+                          图标安全区占比 (L3)
+                        </label>
+                        <select
+                          id="wm-icon-fill"
+                          value={String(wm.iconFillRatio)}
+                          onChange={(e) => patchWm({ iconFillRatio: Number(e.target.value) })}
+                          className="w-full cursor-pointer rounded border border-slate-800 bg-[#111622] px-1.5 py-1 font-mono text-[11px] text-slate-200"
+                        >
+                          <option value="0.72">72%（宽松边距）</option>
+                          <option value="0.78">78%（RPG 推荐）</option>
+                          <option value="0.84">84%（饱满紧凑）</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                      <span>
+                        L1 角色：锁死跨动作净高 {stdBodyPx}px（1格={wm.tileUnitPx}px，成人≈
+                        {wm.heroHeightTiles}格）
+                      </span>
+                      <span>
+                        L3 UI 屏幕空间：{wm.uiRefWidth}×{wm.uiRefHeight}（与世界 PPU 独立解耦）
+                      </span>
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
           </section>
 

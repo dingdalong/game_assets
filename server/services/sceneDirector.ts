@@ -14,6 +14,7 @@
 
 import { PNG } from 'pngjs'
 import {
+  resolveWorldMetrics,
   type GeminiImageSize,
   type ModelSettings,
   type PerspectiveMode,
@@ -67,11 +68,15 @@ export function buildMasterScenePrompt(params: {
   prompt: string
   aspectRatio: SceneAspectRatio
   stylePack?: StylePack | null
+  sceneHeightHeroes?: number
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
   const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const wm = resolveWorldMetrics(params.stylePack, isPixel)
+  const sceneHeroes = params.sceneHeightHeroes ?? wm.sceneHeightHeroes
+  const heroPct = Math.round(100 / Math.max(2, sceneHeroes))
   const styleBlock = params.stylePack
     ? buildStyleGrammarPromptBlock(params.stylePack, 'scene_tile')
     : buildFreeSceneStyleBlock(
@@ -85,6 +90,10 @@ export function buildMasterScenePrompt(params: {
 
 SCENE BRIEF:
 - ${params.prompt.trim()}
+
+WORLD SCALE ANCHOR (UNIFIED METRIC RULER):
+- A standard adult hero character stands ~${heroPct}% of the vertical frame height (${sceneHeroes.toFixed(1)}× hero heights fit top-to-bottom).
+- Calibrate architectural & prop scale against that invisible hero: standard doorways ~1.35× hero height, wooden fences/railings ~0.6× hero height, lamp posts / pillars ~2.0–2.5× hero height, stone paving blocks proportional to walkable footsteps.
 
 COMMERCIAL ENVIRONMENT & DECOMPOSITION COMPOSITION RULES:
 - Clear depth separation across 3–4 distinct visual planes:

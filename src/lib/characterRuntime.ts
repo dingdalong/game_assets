@@ -10,6 +10,8 @@ import {
   CORE_STUDIO_ACTION_FPS,
   DIRECTIONS_8,
   MIRROR_SOURCE,
+  computeCanonicalBodyPx,
+  resolveWorldMetrics,
   type ActionType,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -17,6 +19,7 @@ import {
   type DirectionMode,
   type FrameOffset,
   type PixelProcessConfig,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import { apiLoadProject } from './api'
 import {
@@ -47,6 +50,14 @@ export interface PlayableCharacterRuntime {
   frameCount: number
   isHdSmooth: boolean
   footMarginPx: number
+  /** Character height multiplier relative to 1.0x standard adult hero */
+  heightScale: number
+  /** Locked head-to-foot body height in pixels inside standard `frameSize` */
+  canonicalBodyPx: number
+  /** WorldMetricsSpec used to lock character body scale */
+  worldMetrics: WorldMetricsSpec
+  /** Per-action frame size (supports 1.5x expanded combat canvases while preserving identical body height) */
+  actionFrameSizes: Record<PreviewActionState, number>
   pools: Record<PreviewActionState, PlayableActionPool>
 }
 
@@ -77,9 +88,10 @@ export { resolveAnimatedDirections }
 export function buildPlayableCharacterRuntime(params: {
   projectId: string | null
   name: string
-  config: Pick<CharacterConfig, 'directionMode' | 'walkFrameCount'>
+  config: Pick<CharacterConfig, 'directionMode' | 'walkFrameCount' | 'heightScale' | 'actionCanvasScales'>
   processConfig: PixelProcessConfig
   chromaHex: ChromaKeyColor
+  worldMetrics?: WorldMetricsSpec
   rawMasterBuf: PixelBuffer | null
   rawAnchors: Partial<Record<Direction8, PixelBuffer>>
   rawActionFrames: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>>
@@ -95,6 +107,7 @@ export function buildPlayableCharacterRuntime(params: {
     config,
     processConfig,
     chromaHex,
+    worldMetrics,
     rawMasterBuf,
     rawAnchors,
     rawActionFrames,
@@ -107,9 +120,22 @@ export function buildPlayableCharacterRuntime(params: {
     ...processConfig,
     chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
   }
+  const resolvedMetrics =
+    worldMetrics ?? resolveWorldMetrics(null, resolvedProcess.outputMode !== 'hd_smooth')
+  const heightScale =
+    typeof config.heightScale === 'number' && Number.isFinite(config.heightScale)
+      ? Math.max(0.35, Math.min(2.0, config.heightScale))
+      : 1.0
+  const canonicalBodyPx = computeCanonicalBodyPx(
+    resolvedProcess.targetSize,
+    resolvedMetrics,
+    heightScale
+  )
 
   const processedMaster = rawMasterBuf
-    ? (processSpriteBatch([rawMasterBuf], resolvedProcess).frames[0] ?? null)
+    ? (processSpriteBatch([rawMasterBuf], resolvedProcess, undefined, {
+        fixedTargetBodyPx: canonicalBodyPx,
+      }).frames[0] ?? null)
     : null
 
   const anchorsEffectiveMode: DirectionMode =
@@ -131,7 +157,9 @@ export function buildPlayableCharacterRuntime(params: {
 
   const processedAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
   if (rawAnchorList.length > 0) {
-    const { frames } = processSpriteBatch(rawAnchorList, resolvedProcess, dirList)
+    const { frames } = processSpriteBatch(rawAnchorList, resolvedProcess, dirList, {
+      fixedTargetBodyPx: canonicalBodyPx,
+    })
     dirList.forEach((d, idx) => {
       processedAnchors[d] = frames[idx]
     })
@@ -159,17 +187,31 @@ export function buildPlayableCharacterRuntime(params: {
     return framesByDir
   }
 
+  const actionFrameSizes: Record<PreviewActionState, number> = {
+    walk: resolvedProcess.targetSize,
+    idle: resolvedProcess.targetSize,
+    attack: resolvedProcess.targetSize,
+  }
+
   const buildStatePool = (state: PreviewActionState): PlayableActionPool => {
     const rawMap = rawActionFrames[state]
     const hasFrames = Boolean(
       rawMap && Object.values(rawMap).some((arr) => arr && arr.length > 0)
     )
+    const scaleMult = config.actionCanvasScales?.[state] === 1.5 ? 1.5 : 1
+    const stateTargetSize = Math.round(resolvedProcess.targetSize * scaleMult)
+    actionFrameSizes[state] = hasFrames ? stateTargetSize : resolvedProcess.targetSize
+    const stateProcess: PixelProcessConfig =
+      stateTargetSize === resolvedProcess.targetSize
+        ? resolvedProcess
+        : { ...resolvedProcess, targetSize: stateTargetSize }
     const framesByDir = hasFrames
       ? buildProcessed8DirWalk({
           rawFramesByDir: rawMap || {},
           directionMode: config.directionMode,
           frameCount: config.walkFrameCount,
-          processConfig: resolvedProcess,
+          processConfig: stateProcess,
+          fixedTargetBodyPx: canonicalBodyPx,
           fallbackAnchors: staticAnchors8Dir,
           skipMasterSheet: true,
           offsets: actionOffsets[state],
@@ -189,19 +231,17 @@ export function buildPlayableCharacterRuntime(params: {
     attack: buildStatePool('attack'),
   }
 
-  const sampleFrame =
-    pools.walk.framesByDir.S?.[0] ||
-    pools.idle.framesByDir.S?.[0] ||
-    staticAnchors8Dir.S ||
-    blank
-
   return {
     projectId,
     name,
-    frameSize: sampleFrame.width || resolvedProcess.targetSize,
+    frameSize: resolvedProcess.targetSize,
     frameCount: config.walkFrameCount,
     isHdSmooth: resolvedProcess.outputMode === 'hd_smooth',
     footMarginPx: resolvedProcess.footMarginPx,
+    heightScale,
+    canonicalBodyPx,
+    worldMetrics: resolvedMetrics,
+    actionFrameSizes,
     pools,
   }
 }
@@ -301,10 +341,15 @@ export function drawCharacterFrameOnCanvas(
     showHitbox = false,
   } = params
 
+  // If this action uses an expanded 1.5x square canvas (e.g. wide sword slash 384px vs standard 256px),
+  // scale draw box proportionally so the character's physical head-to-foot body size stays 100% locked!
+  const spriteRatio = sprite && frameSize > 0 ? sprite.width / frameSize : 1
+  const effDrawW = drawW * spriteRatio
+  const effDrawH = drawH * spriteRatio
   const footPadLogical =
     (isHdSmooth && frameSize >= 256 ? 4 : 2) * (drawH / Math.max(1, frameSize))
-  const drawX = Math.round((x - drawW / 2) * dpr) / dpr
-  const drawY = Math.round((y - drawH + footPadLogical) * dpr) / dpr
+  const drawX = Math.round((x - effDrawW / 2) * dpr) / dpr
+  const drawY = Math.round((y - effDrawH + footPadLogical) * dpr) / dpr
 
   if (showShadow) {
     const shScale = Math.max(0.45, 1 - liftNorm * 0.5)
@@ -318,13 +363,13 @@ export function drawCharacterFrameOnCanvas(
   if (sprite) {
     ctx.imageSmoothingEnabled = isHdSmooth
     if (isHdSmooth) ctx.imageSmoothingQuality = 'high'
-    ctx.drawImage(sprite, drawX, drawY, drawW, drawH)
+    ctx.drawImage(sprite, drawX, drawY, effDrawW, effDrawH)
   }
 
   if (showHitbox) {
     ctx.strokeStyle = '#22D3EE'
     ctx.lineWidth = 1.5
-    ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1)
+    ctx.strokeRect(drawX + 0.5, drawY + 0.5, effDrawW - 1, effDrawH - 1)
     ctx.fillStyle = '#F59E0B'
     ctx.fillRect(x - 2, y - 2, 4, 4)
   }
@@ -350,15 +395,19 @@ const runtimeCache = new Map<string, PlayableCharacterRuntime>()
  */
 export async function loadSavedCharacterRuntime(
   projectId: string,
-  updatedAtHint?: string
+  updatedAtHint?: string,
+  worldMetrics?: WorldMetricsSpec
 ): Promise<PlayableCharacterRuntime> {
-  const hintKey = updatedAtHint ? `${projectId}:${updatedAtHint}` : null
+  const wmKey = worldMetrics
+    ? `${worldMetrics.tileUnitPx}_${worldMetrics.heroHeightTiles}_${worldMetrics.heroBodyFillRatio}`
+    : 'default'
+  const hintKey = updatedAtHint ? `${projectId}:${updatedAtHint}:${wmKey}` : null
   if (hintKey && runtimeCache.has(hintKey)) {
     return runtimeCache.get(hintKey)!
   }
 
   const manifest = await apiLoadProject(projectId)
-  const exactKey = `${manifest.id}:${manifest.updatedAt}`
+  const exactKey = `${manifest.id}:${manifest.updatedAt}:${wmKey}`
   if (runtimeCache.has(exactKey)) {
     return runtimeCache.get(exactKey)!
   }
@@ -451,6 +500,7 @@ export async function loadSavedCharacterRuntime(
     config: manifest.config,
     processConfig: manifest.processConfig,
     chromaHex: manifest.chromaHex,
+    worldMetrics,
     rawMasterBuf,
     rawAnchors,
     rawActionFrames,

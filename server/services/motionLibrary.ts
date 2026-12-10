@@ -6,8 +6,18 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type { MotionCategory, MotionClipMeta, MotionLoopMode } from '../../shared/types.js'
-import { parseSkeletonFile, type SkeletonClip } from '../../shared/skeletonCore.js'
+import type {
+  ActionFramingProfile,
+  MotionAmplitudeTier,
+  MotionCategory,
+  MotionClipMeta,
+  MotionLoopMode,
+} from '../../shared/types.js'
+import {
+  inferMotionAmplitudeTier,
+  parseSkeletonFile,
+  type SkeletonClip,
+} from '../../shared/skeletonCore.js'
 
 const BUILTIN_DIR = path.join(process.cwd(), 'assets', 'motions')
 const BUILTIN_MANIFEST_PATH = path.join(BUILTIN_DIR, 'manifest.json')
@@ -29,6 +39,8 @@ interface RawManifestMotion {
   description: string
   promptHint: string
   tags?: string[]
+  amplitudeTier?: MotionAmplitudeTier
+  framingProfile?: ActionFramingProfile
   preserveVerticalArc?: boolean
   clipName?: string
   yawOffsetDeg?: number
@@ -125,13 +137,20 @@ function loadParsedClip(record: StoredMotionRecord): SkeletonClip {
 function toPublicMeta(record: StoredMotionRecord): MotionClipMeta {
   let durationSec = 1.2
   let clipName = record.clipName
+  let inferredTier: MotionAmplitudeTier | undefined
   try {
     const clip = loadParsedClip(record)
     durationSec = Number(clip.durationSec.toFixed(2))
     clipName = clip.name
+    if (!record.amplitudeTier) {
+      inferredTier = inferMotionAmplitudeTier(clip)
+    }
   } catch {
     // Keep fallback metadata if a custom file is momentarily unreadable
   }
+  const amplitudeTier: MotionAmplitudeTier = record.amplitudeTier || inferredTier || 'moderate'
+  const framingProfile: ActionFramingProfile =
+    record.framingProfile || (record.preserveVerticalArc ? 'airborne' : 'standard')
   return {
     id: record.id,
     labelZh: record.labelZh,
@@ -145,6 +164,8 @@ function toPublicMeta(record: StoredMotionRecord): MotionClipMeta {
     description: record.description,
     promptHint: record.promptHint,
     tags: record.tags,
+    amplitudeTier,
+    framingProfile,
     preserveVerticalArc: Boolean(record.preserveVerticalArc),
     durationSec,
     clipName,

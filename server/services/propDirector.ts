@@ -74,6 +74,7 @@ function buildFreePropStyleBlock(
 export function buildWorldPropPrompt(params: {
   prompt: string
   paletteNote?: string
+  worldHeightRatio?: number
   stylePack?: StylePack | null
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
@@ -89,12 +90,17 @@ export function buildWorldPropPrompt(params: {
         'world_prop'
       )
   const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+  const ratioHint =
+    typeof params.worldHeightRatio === 'number' && Number.isFinite(params.worldHeightRatio)
+      ? `- World Scale Target: in-game this prop stands ~${params.worldHeightRatio.toFixed(2)}× standard adult hero height — calibrate structural chunkiness, planks, rivets, and silhouette thickness so it reads naturally at that physical scale.`
+      : ''
 
   return `${roles}Create ONE isolated, game-ready 2D RPG WORLD PICKUP / INTERACTABLE MAP PROP on a 100% pure native transparent RGBA background.
 
 WORLD PROP BRIEF:
 - Subject: ${params.prompt.trim()}
 ${params.paletteNote?.trim() ? `- Signature Local Palette (60-30-10): ${params.paletteNote.trim()}` : ''}
+${ratioHint}
 
 COMMERCIAL MAP PROP RULES:
 - Grounded, unmistakable silhouette that sits naturally on a playable game floor next to characters at the locked game camera perspective.
@@ -183,6 +189,7 @@ ${styleBlock}`
 export function buildPropIconPrompt(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
+  worldHeightRatio?: number
   prompt: string
   paletteNote?: string
   stylePack?: StylePack | null
@@ -236,6 +243,7 @@ ALIGNMENT & CONSISTENCY RULES:
 export async function generatePropIconAsset(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
+  worldHeightRatio?: number
   prompt: string
   paletteNote?: string
   stylePack?: StylePack | null
@@ -280,6 +288,7 @@ export async function generatePropIconAsset(params: {
   const prompt = buildPropIconPrompt({
     category: params.category,
     framing: effectiveFraming,
+    worldHeightRatio: params.worldHeightRatio,
     prompt: params.prompt,
     paletteNote: params.paletteNote,
     stylePack: params.stylePack,

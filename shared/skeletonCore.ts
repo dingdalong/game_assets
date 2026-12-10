@@ -1791,3 +1791,34 @@ export function projectSkeletonFrame(
     airHeightNorm,
   }
 }
+
+/**
+ * Automatically infer motion amplitude tier (`micro` / `moderate` / `dynamic`) for any
+ * parsed `.glb`/`.bvh` skeleton clip by measuring max normalized limb displacement across the cycle.
+ */
+export function inferMotionAmplitudeTier(clip: SkeletonClip): 'micro' | 'moderate' | 'dynamic' {
+  const sampleCount = 12
+  const refH = Math.max(0.2, clip.refHeight || 1.7)
+  const poses: Vec3[][] = []
+  for (let s = 0; s < sampleCount; s++) {
+    const t = (s / Math.max(1, sampleCount - 1)) * clip.durationSec
+    const world = evaluateWorldJoints(clip, t)
+    const root = world[clip.hipsNodeIndex] || [0, 0, 0]
+    poses.push(world.map((p) => [p[0] - root[0], p[1] - root[1], p[2] - root[2]]))
+  }
+  let maxDispNorm = 0
+  for (let n = 0; n < clip.nodes.length; n++) {
+    if (clip.nodes[n].isFingerOrLeaf) continue
+    const base = poses[0]?.[n]
+    if (!base) continue
+    for (let s = 1; s < poses.length; s++) {
+      const cur = poses[s]?.[n]
+      if (!cur) continue
+      const d = Math.hypot(cur[0] - base[0], cur[1] - base[1], cur[2] - base[2]) / refH
+      if (d > maxDispNorm) maxDispNorm = d
+    }
+  }
+  if (maxDispNorm < 0.1) return 'micro'
+  if (maxDispNorm < 0.34) return 'moderate'
+  return 'dynamic'
+}

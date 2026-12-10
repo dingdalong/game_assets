@@ -6,11 +6,14 @@ import ffmpegPath from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import {
   DIRECTION_ANGLES_EN,
+  type ActionFramingProfile,
   type ActionType,
   type CharacterBible,
   type ChromaKeyColor,
   type Direction8,
+  type IdleMotionPreset,
   type ModelSettings,
+  type MotionAmplitudeTier,
   type MotionLoopMode,
   type MotionRenderStyle,
   type PerspectiveMode,
@@ -43,6 +46,7 @@ export interface CycleExtractionMeta {
   selectedIndices: number[]
   seamError: number
   halfCycleDiff: number
+  maxSilhouetteDrift?: number
 }
 
 export interface OmniWalkStripResult extends WalkStripResult {
@@ -285,7 +289,7 @@ export function padSquareAnchorTo16x9PngBuffer(
   chromaHex: ChromaKeyColor,
   outW = 1280,
   outH = 720,
-  options?: { airborneHeadroom?: boolean }
+  options?: { airborneHeadroom?: boolean; framingProfile?: ActionFramingProfile }
 ): Buffer {
   const rawPng = decodePngDataUrl(anchorDataUrl)
   const bg = getChromaRgb(chromaHex)
@@ -299,13 +303,20 @@ export function padSquareAnchorTo16x9PngBuffer(
     out.data[p + 3] = 255
   }
 
-  // Airborne jump actions reserve ~28% clean upper chroma sky above the character's head so Omni can leap without top-edge clipping!
-  const airborne = Boolean(options?.airborneHeadroom)
-  const innerSide = Math.round(outH * (airborne ? 0.62 : 0.84))
+  // Dynamic camera safety margin per action envelope:
+  // - `airborne` (0.62 low-anchored): reserves ~28% upper sky for full jump apex
+  // - `wide_attack` (0.64 centered): reserves generous left/right/top room for broad sword/spear/spell sweeps
+  // - `standard` (0.84 centered): maximizes pixel detail for idle/walk/run
+  const profile: ActionFramingProfile =
+    options?.framingProfile || (options?.airborneHeadroom ? 'airborne' : 'standard')
+  const innerSide = Math.round(
+    outH * (profile === 'airborne' ? 0.62 : profile === 'wide_attack' ? 0.64 : 0.84)
+  )
   const offsetX = Math.floor((outW - innerSide) / 2)
-  const offsetY = airborne
-    ? Math.max(0, Math.round(outH * 0.9 - innerSide))
-    : Math.floor((outH - innerSide) / 2)
+  const offsetY =
+    profile === 'airborne'
+      ? Math.max(0, Math.round(outH * 0.9 - innerSide))
+      : Math.floor((outH - innerSide) / 2)
 
   compositeSquareOntoSolidChroma(rawPng, chromaHex, out, offsetX, offsetY, innerSide)
   return PNG.sync.write(out)
@@ -439,14 +450,19 @@ function buildCompactDescriptor(png: PNG, chromaHex: string, grid = 64): Compact
   return { mask, rgb }
 }
 
-function framePoseDistance(a: CompactFrameDesc, b: CompactFrameDesc, grid = 64): number {
+function framePoseDistance(
+  a: CompactFrameDesc,
+  b: CompactFrameDesc,
+  grid = 64,
+  uniformWeight = false
+): number {
   let weightedDiff = 0
   let weightedUnion = 0
   const lowerStartRow = Math.floor(grid * 0.52)
 
   for (let y = 0; y < grid; y++) {
-    // Weight legs/boots/lower hem 2.5x heavier so stride phase drives cycle detection
-    const rowWeight = y >= lowerStartRow ? 2.5 : 1.0
+    // Weight legs/boots/lower hem 2.5x heavier for walk/run strides; use uniform weight for micro-idles
+    const rowWeight = !uniformWeight && y >= lowerStartRow ? 2.5 : 1.0
     for (let x = 0; x < grid; x++) {
       const idx = y * grid + x
       const ma = a.mask[idx]
@@ -470,22 +486,42 @@ function framePoseDistance(a: CompactFrameDesc, b: CompactFrameDesc, grid = 64):
   return weightedUnion > 0 ? weightedDiff / weightedUnion : 0
 }
 
+/** Pure silhouette XOR / Union ratio (0 = identical shape, 1 = disjoint) used to detect billowing capes on micro idles */
+function frameSilhouetteDrift(a: CompactFrameDesc, b: CompactFrameDesc): number {
+  let xor = 0
+  let union = 0
+  for (let i = 0; i < a.mask.length; i++) {
+    const ma = a.mask[i]
+    const mb = b.mask[i]
+    if (!ma && !mb) continue
+    union++
+    if (ma !== mb) xor++
+  }
+  return union > 0 ? xor / union : 0
+}
+
 /**
- * Automatic Self-Similarity Matrix (SSM) single-cycle walk loop extractor.
- * Scans decoded video frames to locate ONE complete rhythmic left+right walking cycle `[start, start + P)`
- * with minimal loop-seam error `D[start][start+P]` and strong opposite-leg half-cycle contrast
- * `D[start][start+P/2]` (prevents picking frozen segments or half-cycle hopping!), then samples
- * `targetCount` evenly spaced frames across the half-open loop.
+ * Automatic Self-Similarity Matrix (SSM) single-cycle loop extractor.
+ * - For `moderate` / `dynamic` locomotion (`walk`, `run`), maximizes half-cycle stride alternation while minimizing seam error.
+ * - For `micro` calm loops (`idle`, `sword_idle`, `sit`), switches to a **Steady Micro-Loop Selector** that penalizes
+ *   excessive silhouette drift (e.g. sudden billowing capes or wind bursts) relative to Frame 0 while maintaining smooth breathing.
  */
 export function selectBestWalkCycleIndices(
   frames: PNG[],
   targetCount: number,
   chromaHex: string,
   actionType: ActionType = 'walk',
-  clipDurationSec?: number
+  clipDurationSec?: number,
+  options?: { amplitudeTier?: MotionAmplitudeTier }
 ): CycleExtractionMeta {
   const n = frames.length
   const safeTarget = Math.max(2, targetCount)
+  const amplitudeTier: MotionAmplitudeTier =
+    options?.amplitudeTier ||
+    (['idle', 'crouch_idle', 'sword_idle', 'spell_idle', 'sit'].includes(actionType)
+      ? 'micro'
+      : 'moderate')
+  const isMicro = amplitudeTier === 'micro'
 
   if (n <= safeTarget) {
     const indices = Array.from({ length: safeTarget }, (_, k) =>
@@ -498,6 +534,7 @@ export function selectBestWalkCycleIndices(
       selectedIndices: indices,
       seamError: 0,
       halfCycleDiff: 0,
+      maxSilhouetteDrift: 0,
     }
   }
 
@@ -508,17 +545,21 @@ export function selectBestWalkCycleIndices(
   const distMatrix = new Float32Array(n * n)
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const d = framePoseDistance(descs[i], descs[j], grid)
+      const d = framePoseDistance(descs[i], descs[j], grid, isMicro)
       distMatrix[i * n + j] = d
       distMatrix[j * n + i] = d
     }
   }
   const dist = (i: number, j: number) => distMatrix[i * n + j]
 
-  // Frame-to-frame motion energy curve (to avoid static start/end ramp frames)
+  // Frame-to-frame motion energy & silhouette drift from Frame 0
   const stepMotion = new Float32Array(n)
+  const anchorDrift = new Float32Array(n)
   for (let i = 0; i < n - 1; i++) {
     stepMotion[i] = dist(i, i + 1)
+  }
+  for (let i = 0; i < n; i++) {
+    anchorDrift[i] = frameSilhouetteDrift(descs[0], descs[i])
   }
 
   // Align SSM search period directly with the exact integer loop cycles rendered in the 3s reference video:
@@ -526,16 +567,18 @@ export function selectBestWalkCycleIndices(
   const expectedCycles =
     clipDurationSec !== undefined ? computeTemplateLoopCycles(clipDurationSec) : undefined
   const isFullClipLoop = expectedCycles === 1
-  const skipStart = isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  const skipEnd = isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
-  const minRatio =
-    expectedCycles !== undefined
+  const skipStart = isMicro ? 0 : isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
+  const skipEnd = isMicro ? 0 : isFullClipLoop ? 1 : Math.max(2, Math.min(4, Math.floor(n * 0.08)))
+  const minRatio = isMicro
+    ? 0.35
+    : expectedCycles !== undefined
       ? Math.max(0.18, (1 / expectedCycles) * 0.72)
       : actionType === 'run'
         ? 0.18
         : 0.34
-  const maxRatio =
-    expectedCycles !== undefined
+  const maxRatio = isMicro
+    ? 0.96
+    : expectedCycles !== undefined
       ? Math.min(0.96, (1 / expectedCycles) * 1.35)
       : actionType === 'run'
         ? 0.6
@@ -544,8 +587,7 @@ export function selectBestWalkCycleIndices(
   const minPeriod = Math.min(maxSpan, Math.max(safeTarget, Math.round(n * minRatio)))
   const maxPeriod = Math.max(minPeriod, Math.min(maxSpan, Math.round(n * maxRatio)))
 
-  // Velocity-aware 5-frame windowed seam error (SIGGRAPH Video Textures principle):
-  // prevents matching opposite-velocity reflections (e.g. sin(pi-x) === sin(x)) that cause ping-pong hitches!
+  // Velocity-aware 5-frame windowed seam error (SIGGRAPH Video Textures principle)
   const windowedSeamError = (i: number, j: number): number => {
     let sum = 0
     let wSum = 0
@@ -575,6 +617,8 @@ export function selectBestWalkCycleIndices(
     oppositeQDiff: number
     quarterDiff: number
     meanMotion: number
+    maxDrift: number
+    meanDrift: number
   }
 
   const candidates: Candidate[] = []
@@ -583,7 +627,14 @@ export function selectBestWalkCycleIndices(
   for (let i = skipStart; i <= n - 1 - skipEnd - minPeriod; i++) {
     for (let p = minPeriod; p <= maxPeriod && i + p <= n - 1 - skipEnd; p++) {
       let motionSum = 0
-      for (let t = i; t < i + p; t++) motionSum += stepMotion[t]
+      let maxDrift = 0
+      let driftSum = 0
+      for (let t = i; t < i + p; t++) {
+        motionSum += stepMotion[t]
+        const d0 = anchorDrift[t]
+        if (d0 > maxDrift) maxDrift = d0
+        driftSum += d0
+      }
       const meanMotion = motionSum / p
       if (meanMotion > maxMeanMotion) maxMeanMotion = meanMotion
 
@@ -603,6 +654,8 @@ export function selectBestWalkCycleIndices(
         oppositeQDiff,
         quarterDiff,
         meanMotion,
+        maxDrift,
+        meanDrift: driftSum / p,
       })
     }
   }
@@ -610,31 +663,51 @@ export function selectBestWalkCycleIndices(
   let best: Candidate | null = null
   let bestLoss = Infinity
 
-  // Pass 1: strictly require real motion AND strong half-cycle or quadrature alternation
-  const motionFloor = maxMeanMotion * 0.3
-  for (const c of candidates) {
-    if (c.meanMotion < motionFloor) continue
-    const peakAlt = Math.max(c.halfDiff, c.oppositeQDiff)
-    if (peakAlt <= c.seamErr * 1.15) continue
-    const loss =
-      c.seamErr * 2.4 -
-      peakAlt * 0.55 -
-      Math.min(c.halfDiff, c.oppositeQDiff) * 0.25 -
-      c.quarterDiff * 0.2
-    if (loss < bestLoss) {
-      bestLoss = loss
-      best = c
-    }
-  }
-
-  // Pass 2 fallback: relax half-cycle ratio guard if video had subtle vertical motion (e.g. strict front/back)
-  if (!best) {
+  if (isMicro) {
+    // Steady Micro-Loop Selector: strictly avoid billowing cape bursts (penalize maxDrift & meanDrift),
+    // require gentle real breathing motion, and pick the cleanest seamless breathing span!
+    const minBreathMotion = Math.min(0.0025, maxMeanMotion * 0.12)
     for (const c of candidates) {
-      if (c.meanMotion < maxMeanMotion * 0.15) continue
-      const loss = c.seamErr * 1.5 - c.halfDiff * 0.5 - c.quarterDiff * 0.2
+      if (maxMeanMotion > 0.001 && c.meanMotion < minBreathMotion) continue
+      const excessDriftPenalty = Math.max(0, c.maxDrift - 0.12) * 4.5
+      const loss =
+        c.seamErr * 2.6 +
+        c.maxDrift * 2.8 +
+        c.meanDrift * 1.4 +
+        excessDriftPenalty -
+        Math.min(0.05, c.halfDiff) * 0.4
       if (loss < bestLoss) {
         bestLoss = loss
         best = c
+      }
+    }
+  } else {
+    // Pass 1: strictly require real motion AND strong half-cycle or quadrature alternation
+    const motionFloor = maxMeanMotion * 0.3
+    for (const c of candidates) {
+      if (c.meanMotion < motionFloor) continue
+      const peakAlt = Math.max(c.halfDiff, c.oppositeQDiff)
+      if (peakAlt <= c.seamErr * 1.15) continue
+      const loss =
+        c.seamErr * 2.4 -
+        peakAlt * 0.55 -
+        Math.min(c.halfDiff, c.oppositeQDiff) * 0.25 -
+        c.quarterDiff * 0.2
+      if (loss < bestLoss) {
+        bestLoss = loss
+        best = c
+      }
+    }
+
+    // Pass 2 fallback: relax half-cycle ratio guard if video had subtle vertical motion (e.g. strict front/back)
+    if (!best) {
+      for (const c of candidates) {
+        if (c.meanMotion < maxMeanMotion * 0.15) continue
+        const loss = c.seamErr * 1.5 - c.halfDiff * 0.5 - c.quarterDiff * 0.2
+        if (loss < bestLoss) {
+          bestLoss = loss
+          best = c
+        }
       }
     }
   }
@@ -646,13 +719,18 @@ export function selectBestWalkCycleIndices(
     halfDiff: 0,
     quarterDiff: 0,
     meanMotion: 0,
+    maxDrift: 0,
+    meanDrift: 0,
   }
 
   // Sample exact half-open interval [start, start + period) so last frame flows seamlessly into frame 0
   const selectedIndices: number[] = []
+  let selectedMaxDrift = 0
   for (let k = 0; k < safeTarget; k++) {
     const idx = Math.min(n - 1, Math.round(chosen.start + (k * chosen.period) / safeTarget))
     selectedIndices.push(idx)
+    const d0 = frameSilhouetteDrift(descs[selectedIndices[0]], descs[idx])
+    if (d0 > selectedMaxDrift) selectedMaxDrift = d0
   }
 
   return {
@@ -662,6 +740,7 @@ export function selectBestWalkCycleIndices(
     selectedIndices,
     seamError: Number(chosen.seamErr.toFixed(4)),
     halfCycleDiff: Number(chosen.halfDiff.toFixed(4)),
+    maxSilhouetteDrift: Number(selectedMaxDrift.toFixed(4)),
   }
 }
 
@@ -784,6 +863,9 @@ export function buildOmniWalkPrompt(params: {
   chromaHex: ChromaKeyColor
   actionType?: ActionType
   loopMode?: MotionLoopMode
+  amplitudeTier?: MotionAmplitudeTier
+  framingProfile?: ActionFramingProfile
+  idleMotionPreset?: IdleMotionPreset
   motionLabel?: string
   motionPromptHint?: string
   identityRefDirs?: Direction8[]
@@ -805,6 +887,13 @@ export function buildOmniWalkPrompt(params: {
       : ['attack', 'cast', 'roll', 'hit'].includes(actionType)
         ? 'oneshot_return'
         : 'loop',
+    amplitudeTier = ['idle', 'crouch_idle', 'sword_idle', 'spell_idle', 'sit'].includes(actionType)
+      ? 'micro'
+      : ['walk', 'crouch_walk', 'jog', 'swim', 'interact'].includes(actionType)
+        ? 'moderate'
+        : 'dynamic',
+    framingProfile,
+    idleMotionPreset = 'micro_calm',
     motionLabel,
     motionPromptHint,
     identityRefDirs = [],
@@ -823,6 +912,8 @@ export function buildOmniWalkPrompt(params: {
   const isHdCel = sourceRenderMode === 'hd_cel'
   const isRun = actionType === 'run'
   const isWalk = actionType === 'walk'
+  const isMicro = amplitudeTier === 'micro'
+  const isWideAttack = framingProfile === 'wide_attack'
   const isOneshotHold = loopMode === 'oneshot_hold'
   const isLoop = loopMode === 'loop'
 
@@ -842,10 +933,15 @@ export function buildOmniWalkPrompt(params: {
           : isSide
             ? `The character walks strictly in side profile IN PLACE (${DIRECTION_ANGLES_EN[direction]}): full natural rhythmic left-and-right alternating strides with clear knee bend, trailing heel lift, subtle vertical head and torso bob on every step, counter-swinging shoulders/arms, rhythmic slight vertical bob of the weapon, and flowing secondary wave motion on the hair and cape.`
             : `The character walks strictly at a 3/4 diagonal angle IN PLACE (${DIRECTION_ANGLES_EN[direction]}): natural rhythmic alternating left and right leg strides with knee bends and heel lifts, subtle vertical head and torso bobbing, natural counter-swinging arms, and flowing secondary motion on the hair and cape.`
-      : `Perform the "${motionLabel || actionType}" action strictly IN PLACE facing ${DIRECTION_ANGLES_EN[direction]}: ${
-          motionPromptHint ||
-          'follow the full-body posture, limb timing, weight shift, and secondary hair/cloak motion cleanly in place.'
-        }`
+      : isMicro
+        ? `Perform the calm "${motionLabel || actionType}" standing loop strictly IN PLACE facing ${DIRECTION_ANGLES_EN[direction]}: ${
+            motionPromptHint ||
+            'feet planted motionless, limbs & weapon locked in place, ONLY a subtle 1-2% breathing chest/shoulder rise-and-fall with heavy draped cloth and settled hair.'
+          }`
+        : `Perform the "${motionLabel || actionType}" action strictly IN PLACE facing ${DIRECTION_ANGLES_EN[direction]}: ${
+            motionPromptHint ||
+            'follow the full-body posture, limb timing, weight shift, and secondary hair/cloak motion cleanly in place.'
+          }`
 
   const actionNoun = isRun
     ? 'RUNNING IN PLACE sprint'
@@ -880,11 +976,13 @@ export function buildOmniWalkPrompt(params: {
     ? 'NEVER copy the black OpenPose background, neon colored skeleton sticks, or joint dots!'
     : "NEVER copy the 3D clay mannequin's gray colors, robotic joint spheres, floor turntable ring, ground shadow, or gray studio background!"
   const motionRefLine = hasMotionTemplateVideo
-    ? isRun
-      ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the energetic sprinting body motion (forward torso lean, wide athletic stride, high knee drive, trailing heel kick, bent-elbow arm pumping, and crisp vertical bounce) to the character from Image 1 — ${refForbidden}`
-      : isWalk
-        ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the steady bipedal walking cadence, alternating left-right leg stride timing, counter-swinging arms, and subtle vertical bob to the character from Image 1 — ${refForbidden}`
-        : ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the exact limb trajectories, body lean, weight shift, ${preserveVerticalArc ? 'airborne vertical jump height, ' : ''}and timing to the character from Image 1 — ${refForbidden}`
+    ? isMicro
+      ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a LOW-AMPLITUDE micro-motion timing guide: match its EXACT tiny, restrained breathing cadence ONLY — DO NOT amplify or invent larger body/arm/cloth movements than the mannequin performs — ${refForbidden}`
+      : isRun
+        ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the energetic sprinting body motion (forward torso lean, wide athletic stride, high knee drive, trailing heel kick, bent-elbow arm pumping, and crisp vertical bounce) to the character from Image 1 — ${refForbidden}`
+        : isWalk
+          ? ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a motion choreography and timing guide: transfer ONLY the steady bipedal walking cadence, alternating left-right leg stride timing, counter-swinging arms, and subtle vertical bob to the character from Image 1 — ${refForbidden}`
+          : ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the exact limb trajectories, body lean, weight shift, ${preserveVerticalArc ? 'airborne vertical jump height, ' : ''}and timing to the character from Image 1 — ${refForbidden}`
     : ''
 
   const backNote =
@@ -930,6 +1028,16 @@ export function buildOmniWalkPrompt(params: {
     ? `\n- AIRBORNE JUMP ARC: The character MUST physically leave the ground and rise high into the empty upper ${chromaHex} sky above their starting head height at the jump apex, then descend cleanly back onto the starting ground baseline. NEVER pan or tilt the camera upward to follow the jump!`
     : ''
 
+  const microRestraintRule = isMicro
+    ? idleMotionPreset === 'gentle_breeze'
+      ? `\n- MICRO-MOTION RESTRAINT (GENTLE BREEZE IDLE): Feet stay 100% bolted to the ground; hands and weapons stay firmly in their Frame 1 grip; torso/shoulders breathe subtly (1-2% vertical rise/fall); cape/hair experience ONLY a soft, low-amplitude breeze ripple (< 6% silhouette width change) — STRICTLY NO wind gusts, NO whipping cape, NO wild flying hair, NO exaggerated arm swings.`
+      : `\n- MICRO-MOTION RESTRAINT (STRICT CALM BREATHING IDLE): Feet stay 100% bolted motionless to the ground; legs, hips, arms, hands, and weapons remain LOCKED in their exact Frame 1 pose with ZERO stepping or arm swinging; ONLY the chest/shoulders perform a tiny, subtle 1-2% breathing rise-and-fall. Treat any cape, cloak, ribbon, or long hair as HEAVY, DENSE DRAPED FABRIC & SETTLED HAIR hanging close to the body with barest passive breathing micro-settle (< 3% silhouette change) — STRICTLY ZERO wind, ZERO wind gusts, ZERO billowing or whipping cape, ZERO flying hair, ZERO body drift!`
+    : ''
+
+  const wideAttackRule = isWideAttack
+    ? `\n- WIDE WEAPON CLEARANCE: Keep the character's torso anchored at the exact same scale and center position as Frame 1 while letting weapon arcs, thrusts, or spell casts extend cleanly into the generous empty ${chromaHex} margin around them — NEVER zoom in or pan the camera to follow the weapon!`
+    : ''
+
   const chiralityLockLine =
     bible.characterRightSide || bible.characterLeftSide
       ? `\n- NEVER swap left and right hands/sides mid-animation! Character's RIGHT side: ${bible.characterRightSide || 'matches starting frame'}. Character's LEFT side: ${bible.characterLeftSide || 'matches starting frame'}.`
@@ -945,7 +1053,7 @@ CHARACTER & ANGLE LOCK:
 MOTION (${motionHeading}):
 - ${cycleCountLine}
 - ${dirMotionCue}
-- ${qualityCue}${airborneRule}
+- ${qualityCue}${microRestraintRule}${wideAttackRule}${airborneRule}
 
 STRICT TECHNICAL RULES:
 - Static locked-off orthographic camera: ZERO zoom, ZERO pan, ZERO camera shake, ZERO cuts.
@@ -971,6 +1079,7 @@ export async function generateOmniWalkStrip(params: {
   useMotionTemplate?: boolean
   motionRenderStyle?: MotionRenderStyle
   actionType?: ActionType
+  idleMotionPreset?: IdleMotionPreset
   perspective?: PerspectiveMode
   style?: PixelArtStyle
   stylePack?: StylePack | null
@@ -993,6 +1102,7 @@ export async function generateOmniWalkStrip(params: {
     useMotionTemplate = true,
     motionRenderStyle = 'clay_mannequin',
     actionType = 'walk',
+    idleMotionPreset = 'micro_calm',
     perspective = 'topdown_34',
     style,
     stylePack,
@@ -1017,10 +1127,25 @@ export async function generateOmniWalkStrip(params: {
         : 'loop')
   const isOneshotHold = loopMode === 'oneshot_hold'
   const preserveVerticalArc = Boolean(motionEntry?.meta.preserveVerticalArc)
+  const amplitudeTier: MotionAmplitudeTier =
+    motionEntry?.meta.amplitudeTier ||
+    (['idle', 'crouch_idle', 'sword_idle', 'spell_idle', 'sit'].includes(actionType)
+      ? 'micro'
+      : ['walk', 'crouch_walk', 'jog', 'swim', 'interact'].includes(actionType)
+        ? 'moderate'
+        : 'dynamic')
+  const framingProfile: ActionFramingProfile =
+    motionEntry?.meta.framingProfile ||
+    (preserveVerticalArc
+      ? 'airborne'
+      : ['attack', 'cast', 'roll', 'shoot'].includes(actionType)
+        ? 'wide_attack'
+        : 'standard')
 
   const clampedDuration = Math.max(3, Math.min(10, Math.round(durationSec)))
   const paddedPngBuf = padSquareAnchorTo16x9PngBuffer(anchorDataUrl, chromaHex, 1280, 720, {
     airborneHeadroom: preserveVerticalArc,
+    framingProfile,
   })
   const paddedB64 = paddedPngBuf.toString('base64')
 
@@ -1041,6 +1166,9 @@ export async function generateOmniWalkStrip(params: {
       chromaHex,
       actionType,
       loopMode,
+      amplitudeTier,
+      framingProfile,
+      idleMotionPreset,
       motionLabel: motionEntry?.meta.labelZh,
       motionPromptHint: motionEntry?.meta.promptHint,
       identityRefDirs: identityRef?.directionsIncluded ?? [],
@@ -1158,7 +1286,8 @@ export async function generateOmniWalkStrip(params: {
           targetFrameCount,
           chromaHex,
           actionType,
-          motionEntry?.clip.durationSec
+          motionEntry?.clip.durationSec,
+          { amplitudeTier }
         )
       : selectOneshotActionIndices(decodedFrames, targetFrameCount, chromaHex, loopMode)
   const chosenFrames = cycleMeta.selectedIndices.map((idx) => decodedFrames[idx])
@@ -1175,6 +1304,7 @@ export async function generateOmniWalkStrip(params: {
     frameCount: targetFrameCount,
     chromaHex,
     cycleMeta,
+    framingProfile,
     usedIdentityRef: Boolean(identityRef),
     usedMotionTemplate,
     motionTemplateFallbackNote,

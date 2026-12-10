@@ -53,8 +53,8 @@ interface StudioInspectorPanelProps {
   framesByDir: Record<Direction8, PixelBuffer[]>
   masterSheet: PixelBuffer
   palette: string[]
-  frameCount: WalkFrameCount
-  frameSize: SpriteSize
+  frameCount: number
+  frameSize: number
   fps: number
   processConfig: PixelProcessConfig
   onProcessConfigChange: (next: PixelProcessConfig) => void

@@ -16,6 +16,7 @@ import {
   Pencil,
   RefreshCw,
   RotateCcw,
+  Ruler,
   ScanSearch,
   ShieldAlert,
   Shirt,
@@ -53,9 +54,11 @@ import type { PlayableCharacterRuntime } from '@/lib/characterRuntime'
 import type { BundleStep, StudioModule } from '@/components/HeaderBar'
 import {
   COLOR_GRADE_PRESETS,
+  computeCanonicalBodyPx,
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_PAPER_DOLL_SOCKETS,
   estimateImageUnitUsd,
+  resolveWorldMetrics,
   type AssetLineageRef,
   type AssetManageAction,
   type AssetManageResult,
@@ -2187,9 +2190,28 @@ export function BundleHubStage({
                 <span>全品类商业游戏资产整包交付</span>
               </h2>
               <p className="mt-0.5 text-xs text-slate-400">
-                一次性按标准引擎目录结构整合 5 大品类资产、Godot 4 `.tscn/.tres/.gdshader`、Unity URP 调色配置、Spine 换装骨架与 `17³ .cube` 3D LUT。
+                一次性按标准引擎目录结构整合 5 大品类资产、统一世界标尺 `worldRuler`、Godot 4 `.tscn/.tres/.gdshader`、Unity URP 调色配置、Spine 换装骨架与 `17³ .cube` 3D LUT。
               </p>
             </div>
+
+            {(() => {
+              const isPix = activeStylePack?.fusion.artRoute === 'pixel'
+              const wm = resolveWorldMetrics(activeStylePack, isPix)
+              const sprSz = activeStylePack?.techSpecs.defaultSpriteSize ?? (isPix ? 96 : 256)
+              const bodyPx = computeCanonicalBodyPx(sprSz, wm, 1.0)
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-950/15 px-3.5 py-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-200">
+                    <Ruler className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                    <span>写入整包 worldRuler</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                    PPU={wm.tileUnitPx}px/格 · 1.0H={bodyPx}px/{sprSz}px · 场景={wm.sceneHeightHeroes}H · UI=
+                    {wm.uiRefWidth}×{wm.uiRefHeight}
+                  </span>
+                </div>
+              )
+            })()}
 
             {/* Target Engine */}
             <div>

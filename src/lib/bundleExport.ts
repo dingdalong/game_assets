@@ -24,19 +24,21 @@ import {
   renderButtonStateCanvas,
   resolvePixelNineSliceMargins,
 } from './uiExport'
-import type {
-  ColorGradeConfig,
-  Direction8,
-  ModularBaseBody,
-  ModularCompositeRecord,
-  ModularEquipmentPart,
-  PaperDollRigConfig,
-  PropIconAsset,
-  SavedProjectSummary,
-  SceneProject,
-  StylePack,
-  SyncExportFilePayload,
-  UiAsset,
+import {
+  computeCanonicalBodyPx,
+  resolveWorldMetrics,
+  type ColorGradeConfig,
+  type Direction8,
+  type ModularBaseBody,
+  type ModularCompositeRecord,
+  type ModularEquipmentPart,
+  type PaperDollRigConfig,
+  type PropIconAsset,
+  type SavedProjectSummary,
+  type SceneProject,
+  type StylePack,
+  type SyncExportFilePayload,
+  type UiAsset,
 } from '@shared/types'
 
 function slugifySegment(raw: string, fallback: string): string {
@@ -189,6 +191,19 @@ export interface GameBundleManifest {
     artRoute?: string
     perspective?: string
   }
+  /** Unified 3-Layer World & UI Metric Ruler for engine importers (Godot 4 / Unity / Phaser) */
+  worldRuler: {
+    ppu: number
+    tileUnitPx: number
+    defaultSpriteSize: number
+    heroHeightTiles: number
+    heroBodyFillRatio: number
+    canonicalBodyPx: number
+    sceneHeightHeroes: number
+    tileSpanUnits: number
+    uiReferenceResolution: { width: number; height: number }
+    iconFillRatio: number
+  }
   colorGrading: {
     enabled: boolean
     presetId: string
@@ -218,6 +233,9 @@ export function buildGameBundleManifest(params: {
   files: string[]
 }): GameBundleManifest {
   const lutSlug = slugifySegment(params.stylePack?.name || 'game', 'game')
+  const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
+  const wm = resolveWorldMetrics(params.stylePack, isPixel)
+  const defaultSpriteSize = params.stylePack?.techSpecs.defaultSpriteSize ?? (isPixel ? 96 : 256)
   return {
     generator: 'PixelForge Studio',
     bundleVersion: 1,
@@ -228,6 +246,18 @@ export function buildGameBundleManifest(params: {
       name: params.stylePack?.name ?? '全项目混合画风',
       artRoute: params.stylePack?.fusion.artRoute,
       perspective: params.stylePack?.techSpecs.perspective,
+    },
+    worldRuler: {
+      ppu: wm.tileUnitPx,
+      tileUnitPx: wm.tileUnitPx,
+      defaultSpriteSize,
+      heroHeightTiles: wm.heroHeightTiles,
+      heroBodyFillRatio: wm.heroBodyFillRatio,
+      canonicalBodyPx: computeCanonicalBodyPx(defaultSpriteSize, wm, 1.0),
+      sceneHeightHeroes: wm.sceneHeightHeroes,
+      tileSpanUnits: wm.tileSpanUnits,
+      uiReferenceResolution: { width: wm.uiRefWidth, height: wm.uiRefHeight },
+      iconFillRatio: wm.iconFillRatio,
     },
     colorGrading: {
       enabled: params.colorGrade.enabled,
@@ -430,6 +460,12 @@ export async function buildFullGameBundleFiles(params: {
           })
         }
 
+        const charWm = resolveWorldMetrics(
+          stylePack,
+          fullManifest.processConfig.outputMode !== 'hd_smooth'
+        )
+        const charHeightScale = fullManifest.config.heightScale ?? 1.0
+        const charTargetSize = fullManifest.processConfig.targetSize || fullManifest.config.spriteSize
         files.push({
           relativePath: `characters/${slug}/character_export.json`,
           encoding: 'utf8',
@@ -438,7 +474,11 @@ export async function buildFullGameBundleFiles(params: {
               id: fullManifest.id,
               name: fullManifest.name,
               stylePackId: fullManifest.config.stylePackId ?? null,
-              spriteSize: fullManifest.config.spriteSize,
+              spriteSize: charTargetSize,
+              scaleClass: fullManifest.config.scaleClass || 'standard',
+              heightScale: charHeightScale,
+              canonicalBodyPx: computeCanonicalBodyPx(charTargetSize, charWm, charHeightScale),
+              actionCanvasScales: fullManifest.config.actionCanvasScales ?? {},
               masterFile: `characters/${slug}/master.png`,
               anchors: exportedAnchors,
               actions: exportedStrips,
@@ -644,17 +684,41 @@ export async function buildFullGameBundleFiles(params: {
     }
   }
 
-  // 5. Props & Icons (+ state variants)
+  // 5. Props & Icons (+ state variants + world prop scale manifest)
   let exportedPropCount = 0
   if (selection.includeProps && params.props.length > 0) {
     params.onProgress?.(`正在打包 ${params.props.length} 个道具与图标资产…`)
+    const bundleWm = resolveWorldMetrics(stylePack, stylePack?.fusion.artRoute === 'pixel')
+    const stdBodyPx = computeCanonicalBodyPx(
+      stylePack?.techSpecs.defaultSpriteSize ?? (stylePack?.fusion.artRoute === 'pixel' ? 96 : 256),
+      bundleWm,
+      1.0
+    )
+    const worldPropMetrics: Array<{
+      id: string
+      name: string
+      file: string
+      worldHeightRatio: number
+      targetWorldHeightPx: number
+    }> = []
     for (const prop of params.props) {
       if (!prop.imageUrl) continue
       const slug = slugifySegment(prop.name, prop.id)
       const folder = prop.category === 'world_prop' ? 'props/world' : 'props/icons'
       const b64 = await fetchImageUrlToPngBase64(prop.imageUrl, { colorGrade: bakeGrade })
       if (!b64) continue
-      files.push({ relativePath: `${folder}/${slug}.png`, encoding: 'base64', content: b64 })
+      const relPath = `${folder}/${slug}.png`
+      files.push({ relativePath: relPath, encoding: 'base64', content: b64 })
+      if (prop.category === 'world_prop') {
+        const ratio = prop.worldHeightRatio ?? 0.55
+        worldPropMetrics.push({
+          id: prop.id,
+          name: prop.name,
+          file: relPath,
+          worldHeightRatio: ratio,
+          targetWorldHeightPx: Math.round(stdBodyPx * ratio),
+        })
+      }
       for (const v of prop.variants) {
         if (!v.imageUrl) continue
         const vb64 = await fetchImageUrlToPngBase64(v.imageUrl, { colorGrade: bakeGrade })
@@ -666,6 +730,21 @@ export async function buildFullGameBundleFiles(params: {
         })
       }
       exportedPropCount++
+    }
+    if (worldPropMetrics.length > 0) {
+      files.push({
+        relativePath: 'props/world_props_metrics.json',
+        encoding: 'utf8',
+        content: `${JSON.stringify(
+          {
+            standardHeroBodyPx: stdBodyPx,
+            tileUnitPx: bundleWm.tileUnitPx,
+            props: worldPropMetrics,
+          },
+          null,
+          2
+        )}\n`,
+      })
     }
   }
 

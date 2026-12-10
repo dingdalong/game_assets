@@ -32,6 +32,7 @@ import {
 import { loadProject, resolveProjectAssetFile } from '../storage/projectStore.js'
 import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
 import type {
+  CharacterScaleClass,
   GeminiImageSize,
   ModelSettings,
   ModularBodyType,
@@ -59,6 +60,8 @@ export function createModularRouter(): Router {
       const {
         name,
         bodyType = 'female_standard',
+        scaleClass,
+        heightScale,
         prompt = '',
         skinTone,
         hairStyle,
@@ -69,6 +72,8 @@ export function createModularRouter(): Router {
       } = req.body as {
         name?: string
         bodyType?: ModularBodyType
+        scaleClass?: CharacterScaleClass
+        heightScale?: number
         prompt?: string
         skinTone?: string
         hairStyle?: string
@@ -96,6 +101,8 @@ export function createModularRouter(): Router {
           name: name?.trim() || `${pack ? `${pack.name} · ` : ''}${bodyType}`,
           stylePackId: pack?.id ?? null,
           bodyType,
+          scaleClass,
+          heightScale,
           prompt,
           skinTone,
           hairStyle,

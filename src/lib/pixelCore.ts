@@ -1432,8 +1432,15 @@ export function processSpriteBatch(
   rawFrames: PixelBuffer[],
   config: PixelProcessConfig,
   groupIds?: string[],
-  opts?: { actionPreserveVerticalArc?: boolean }
-): { frames: PixelBuffer[]; palette: string[] } {
+  opts?: {
+    actionPreserveVerticalArc?: boolean
+    /**
+     * Absolute head-to-foot body height lock in output pixels (Single Source of Truth from WorldMetrics).
+     * Guarantees Master, 8-Dir Anchors, Walk, Idle, Attack, Jump, and custom actions share identical character height.
+     */
+    fixedTargetBodyPx?: number
+  }
+): { frames: PixelBuffer[]; palette: string[]; scaleClamped?: boolean } {
   const isHdSmooth = config.outputMode === 'hd_smooth'
 
   // 1. Chroma key removal (skipped automatically when user turned off or asset already has native RGBA alpha from Nano Banana 3!)
@@ -1476,10 +1483,14 @@ export function processSpriteBatch(
 
   const usableH = Math.max(8, config.targetSize - config.footMarginPx - 2)
   const usableW = Math.max(8, config.targetSize - 2)
-  const targetBodyPx = Math.min(
+  const hasFixedBodyLock = Boolean(opts?.fixedTargetBodyPx && opts.fixedTargetBodyPx > 0)
+  const dynamicTargetBodyPx = Math.min(
     usableH / (1 + maxHeadroomRatio + maxBelowFootRatio),
     usableW / Math.max(0.5, maxWidthToBodyRatio)
   )
+  const targetBodyPx = hasFixedBodyLock
+    ? Math.min(usableH, Math.max(8, opts!.fixedTargetBodyPx!))
+    : dynamicTargetBodyPx
 
   // Compute per-direction median bodyHeight & (for preserve_arc) full vertical jump envelope [minTopY .. maxGroundY]
   const groupBodyHeights = new Map<string, number[]>()
@@ -1509,13 +1520,15 @@ export function processSpriteBatch(
     }
   }
 
+  let scaleClamped = false
   const groupScaleMap = new Map<string, number>()
   for (const [gid, arr] of groupBodyHeights.entries()) {
     arr.sort((a, b) => a - b)
     const medianBodyH = arr[Math.floor(arr.length / 2)] || 1
     let scale = targetBodyPx / medianBodyH
-    if (preserveVerticalArc && Number.isFinite(sharedArcScaleCap)) {
-      scale = Math.min(scale, sharedArcScaleCap)
+    if (preserveVerticalArc && Number.isFinite(sharedArcScaleCap) && sharedArcScaleCap < scale) {
+      scale = sharedArcScaleCap
+      scaleClamped = true
     }
     groupScaleMap.set(gid, scale)
   }
@@ -1523,6 +1536,7 @@ export function processSpriteBatch(
   // 3. Resize & align:
   // - Non-pixel HD 2D mode (`hd_smooth`): smooth premultiplied-alpha resampling keeping continuous RGBA edges.
   // - Pixel art mode (`pixel`): crisp logical grid quantization.
+  const safeBound = config.targetSize - (isHdSmooth ? 4 : 2)
   let quantized = matted.map((frame, i) => {
     if (
       !isHdSmooth &&
@@ -1535,6 +1549,15 @@ export function processSpriteBatch(
     const gid = groupIds?.[i] ?? '__all__'
     const explicitScale = groupScaleMap.get(gid)
     const sp = spans[i]
+    if (explicitScale && sp) {
+      const maxFrameSafeScale = Math.min(
+        safeBound / Math.max(sp.totalBBox.width, 1),
+        safeBound / Math.max(sp.totalBBox.height, 1)
+      )
+      if (explicitScale > maxFrameSafeScale * 1.01) {
+        scaleClamped = true
+      }
+    }
     const groupGround = groupGroundMaxY.get(gid)
     const verticalLiftSrcPx =
       preserveVerticalArc && sp && groupGround !== undefined
@@ -1576,7 +1599,7 @@ export function processSpriteBatch(
     quantized = quantized.map((f) => applyPixelOutline(f, config.outlineColor))
   }
 
-  return { frames: quantized, palette }
+  return { frames: quantized, palette, scaleClamped }
 }
 
 export function hasNativeTransparentBorder(buf: PixelBuffer): boolean {

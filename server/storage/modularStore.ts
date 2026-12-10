@@ -7,8 +7,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  defaultScaleClassForBodyType,
   MODULAR_PART_SLOTS,
   type CharacterBible,
+  type CharacterScaleClass,
   type ChromaKeyColor,
   type ModularBaseBody,
   type ModularBodyType,
@@ -62,6 +64,8 @@ export interface CreateBaseBodyInput {
   name: string
   stylePackId?: string | null
   bodyType: ModularBodyType
+  scaleClass?: CharacterScaleClass
+  heightScale?: number
   prompt: string
   skinTone?: string
   hairStyle?: string
@@ -72,6 +76,8 @@ export interface UpdateBaseBodyPatch {
   name?: string
   stylePackId?: string | null
   bodyType?: ModularBodyType
+  scaleClass?: CharacterScaleClass
+  heightScale?: number
   prompt?: string
   skinTone?: string
   hairStyle?: string
@@ -193,12 +199,19 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
       const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<ModularBaseBody>
       if (!parsed || typeof parsed !== 'object') return null
       const id = sanitizeModularId(String(parsed.id || path.basename(dir)), 'body')
+      const resolvedBodyType = (parsed.bodyType as ModularBodyType) || 'female_standard'
+      const defScale = defaultScaleClassForBodyType(resolvedBodyType)
       const body: ModularBaseBody = {
         version: 1,
         id,
         name: String(parsed.name || '未命名体模'),
         stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
-        bodyType: (parsed.bodyType as ModularBodyType) || 'female_standard',
+        bodyType: resolvedBodyType,
+        scaleClass: (parsed.scaleClass as CharacterScaleClass) || defScale.scaleClass,
+        heightScale:
+          typeof parsed.heightScale === 'number' && Number.isFinite(parsed.heightScale)
+            ? Math.max(0.35, Math.min(2.0, parsed.heightScale))
+            : defScale.heightScale,
         prompt: String(parsed.prompt || ''),
         skinTone: parsed.skinTone ? String(parsed.skinTone) : undefined,
         hairStyle: parsed.hairStyle ? String(parsed.hairStyle) : undefined,
@@ -283,12 +296,19 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     const { dir } = getItemDir('bodies', safeId)
     const now = new Date().toISOString()
     const imageFile = 'body.png'
+    const resolvedType = input.bodyType || 'female_standard'
+    const defScale = defaultScaleClassForBodyType(resolvedType)
     const raw: ModularBaseBody = {
       version: 1,
       id: safeId,
       name: input.name.trim() || '新建标准体模',
       stylePackId: input.stylePackId ?? null,
-      bodyType: input.bodyType || 'female_standard',
+      bodyType: resolvedType,
+      scaleClass: input.scaleClass || defScale.scaleClass,
+      heightScale:
+        typeof input.heightScale === 'number' && Number.isFinite(input.heightScale)
+          ? Math.max(0.35, Math.min(2.0, input.heightScale))
+          : defScale.heightScale,
       prompt: input.prompt || '',
       skinTone: input.skinTone?.trim() || undefined,
       hairStyle: input.hairStyle?.trim() || undefined,
@@ -312,6 +332,11 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
       name: patch.name !== undefined ? patch.name.trim() || clean.name : clean.name,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : clean.stylePackId,
       bodyType: patch.bodyType ?? clean.bodyType,
+      scaleClass: patch.scaleClass ?? clean.scaleClass,
+      heightScale:
+        patch.heightScale !== undefined
+          ? Math.max(0.35, Math.min(2.0, Number(patch.heightScale) || 1.0))
+          : clean.heightScale,
       prompt: patch.prompt ?? clean.prompt,
       skinTone: patch.skinTone !== undefined ? patch.skinTone : clean.skinTone,
       hairStyle: patch.hairStyle !== undefined ? patch.hairStyle : clean.hairStyle,

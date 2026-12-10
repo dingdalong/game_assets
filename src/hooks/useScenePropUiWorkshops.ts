@@ -485,6 +485,7 @@ export function useScenePropUiWorkshops({
       category: PropIconCategory
       framing?: SkillIconFraming
       rarityHint?: PropRarityTier
+      worldHeightRatio?: number
       prompt: string
       paletteNote?: string
       stylePackId?: string | null
@@ -593,17 +594,24 @@ export function useScenePropUiWorkshops({
   const handleUpdatePropIcon = useCallback(
     async (
       id: string,
-      patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint'>>
+      patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'worldHeightRatio'>>
     ): Promise<PropIconAsset | null> => {
       try {
         const updated = await apiUpdatePropIcon(id, patch)
         setPropAssets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+        if (patch.worldHeightRatio !== undefined) {
+          notify({
+            level: 'success',
+            title: `已保存「${updated.name}」实景比例尺 (${updated.worldHeightRatio?.toFixed(2)}H)`,
+            detail: '将自动写入全游戏整包导出清单，引擎加载时可直接按此比例还原。',
+          })
+        }
         return updated
       } catch {
         return null
       }
     },
-    []
+    [notify]
   )
 
   const handleDeletePropIcon = useCallback(

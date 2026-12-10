@@ -4,6 +4,7 @@ import {
   ACTION_LABELS_ZH,
   buildStyleBibleFromFusion,
   CANONICAL_5,
+  computeCanonicalBodyPx,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
   DEFAULT_STUDIO_ACTIONS,
@@ -15,6 +16,7 @@ import {
   normalizeHexColor,
   normalizePinnedActions,
   pickHydratedProjectView,
+  resolveWorldMetrics,
   stylePackToLegacyCharacterStyle,
   type ActionType,
   type CharacterBible,
@@ -40,6 +42,7 @@ import {
   type QAFrameReport,
   type SavedProjectSummary,
   type SceneProjectSummary,
+  type StudioQualityTier,
   type StudioStatusResponse,
   type StyleArtRoute,
   type StyleBenchmarkMode,
@@ -288,6 +291,7 @@ export default function App() {
     imageSize: '1K',
     batchImageSize: '1K',
   })
+  const [qualityTier, setQualityTier] = useState<StudioQualityTier>('preview_1k')
 
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [bibleModalOpen, setBibleModalOpen] = useState(false)
@@ -333,6 +337,12 @@ export default function App() {
   const [actionCachedVideos, setActionCachedVideos] = useState<
     Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>>
   >({ walk: {}, idle: {}, attack: {} })
+  const [actionCycleDrift, setActionCycleDrift] = useState<
+    Partial<Record<ActionType, Partial<Record<Direction8, number>>>>
+  >({})
+  const [actionCustomFrameCounts, setActionCustomFrameCounts] = useState<
+    Partial<Record<ActionType, number>>
+  >({})
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<QAFrameReport | null>(null)
 
@@ -777,6 +787,9 @@ export default function App() {
             .catch(() => {})
         }
         hydrateFromWorkspaceConfig(wsCfg)
+        if (wsCfg.qualityTier === 'production_2k' || wsCfg.qualityTier === 'preview_1k') {
+          setQualityTier(wsCfg.qualityTier)
+        }
         if (sceneList.length > 0) {
           const targetSceneId =
             wsCfg.lastOpenedSceneId && sceneList.some((sc) => sc.id === wsCfg.lastOpenedSceneId)
@@ -919,7 +932,7 @@ export default function App() {
         void loadDemoCharacter(
           activePresetId,
           normalizedNext.walkFrameCount,
-          processConfig.targetSize
+          normalizedNext.spriteSize
         )
       }
     }
@@ -1067,12 +1080,58 @@ export default function App() {
     [deferredProcessConfig, chromaHex]
   )
 
-  // Real-time processed South Master preview (1 single image -> ~10ms, keeps Step 1 preset switching instant!)
+  // Unified World Metric Ruler (Single Source of Truth across Master, 8-Dir Anchors, Walk, Idle, Attack, Scene & Bundle)
+  const activeWorldMetrics = useMemo(
+    () =>
+      resolveWorldMetrics(
+        boundStylePack || (activeStylePack.id ? activeStylePack : null),
+        resolvedProcessConfig.outputMode !== 'hd_smooth'
+      ),
+    [boundStylePack, activeStylePack, resolvedProcessConfig.outputMode]
+  )
+  const standardBodyPx = useMemo(
+    () => computeCanonicalBodyPx(resolvedProcessConfig.targetSize, activeWorldMetrics, 1.0),
+    [resolvedProcessConfig.targetSize, activeWorldMetrics]
+  )
+  const canonicalBodyPx = useMemo(
+    () =>
+      computeCanonicalBodyPx(
+        resolvedProcessConfig.targetSize,
+        activeWorldMetrics,
+        config.heightScale ?? 1.0
+      ),
+    [resolvedProcessConfig.targetSize, activeWorldMetrics, config.heightScale]
+  )
+
+  const resolveActionProcessConfig = useCallback(
+    (action: ActionType): PixelProcessConfig => {
+      const mult = config.actionCanvasScales?.[action] === 1.5 ? 1.5 : 1
+      if (mult === 1) return resolvedProcessConfig
+      return {
+        ...resolvedProcessConfig,
+        targetSize: Math.round(resolvedProcessConfig.targetSize * mult),
+      }
+    },
+    [config.actionCanvasScales, resolvedProcessConfig]
+  )
+
+  const resolveActionFrameCount = useCallback(
+    (action: ActionType): number => {
+      const custom = actionCustomFrameCounts[action]
+      if (custom && custom >= 2 && custom <= 16) return custom
+      return config.walkFrameCount
+    },
+    [actionCustomFrameCounts, config.walkFrameCount]
+  )
+
+  // Real-time processed South Master preview locked to canonicalBodyPx (~10ms, 0px drift vs all actions!)
   const processedMaster = useMemo(() => {
     if (!rawMasterBuf) return null
-    const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig)
+    const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig, undefined, {
+      fixedTargetBodyPx: canonicalBodyPx,
+    })
     return frames[0] ?? null
-  }, [rawMasterBuf, resolvedProcessConfig])
+  }, [rawMasterBuf, resolvedProcessConfig, canonicalBodyPx])
 
   // Defer heavy Step 2/3 batch computation while sitting on Step 1 so preset clicks paint in < 15ms!
   // Compare object identity (`settledWalkRef === rawActionFrames`) so Render #1 immediately skips heavy
@@ -1128,7 +1187,9 @@ export default function App() {
     }
     if (rawList.length === 0) return {} as Partial<Record<Direction8, PixelBuffer>>
 
-    const { frames } = processSpriteBatch(rawList, resolvedProcessConfig, dirList)
+    const { frames } = processSpriteBatch(rawList, resolvedProcessConfig, dirList, {
+      fixedTargetBodyPx: canonicalBodyPx,
+    })
     const out: Partial<Record<Direction8, PixelBuffer>> = {}
     dirList.forEach((d, idx) => {
       out[d] = frames[idx]
@@ -1142,7 +1203,7 @@ export default function App() {
       }
     }
     return out
-  }, [shouldComputeDownstream, rawAnchors, anchorsEffectiveMode, resolvedProcessConfig])
+  }, [shouldComputeDownstream, rawAnchors, anchorsEffectiveMode, resolvedProcessConfig, canonicalBodyPx])
 
   // Guaranteed non-blank static 8-direction fallback map (falls back to South master if Step 2 not generated yet)
   const staticAnchors8Dir = useMemo(() => {
@@ -1155,7 +1216,8 @@ export default function App() {
     return out
   }, [processedAnchors, processedMaster])
 
-  const buildStaticActionFallback = (paletteHint: string[] = []) => {
+  const buildStaticActionFallback = (paletteHint: string[] = [], frameCountOverride?: number) => {
+    const fc = frameCountOverride ?? config.walkFrameCount
     const framesByDir = {} as Record<Direction8, PixelBuffer[]>
     const blank = createPixelBuffer(
       resolvedProcessConfig.targetSize,
@@ -1163,22 +1225,24 @@ export default function App() {
     )
     for (const d of DIRECTIONS_8) {
       const anchor = staticAnchors8Dir[d] || blank
-      framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
+      framesByDir[d] = Array.from({ length: fc }, () => anchor)
     }
-    return { framesByDir, palette: paletteHint }
+    return { framesByDir, palette: paletteHint, scaleClamped: false }
   }
 
   // Real-time processed 8-Direction Matrices for the 3 fixed core actions (`walk`, `idle`, `attack`)
-  // Skip 16MB masterSheet composition here; compose on demand ONLY for activeAction & real exports!
+  // All locked to `fixedTargetBodyPx: canonicalBodyPx` -> guaranteed 0px height jump across Walk / Idle / Attack!
   const processedWalk = useMemo(() => {
+    const fc = resolveActionFrameCount('walk')
     if (!hasWalkFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback([])
+      return buildStaticActionFallback([], fc)
     }
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.walk || {},
       directionMode: config.directionMode,
-      frameCount: config.walkFrameCount,
-      processConfig: resolvedProcessConfig,
+      frameCount: fc,
+      processConfig: resolveActionProcessConfig('walk'),
+      fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
       offsets: actionOffsets.walk,
@@ -1190,21 +1254,24 @@ export default function App() {
     staticAnchors8Dir,
     rawActionFrames.walk,
     config.directionMode,
-    config.walkFrameCount,
-    resolvedProcessConfig,
+    resolveActionFrameCount,
+    resolveActionProcessConfig,
+    canonicalBodyPx,
     actionOffsets.walk,
     actionManualOverrides.walk,
   ])
 
   const processedIdle = useMemo(() => {
+    const fc = resolveActionFrameCount('idle')
     if (!hasIdleFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette)
+      return buildStaticActionFallback(processedWalk.palette, fc)
     }
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.idle || {},
       directionMode: config.directionMode,
-      frameCount: config.walkFrameCount,
-      processConfig: resolvedProcessConfig,
+      frameCount: fc,
+      processConfig: resolveActionProcessConfig('idle'),
+      fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
       offsets: actionOffsets.idle,
@@ -1217,21 +1284,24 @@ export default function App() {
     processedWalk.palette,
     rawActionFrames.idle,
     config.directionMode,
-    config.walkFrameCount,
-    resolvedProcessConfig,
+    resolveActionFrameCount,
+    resolveActionProcessConfig,
+    canonicalBodyPx,
     actionOffsets.idle,
     actionManualOverrides.idle,
   ])
 
   const processedAttack = useMemo(() => {
+    const fc = resolveActionFrameCount('attack')
     if (!hasAttackFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette)
+      return buildStaticActionFallback(processedWalk.palette, fc)
     }
     return buildProcessed8DirWalk({
       rawFramesByDir: rawActionFrames.attack || {},
       directionMode: config.directionMode,
-      frameCount: config.walkFrameCount,
-      processConfig: resolvedProcessConfig,
+      frameCount: fc,
+      processConfig: resolveActionProcessConfig('attack'),
+      fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
       offsets: actionOffsets.attack,
@@ -1244,8 +1314,9 @@ export default function App() {
     processedWalk.palette,
     rawActionFrames.attack,
     config.directionMode,
-    config.walkFrameCount,
-    resolvedProcessConfig,
+    resolveActionFrameCount,
+    resolveActionProcessConfig,
+    canonicalBodyPx,
     actionOffsets.attack,
     actionManualOverrides.attack,
   ])
@@ -1255,18 +1326,20 @@ export default function App() {
     if (activeAction === 'walk') return processedWalk
     if (activeAction === 'idle') return processedIdle
     if (activeAction === 'attack') return processedAttack
+    const fc = resolveActionFrameCount(activeAction)
     const rawMap = rawActionFrames[activeAction]
     const hasData = Object.values(rawMap || {}).some((arr) => arr && arr.length > 0)
     if (!hasData || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette)
+      return buildStaticActionFallback(processedWalk.palette, fc)
     }
     const activeMeta = motionCatalog.find((m) => m.id === activeAction)
     return buildProcessed8DirWalk({
       rawFramesByDir: rawMap || {},
       directionMode: config.directionMode,
-      frameCount: config.walkFrameCount,
-      processConfig: resolvedProcessConfig,
+      frameCount: fc,
+      processConfig: resolveActionProcessConfig(activeAction),
       actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
+      fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
       offsets: actionOffsets[activeAction],
@@ -1282,8 +1355,9 @@ export default function App() {
     shouldComputeDownstream,
     staticAnchors8Dir,
     config.directionMode,
-    config.walkFrameCount,
-    resolvedProcessConfig,
+    resolveActionFrameCount,
+    resolveActionProcessConfig,
+    canonicalBodyPx,
     actionOffsets,
     actionManualOverrides,
   ])
@@ -1338,19 +1412,23 @@ export default function App() {
     [rawActionFrames, activeAction, config.directionMode]
   )
 
-  // Unified playable runtime shared directly with SceneWorkshopStage (zero duplication!)
+  // Unified playable runtime shared directly with SceneWorkshopStage & PropIconWorkshopStage (zero duplication!)
   const activeCharacterRuntime: PlayableCharacterRuntime = useMemo(() => {
-    const sample =
-      previewPools.walk.framesByDir.S?.[0] ||
-      previewPools.idle.framesByDir.S?.[0] ||
-      processedMaster
     return {
       projectId: activeProjectId,
       name: activeProjectName || bible?.name || '当前角色',
-      frameSize: sample?.width || resolvedProcessConfig.targetSize,
+      frameSize: resolvedProcessConfig.targetSize,
       frameCount: config.walkFrameCount,
       isHdSmooth: resolvedProcessConfig.outputMode === 'hd_smooth',
       footMarginPx: resolvedProcessConfig.footMarginPx,
+      heightScale: config.heightScale ?? 1.0,
+      canonicalBodyPx,
+      worldMetrics: activeWorldMetrics,
+      actionFrameSizes: {
+        walk: resolveActionProcessConfig('walk').targetSize,
+        idle: resolveActionProcessConfig('idle').targetSize,
+        attack: resolveActionProcessConfig('attack').targetSize,
+      },
       pools: previewPools,
     }
   }, [
@@ -1358,11 +1436,14 @@ export default function App() {
     activeProjectName,
     bible?.name,
     previewPools,
-    processedMaster,
     resolvedProcessConfig.targetSize,
     resolvedProcessConfig.outputMode,
     resolvedProcessConfig.footMarginPx,
     config.walkFrameCount,
+    config.heightScale,
+    canonicalBodyPx,
+    activeWorldMetrics,
+    resolveActionProcessConfig,
   ])
 
   const canonicalDirsForCount = config.directionMode === 'mirror_5' ? CANONICAL_5 : DIRECTIONS_8
@@ -1395,9 +1476,10 @@ export default function App() {
               : buildProcessed8DirWalk({
                   rawFramesByDir: rawMap,
                   directionMode: config.directionMode,
-                  frameCount: config.walkFrameCount,
-                  processConfig: resolvedProcessConfig,
+                  frameCount: resolveActionFrameCount(act),
+                  processConfig: resolveActionProcessConfig(act),
                   actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
+                  fixedTargetBodyPx: canonicalBodyPx,
                   fallbackAnchors: staticAnchors8Dir,
                   skipMasterSheet: true,
                   offsets: actionOffsets[act],
@@ -1407,7 +1489,7 @@ export default function App() {
         actionType: act,
         masterSheet: composeSpriteSheet(DIRECTIONS_8.map((d) => built.framesByDir[d])),
         framesByDir: built.framesByDir,
-        frameCount: config.walkFrameCount,
+        frameCount: resolveActionFrameCount(act),
         fps: actionFps[act] ?? meta?.recommendedFps ?? 10,
         loop,
       })
@@ -2012,6 +2094,26 @@ export default function App() {
     void saveStudioSettings({ models: { batchImageSize: nextSize } }).catch(() => {})
   }
 
+  const handleQualityTierChange = (tier: StudioQualityTier) => {
+    setQualityTier(tier)
+    const nextImgSize: GeminiImageSize = tier === 'production_2k' ? '2K' : '1K'
+    const nextVidRes = tier === 'production_2k' ? '1080p' : '720p'
+    setModels((prev) => ({ ...prev, imageSize: nextImgSize, batchImageSize: nextImgSize }))
+    setConfig((prev) => ({ ...prev, videoResolution: nextVidRes }))
+    void saveStudioSettings({
+      models: { imageSize: nextImgSize, batchImageSize: nextImgSize },
+    }).catch(() => {})
+    void saveStudioWorkspaceConfig({ qualityTier: tier }).catch(() => {})
+    notify({
+      level: 'info',
+      title: tier === 'production_2k' ? '已切换至「2K 精出」模式' : '已切换至「1K 打样」模式',
+      detail:
+        tier === 'production_2k'
+          ? '默认 2K 生图 + 1080p 视频，武器细节与宽幅动作清晰度更高。'
+          : '默认 1K 生图 + 720p 视频，快速低成本打样试错。',
+    })
+  }
+
   const handleRegenerateBible = async () => {
     if (demoMode || busy || bibleRegenBusy) return
     setErrorBanner(null)
@@ -2603,6 +2705,12 @@ export default function App() {
                 },
               },
             }))
+            if (typeof cm?.maxSilhouetteDrift === 'number') {
+              setActionCycleDrift((prev) => ({
+                ...prev,
+                [action]: { ...(prev[action] || {}), [dir]: cm.maxSilhouetteDrift },
+              }))
+            }
           }
 
           succeededDirs.push(dir)
@@ -2811,9 +2919,10 @@ export default function App() {
   const handleApplyVideoTrim = (
     dir: Direction8,
     rawFrames: PixelBuffer[],
-    frameCount: 4 | 6 | 8,
+    frameCount: number,
     windowMeta: { startNorm: number; periodNorm: number }
   ) => {
+    const safeCount = Math.max(2, Math.min(16, Math.round(frameCount || rawFrames.length)))
     setRawActionFrames((prev) => ({
       ...prev,
       [activeAction]: { ...(prev[activeAction] || {}), [dir]: rawFrames },
@@ -2839,12 +2948,21 @@ export default function App() {
         },
       }
     })
-    if (frameCount !== config.walkFrameCount) {
-      setConfig((c) => ({ ...c, walkFrameCount: frameCount }))
-      setActionFps((prev) => ({
-        ...prev,
-        [activeAction]: activeAction === 'run' ? 14 : frameCount >= 8 ? 10 : 8,
-      }))
+    if (safeCount === 4 || safeCount === 6 || safeCount === 8) {
+      setActionCustomFrameCounts((prev) => {
+        const next = { ...prev }
+        delete next[activeAction]
+        return next
+      })
+      if (safeCount !== config.walkFrameCount) {
+        setConfig((c) => ({ ...c, walkFrameCount: safeCount }))
+        setActionFps((prev) => ({
+          ...prev,
+          [activeAction]: activeAction === 'run' ? 14 : safeCount >= 8 ? 10 : 8,
+        }))
+      }
+    } else {
+      setActionCustomFrameCounts((prev) => ({ ...prev, [activeAction]: safeCount }))
     }
     setActionDirProgress((prev) => ({
       ...prev,
@@ -3284,6 +3402,8 @@ export default function App() {
   const handleGenerateModularBody = async (params: {
     name?: string
     bodyType: ModularBodyType
+    scaleClass?: ModularBaseBody['scaleClass']
+    heightScale?: number
     prompt?: string
     skinTone?: string
     hairStyle?: string
@@ -3606,6 +3726,7 @@ export default function App() {
 
       const isPixel = pack ? pack.fusion.artRoute === 'pixel' : config.sourceRenderMode !== 'hd_2d_art'
       const nextSpriteSize = pack ? pack.techSpecs.defaultSpriteSize : 256
+      const sourceBody = modularBodies.find((b) => b.id === params.result.recipe.baseBodyId)
       const nextConfig: CharacterConfig = {
         ...DEFAULT_CONFIG,
         prompt: params.result.bible.silhouetteSummary || params.characterName,
@@ -3616,6 +3737,8 @@ export default function App() {
         sourceRenderMode: pack ? pack.techSpecs.sourceRenderMode : 'hd_2d_art',
         stylePackId: pack?.id ?? null,
         modularRecipe: params.result.recipe,
+        scaleClass: sourceBody?.scaleClass || 'standard',
+        heightScale: sourceBody?.heightScale ?? 1.0,
       }
       const nextProcess: PixelProcessConfig = {
         ...DEFAULT_PROCESS_CONFIG,
@@ -3962,6 +4085,8 @@ export default function App() {
           bundleFilterStylePackId={globalStylePackId}
           onBundleFilterStylePackChange={handleGlobalStylePackChange}
           colorGradeEnabled={globalColorGrade.enabled}
+          qualityTier={qualityTier}
+          onQualityTierChange={handleQualityTierChange}
         />
 
         {/* Global Error Alert */}
@@ -4034,6 +4159,7 @@ export default function App() {
               composeSeed={modularComposeSeed}
               onConsumeComposeSeed={() => setModularComposeSeed(null)}
               onGenerateBody={handleGenerateModularBody}
+              worldMetrics={activeWorldMetrics}
               onPromoteStyleAnchorToBody={handlePromoteStyleAnchorToBody}
               onRenameBody={handleRenameModularBody}
               onDeleteBody={handleDeleteModularBody}
@@ -4066,6 +4192,7 @@ export default function App() {
               stylePacks={stylePacks}
               savedProjects={savedProjects}
               activeCharacterRuntime={activeCharacterRuntime}
+              worldMetrics={activeWorldMetrics}
               imageSize={models.imageSize}
               onImageSizeChange={handleImageSizeChange}
               demoMode={demoMode}
@@ -4085,6 +4212,7 @@ export default function App() {
               scenes={scenes}
               activeScene={activeScene}
               activeCharacterRuntime={activeCharacterRuntime}
+              worldMetrics={activeWorldMetrics}
               imageSize={models.imageSize}
               onImageSizeChange={handleImageSizeChange}
               demoMode={demoMode}
@@ -4116,6 +4244,7 @@ export default function App() {
                   ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl || rawMasterDataUrl
                   : rawMasterDataUrl
               }
+              worldMetrics={activeWorldMetrics}
               imageSize={models.imageSize}
               onImageSizeChange={handleImageSizeChange}
               demoMode={demoMode}
@@ -4202,6 +4331,9 @@ export default function App() {
             onOpenModularWorkshop={handleOpenModularFromCharacter}
             savedProjects={savedProjects}
             activeProjectId={activeProjectId}
+            worldMetrics={activeWorldMetrics}
+            canonicalBodyPx={canonicalBodyPx}
+            standardBodyPx={standardBodyPx}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
             onImageSizeChange={handleImageSizeChange}
@@ -4298,6 +4430,10 @@ export default function App() {
             onResetFrameEdit={handleResetFrameEdit}
             onImportVideoForDirection={handleImportVideoForDirection}
             onApplyVideoTrim={handleApplyVideoTrim}
+            canonicalBodyPx={canonicalBodyPx}
+            standardBodyPx={standardBodyPx}
+            activeScaleClamped={Boolean(processedActiveCustom.scaleClamped)}
+            activeDriftMap={actionCycleDrift[activeAction] || {}}
             syncExportConfig={syncExportConfig}
             onSaveSyncExportConfig={handleSaveSyncExportConfig}
             onSyncExportToDisk={handleSyncExportToDisk}

@@ -31,6 +31,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Ruler,
   Scissors,
   ShieldCheck,
   SlidersHorizontal,
@@ -65,6 +66,8 @@ import {
   type Direction8,
   type FrameOffset,
   type GeminiImageSize,
+  type IdleMotionPreset,
+  type MotionAmplitudeTier,
   type MotionClipMeta,
   type MotionRenderStyle,
   type PixelProcessConfig,
@@ -177,9 +180,17 @@ interface AnimationStudioStageProps {
   onApplyVideoTrim: (
     dir: Direction8,
     rawFrames: PixelBuffer[],
-    frameCount: WalkFrameCount,
+    frameCount: number,
     windowMeta: { startNorm: number; periodNorm: number }
   ) => void
+  /** Locked cross-action character body height in output pixels */
+  canonicalBodyPx?: number
+  /** Standard 1.0H adult hero height in output pixels (for ruler reference) */
+  standardBodyPx?: number
+  /** Whether current action's wide weapons/limbs touched canvas edge and triggered clamping */
+  activeScaleClamped?: boolean
+  /** Latest measured maxSilhouetteDrift per direction for active action (micro-motion stability readout) */
+  activeDriftMap?: Partial<Record<Direction8, number>>
   syncExportConfig: SyncExportConfig
   onSaveSyncExportConfig: (next: SyncExportConfig) => Promise<void>
   onSyncExportToDisk: (override?: SyncExportConfig) => Promise<SyncExportResult | null>
@@ -466,6 +477,10 @@ export function AnimationStudioStage({
   onResetFrameEdit,
   onImportVideoForDirection,
   onApplyVideoTrim,
+  canonicalBodyPx,
+  standardBodyPx,
+  activeScaleClamped = false,
+  activeDriftMap = {},
   syncExportConfig,
   onSaveSyncExportConfig,
   onSyncExportToDisk,
@@ -563,6 +578,19 @@ export function AnimationStudioStage({
   const [scale, setScale] = useState<number>(() => defaultArenaScale(frameSize, isHdSmooth))
   const [showShadow, setShowShadow] = useState(true)
   const [showHitbox, setShowHitbox] = useState(false)
+  const [showRuler, setShowRuler] = useState(false)
+  const activeAmplitudeTier: MotionAmplitudeTier =
+    activeMotionMeta?.amplitudeTier ||
+    (activeAction === 'idle' ? 'micro' : activeAction === 'walk' ? 'moderate' : 'dynamic')
+  const isWideAttackCandidate =
+    activeMotionMeta?.framingProfile === 'wide_attack' ||
+    activeAction === 'attack' ||
+    activeScaleClamped
+  const activeCanvasScaleMult = config.actionCanvasScales?.[activeAction] === 1.5 ? 1.5 : 1
+  const activeIdlePreset: IdleMotionPreset = config.idleMotionPreset || 'micro_calm'
+  const effectiveStdBodyPx =
+    standardBodyPx ?? Math.round(processConfig.targetSize * (isHdSmooth ? 0.625 : 0.667))
+  const effectiveBodyPx = canonicalBodyPx ?? effectiveStdBodyPx
   const [currentDir, setCurrentDir] = useState<Direction8>('S')
   const [livePreviewState, setLivePreviewState] = useState<PreviewActionState>('idle')
   const [autoWalk, setAutoWalk] = useState(false)
@@ -1354,6 +1382,57 @@ export function AnimationStudioStage({
           showHitbox,
         })
 
+        if (showRuler) {
+          const pxPerLogical = drawH / Math.max(1, processConfig.targetSize)
+          const footY = posRef.current.y
+          const stdCrownY = footY - effectiveStdBodyPx * pxPerLogical
+          const charCrownY = footY - effectiveBodyPx * pxPerLogical
+          const lineHalfW = Math.max(90, drawW * 0.65)
+          const x0 = Math.max(12, posRef.current.x - lineHalfW)
+          const x1 = Math.min(ARENA_W - 12, posRef.current.x + lineHalfW)
+
+          // 0.0H Ground line (cyan dashed)
+          ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
+          ctx.setLineDash([5, 4])
+          ctx.lineWidth = 1.25
+          ctx.beginPath()
+          ctx.moveTo(x0, footY)
+          ctx.lineTo(x1, footY)
+          ctx.stroke()
+
+          // 1.0H Standard Adult Crown line (amber dashed)
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)'
+          ctx.beginPath()
+          ctx.moveTo(x0, stdCrownY)
+          ctx.lineTo(x1, stdCrownY)
+          ctx.stroke()
+          ctx.setLineDash([])
+
+          ctx.font = '600 10px "JetBrains Mono", monospace'
+          ctx.fillStyle = 'rgba(11, 14, 20, 0.84)'
+          ctx.fillRect(x1 - 54, stdCrownY - 15, 54, 14)
+          ctx.fillStyle = '#FCD34D'
+          ctx.fillText('1.0H 标杆', x1 - 50, stdCrownY - 5)
+
+          ctx.fillStyle = 'rgba(11, 14, 20, 0.84)'
+          ctx.fillRect(x0, footY - 15, 42, 14)
+          ctx.fillStyle = '#67E8F9'
+          ctx.fillText('0.0H', x0 + 4, footY - 5)
+
+          if (Math.abs(effectiveBodyPx - effectiveStdBodyPx) >= 2) {
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)'
+            ctx.lineWidth = 1.25
+            ctx.beginPath()
+            ctx.moveTo(x0, charCrownY)
+            ctx.lineTo(x1, charCrownY)
+            ctx.stroke()
+            ctx.fillStyle = 'rgba(11, 14, 20, 0.84)'
+            ctx.fillRect(x0, charCrownY - 15, 58, 14)
+            ctx.fillStyle = '#6EE7B7'
+            ctx.fillText(`${effectiveBodyPx}px`, x0 + 4, charCrownY - 5)
+          }
+        }
+
         ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
         ctx.fillRect(10, 10, 248, 28)
         ctx.fillStyle = hudColor
@@ -1424,6 +1503,10 @@ export function AnimationStudioStage({
     arenaBgCanvas,
     showShadow,
     showHitbox,
+    showRuler,
+    effectiveStdBodyPx,
+    effectiveBodyPx,
+    processConfig.targetSize,
   ])
 
   const triggerVideoImport = (dir: Direction8) => {
@@ -1650,6 +1733,108 @@ export function AnimationStudioStage({
             </button>
           </div>
         </div>
+
+        {/* Action-Specific Fidelity & Canvas Controls (Micro-Idle Restraint + Wide Attack 1.5x Canvas) */}
+        {(activeAmplitudeTier === 'micro' || isWideAttackCandidate) && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800/70 pt-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              {activeAmplitudeTier === 'micro' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-emerald-300">待机振幅约束</span>
+                  <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: 'micro_calm' as IdleMotionPreset, label: '极克制微呼吸（推荐）' },
+                        { id: 'gentle_breeze' as IdleMotionPreset, label: '轻风微拂' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={busy}
+                        aria-pressed={activeIdlePreset === opt.id}
+                        onClick={() => onConfigChange({ ...config, idleMotionPreset: opt.id })}
+                        title={
+                          opt.id === 'micro_calm'
+                            ? '锁定静止双脚与自然垂坠披风/长发，禁止强风狂甩，稳态抽帧自动避开突变帧'
+                            : '允许柔和微风轻拂披风与发梢，仍严格禁止大幅甩动与脚步挪动'
+                        }
+                        className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors ${
+                          activeIdlePreset === opt.id
+                            ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {activeDriftMap[effectiveVideoDir] !== undefined && (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] tabular-nums ${
+                        activeDriftMap[effectiveVideoDir]! <= 0.18
+                          ? 'bg-emerald-500/12 text-emerald-300'
+                          : 'bg-amber-500/18 text-amber-200'
+                      }`}
+                      title="最新抽帧周期相对基准帧的最大轮廓漂移率（<=18% 为极稳微呼吸；>18% 可点胶片条手选稳态帧）"
+                    >
+                      轮廓振幅 {Math.round(activeDriftMap[effectiveVideoDir]! * 100)}%
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {isWideAttackCandidate && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-amber-300">宽幅动作画布</span>
+                  <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]">
+                    {(
+                      [
+                        { mult: 1 as const, label: `标准 ${processConfig.targetSize}px` },
+                        {
+                          mult: 1.5 as const,
+                          label: `扩宽 ${Math.round(processConfig.targetSize * 1.5)}px · 人物等高`,
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.mult}
+                        type="button"
+                        aria-pressed={activeCanvasScaleMult === opt.mult}
+                        onClick={() =>
+                          onConfigChange({
+                            ...config,
+                            actionCanvasScales: {
+                              ...(config.actionCanvasScales || {}),
+                              [activeAction]: opt.mult,
+                            },
+                          })
+                        }
+                        title="宽幅挥剑/长矛横扫可切换到 1.5× 画布格，保证角色人物净高锁死不变的同时完整容纳刀光与武器挥幅（本地 $0）"
+                        className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors ${
+                          activeCanvasScaleMult === opt.mult
+                            ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {activeScaleClamped && activeCanvasScaleMult === 1 && (
+                    <span className="text-[11px] text-amber-300">
+                      检测到武器触边，建议切 1.5× 扩宽画布避免人物被迫缩小
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+              跨动作锁高 {effectiveBodyPx}px（与定妆/行走/待机 0px 跳变）
+            </span>
+          </div>
+        )}
 
         {/* Actionable Empty-Action Callout (only shown when current action has no generated frames yet) */}
         {!activeActionHasFrames && (
@@ -2891,6 +3076,21 @@ export function AnimationStudioStage({
                       />
                       <span>边框与脚底锚点</span>
                     </label>
+                    <label
+                      className="flex cursor-pointer items-center gap-1.5"
+                      title="叠加 0.0H 脚底线与 1.0H 标准成人身高线，切待机/行走/攻击直观校验零跳变"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={showRuler}
+                        onChange={(e) => setShowRuler(e.target.checked)}
+                        className="cursor-pointer accent-amber-400"
+                      />
+                      <span className="inline-flex items-center gap-1 text-amber-200">
+                        <Ruler className="h-3 w-3" aria-hidden="true" />
+                        <span>身高标尺 (0.0H/1.0H)</span>
+                      </span>
+                    </label>
                   </div>
                 </div>
               )}
@@ -3256,12 +3456,19 @@ export function AnimationStudioStage({
           <VideoCycleTrimmerModal
             open={Boolean(trimmingDir)}
             direction={trimmingDir}
+            actionLabel={actionLabelShort}
+            amplitudeTier={activeAmplitudeTier}
+            fixedTargetBodyPx={effectiveBodyPx}
             videoUrl={activeTrimVideo.videoUrl}
             initialFrameCount={config.walkFrameCount}
             initialStartNorm={activeTrimVideo.startNorm}
             initialPeriodNorm={activeTrimVideo.periodNorm}
             chromaHex={chromaHex}
-            processConfig={processConfig}
+            processConfig={
+              activeCanvasScaleMult === 1.5
+                ? { ...processConfig, targetSize: Math.round(processConfig.targetSize * 1.5) }
+                : processConfig
+            }
             fps={fps}
             onClose={() => setTrimmingDir(null)}
             onApply={onApplyVideoTrim}

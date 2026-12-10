@@ -14,6 +14,7 @@ import {
   PackagePlus,
   Pause,
   Play,
+  Ruler,
   Scissors,
   ShieldCheck,
   Sparkles,
@@ -31,6 +32,7 @@ import {
   type SceneProject,
   type StylePackSummary,
   type SyncExportFilePayload,
+  type WorldMetricsSpec,
 } from '@shared/types'
 import type { SceneStep } from './HeaderBar'
 import { downloadEquipmentIconPng } from '../lib/iconExport'
@@ -77,6 +79,7 @@ interface SceneWorkshopStageProps {
   stylePacks: StylePackSummary[]
   savedProjects: SavedProjectSummary[]
   activeCharacterRuntime: PlayableCharacterRuntime
+  worldMetrics?: WorldMetricsSpec
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
   demoMode: boolean
@@ -125,6 +128,7 @@ export function SceneWorkshopStage({
   stylePacks,
   savedProjects,
   activeCharacterRuntime,
+  worldMetrics,
   imageSize,
   onImageSizeChange,
   demoMode,
@@ -155,6 +159,7 @@ export function SceneWorkshopStage({
   const [playtestBgMode, setPlaytestBgMode] = useState<'layers' | 'tile' | 'master'>('layers')
   const [playtestCharId, setPlaytestCharId] = useState<string>('')
   const [charScale, setCharScale] = useState(1.0)
+  const [showRulerOverlay, setShowRulerOverlay] = useState(false)
   const [loadedOtherRuntime, setLoadedOtherRuntime] = useState<PlayableCharacterRuntime | null>(
     null
   )
@@ -185,7 +190,7 @@ export function SceneWorkshopStage({
     const targetProj = playableProjects.find((p) => p.id === playtestCharId)
     let cancelled = false
     setLoadingCharRuntime(true)
-    void loadSavedCharacterRuntime(playtestCharId, targetProj?.updatedAt)
+    loadSavedCharacterRuntime(playtestCharId, targetProj?.updatedAt, worldMetrics)
       .then((rt) => {
         if (!cancelled) setLoadedOtherRuntime(rt)
       })
@@ -198,7 +203,7 @@ export function SceneWorkshopStage({
     return () => {
       cancelled = true
     }
-  }, [activeStep, playtestCharId, activeCharacterRuntime.projectId, playableProjects])
+  }, [activeStep, playtestCharId, activeCharacterRuntime.projectId, playableProjects, worldMetrics])
 
   // Auto-select the best available preview tab when assets arrive
   useEffect(() => {
@@ -1351,6 +1356,21 @@ export function SceneWorkshopStage({
                     {charScale.toFixed(1)}x
                   </span>
                 </label>
+
+                <button
+                  type="button"
+                  aria-pressed={showRulerOverlay}
+                  onClick={() => setShowRulerOverlay((v) => !v)}
+                  title="在场景画布上叠加 1.0H 标准成人身高线与 PPU 世界地砖网格"
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    showRulerOverlay
+                      ? 'border-amber-400/65 bg-amber-500/18 text-amber-200'
+                      : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Ruler className="h-3 w-3" aria-hidden="true" />
+                  <span>1.0H 标尺与网格</span>
+                </button>
               </div>
             </div>
 
@@ -1365,6 +1385,10 @@ export function SceneWorkshopStage({
               runtime={effectivePlaytestRuntime}
               backdrop={playtestBackdrop}
               charScale={charScale}
+              worldMetrics={worldMetrics}
+              sceneHeightHeroes={scene.sceneHeightHeroes}
+              tileSpanUnits={scene.tileSpanUnits}
+              showRulerOverlay={showRulerOverlay}
               active={activeStep === 'playtest'}
             />
           </div>

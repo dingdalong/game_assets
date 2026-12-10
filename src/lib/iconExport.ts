@@ -404,6 +404,8 @@ export interface RenderIconParams {
   rarity?: IconRarityFrame
   pixelCrisp?: boolean
   paddingRatio?: number
+  /** WorldMetrics Layer 3 icon fill ratio [0.6..0.92] (overrides paddingRatio as `(1 - fillRatio) / 2`) */
+  fillRatio?: number
   /** Full-bleed opaque skill icon: clips cleanly inside the rounded slot instead of shrinking */
   fullBleed?: boolean
   /** AAA Black-Fill Silhouette Blind Test: fills opaque silhouette solid black over light paper */
@@ -489,10 +491,15 @@ export async function renderEquipmentIconCanvas(params: RenderIconParams): Promi
     size,
     rarity = 'none',
     pixelCrisp = false,
-    paddingRatio = 0.1,
+    fillRatio,
+    paddingRatio: rawPaddingRatio = 0.1,
     fullBleed = false,
     silhouetteMode = false,
   } = params
+  const paddingRatio =
+    typeof fillRatio === 'number' && Number.isFinite(fillRatio)
+      ? Math.max(0.04, Math.min(0.22, (1 - Math.max(0.56, Math.min(0.92, fillRatio))) / 2))
+      : rawPaddingRatio
 
   const { img, nativeWidth, nativeHeight, nativeBounds: bounds } = await getCachedIconSource(
     imageUrl

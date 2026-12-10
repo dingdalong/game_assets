@@ -32,10 +32,12 @@ import {
   Sparkles,
   User,
   Wand2,
+  Zap,
 } from 'lucide-react'
 import type {
   CostMetrics,
   SceneProjectSummary,
+  StudioQualityTier,
   StudioStatusResponse,
   StylePackSummary,
 } from '@shared/types'
@@ -616,6 +618,9 @@ export interface StudioTopBarProps {
   bundleFilterStylePackId: string
   onBundleFilterStylePackChange: (stylePackId: string) => void
   colorGradeEnabled: boolean
+  /** Global two-tier quality preset: 1K Preview vs 2K Production */
+  qualityTier?: StudioQualityTier
+  onQualityTierChange?: (tier: StudioQualityTier) => void
 }
 
 /**
@@ -676,6 +681,8 @@ export const StudioTopBar = memo(function StudioTopBar({
   bundleFilterStylePackId,
   onBundleFilterStylePackChange,
   colorGradeEnabled,
+  qualityTier = 'preview_1k',
+  onQualityTierChange,
 }: StudioTopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
@@ -944,7 +951,45 @@ export const StudioTopBar = memo(function StudioTopBar({
           )}
         </div>
 
-        {/* Right: Spacious Active-Module 3-Step Pipeline Stepper */}
+        {/* Right: Quality Tier Preset + Spacious Active-Module 3-Step Pipeline Stepper */}
+        <div className="flex shrink-0 items-center gap-2">
+          {onQualityTierChange && (
+            <div
+              role="group"
+              aria-label="全局出图品质档位"
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                aria-pressed={qualityTier === 'preview_1k'}
+                onClick={() => onQualityTierChange('preview_1k')}
+                title="打样模式：全局默认 1K 生图 + 720p 视频，快速省钱试错"
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
+                  qualityTier === 'preview_1k'
+                    ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Zap className="h-3 w-3" aria-hidden="true" />
+                <span>1K 打样</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={qualityTier === 'production_2k'}
+                onClick={() => onQualityTierChange('production_2k')}
+                title="精出模式：全局默认 2K 生图 + 1080p 视频，武器/细节与宽幅攻击更清晰"
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
+                  qualityTier === 'production_2k'
+                    ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Gem className="h-3 w-3" aria-hidden="true" />
+                <span>2K 精出</span>
+              </button>
+            </div>
+          )}
+
         <nav
           aria-label={
             activeModule === 'style'
@@ -1250,6 +1295,7 @@ export const StudioTopBar = memo(function StudioTopBar({
               )
             })}
         </nav>
+        </div>
       </div>
     </header>
   )

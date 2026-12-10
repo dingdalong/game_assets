@@ -345,6 +345,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         paperDollRig: parsed.paperDollRig,
         uiHudBinding: parsed.uiHudBinding,
         lastBundleAudit: parsed.lastBundleAudit ?? null,
+        qualityTier: parsed.qualityTier === 'production_2k' ? 'production_2k' : 'preview_1k',
         styleProfiles:
           parsed.styleProfiles && typeof parsed.styleProfiles === 'object'
             ? parsed.styleProfiles
@@ -409,6 +410,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
           : current.uiHudBinding,
       lastBundleAudit:
         patch.lastBundleAudit !== undefined ? patch.lastBundleAudit : current.lastBundleAudit,
+      qualityTier:
+        patch.qualityTier !== undefined ? patch.qualityTier : current.qualityTier ?? 'preview_1k',
       styleProfiles: mergedProfiles,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)

@@ -565,6 +565,8 @@ export async function apiListModularBodies(stylePackId?: string): Promise<Modula
 export async function apiGenerateModularBody(params: {
   name?: string
   bodyType: ModularBodyType
+  scaleClass?: ModularBaseBody['scaleClass']
+  heightScale?: number
   prompt?: string
   skinTone?: string
   hairStyle?: string
@@ -592,7 +594,12 @@ export async function apiPromoteStyleAnchorToBody(params: {
 
 export async function apiUpdateModularBody(
   id: string,
-  patch: Partial<Pick<ModularBaseBody, 'name' | 'stylePackId' | 'bodyType' | 'prompt' | 'skinTone' | 'hairStyle'>>
+  patch: Partial<
+    Pick<
+      ModularBaseBody,
+      'name' | 'stylePackId' | 'bodyType' | 'scaleClass' | 'heightScale' | 'prompt' | 'skinTone' | 'hairStyle'
+    >
+  >
 ): Promise<ModularBaseBody> {
   const data = await requestJson<{ body: ModularBaseBody }>(
     `/api/modular/bodies/${encodeURIComponent(id)}`,
@@ -866,6 +873,7 @@ export async function apiGeneratePropIcon(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
   rarityHint?: PropRarityTier
+  worldHeightRatio?: number
   prompt: string
   paletteNote?: string
   stylePackId?: string | null
@@ -900,7 +908,7 @@ export async function apiAuditPropIcon(
 
 export async function apiUpdatePropIcon(
   id: string,
-  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'stylePackId'>>
+  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'stylePackId' | 'worldHeightRatio'>>
 ): Promise<PropIconAsset> {
   const data = await requestJson<{ prop: PropIconAsset }>(
     `/api/props/${encodeURIComponent(id)}`,

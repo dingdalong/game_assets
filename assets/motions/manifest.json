@@ -24,8 +24,10 @@
       ],
       "preserveVerticalArc": false,
       "description": "自然站立呼吸、重心微幅起伏与手臂放松摆动",
-      "promptHint": "calm standing breathing idle loop in place with subtle chest rise, gentle hair/cape sway, and relaxed posture",
-      "yawOffsetDeg": 0
+      "promptHint": "calm standing breathing idle loop strictly in place: feet planted motionless, hands and weapon held steady in starting pose, subtle gentle chest rise/fall only, heavy draped cape and settled hair with barest micro-motion (NO wind gusts)",
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "micro",
+      "framingProfile": "standard"
     },
     {
       "id": "walk",
@@ -48,7 +50,9 @@
       "preserveVerticalArc": false,
       "description": "自然游戏行走步态，双腿交替迈步与摆臂",
       "promptHint": "smooth natural steady walking cycle in place with clear left-right alternating leg strides and counter-swinging arms",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "moderate",
+      "framingProfile": "standard"
     },
     {
       "id": "jog",
@@ -71,7 +75,9 @@
       "preserveVerticalArc": false,
       "description": "轻快匀速慢跑，节奏介于行走与冲刺之间",
       "promptHint": "steady energetic RPG jogging loop in place with light bouncy strides and rhythmic bent-elbow arm swings",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "moderate",
+      "framingProfile": "standard"
     },
     {
       "id": "run",
@@ -95,7 +101,9 @@
       "preserveVerticalArc": false,
       "description": "高能量前倾冲刺疾跑，大跨步与有力摆臂",
       "promptHint": "energetic forward-leaning sprint running cycle in place with wide bounding strides, high knee drive, pumping elbows, and dramatic hair/cloak trail",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "crouch_idle",
@@ -119,7 +127,9 @@
       "preserveVerticalArc": false,
       "description": "压低重心的警戒蹲伏待机，适合潜行与刺客角色",
       "promptHint": "low-profile stealth crouch idle loop in place with bent knees, vigilant lowered torso, and subtle breathing",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "micro",
+      "framingProfile": "standard"
     },
     {
       "id": "crouch_walk",
@@ -143,7 +153,9 @@
       "preserveVerticalArc": false,
       "description": "压低身姿轻步前移的潜行步态循环",
       "promptHint": "careful hunched stealth crouch-walk cycle in place with low center of gravity and quiet deliberate steps",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "moderate",
+      "framingProfile": "standard"
     },
     {
       "id": "jump",
@@ -169,7 +181,9 @@
       "preserveVerticalArc": true,
       "description": "含真实腾空抛物线的完整原地跳跃（蹲伏→离地跃起→收腿滞空→落地回正）",
       "promptHint": "full athletic RPG vertical jump in place with real airborne lift: brief crouch anticipation, explosive push-off rising cleanly into the empty upper chroma space with knees tucking at peak height, then descending and landing smoothly back onto both feet (camera MUST remain 100% locked with ZERO upward pan)",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "airborne"
     },
     {
       "id": "jump_start",
@@ -193,7 +207,9 @@
       "preserveVerticalArc": false,
       "description": "下蹲蓄力蹬地起跳姿态（贴底输出，适合 Godot/Unity 代码控制抛物线高度）",
       "promptHint": "crisp RPG jump takeoff pose in place: deep crouch anticipation springing upward into extended launch pose (suitable for engine-driven vertical jump physics)",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "jump_air",
@@ -218,7 +234,9 @@
       "preserveVerticalArc": false,
       "description": "角色腾空悬停/下落时的循环姿态（贴底输出，配合游戏引擎重力代码使用）",
       "promptHint": "balanced mid-air jumping/falling pose loop in place with slightly bent knees, poised balance arms, and fluttering hair/cape",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "jump_land",
@@ -243,7 +261,9 @@
       "preserveVerticalArc": false,
       "description": "高处落地瞬间屈膝卸力并稳步起身的缓冲动作（适合引擎物理跳跃衔接）",
       "promptHint": "crisp RPG jump landing impact and recovery in place: touching down onto both feet, deep knee-bend shock absorption with stabilizing arms, and rising cleanly back to standing stance",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "roll",
@@ -267,7 +287,9 @@
       "preserveVerticalArc": false,
       "description": "ARPG 经典低身前滚闪避并迅速起身",
       "promptHint": "agile tactical dodge roll in place: crouching tuck, compact forward somersault tucking limbs tightly, and springing back cleanly onto both feet",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "swim",
@@ -289,7 +311,9 @@
       "preserveVerticalArc": false,
       "description": "向前划水打腿的俯身游泳循环",
       "promptHint": "smooth horizontal swimming cycle in place with alternating arm strokes and fluttering leg kicks",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "moderate",
+      "framingProfile": "standard"
     },
     {
       "id": "sword_idle",
@@ -313,7 +337,9 @@
       "preserveVerticalArc": false,
       "description": "进入战斗状态的持械微屈膝戒备循环",
       "promptHint": "alert combat-ready weapon stance idle loop in place with slightly bent knees, poised weapon grip, and steady breathing",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "micro",
+      "framingProfile": "standard"
     },
     {
       "id": "attack",
@@ -340,7 +366,9 @@
       "preserveVerticalArc": false,
       "description": "蓄力、向前挥砍斩击并收招回防的单次连贯动作",
       "promptHint": "crisp melee weapon slash attack in place: brief wind-up, fast decisive forward strike swing with torso twist, and clean recovery back to standing stance",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "punch_jab",
@@ -365,7 +393,9 @@
       "preserveVerticalArc": false,
       "description": "快速前手直拳出击并迅速收回架势",
       "promptHint": "snappy martial-arts lead jab punch in place: fast crisp forward fist extension with shoulder rotation and immediate guard recovery",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "punch_cross",
@@ -389,7 +419,9 @@
       "preserveVerticalArc": false,
       "description": "带动腰胯转体的重击后手拳",
       "promptHint": "powerful heavy cross punch in place: deep hip-and-shoulder torque driving a decisive forward strike and returning smoothly to combat stance",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "cast",
@@ -414,7 +446,9 @@
       "preserveVerticalArc": false,
       "description": "抬手聚能、前推释放法术并恢复站姿",
       "promptHint": "fantasy spellcasting gesture in place: raising hands/staff to channel energy, thrusting forward to release magic, and returning cleanly to standing stance (no background glow or particles bleeding into chroma backdrop)",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "spell_idle",
@@ -439,7 +473,9 @@
       "preserveVerticalArc": false,
       "description": "持续引导吟唱法术的蓄力循环姿态",
       "promptHint": "focused arcane spell-channeling loop in place with raised poised hands, gentle energy tension in shoulders, and floating hair/cloak motion",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "micro",
+      "framingProfile": "standard"
     },
     {
       "id": "shoot",
@@ -465,7 +501,9 @@
       "preserveVerticalArc": false,
       "description": "举械瞄准开火并带后坐力回正的远程攻击",
       "promptHint": "crisp ranged weapon firing action in place: steady forward aim, sharp recoil kick on shot release, and smooth recovery back to aim",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "wide_attack"
     },
     {
       "id": "hit",
@@ -490,7 +528,9 @@
       "preserveVerticalArc": false,
       "description": "胸口受击后仰硬直并稳住重心回正",
       "promptHint": "sharp recoil hit-reaction in place: flinching backward from an impact with raised guard arms, absorbing knockback, and steadying back upright",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "hit_head",
@@ -514,7 +554,9 @@
       "preserveVerticalArc": false,
       "description": "头部受冲击剧烈后仰晃动并恢复平衡",
       "promptHint": "sharp upper-body stagger reaction in place: head snapping back on impact, staggered recovery step, and regaining upright balance",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "death",
@@ -539,7 +581,9 @@
       "preserveVerticalArc": false,
       "description": "战败失衡跪倒并平躺定格（不循环起身）",
       "promptHint": "dramatic defeat fall animation in place: staggering backward, buckling knees, collapsing cleanly onto the ground and staying motionless at the end",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     },
     {
       "id": "interact",
@@ -564,7 +608,9 @@
       "preserveVerticalArc": false,
       "description": "伸手操作开关、开启宝箱或调查物件",
       "promptHint": "natural RPG interaction gesture in place: leaning slightly forward, reaching hands out to open/activate an object, and returning to standing",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "moderate",
+      "framingProfile": "standard"
     },
     {
       "id": "sit",
@@ -588,7 +634,9 @@
       "preserveVerticalArc": false,
       "description": "城镇/营地通用的悠闲坐姿呼吸循环",
       "promptHint": "relaxed seated idle loop in place with gentle breathing and subtle torso sway (character stays cleanly on chroma backdrop)",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "micro",
+      "framingProfile": "standard"
     },
     {
       "id": "dance",
@@ -613,7 +661,9 @@
       "preserveVerticalArc": false,
       "description": "战斗胜利或城镇节庆用的欢快律动舞步",
       "promptHint": "upbeat rhythmic RPG victory dance loop in place with energetic bouncing steps and playful swinging arms",
-      "yawOffsetDeg": 0
+      "yawOffsetDeg": 0,
+      "amplitudeTier": "dynamic",
+      "framingProfile": "standard"
     }
   ]
 }

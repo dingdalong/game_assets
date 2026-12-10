@@ -7,7 +7,13 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Footprints, RotateCcw, Swords, User } from 'lucide-react'
-import { DIRECTIONS_8, type Direction8, type SceneLayerAsset } from '@shared/types'
+import {
+  DIRECTIONS_8,
+  resolveWorldMetrics,
+  type Direction8,
+  type SceneLayerAsset,
+  type WorldMetricsSpec,
+} from '@shared/types'
 import {
   compileRuntimeCanvases,
   DIR_TO_VEC,
@@ -30,17 +36,20 @@ export type PlayableSceneBackdrop =
 interface PlayableCharacterCanvasProps {
   runtime: PlayableCharacterRuntime
   backdrop: PlayableSceneBackdrop
-  /** Character display multiplier (1.0 = default ~168px tall on 960x540 stage) */
+  /** Character display multiplier (1.0 = WorldMetrics PPU calibrated size on 960x540 stage) */
   charScale?: number
+  worldMetrics?: WorldMetricsSpec
+  sceneHeightHeroes?: number
+  tileSpanUnits?: number
   showShadow?: boolean
   showHitbox?: boolean
+  showRulerOverlay?: boolean
   /** Disable keyboard listeners when not visible */
   active?: boolean
 }
 
 const STAGE_W = 960
 const STAGE_H = 540
-const TILE_LOGICAL_SIZE = 220
 
 interface BakedCoverLayer {
   canvas: HTMLCanvasElement
@@ -107,13 +116,32 @@ export function PlayableCharacterCanvas({
   runtime,
   backdrop,
   charScale = 1.0,
+  worldMetrics,
+  sceneHeightHeroes,
+  tileSpanUnits,
   showShadow = true,
   showHitbox = false,
+  showRulerOverlay = false,
   active = true,
 }: PlayableCharacterCanvasProps) {
   const stageBoxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const dpr = useMemo(() => Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1))), [])
+  const resolvedMetrics = useMemo(
+    () => worldMetrics ?? runtime.worldMetrics ?? resolveWorldMetrics(null, !runtime.isHdSmooth),
+    [worldMetrics, runtime.worldMetrics, runtime.isHdSmooth]
+  )
+  const effSceneHeroes = Math.max(2.0, Math.min(10.0, sceneHeightHeroes ?? resolvedMetrics.sceneHeightHeroes))
+  const effTileSpan = Math.max(1, Math.min(12, tileSpanUnits ?? resolvedMetrics.tileSpanUnits))
+  // Mathematical PPU derivation:
+  // 1.0H adult body height on the 540px stage = STAGE_H / effSceneHeroes (e.g. 540 / 4.5 = 120px)
+  // Full sprite cell height = 1.0H / heroBodyFillRatio (e.g. 120 / 0.625 = 192px)
+  const stdBodyStagePx = STAGE_H / effSceneHeroes
+  const stdCellStagePx = stdBodyStagePx / Math.max(0.35, resolvedMetrics.heroBodyFillRatio)
+  const tileLogicalSize = Math.max(
+    96,
+    Math.min(360, Math.round(stdBodyStagePx * (effTileSpan / Math.max(1, resolvedMetrics.heroHeightTiles))))
+  )
 
   const {
     canvases: previewCanvasPools,
@@ -182,7 +210,7 @@ export function PlayableCharacterCanvas({
       const img = loadedImages[backdrop.tileUrl]
       return {
         kind: 'tile' as const,
-        tileCanvas: img ? bakeScaledTile(img, TILE_LOGICAL_SIZE, dpr, bgSmooth) : null,
+        tileCanvas: img ? bakeScaledTile(img, tileLogicalSize, dpr, bgSmooth) : null,
       }
     }
     if (backdrop.kind === 'master_image') {
@@ -211,7 +239,7 @@ export function PlayableCharacterCanvas({
       backLayers,
       frontLayers,
     }
-  }, [backdrop, loadedImages, dpr])
+  }, [backdrop, loadedImages, dpr, tileLogicalSize])
 
   // Real-time 60fps controller refs + on-demand wake trigger (0% CPU when static idle or off-screen)
   const keysRef = useRef<Set<string>>(new Set())
@@ -375,7 +403,7 @@ export function PlayableCharacterCanvas({
       })
       ctrlRef.current = stepped.state
 
-      const baseDrawPx = Math.round(176 * charScale)
+      const baseDrawPx = Math.round(stdCellStagePx * charScale)
       const drawW = baseDrawPx
       const drawH = baseDrawPx
 
@@ -504,6 +532,59 @@ export function PlayableCharacterCanvas({
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
         }
 
+        // 3.5 Optional PPU World Ruler Overlay (0.0H ground + 1.0H adult hero height + tile unit grid)
+        if (showRulerOverlay) {
+          const tileStep = Math.max(
+            24,
+            Math.round((stdBodyStagePx / Math.max(1, resolvedMetrics.heroHeightTiles)) * charScale)
+          )
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)'
+          ctx.lineWidth = 1
+          for (let gx = 0; gx <= STAGE_W; gx += tileStep) {
+            ctx.beginPath()
+            ctx.moveTo(gx + 0.5, 0)
+            ctx.lineTo(gx + 0.5, STAGE_H)
+            ctx.stroke()
+          }
+          for (let gy = 0; gy <= STAGE_H; gy += tileStep) {
+            ctx.beginPath()
+            ctx.moveTo(0, gy + 0.5)
+            ctx.lineTo(STAGE_W, gy + 0.5)
+            ctx.stroke()
+          }
+
+          const footY = posRef.current.y
+          const stdCrownY = footY - stdBodyStagePx * charScale
+          const x0 = Math.max(16, posRef.current.x - 120)
+          const x1 = Math.min(STAGE_W - 16, posRef.current.x + 120)
+
+          ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)'
+          ctx.setLineDash([5, 4])
+          ctx.lineWidth = 1.25
+          ctx.beginPath()
+          ctx.moveTo(x0, footY)
+          ctx.lineTo(x1, footY)
+          ctx.stroke()
+
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)'
+          ctx.beginPath()
+          ctx.moveTo(x0, stdCrownY)
+          ctx.lineTo(x1, stdCrownY)
+          ctx.stroke()
+          ctx.setLineDash([])
+
+          ctx.font = '600 10px "JetBrains Mono", monospace'
+          ctx.fillStyle = 'rgba(11, 14, 20, 0.85)'
+          ctx.fillRect(x1 - 78, stdCrownY - 15, 78, 14)
+          ctx.fillStyle = '#FCD34D'
+          ctx.fillText(`1.0H (${effSceneHeroes.toFixed(1)}H幕)`, x1 - 74, stdCrownY - 5)
+
+          ctx.fillStyle = 'rgba(11, 14, 20, 0.85)'
+          ctx.fillRect(x0, footY - 15, 76, 14)
+          ctx.fillStyle = '#67E8F9'
+          ctx.fillText(`1格=${resolvedMetrics.tileUnitPx}px`, x0 + 4, footY - 5)
+        }
+
         // 4. Unified Studio HUD Readout (top-left)
         const hudColor =
           mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
@@ -577,8 +658,13 @@ export function PlayableCharacterCanvas({
     previewLiftPools,
     previewAnimatedSets,
     charScale,
+    stdCellStagePx,
+    stdBodyStagePx,
+    effSceneHeroes,
+    resolvedMetrics,
     showShadow,
     showHitbox,
+    showRulerOverlay,
     dpr,
   ])
 

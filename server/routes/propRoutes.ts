@@ -92,6 +92,7 @@ export function createPropRouter(): Router {
         category = 'inventory_icon',
         framing = 'full_bleed',
         rarityHint = 'rare',
+        worldHeightRatio,
         prompt,
         paletteNote,
         stylePackId,
@@ -105,6 +106,7 @@ export function createPropRouter(): Router {
         category?: PropIconCategory
         framing?: SkillIconFraming
         rarityHint?: PropRarityTier
+        worldHeightRatio?: number
         prompt?: string
         paletteNote?: string
         stylePackId?: string | null
@@ -141,6 +143,7 @@ export function createPropRouter(): Router {
       const result = await generatePropIconAsset({
         category,
         framing,
+        worldHeightRatio,
         prompt: prompt.trim(),
         paletteNote,
         stylePack: pack,
@@ -157,6 +160,7 @@ export function createPropRouter(): Router {
         category,
         framing,
         rarityHint,
+        worldHeightRatio,
         prompt: prompt.trim(),
         paletteNote,
         stylePackId: pack ? pack.id : null,

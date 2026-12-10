@@ -2,6 +2,15 @@ import { memo, useEffect, useRef } from 'react'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 
+export interface PixelCanvasRulerOverlay {
+  /** Character's locked head-to-foot body height in logical output pixels */
+  targetBodyPx: number
+  /** Standard 1.0H adult hero body height in logical output pixels */
+  standardBodyPx: number
+  /** Optional concise badge text, e.g. '1.00H · 160px' */
+  label?: string
+}
+
 interface PixelCanvasProps {
   buffer: PixelBuffer | null
   displaySize?: number
@@ -11,6 +20,8 @@ interface PixelCanvasProps {
   footMarginPx?: number
   /** Enable smooth anti-aliased scaling for non-pixel HD 2D sprites */
   smooth?: boolean
+  /** Optional 0.0H / 1.0H World Metric Ruler overlay rendered crisp at physical DPR */
+  rulerOverlay?: PixelCanvasRulerOverlay | null
 }
 
 /**
@@ -26,6 +37,7 @@ export const PixelCanvas = memo(function PixelCanvas({
   showBaseline = false,
   footMarginPx = 2,
   smooth = false,
+  rulerOverlay = null,
 }: PixelCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
@@ -79,10 +91,10 @@ export const PixelCanvas = memo(function PixelCanvas({
       }
     }
 
-    if (showBaseline) {
-      const baseRow = buffer.height - footMarginPx
+    const baseRow = buffer.height - footMarginPx
+    if (showBaseline || rulerOverlay) {
       const py = oy + Math.round(baseRow * scale) + 0.5
-      ctx.strokeStyle = 'rgba(34, 211, 238, 0.65)'
+      ctx.strokeStyle = rulerOverlay ? 'rgba(34, 211, 238, 0.9)' : 'rgba(34, 211, 238, 0.65)'
       ctx.setLineDash([4 * dpr, 3 * dpr])
       ctx.lineWidth = dpr
       ctx.beginPath()
@@ -91,7 +103,59 @@ export const PixelCanvas = memo(function PixelCanvas({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [buffer, backingSize, dpr, showGrid, showBaseline, footMarginPx, smooth])
+
+    if (rulerOverlay && rulerOverlay.standardBodyPx > 0) {
+      const stdRow = Math.max(1, baseRow - rulerOverlay.standardBodyPx)
+      const stdY = oy + Math.round(stdRow * scale) + 0.5
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)'
+      ctx.setLineDash([5 * dpr, 3 * dpr])
+      ctx.lineWidth = dpr
+      ctx.beginPath()
+      ctx.moveTo(ox, stdY)
+      ctx.lineTo(ox + drawW, stdY)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      // Crisp 1.0H tag on top-right of standard crown line
+      const fontSize = Math.max(9, Math.round(9 * dpr))
+      ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`
+      const tag1 = '1.0H'
+      const tw1 = ctx.measureText(tag1).width + 6 * dpr
+      const th = fontSize + 4 * dpr
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+      ctx.fillRect(ox + drawW - tw1 - 2 * dpr, Math.max(oy + 1, stdY - th - 1), tw1, th)
+      ctx.fillStyle = '#FCD34D'
+      ctx.fillText(tag1, ox + drawW - tw1 + 1 * dpr, Math.max(oy + fontSize, stdY - 3 * dpr))
+
+      // If character heightScale differs from 1.0H, draw exact character target crown line in emerald
+      if (Math.abs(rulerOverlay.targetBodyPx - rulerOverlay.standardBodyPx) >= 2) {
+        const tgtRow = Math.max(1, baseRow - rulerOverlay.targetBodyPx)
+        const tgtY = oy + Math.round(tgtRow * scale) + 0.5
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)'
+        ctx.lineWidth = dpr
+        ctx.beginPath()
+        ctx.moveTo(ox, tgtY)
+        ctx.lineTo(ox + drawW, tgtY)
+        ctx.stroke()
+
+        const tag2 = rulerOverlay.label || `${Math.round(rulerOverlay.targetBodyPx)}px`
+        const tw2 = ctx.measureText(tag2).width + 6 * dpr
+        ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+        ctx.fillRect(ox + 2 * dpr, Math.max(oy + 1, tgtY - th - 1), tw2, th)
+        ctx.fillStyle = '#6EE7B7'
+        ctx.fillText(tag2, ox + 5 * dpr, Math.max(oy + fontSize, tgtY - 3 * dpr))
+      }
+
+      // 0.0H ground tag on bottom-left
+      const py0 = oy + Math.round(baseRow * scale) + 0.5
+      const tag0 = '0.0H'
+      const tw0 = ctx.measureText(tag0).width + 6 * dpr
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+      ctx.fillRect(ox + 2 * dpr, Math.max(oy + 1, py0 - th - 1), tw0, th)
+      ctx.fillStyle = '#67E8F9'
+      ctx.fillText(tag0, ox + 5 * dpr, Math.max(oy + fontSize, py0 - 3 * dpr))
+    }
+  }, [buffer, backingSize, dpr, showGrid, showBaseline, footMarginPx, smooth, rulerOverlay])
 
   return (
     <canvas
