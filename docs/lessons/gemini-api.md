@@ -81,3 +81,11 @@ Verified · Seen: 1× (2026-12-10)
 向 `gemini-omni-1.2-flash` 传入带体积光影的 3D 灰白素模（`clay_mannequin`）作为动作参考时，背面大披风/长袍角色在大幅度攻击转体瞬间暴露出首帧未画的躯干与腿部，模型会直接把灰白素模与关节球贴到角色身上；同时若在多图参考中并排传入 2 张多格横条图（三视图横条 + 多帧攻击横条），第 0 帧偶发会被三视图最左侧的 `S` 正面抢走。全动作参考模板默认统一使用无材质 `OpenPose` 骨架 + `512px` 三视图 + 遮挡显露一致性锁；战斗动作跨向统一特效时仅传 1 张 `512×512` 主方向峰值帧，并在解码后用本地 `evaluateFirstFrameAnchorDrift` 做 \$0 首帧朝向自检与至多 1 次自动纠偏重试，改动后须实机重刷背面 `NW / N / NE` 目检 0 素模与 0 首帧跑偏。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [motionTemplates.ts](../../server/services/motionTemplates.ts)
 
 Verified · Seen: 1× (2026-12-11)
+
+<a id="l-022"></a>
+
+### L-022 `ffmpeg -f webp pipe:1` 管道输出会留下 `riffSize = 0`，须写可寻址临时文件并校验 RIFF 长度再送 Gemini API
+
+使用内置 `ffmpeg-static` 执行 `-c:v libwebp -lossless 1 -f webp pipe:1` 把参考 PNG 无损转 WebP 时，由于标准输出管道不可 `lseek` 回写，RIFF 文件头第 `4..7` 字节长度会被留空为 `0x00000000`（并多出 4 字节尾缀）；该产物虽能骗过只检查 `RIFF....WEBP` 魔数的本地单测，但发往 Gemini `v1beta` Interactions API 时会被服务端解码器直接以 `HTTP 400 Unable to process input image` 拒收。转码 WebP 必须输出到 `os.tmpdir()` 下的唯一可寻址临时 `.webp` 文件并在 `finally` 中清理，同时在业务代码与单测中严格校验 `out.readUInt32LE(4) === out.length - 8`；改动后须用真实 `gemini-4-hydrogen` 与 `gemini-nano-banana-3` 实测 `image/webp` 参考图传参通过。 [templateRenderer.ts](../../server/services/templateRenderer.ts) · [geminiBatch.test.ts](../../server/services/__tests__/geminiBatch.test.ts)
+
+Verified · Seen: 1× (2026-12-11)
