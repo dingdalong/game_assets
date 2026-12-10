@@ -51,6 +51,7 @@ import {
   RELIGHT_MOOD_ORDER,
   RELIGHT_MOOD_PRESETS,
 } from '@/lib/relight2d'
+import { encodeLayeredPsd, type PsdLayerInput } from '@/lib/psdEncoder'
 import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
@@ -191,6 +192,7 @@ export function SceneWorkshopStage({
   const [showRulerOverlay, setShowRulerOverlay] = useState(false)
   const [relightMood, setRelightMood] = useState<RelightMoodId>('off')
   const [lanternOn, setLanternOn] = useState(false)
+  const [exportingPsd, setExportingPsd] = useState(false)
   const [loadedOtherRuntime, setLoadedOtherRuntime] = useState<PlayableCharacterRuntime | null>(
     null
   )
@@ -541,6 +543,56 @@ export function SceneWorkshopStage({
       ),
     })
     await onSyncExportScene(files, `scene_${scene.id || 'custom'}`)
+  }
+
+  const handleDownloadLayeredPsd = async () => {
+    const validLayers = scene.layers.filter((l) => Boolean(l.imageUrl))
+    if (validLayers.length === 0) return
+    setExportingPsd(true)
+    try {
+      const loadImg = (url: string) =>
+        new Promise<HTMLImageElement>((resolve, reject) => {
+          const im = new Image()
+          im.crossOrigin = 'anonymous'
+          im.onload = () => resolve(im)
+          im.onerror = () => reject(new Error(`读取图层失败: ${url}`))
+          im.src = url
+        })
+
+      const loaded = await Promise.all(
+        validLayers.map(async (layer) => ({
+          layer,
+          img: await loadImg(layer.imageUrl!),
+        }))
+      )
+      const w = loaded[0].img.naturalWidth || loaded[0].img.width
+      const h = loaded[0].img.naturalHeight || loaded[0].img.height
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('浏览器不支持 2D Canvas')
+
+      const psdLayers: PsdLayerInput[] = loaded.map(({ layer, img }) => {
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(img, 0, 0, w, h)
+        const imgData = ctx.getImageData(0, 0, w, h)
+        return {
+          name: `L${layer.index}_${layer.label}`,
+          visible: layer.visible,
+          opacity: 255,
+          rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+        }
+      })
+
+      const psdBytes = encodeLayeredPsd(w, h, psdLayers)
+      const blob = new Blob([new Uint8Array(psdBytes)], { type: 'image/vnd.adobe.photoshop' })
+      const url = URL.createObjectURL(blob)
+      triggerUrlDownload(url, `${scene.id || 'scene'}_layers.psd`)
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
+    } finally {
+      setExportingPsd(false)
+    }
   }
 
   return (
@@ -1362,18 +1414,32 @@ export function SceneWorkshopStage({
                   <h2 className="text-xs font-semibold text-white">
                     拆解图层栈（{scene.layers.length} 层 · 点击缩略图单层查看）
                   </h2>
-                  {scene.recompositedUrl && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        triggerUrlDownload(scene.recompositedUrl!, `${scene.id}_recomposited.png`)
-                      }
-                      className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200"
-                    >
-                      <Download className="h-3 w-3" aria-hidden="true" />
-                      <span>回叠图</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {scene.layers.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={exportingPsd}
+                        onClick={() => void handleDownloadLayeredPsd()}
+                        title="本地零依赖打包所有拆解图层与合并缩略图为原生分层 .psd（支持 Photoshop / CSP / Krita / Photopea，$0）"
+                        className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-emerald-300 hover:text-emerald-200 disabled:opacity-50"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        <span>{exportingPsd ? '打包 PSD…' : '分层 .psd'}</span>
+                      </button>
+                    )}
+                    {scene.recompositedUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerUrlDownload(scene.recompositedUrl!, `${scene.id}_recomposited.png`)
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        <span>回叠图</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {scene.decompositionPlan?.rationale && (
                   <p className="rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-400">
@@ -2037,6 +2103,17 @@ export function SceneWorkshopStage({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {scene.layers.length > 0 && (
+                <button
+                  type="button"
+                  disabled={exportingPsd}
+                  onClick={() => void handleDownloadLayeredPsd()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-500/45 bg-indigo-500/12 px-3 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/22 disabled:opacity-50"
+                >
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{exportingPsd ? '正在编码分层 PSD…' : '导出分层 .psd ($0)'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleDownloadSceneManifest}

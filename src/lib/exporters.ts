@@ -17,7 +17,7 @@ import {
   type SyncExportFilePayload,
   type SyncExportPreset,
 } from '@shared/types'
-import { type PixelBuffer } from './pixelCore'
+import { cleanFringeBleed, type PixelBuffer } from './pixelCore'
 import { pixelBufferToCanvas } from './pixelEngine'
 
 export function slugifyName(name: string): string {
@@ -37,8 +37,12 @@ export function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   })
 }
 
-export async function pixelBufferToPngBlob(buf: PixelBuffer): Promise<Blob> {
-  return canvasToPngBlob(pixelBufferToCanvas(buf))
+export async function pixelBufferToPngBlob(
+  buf: PixelBuffer,
+  options?: { cleanFringe?: boolean }
+): Promise<Blob> {
+  const prepared = options?.cleanFringe ? cleanFringeBleed(buf) : buf
+  return canvasToPngBlob(pixelBufferToCanvas(prepared))
 }
 
 export function triggerDownloadBlob(blob: Blob, filename: string): void {

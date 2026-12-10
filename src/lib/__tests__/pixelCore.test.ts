@@ -3,6 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  bleedRgbaTransparentPixels,
+  cleanFringeBleed,
+  inpaintTelea,
+  type PixelBuffer,
+} from '../pixelCore'
+import { encodeLayeredPsd } from '../psdEncoder'
+import { peelOpaqueOuterBackdropPng } from '../../../server/services/uiDirector'
+import {
   buildGodot4Relight2DShader,
   buildUnityUrpRelight2DShader,
   RELIGHT_MOOD_ORDER,
@@ -4432,5 +4440,121 @@ Frame Time: 0.1
     expect(unity).toContain('MarchSelfShadow')
     expect(unity).toContain('_DepthMetalMap')
     expect(unity).toContain('_LanternPos')
+  })
+
+  it('Step 5: EDT pigment bleed, Telea inpaint, layered .psd encoder, and enclosed white-hole punch work cleanly', () => {
+    // 1) EDT pigment bleed copies nearest opaque RGB into alpha=0 pixels without changing alpha
+    const buf: PixelBuffer = { width: 16, height: 16, data: new Uint8ClampedArray(16 * 16 * 4) }
+    for (let y = 5; y < 11; y++) {
+      for (let x = 5; x < 11; x++) {
+        const o = (y * 16 + x) * 4
+        buf.data[o] = 220
+        buf.data[o + 1] = 60
+        buf.data[o + 2] = 40
+        buf.data[o + 3] = 255
+      }
+    }
+    const bled = bleedRgbaTransparentPixels(buf, 16)
+    expect(bled.data[3]).toBe(0) // corner alpha stays 0
+    expect(bled.data[0]).toBe(220) // corner RGB bled from nearest opaque crimson pixel
+    expect(bled.data[1]).toBe(60)
+    expect(bled.data[2]).toBe(40)
+
+    // Semi-transparent halo decontamination via cleanFringeBleed
+    const haloBuf = { width: 16, height: 16, data: new Uint8ClampedArray(buf.data) }
+    const edgeIdx = (5 * 16 + 4) * 4
+    haloBuf.data[edgeIdx] = 255
+    haloBuf.data[edgeIdx + 1] = 255
+    haloBuf.data[edgeIdx + 2] = 255
+    haloBuf.data[edgeIdx + 3] = 100 // white halo fringe
+    const cleaned = cleanFringeBleed(haloBuf, 10, 180)
+    expect(cleaned.data[edgeIdx + 3]).toBe(100) // preserves smooth anti-alias alpha
+    expect(cleaned.data[edgeIdx]).toBe(220) // replaces contaminated white with interior crimson
+    expect(cleaned.data[edgeIdx + 1]).toBe(60)
+
+    // 2) Pure-TS Telea inpaint fills a masked 4x4 hole inside a smooth green patch
+    const holeBuf: PixelBuffer = { width: 20, height: 20, data: new Uint8ClampedArray(20 * 20 * 4) }
+    const mask = new Uint8Array(20 * 20)
+    for (let y = 0; y < 20; y++) {
+      for (let x = 0; x < 20; x++) {
+        const idx = y * 20 + x
+        const o = idx * 4
+        const inHole = x >= 8 && x < 12 && y >= 8 && y < 12
+        holeBuf.data[o] = inHole ? 255 : 40
+        holeBuf.data[o + 1] = inHole ? 0 : 185
+        holeBuf.data[o + 2] = inHole ? 255 : 90
+        holeBuf.data[o + 3] = 255
+        if (inHole) mask[idx] = 1
+      }
+    }
+    const repaired = inpaintTelea(holeBuf, mask, 4)
+    const centerO = (10 * 20 + 10) * 4
+    expect(Math.abs(repaired.data[centerO] - 40)).toBeLessThan(10)
+    expect(Math.abs(repaired.data[centerO + 1] - 185)).toBeLessThan(10)
+    expect(Math.abs(repaired.data[centerO + 2] - 90)).toBeLessThan(10)
+
+    // 3) Zero-dep layered `.psd` writer encodes valid 8BPS header, PackBits channels & UTF-16BE Chinese names
+    const layer0 = new Uint8Array(16 * 16 * 4)
+    for (let i = 0; i < 16 * 16; i++) {
+      layer0[i * 4] = 30
+      layer0[i * 4 + 1] = 60
+      layer0[i * 4 + 2] = 120
+      layer0[i * 4 + 3] = 255
+    }
+    const psd = encodeLayeredPsd(16, 16, [
+      { name: '远景背景', visible: true, opacity: 255, rgba: layer0 },
+      { name: '中景石柱', visible: true, opacity: 255, rgba: new Uint8Array(buf.data) },
+    ])
+    const view = new DataView(psd.buffer, psd.byteOffset, psd.byteLength)
+    expect(String.fromCharCode(psd[0], psd[1], psd[2], psd[3])).toBe('8BPS')
+    expect(view.getUint16(4, false)).toBe(1) // PSD v1
+    expect(view.getUint16(12, false)).toBe(4) // 4 RGBA channels
+    expect(view.getUint32(14, false)).toBe(16) // height
+    expect(view.getUint32(18, false)).toBe(16) // width
+    expect(view.getUint16(22, false)).toBe(8) // 8-bit
+    expect(view.getUint16(24, false)).toBe(3) // RGB mode
+    // Layer count at offset 26 (header) + 4 (color) + 4 (res) + 4 (lmi len) + 4 (layer info len) = 42
+    expect(view.getUint16(42, false)).toBe(2)
+    // Contains UTF-16BE `8BIMluni` markers
+    const latinText = Array.from(psd)
+      .map((b) => String.fromCharCode(b))
+      .join('')
+    expect(latinText).toContain('8BIMluni')
+
+    // 4) Enclosed white-hole punch: punches hole inside dark gold UI frame, protects white highlight inside light pastel cloth!
+    const uiPng = new PNG({ width: 64, height: 64 })
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const o = (y * 64 + x) * 4
+        // White backdrop everywhere by default
+        let rgba: [number, number, number, number] = [252, 252, 252, 255]
+        // Dark ornate frame outer rectangle (x=6..30, y=10..54) with an enclosed white hole (x=12..24, y=18..46)
+        if (x >= 6 && x < 30 && y >= 10 && y < 54) {
+          rgba = [70, 52, 34, 255]
+        }
+        if (x >= 12 && x < 24 && y >= 18 && y < 46) {
+          rgba = [252, 252, 252, 255] // enclosed white hole -> MUST be punched!
+        }
+        // Soft pastel white badge on right (x=36..58, y=14..50) with pure white highlight center (x=43..51, y=22..38)
+        if (x >= 36 && x < 58 && y >= 14 && y < 50) {
+          rgba = [212, 214, 220, 255] // bright light pastel surround (luma ~214, sat ~8)
+        }
+        if (x >= 43 && x < 51 && y >= 22 && y < 38) {
+          rgba = [252, 252, 252, 255] // white highlight on light fabric -> MUST stay opaque!
+        }
+        uiPng.data[o] = rgba[0]
+        uiPng.data[o + 1] = rgba[1]
+        uiPng.data[o + 2] = rgba[2]
+        uiPng.data[o + 3] = rgba[3]
+      }
+    }
+    const peeledB64 = peelOpaqueOuterBackdropPng(PNG.sync.write(uiPng).toString('base64'))
+    const peeled = PNG.sync.read(Buffer.from(peeledB64, 'base64'))
+    // Outer white corner peeled
+    expect(peeled.data[3]).toBe(0)
+    // Enclosed white hole inside dark frame punched!
+    expect(peeled.data[(30 * 64 + 18) * 4 + 3]).toBe(0)
+    // Bright white highlight inside light pastel surface PROTECTED!
+    expect(peeled.data[(30 * 64 + 47) * 4 + 3]).toBe(255)
   })
 })

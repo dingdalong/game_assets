@@ -348,7 +348,101 @@ export function peelOpaqueOuterBackdropPng(base64Png: string): string {
     }
   }
 
-  // 2-pass outer anti-alias fringe soft-alpha & color decontamination (strictly adjacent to cleared outer border)
+  // Step 5: Outer-Ring Material Classifier for Enclosed White-Hole Punching (`cutout_and_punch_white`)
+  // When the peeled backdrop was near-white (e.g. AI generated a white canvas around a hollow UI frame
+  // or between limbs/ornaments), scan interior enclosed near-white pockets and punch ONLY those whose
+  // surrounding 2px border ring is dark/chromatic frame or linework (strictly protecting white fabric,
+  // clouds, and bright interior specular highlights surrounded by soft pastel/light pixels!).
+  const bgLuma = bgR * 0.299 + bgG * 0.587 + bgB * 0.114
+  const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB)
+  if (bgLuma >= 225 && bgSat <= 22) {
+    const holeVisited = new Uint8Array(total)
+    const isNearWhiteBackdrop = (idx: number): boolean => {
+      const o = idx * 4
+      if (data[o + 3] < 200) return false
+      const r = data[o]
+      const g = data[o + 1]
+      const b = data[o + 2]
+      const maxD = Math.max(Math.abs(r - bgR), Math.abs(g - bgG), Math.abs(b - bgB))
+      const sat = Math.max(r, g, b) - Math.min(r, g, b)
+      return maxD <= 20 && sat <= 18
+    }
+
+    const compQueue = new Int32Array(total)
+    for (let startIdx = 0; startIdx < total; startIdx++) {
+      if (cleared[startIdx] || holeVisited[startIdx] || !isNearWhiteBackdrop(startIdx)) continue
+      let cHead = 0
+      let cTail = 0
+      compQueue[cTail++] = startIdx
+      holeVisited[startIdx] = 1
+      const compPixels: number[] = []
+      let ringCount = 0
+      let ringLumaSum = 0
+      let ringSatSum = 0
+      let ringDarkOrChroma = 0
+      const ringSeen = new Set<number>()
+
+      while (cHead < cTail) {
+        const cur = compQueue[cHead++]
+        compPixels.push(cur)
+        const cx = cur % w
+        const cy = (cur - cx) / w
+        const neighs = [
+          cx > 0 ? cur - 1 : -1,
+          cx + 1 < w ? cur + 1 : -1,
+          cy > 0 ? cur - w : -1,
+          cy + 1 < h ? cur + w : -1,
+        ]
+        for (const nb of neighs) {
+          if (nb < 0 || cleared[nb]) continue
+          if (isNearWhiteBackdrop(nb)) {
+            if (!holeVisited[nb]) {
+              holeVisited[nb] = 1
+              compQueue[cTail++] = nb
+            }
+          } else if (!ringSeen.has(nb)) {
+            ringSeen.add(nb)
+            const no = nb * 4
+            if (data[no + 3] >= 128) {
+              const nr = data[no]
+              const ng = data[no + 1]
+              const nbVal = data[no + 2]
+              const nluma = nr * 0.299 + ng * 0.587 + nbVal * 0.114
+              const nsat = Math.max(nr, ng, nbVal) - Math.min(nr, ng, nbVal)
+              ringCount++
+              ringLumaSum += nluma
+              ringSatSum += nsat
+              if (nluma < 175 || nsat > 30) {
+                ringDarkOrChroma++
+              }
+            }
+          }
+        }
+      }
+
+      // Skip small specular glints (< 48px or < 2% of canvas) and skip pockets surrounded by light/white pastel cloth
+      const minHoleArea = Math.max(48, Math.round(total * 0.02))
+      if (compPixels.length < minHoleArea || ringCount < 12) continue
+      const meanRingLuma = ringLumaSum / ringCount
+      const meanRingSat = ringSatSum / ringCount
+      const darkChromaRatio = ringDarkOrChroma / ringCount
+      const isEnclosedHole =
+        (meanRingLuma < 185 || meanRingSat > 28) && darkChromaRatio >= 0.55
+
+      if (isEnclosedHole) {
+        for (const pIdx of compPixels) {
+          cleared[pIdx] = 1
+          const o = pIdx * 4
+          data[o] = 0
+          data[o + 1] = 0
+          data[o + 2] = 0
+          data[o + 3] = 0
+        }
+      }
+    }
+  }
+
+  // 2-pass outer anti-alias fringe soft-alpha & color decontamination (strictly adjacent to cleared border & punched holes)
   const fringeMask = new Uint8Array(cleared)
   const FRINGE_HARD = 30
   const FRINGE_SOFT = 76

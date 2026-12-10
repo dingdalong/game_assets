@@ -8,6 +8,7 @@ import {
   Pencil,
   Pipette,
   RotateCcw,
+  Sparkles,
   Undo2,
   X,
 } from 'lucide-react'
@@ -15,6 +16,7 @@ import { DIRECTION_LABELS_ZH, type Direction8, type FrameOffset } from '@shared/
 import {
   clonePixelBuffer,
   hexToRgb,
+  inpaintTelea,
   rgbToHex,
   type PixelBuffer,
 } from '@/lib/pixelCore'
@@ -31,7 +33,7 @@ interface PixelFrameEditorModalProps {
   onClose: () => void
 }
 
-type Tool = 'pencil' | 'eraser' | 'eyedropper'
+type Tool = 'pencil' | 'eraser' | 'eyedropper' | 'inpaint'
 
 export function PixelFrameEditorModal({
   open,
@@ -50,6 +52,8 @@ export function PixelFrameEditorModal({
   const [color, setColor] = useState<string>(palette[0] || '#14182E')
   const [localOffset, setLocalOffset] = useState<FrameOffset>(offset)
   const [painting, setPainting] = useState(false)
+  const [inpaintMask, setInpaintMask] = useState<Uint8Array | null>(null)
+  const inpaintMaskRef = useRef<Uint8Array | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {
@@ -84,6 +88,20 @@ export function PixelFrameEditorModal({
     ctx.imageSmoothingEnabled = false
     ctx.drawImage(off, 0, 0, canvasPx, canvasPx)
 
+    // Render live pink preview overlay for Telea inpaint repair brush strokes
+    if (inpaintMask && inpaintMask.length === draft.width * draft.height) {
+      const cell = canvasPx / draft.width
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.52)'
+      for (let y = 0; y < draft.height; y++) {
+        const rowOff = y * draft.width
+        for (let x = 0; x < draft.width; x++) {
+          if (inpaintMask[rowOff + x]) {
+            ctx.fillRect(x * cell, y * cell, Math.ceil(cell), Math.ceil(cell))
+          }
+        }
+      }
+    }
+
     // Draw crisp pixel grid only when cells are large enough (>= 6 CSS px per logical pixel)
     const cell = canvasPx / draft.width
     if (cell >= 6 * editorDpr) {
@@ -101,7 +119,7 @@ export function PixelFrameEditorModal({
         ctx.stroke()
       }
     }
-  }, [draft, canvasPx, editorDpr])
+  }, [draft, canvasPx, editorDpr, inpaintMask])
 
   if (!open || !draft) return null
 
@@ -120,6 +138,28 @@ export function PixelFrameEditorModal({
         setColor(rgbToHex(draft.data[idx], draft.data[idx + 1], draft.data[idx + 2]))
         setTool('pencil')
       }
+      return
+    }
+
+    if (tool === 'inpaint') {
+      const nextMask =
+        inpaintMaskRef.current && inpaintMaskRef.current.length === draft.width * draft.height
+          ? new Uint8Array(inpaintMaskRef.current)
+          : new Uint8Array(draft.width * draft.height)
+      const brushRad = draft.width >= 128 ? 2 : 1
+      for (let dy = -brushRad; dy <= brushRad; dy++) {
+        const yy = py + dy
+        if (yy < 0 || yy >= draft.height) continue
+        for (let dx = -brushRad; dx <= brushRad; dx++) {
+          const xx = px + dx
+          if (xx < 0 || xx >= draft.width) continue
+          if (dx * dx + dy * dy <= brushRad * brushRad + 1) {
+            nextMask[yy * draft.width + xx] = 1
+          }
+        }
+      }
+      inpaintMaskRef.current = nextMask
+      setInpaintMask(nextMask)
       return
     }
 
@@ -192,7 +232,16 @@ export function PixelFrameEditorModal({
               onPointerMove={(e) => {
                 if (painting && tool !== 'eyedropper') applyAtEvent(e, false)
               }}
-              onPointerUp={() => setPainting(false)}
+              onPointerUp={() => {
+                setPainting(false)
+                if (tool === 'inpaint' && inpaintMaskRef.current) {
+                  const mask = inpaintMaskRef.current
+                  inpaintMaskRef.current = null
+                  setInpaintMask(null)
+                  setHistory((h) => [...h.slice(-19), clonePixelBuffer(draft)])
+                  setDraft(inpaintTelea(draft, mask, draft.width >= 128 ? 5 : 3))
+                }
+              }}
               className="pixel-crisp h-[320px] w-[320px] cursor-crosshair rounded border border-white/10 sm:h-[360px] sm:w-[360px]"
             />
           </div>
@@ -203,11 +252,12 @@ export function PixelFrameEditorModal({
               {/* Tool Buttons */}
               <div className="space-y-1.5">
                 <span className="text-[11px] font-semibold text-slate-400 uppercase">绘制工具</span>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   {(
                     [
                       { id: 'pencil', label: '画笔', icon: Pencil },
                       { id: 'eraser', label: '橡皮', icon: Eraser },
+                      { id: 'inpaint', label: '修复笔', icon: Sparkles },
                       { id: 'eyedropper', label: '吸管', icon: Pipette },
                     ] as const
                   ).map((t) => {

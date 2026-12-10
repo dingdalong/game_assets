@@ -2728,3 +2728,403 @@ export function pickActionPeakFrameIndexFromBuffers(
 
   return bestIdx
 }
+
+// ============================================================================
+// Step 5: Exact 2D EDT Pigment Bleed + Anti-Halo Fringe Cleanup + Telea Inpaint
+// ============================================================================
+
+export interface EdtResult {
+  distSq: Float32Array
+  nnX: Int32Array
+  nnY: Int32Array
+}
+
+/**
+ * 1D squared Euclidean Distance Transform via Felzenszwalb-Huttenlocher parabolic lower envelope (O(N)).
+ * Tracks the exact source coordinate `srcIdx` that achieved the minimum squared distance.
+ */
+function edt1D(
+  f: Float32Array,
+  n: number,
+  dOut: Float32Array,
+  argOut: Int32Array,
+  v: Int32Array,
+  z: Float32Array
+): void {
+  let k = 0
+  v[0] = 0
+  z[0] = -Infinity
+  z[1] = Infinity
+  for (let q = 1; q < n; q++) {
+    const fq = f[q]
+    if (fq >= 1e18) continue
+    let s = ((fq + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k])
+    while (s <= z[k]) {
+      k--
+      if (k < 0) break
+      s = ((fq + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k])
+    }
+    k++
+    v[k] = q
+    z[k] = s
+    z[k + 1] = Infinity
+  }
+  k = 0
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++
+    const vk = v[k]
+    const dq = q - vk
+    dOut[q] = dq * dq + f[vk]
+    argOut[q] = vk
+  }
+}
+
+/**
+ * Exact O(W * H) 2D Euclidean Distance Transform to nearest non-zero mask pixel,
+ * returning squared distances and exact `(nnX, nnY)` nearest feature coordinates.
+ */
+export function edtToNonZero(mask: Uint8Array, w: number, h: number): EdtResult {
+  const n = w * h
+  const INF = 1e19
+  const distSq = new Float32Array(n)
+  const nnX = new Int32Array(n)
+  const nnY = new Int32Array(n)
+
+  const colF = new Float32Array(h)
+  const colD = new Float32Array(h)
+  const colArg = new Int32Array(h)
+  const colV = new Int32Array(h)
+  const colZ = new Float32Array(h + 1)
+
+  const midDist = new Float32Array(n)
+  const midY = new Int32Array(n)
+
+  let anySolid = false
+  for (let x = 0; x < w; x++) {
+    let colHas = false
+    for (let y = 0; y < h; y++) {
+      if (mask[y * w + x]) {
+        colF[y] = 0
+        colHas = true
+        anySolid = true
+      } else {
+        colF[y] = INF
+      }
+    }
+    if (!colHas) {
+      for (let y = 0; y < h; y++) {
+        midDist[y * w + x] = INF
+        midY[y * w + x] = y
+      }
+    } else {
+      edt1D(colF, h, colD, colArg, colV, colZ)
+      for (let y = 0; y < h; y++) {
+        midDist[y * w + x] = colD[y]
+        midY[y * w + x] = colArg[y]
+      }
+    }
+  }
+
+  if (!anySolid) {
+    distSq.fill(INF)
+    return { distSq, nnX, nnY }
+  }
+
+  const rowF = new Float32Array(w)
+  const rowD = new Float32Array(w)
+  const rowArg = new Int32Array(w)
+  const rowV = new Int32Array(w)
+  const rowZ = new Float32Array(w + 1)
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w
+    for (let x = 0; x < w; x++) {
+      rowF[x] = midDist[rowOff + x]
+    }
+    edt1D(rowF, w, rowD, rowArg, rowV, rowZ)
+    for (let x = 0; x < w; x++) {
+      const idx = rowOff + x
+      const sx = rowArg[x]
+      distSq[idx] = rowD[x]
+      nnX[idx] = sx
+      nnY[idx] = midY[rowOff + sx]
+    }
+  }
+
+  return { distSq, nnX, nnY }
+}
+
+/**
+ * Pure-TS EDT Transparent RGB Pigment Bleed (`bleed_rgba`):
+ * Copies RGB from the nearest opaque pixel (`alpha > alphaThresh`) into every transparent/semi-transparent
+ * pixel while preserving the exact alpha channel, eliminating GPU bilinear black/white mipmap halos
+ * around HD-2D sprites, scene layers, and UI frames.
+ */
+export function bleedRgbaTransparentPixels(buf: PixelBuffer, alphaThresh = 16): PixelBuffer {
+  const { width: w, height: h, data } = buf
+  const n = w * h
+  const out = clonePixelBuffer(buf)
+  const solid = new Uint8Array(n)
+  let solidCount = 0
+  for (let i = 0; i < n; i++) {
+    if (data[i * 4 + 3] > alphaThresh) {
+      solid[i] = 1
+      solidCount++
+    }
+  }
+  if (solidCount === 0 || solidCount === n) return out
+
+  const { nnX, nnY } = edtToNonZero(solid, w, h)
+  for (let i = 0; i < n; i++) {
+    const dp = i * 4
+    if (data[dp + 3] <= alphaThresh) {
+      const sp = (nnY[i] * w + nnX[i]) * 4
+      out.data[dp] = data[sp]
+      out.data[dp + 1] = data[sp + 1]
+      out.data[dp + 2] = data[sp + 2]
+    }
+  }
+  return out
+}
+
+/**
+ * Clean faint alpha fringe dust (`<= alphaCut`) and decontaminate semi-transparent anti-aliased
+ * border RGB by bleeding pure interior pigment (`>= coreAlpha`) outward via exact EDT.
+ */
+export function cleanFringeBleed(
+  buf: PixelBuffer,
+  alphaCut = 10,
+  coreAlpha = 180
+): PixelBuffer {
+  const out = clonePixelBuffer(buf)
+  const { width: w, height: h, data } = out
+  const n = w * h
+  const core = new Uint8Array(n)
+  let coreCount = 0
+  for (let i = 0; i < n; i++) {
+    const o = i * 4
+    if (data[o + 3] <= alphaCut) {
+      data[o] = 0
+      data[o + 1] = 0
+      data[o + 2] = 0
+      data[o + 3] = 0
+    } else if (data[o + 3] >= coreAlpha) {
+      core[i] = 1
+      coreCount++
+    }
+  }
+  if (coreCount === 0) return out
+  const { nnX, nnY } = edtToNonZero(core, w, h)
+  for (let i = 0; i < n; i++) {
+    const dp = i * 4
+    const a = data[dp + 3]
+    if (a < coreAlpha) {
+      const sp = (nnY[i] * w + nnX[i]) * 4
+      data[dp] = data[sp]
+      data[dp + 1] = data[sp + 1]
+      data[dp + 2] = data[sp + 2]
+    }
+  }
+  return out
+}
+
+function solveEikonal(t1: number, t2: number): number {
+  const INF = 1e9
+  if (t1 >= INF && t2 >= INF) return INF
+  if (t1 >= INF) return t2 + 1
+  if (t2 >= INF) return t1 + 1
+  const diff = Math.abs(t1 - t2)
+  if (diff >= 1) {
+    return Math.min(t1, t2) + 1
+  }
+  return 0.5 * (t1 + t2 + Math.sqrt(2 - diff * diff))
+}
+
+/**
+ * Pure-TS Fast Marching Telea Inpaint (matching OpenCV `INPAINT_TELEA` & `live2d-forge/packages/cv/src/inpaint.pion`).
+ * Smoothly reconstructs masked small holes/artifacts (`mask[idx] !== 0`) from surrounding known opaque pixels
+ * at $0 directly in the browser or Node!
+ */
+export function inpaintTelea(
+  buf: PixelBuffer,
+  mask: Uint8Array,
+  radius = 4
+): PixelBuffer {
+  const { width: w, height: h } = buf
+  const n = w * h
+  const rad = Math.max(1, Math.round(radius))
+  const out = clonePixelBuffer(buf)
+  const INF = 1e9
+
+  // flag: 0 = KNOWN, 1 = BAND, 2 = INSIDE
+  const flag = new Uint8Array(n)
+  const dist = new Float64Array(n)
+  const heapKeys: number[] = []
+  const heapIdxs: number[] = []
+
+  const heapPush = (key: number, idx: number) => {
+    heapKeys.push(key)
+    heapIdxs.push(idx)
+    let i = heapKeys.length - 1
+    while (i > 0) {
+      const p = (i - 1) >> 1
+      if (heapKeys[p] <= heapKeys[i]) break
+      const tk = heapKeys[p]
+      const ti = heapIdxs[p]
+      heapKeys[p] = heapKeys[i]
+      heapIdxs[p] = heapIdxs[i]
+      heapKeys[i] = tk
+      heapIdxs[i] = ti
+      i = p
+    }
+  }
+
+  const heapPop = (): number => {
+    const top = heapIdxs[0]
+    const lastK = heapKeys.pop()!
+    const lastI = heapIdxs.pop()!
+    const len = heapKeys.length
+    if (len > 0) {
+      heapKeys[0] = lastK
+      heapIdxs[0] = lastI
+      let i = 0
+      while (true) {
+        const l = i * 2 + 1
+        const r = l + 1
+        let best = i
+        if (l < len && heapKeys[l] < heapKeys[best]) best = l
+        if (r < len && heapKeys[r] < heapKeys[best]) best = r
+        if (best === i) break
+        const tk = heapKeys[i]
+        const ti = heapIdxs[i]
+        heapKeys[i] = heapKeys[best]
+        heapIdxs[i] = heapIdxs[best]
+        heapKeys[best] = tk
+        heapIdxs[best] = ti
+        i = best
+      }
+    }
+    return top
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (mask[i]) {
+      flag[i] = 2
+      dist[i] = INF
+    }
+  }
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    for (let x = 0; x < w; x++) {
+      const idx = row + x
+      if (flag[idx] !== 2) continue
+      const adj =
+        (x > 0 && flag[idx - 1] === 0) ||
+        (x + 1 < w && flag[idx + 1] === 0) ||
+        (y > 0 && flag[idx - w] === 0) ||
+        (y + 1 < h && flag[idx + w] === 0)
+      if (adj) {
+        flag[idx] = 1
+        dist[idx] = 0
+        heapPush(0, idx)
+      }
+    }
+  }
+
+  const r2 = rad * rad
+  while (heapIdxs.length > 0) {
+    const idx = heapPop()
+    if (flag[idx] === 0) continue
+    flag[idx] = 0
+    const cx = idx % w
+    const cy = (idx - cx) / w
+
+    const gx =
+      cx > 0 && cx + 1 < w && flag[idx - 1] === 0 && flag[idx + 1] === 0
+        ? (dist[idx + 1] - dist[idx - 1]) * 0.5
+        : cx > 0 && flag[idx - 1] === 0
+          ? dist[idx] - dist[idx - 1]
+          : cx + 1 < w && flag[idx + 1] === 0
+            ? dist[idx + 1] - dist[idx]
+            : 0
+
+    const gy =
+      cy > 0 && cy + 1 < h && flag[idx - w] === 0 && flag[idx + w] === 0
+        ? (dist[idx + w] - dist[idx - w]) * 0.5
+        : cy > 0 && flag[idx - w] === 0
+          ? dist[idx] - dist[idx - w]
+          : cy + 1 < h && flag[idx + w] === 0
+            ? dist[idx + w] - dist[idx]
+            : 0
+
+    let sr = 0
+    let sg = 0
+    let sb = 0
+    let sa = 0
+    let sw = 0
+    const y0 = Math.max(0, cy - rad)
+    const y1 = Math.min(h - 1, cy + rad)
+    const x0 = Math.max(0, cx - rad)
+    const x1 = Math.min(w - 1, cx + rad)
+
+    for (let ny = y0; ny <= y1; ny++) {
+      const dy = cy - ny
+      const nrow = ny * w
+      for (let nx = x0; nx <= x1; nx++) {
+        const nidx = nrow + nx
+        if (flag[nidx] === 0 && nidx !== idx) {
+          const dx = cx - nx
+          const d2 = dx * dx + dy * dy
+          if (d2 <= r2) {
+            const d = Math.sqrt(d2)
+            const dir = Math.abs(dx * gx + dy * gy) / d
+            const wDir = dir > 1e-6 ? dir : 1e-6
+            const wDst = 1 / (d2 + 1e-6)
+            const wLev = 1 / (1 + Math.abs(dist[idx] - dist[nidx]))
+            const wt = wDir * wDst * wLev
+            const sp = nidx * 4
+            const na = out.data[sp + 3]
+            if (na > 8) {
+              sr += out.data[sp] * wt
+              sg += out.data[sp + 1] * wt
+              sb += out.data[sp + 2] * wt
+              sa += na * wt
+              sw += wt
+            }
+          }
+        }
+      }
+    }
+
+    if (sw > 0) {
+      const dp = idx * 4
+      out.data[dp] = Math.min(255, Math.max(0, Math.round(sr / sw)))
+      out.data[dp + 1] = Math.min(255, Math.max(0, Math.round(sg / sw)))
+      out.data[dp + 2] = Math.min(255, Math.max(0, Math.round(sb / sw)))
+      out.data[dp + 3] = Math.min(255, Math.max(0, Math.round(sa / sw)))
+    }
+
+    const nxs = [cx - 1, cx + 1, cx, cx]
+    const nys = [cy, cy, cy - 1, cy + 1]
+    for (let k = 0; k < 4; k++) {
+      const ux = nxs[k]
+      const uy = nys[k]
+      if (ux < 0 || ux >= w || uy < 0 || uy >= h) continue
+      const uidx = uy * w + ux
+      if (flag[uidx] === 0) continue
+      const txL = ux > 0 && flag[uidx - 1] === 0 ? dist[uidx - 1] : INF
+      const txR = ux + 1 < w && flag[uidx + 1] === 0 ? dist[uidx + 1] : INF
+      const tyU = uy > 0 && flag[uidx - w] === 0 ? dist[uidx - w] : INF
+      const tyD = uy + 1 < h && flag[uidx + w] === 0 ? dist[uidx + w] : INF
+      const nt = solveEikonal(Math.min(txL, txR), Math.min(tyU, tyD))
+      if (nt < dist[uidx]) {
+        dist[uidx] = nt
+        flag[uidx] = 1
+        heapPush(nt, uidx)
+      }
+    }
+  }
+
+  return out
+}
