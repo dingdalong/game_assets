@@ -52,6 +52,7 @@ import {
 import {
   buildOmniWalkPrompt,
   composeIdentityRefSheetPngBuffer,
+  computeAdaptiveVideoSquareCrop,
   normalizeOuterChromaDataUrl,
   padSquareAnchorTo16x9PngBuffer,
   selectBestWalkCycleIndices,
@@ -98,6 +99,7 @@ import {
   DIRECTIONS_8,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
+  resolveActionCanvasScale,
   estimateVideoUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
@@ -3751,5 +3753,92 @@ Frame Time: 0.1
     const pxYSpread = Math.max(...pxBoots.map((b) => b.maxY)) - Math.min(...pxBoots.map((b) => b.maxY))
     expect(pxCxSpread).toBe(0)
     expect(pxYSpread).toBe(0)
+  })
+
+  it('adaptive 16:9 video square crop preserves wide spears/slash VFX & 2x expanded canvas prevents clamping', () => {
+    // 1. Helper to build a synthetic 1280x720 compressed-green-screen PNG frame
+    const make16x9Png = (fgMinX: number, fgMaxX: number): PNG => {
+      const png = new PNG({ width: 1280, height: 720 })
+      for (let y = 0; y < 720; y++) {
+        for (let x = 0; x < 1280; x++) {
+          const p = (y * 1280 + x) * 4
+          const isFg = x >= fgMinX && x <= fgMaxX && y >= 200 && y <= 560
+          png.data[p] = isFg ? 50 : 4
+          png.data[p + 1] = isFg ? 180 : 252
+          png.data[p + 2] = isFg ? 240 : 6
+          png.data[p + 3] = 255
+        }
+      }
+      return png
+    }
+
+    // 1a. Narrow idle/walk inside center square [280..999] -> stays exact 720x720 (zero detail loss)
+    const narrowCrop = computeAdaptiveVideoSquareCrop([make16x9Png(480, 800)], '#00FF00')
+    expect(narrowCrop.clippedIfCenterCropped).toBe(false)
+    expect(narrowCrop.squareSide).toBe(720)
+    expect(narrowCrop.padHex).toBe('#04fc06')
+
+    // 1b. Wide spear thrust + crescent VFX reaching x=1090 (86px past center square right edge 999)
+    const wideCrop = computeAdaptiveVideoSquareCrop(
+      [make16x9Png(500, 780), make16x9Png(264, 1090)],
+      '#00FF00'
+    )
+    expect(wideCrop.clippedIfCenterCropped).toBe(true)
+    expect(wideCrop.squareSide).toBeGreaterThanOrEqual(940)
+    expect(wideCrop.squareSide).toBeLessThanOrEqual(1280)
+    expect(wideCrop.squareSide % 2).toBe(0)
+
+    // 2. Action canvas scale defaults & explicit 1x / 1.5x / 2x overrides
+    expect(resolveActionCanvasScale('walk')).toBe(1)
+    expect(resolveActionCanvasScale('idle')).toBe(1)
+    expect(resolveActionCanvasScale('attack')).toBe(1.5)
+    expect(resolveActionCanvasScale('cast', undefined, 'wide_attack')).toBe(1.5)
+    expect(resolveActionCanvasScale('attack', { attack: 2 })).toBe(2)
+    expect(resolveActionCanvasScale('attack', { attack: 1 })).toBe(1)
+
+    // 3. Process wide spear+slash attack frame at fixedTargetBodyPx=160 on 1x (256px) vs 2x (512px)
+    const wideRaw = createPixelBuffer(768, 768)
+    fillRect(wideRaw, 0, 0, 768, 768, '#00FF00')
+    // Character core body: 100px wide × 240px tall centered around x=340..440, y=280..520
+    fillRect(wideRaw, 340, 280, 100, 240, '#334477')
+    // Extended glowing spear + crescent VFX reaching right from x=440..720 (total foreground width = 540px!)
+    fillRect(wideRaw, 180, 340, 160, 80, '#B91C1C') // flowing cape behind
+    fillRect(wideRaw, 440, 360, 280, 40, '#38BDF8') // spear shaft + crescent arc tip
+
+    const baseCfg = {
+      outputMode: 'hd_smooth' as const,
+      removeBackground: true,
+      chromaHex: '#00FF00' as const,
+      chromaTolerance: 70,
+      despillStrength: 60,
+      quantizeToGrid: false,
+      targetSize: 256,
+      sampleMethod: 'majority' as const,
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: true,
+      footMarginPx: 4,
+      addOutline: false,
+      outlineColor: '#1E1C2A',
+    }
+
+    const res1x = processSpriteBatch([wideRaw], baseCfg, ['E'], { fixedTargetBodyPx: 160 })
+    expect(res1x.scaleClamped).toBe(true)
+
+    const res2x = processSpriteBatch(
+      [wideRaw],
+      { ...baseCfg, targetSize: 512 },
+      ['E'],
+      { fixedTargetBodyPx: 160 }
+    )
+    expect(res2x.scaleClamped).toBe(false)
+    const bbox2x = getOpaqueBBox(res2x.frames[0])
+    expect(bbox2x).not.toBeNull()
+    // Character body stays locked ~160px tall (240px raw * 160/240 = 160px) and full 360px spear+cape span fits cleanly inside 512px!
+    expect(bbox2x!.height).toBeGreaterThanOrEqual(156)
+    expect(bbox2x!.height).toBeLessThanOrEqual(164)
+    expect(bbox2x!.width).toBeGreaterThan(330)
+    expect(bbox2x!.minX).toBeGreaterThan(2)
+    expect(bbox2x!.maxX).toBeLessThan(509)
   })
 })

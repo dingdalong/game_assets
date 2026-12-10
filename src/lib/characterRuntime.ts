@@ -11,6 +11,7 @@ import {
   DIRECTIONS_8,
   MIRROR_SOURCE,
   computeCanonicalBodyPx,
+  resolveActionCanvasScale,
   resolveWorldMetrics,
   type ActionType,
   type CharacterConfig,
@@ -56,7 +57,7 @@ export interface PlayableCharacterRuntime {
   canonicalBodyPx: number
   /** WorldMetricsSpec used to lock character body scale */
   worldMetrics: WorldMetricsSpec
-  /** Per-action frame size (supports 1.5x expanded combat canvases while preserving identical body height) */
+  /** Per-action frame size (supports 1.5x/2x expanded combat canvases while preserving identical body height) */
   actionFrameSizes: Record<PreviewActionState, number>
   pools: Record<PreviewActionState, PlayableActionPool>
 }
@@ -198,7 +199,7 @@ export function buildPlayableCharacterRuntime(params: {
     const hasFrames = Boolean(
       rawMap && Object.values(rawMap).some((arr) => arr && arr.length > 0)
     )
-    const scaleMult = config.actionCanvasScales?.[state] === 1.5 ? 1.5 : 1
+    const scaleMult = resolveActionCanvasScale(state, config.actionCanvasScales)
     const stateTargetSize = Math.round(resolvedProcess.targetSize * scaleMult)
     actionFrameSizes[state] = hasFrames ? stateTargetSize : resolvedProcess.targetSize
     const stateProcess: PixelProcessConfig =
@@ -341,7 +342,7 @@ export function drawCharacterFrameOnCanvas(
     showHitbox = false,
   } = params
 
-  // If this action uses an expanded 1.5x square canvas (e.g. wide sword slash 384px vs standard 256px),
+  // If this action uses an expanded 1.5x/2x square canvas (e.g. wide spear/slash 384px or 512px vs standard 256px),
   // scale draw box proportionally so the character's physical head-to-foot body size stays 100% locked!
   const spriteRatio = sprite && frameSize > 0 ? sprite.width / frameSize : 1
   const effDrawW = drawW * spriteRatio

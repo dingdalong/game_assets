@@ -16,6 +16,7 @@ import {
   normalizeHexColor,
   normalizePinnedActions,
   pickHydratedProjectView,
+  resolveActionCanvasScale,
   resolveWorldMetrics,
   stylePackToLegacyCharacterStyle,
   type ActionType,
@@ -1107,14 +1108,15 @@ export default function App() {
 
   const resolveActionProcessConfig = useCallback(
     (action: ActionType): PixelProcessConfig => {
-      const mult = config.actionCanvasScales?.[action] === 1.5 ? 1.5 : 1
+      const meta = motionCatalog.find((m) => m.id === action)
+      const mult = resolveActionCanvasScale(action, config.actionCanvasScales, meta?.framingProfile)
       if (mult === 1) return resolvedProcessConfig
       return {
         ...resolvedProcessConfig,
         targetSize: Math.round(resolvedProcessConfig.targetSize * mult),
       }
     },
-    [config.actionCanvasScales, resolvedProcessConfig]
+    [config.actionCanvasScales, motionCatalog, resolvedProcessConfig]
   )
 
   const resolveActionFrameCount = useCallback(
@@ -1491,6 +1493,7 @@ export default function App() {
         actionType: act,
         masterSheet: composeSpriteSheet(DIRECTIONS_8.map((d) => built.framesByDir[d])),
         framesByDir: built.framesByDir,
+        frameSize: resolveActionProcessConfig(act).targetSize,
         frameCount: resolveActionFrameCount(act),
         fps: actionFps[act] ?? meta?.recommendedFps ?? 10,
         loop,
@@ -1921,7 +1924,7 @@ export default function App() {
       bible,
       masterSheet: syncMasterSheet,
       framesByDir: activeProcessed.framesByDir,
-      frameSize: processConfig.targetSize,
+      frameSize: resolveActionProcessConfig(activeAction).targetSize,
       frameCount: config.walkFrameCount,
       fps: actionFps[activeAction] ?? 10,
       actionType: activeAction,

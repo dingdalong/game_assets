@@ -279,6 +279,8 @@ export interface ExportActionPayload {
   actionType: ActionType
   masterSheet: PixelBuffer
   framesByDir: Record<Direction8, PixelBuffer[]>
+  /** Optional per-action square cell size (supports 1.5x/2x expanded attack sheets alongside 1x walk/idle) */
+  frameSize?: number
   frameCount: number
   fps: number
   loop?: boolean
@@ -312,7 +314,7 @@ export async function exportFullAssetBundleZip(params: {
   const slug = slugifyName(characterName)
 
   const allActions: ExportActionPayload[] = [
-    { actionType, masterSheet, framesByDir, frameCount, fps, loop },
+    { actionType, masterSheet, framesByDir, frameSize, frameCount, fps, loop },
     ...extraActions.filter((a) => a.actionType !== actionType),
   ]
   const multiAction = allActions.length > 1
@@ -321,13 +323,14 @@ export async function exportFullAssetBundleZip(params: {
 
   const sheetSpecs: MultiActionSheetSpec[] = []
   for (const act of allActions) {
+    const actFrameSize = act.frameSize ?? act.framesByDir.S?.[0]?.width ?? frameSize
     const sheetFilename = multiAction
-      ? `${slug}_${act.actionType}_8dir_${frameSize}px.png`
-      : `${slug}_8dir_${frameSize}px.png`
+      ? `${slug}_${act.actionType}_8dir_${actFrameSize}px.png`
+      : `${slug}_8dir_${actFrameSize}px.png`
     sheetSpecs.push({
       actionType: act.actionType,
       sheetFilename,
-      frameSize,
+      frameSize: actFrameSize,
       frameCount: act.frameCount,
       fps: act.fps,
       loop: act.loop ?? true,
@@ -340,7 +343,7 @@ export async function exportFullAssetBundleZip(params: {
     const atlas = buildAtlasJson({
       characterName,
       sheetFilename,
-      frameSize,
+      frameSize: actFrameSize,
       frameCount: act.frameCount,
       fps: act.fps,
       actionType: act.actionType,
@@ -438,21 +441,19 @@ export async function buildSyncExportFiles(params: {
 
   const slug = slugifyName(characterName)
   const allActions: ExportActionPayload[] = [
-    { actionType, masterSheet, framesByDir, frameCount, fps, loop },
+    { actionType, masterSheet, framesByDir, frameSize, frameCount, fps, loop },
     ...extraActions.filter((a) => a.actionType !== actionType),
   ]
-  const multiAction = allActions.length > 1
   const files: SyncExportFilePayload[] = []
   const sheetSpecs: MultiActionSheetSpec[] = []
 
   for (const act of allActions) {
-    const sheetFilename = multiAction
-      ? `${slug}_${act.actionType}_8dir_${frameSize}px.png`
-      : `${slug}_${act.actionType}_8dir_${frameSize}px.png`
+    const actFrameSize = act.frameSize ?? act.framesByDir.S?.[0]?.width ?? frameSize
+    const sheetFilename = `${slug}_${act.actionType}_8dir_${actFrameSize}px.png`
     sheetSpecs.push({
       actionType: act.actionType,
       sheetFilename,
-      frameSize,
+      frameSize: actFrameSize,
       frameCount: act.frameCount,
       fps: act.fps,
       loop: act.loop ?? true,
@@ -469,7 +470,7 @@ export async function buildSyncExportFiles(params: {
       const atlas = buildAtlasJson({
         characterName,
         sheetFilename,
-        frameSize,
+        frameSize: actFrameSize,
         frameCount: act.frameCount,
         fps: act.fps,
         actionType: act.actionType,

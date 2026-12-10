@@ -185,14 +185,17 @@ export function StudioInspectorPanel({
       fps,
       actionType: activeAction,
       loop: isActiveLooping,
-      extraActions: extraExportActions.map((a) => ({
-        actionType: a.actionType,
-        sheetFilename: `${slug}_${a.actionType}_8dir_${frameSize}px.png`,
-        frameSize,
-        frameCount: a.frameCount,
-        fps: a.fps,
-        loop: a.loop,
-      })),
+      extraActions: extraExportActions.map((a) => {
+        const actSize = a.frameSize ?? a.framesByDir.S?.[0]?.width ?? frameSize
+        return {
+          actionType: a.actionType,
+          sheetFilename: `${slug}_${a.actionType}_8dir_${actSize}px.png`,
+          frameSize: actSize,
+          frameCount: a.frameCount,
+          fps: a.fps,
+          loop: a.loop,
+        }
+      }),
     })
     triggerDownloadBlob(
       new Blob([tres], { type: 'text/plain;charset=utf-8' }),

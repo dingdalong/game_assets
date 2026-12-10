@@ -646,8 +646,21 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
     }
   }
 
-  // Top-down: find first sustained row >= 25% of max body width (skips thin spear/staff shafts)
-  const headThr = Math.max(3, Math.floor(maxRowWidth * 0.25))
+  // Use 55th-percentile non-zero row width as the robust body-width reference instead of raw maxRowWidth:
+  // immune to both thin upright spears/sparkles (bottom tail) AND ultra-wide horizontal attack thrusts /
+  // billowing capes / crescent slash VFX (top outlier tail) that would otherwise raise headThr above the head!
+  const nonZeroWidths: number[] = []
+  for (let i = 0; i < rowCounts.length; i++) {
+    if (rowCounts[i] > 0) nonZeroWidths.push(rowCounts[i])
+  }
+  nonZeroWidths.sort((a, b) => a - b)
+  const refRowWidth =
+    nonZeroWidths.length > 0
+      ? nonZeroWidths[Math.min(nonZeroWidths.length - 1, Math.floor(nonZeroWidths.length * 0.55))]
+      : maxRowWidth
+
+  // Top-down: find first sustained row >= 25% of reference body width (skips thin spear/staff shafts)
+  const headThr = Math.max(3, Math.floor(refRowWidth * 0.25))
   let coreMinY = totalBBox.minY
   for (let i = 0; i < rowCounts.length - 1; i++) {
     if (rowCounts[i] >= headThr && rowCounts[i + 1] >= headThr) {
@@ -656,9 +669,9 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
     }
   }
 
-  // Bottom-up: find last sustained row >= 7% of max body width (skips tiny ~3% dangling weapon tips
+  // Bottom-up: find last sustained row >= 7% of reference body width (skips tiny ~3% dangling weapon tips
   // below boots while always catching a single planted boot during high-knee front/back strides)
-  const footThr = Math.max(2, Math.floor(maxRowWidth * 0.07))
+  const footThr = Math.max(2, Math.floor(refRowWidth * 0.07))
   let coreMaxY = totalBBox.maxY
   for (let i = rowCounts.length - 1; i >= 1; i--) {
     if (rowCounts[i] >= footThr && rowCounts[i - 1] >= footThr) {

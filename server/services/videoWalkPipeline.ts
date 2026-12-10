@@ -381,15 +381,118 @@ export function composeIdentityRefSheetPngBuffer(params: {
 }
 
 /**
+ * Probe foreground horizontal bounds across sampled frames of an MP4 video so wide weapons,
+ * spears, or slash VFX that extend past the center `height x height` square are NEVER clipped.
+ * Returns the symmetric centered square side (`[height .. width]`) plus corner background hex.
+ */
+export function computeAdaptiveVideoSquareCrop(
+  fullFrames: PNG[],
+  fallbackChromaHex: string
+): {
+  videoWidth: number
+  videoHeight: number
+  squareSide: number
+  padHex: string
+  clippedIfCenterCropped: boolean
+} {
+  const first = fullFrames[0]
+  if (!first) {
+    return {
+      videoWidth: 1280,
+      videoHeight: 720,
+      squareSide: 720,
+      padHex: fallbackChromaHex,
+      clippedIfCenterCropped: false,
+    }
+  }
+  const vw = first.width
+  const vh = first.height
+  if (vw <= vh) {
+    return {
+      videoWidth: vw,
+      videoHeight: vh,
+      squareSide: vw,
+      padHex: fallbackChromaHex,
+      clippedIfCenterCropped: false,
+    }
+  }
+
+  // Sample exact corner chroma pixel from frame 0 so top/bottom pad blends seamlessly with compressed MP4 green screen
+  const cornerIdx = (4 * vw + 4) * 4
+  const bgR = first.data[cornerIdx]
+  const bgG = first.data[cornerIdx + 1]
+  const bgB = first.data[cornerIdx + 2]
+  const toHex2 = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0')
+  const padHex = `#${toHex2(bgR)}${toHex2(bgG)}${toHex2(bgB)}`
+
+  const centerX = vw / 2
+  const centerSqLeft = Math.floor((vw - vh) / 2)
+  const centerSqRight = centerSqLeft + vh - 1
+  const step = Math.max(1, Math.floor(fullFrames.length / 12))
+  let minX = vw
+  let maxX = -1
+
+  for (let i = 0; i < fullFrames.length; i += step) {
+    const f = fullFrames[i]
+    for (let y = 4; y < vh - 4; y += 2) {
+      const rowOff = y * vw
+      for (let x = 4; x < vw - 4; x += 2) {
+        const p = (rowOff + x) * 4
+        if (f.data[p + 3] < 128) continue
+        const dist = Math.hypot(f.data[p] - bgR, f.data[p + 1] - bgG, f.data[p + 2] - bgB)
+        if (dist > 68) {
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+        }
+      }
+    }
+  }
+
+  if (maxX < minX) {
+    return {
+      videoWidth: vw,
+      videoHeight: vh,
+      squareSide: vh,
+      padHex,
+      clippedIfCenterCropped: false,
+    }
+  }
+
+  const clippedIfCenterCropped = minX < centerSqLeft + 8 || maxX > centerSqRight - 8
+  const safetyMargin = Math.max(16, Math.round(vh * 0.035))
+  const neededHalfW = Math.max(
+    vh / 2,
+    centerX - Math.max(0, minX - safetyMargin),
+    Math.min(vw, maxX + safetyMargin) - centerX
+  )
+  // Keep even pixel count for ffmpeg crop/pad filter cleanliness
+  const rawSide = Math.min(vw, Math.max(vh, Math.ceil(neededHalfW * 2)))
+  const squareSide = rawSide % 2 === 0 ? rawSide : Math.min(vw, rawSide + 1)
+
+  return {
+    videoWidth: vw,
+    videoHeight: vh,
+    squareSide,
+    padHex,
+    clippedIfCenterCropped,
+  }
+}
+
+/**
  * Decode an MP4 buffer into centered square PNG frames using the bundled `ffmpeg-static` binary.
- * Crops the centered `height x height` square from 16:9 video and scales to `outSize x outSize`.
+ * Automatically probes 16:9 foreground bounds first:
+ * - Standard narrow motions (`idle`/`walk`): exact centered `height x height` square (maximum detail).
+ * - Wide weapons/VFX extending past center square (`attack`/`cast`/etc.): dynamically widens the
+ *   square crop up to full `width x width` (letterbox-padded with exact corner chroma color) so
+ *   spears, swords, and slash arcs are NEVER clipped!
  */
 export function decodeVideoToSquareFrames(
   mp4Buffer: Buffer,
-  options?: { fps?: number; outSize?: number }
+  options?: { fps?: number; outSize?: number; chromaHex?: string; preferWide?: boolean }
 ): PNG[] {
   const fps = options?.fps ?? 24
-  const outSize = options?.outSize ?? 384
+  const baseOutSize = options?.outSize ?? 384
+  const chromaHex = options?.chromaHex || '#00FF00'
   const bin = ffmpegPath
   if (!bin || !fs.existsSync(bin)) {
     throw new Error('ffmpeg-static 二进制不存在，请运行 npm install ffmpeg-static。')
@@ -400,9 +503,35 @@ export function decodeVideoToSquareFrames(
     const inPath = path.join(tmpDir, 'input.mp4')
     fs.writeFileSync(inPath, mp4Buffer)
 
+    // Pass 1 (ultra-fast probe at 8fps): detect whether weapons/VFX exceed the center 1:1 square
+    const probePattern = path.join(tmpDir, 'probe_%04d.png')
+    execFileSync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', 'fps=8', probePattern], {
+      stdio: 'pipe',
+    })
+    const probeFiles = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.startsWith('probe_') && f.endsWith('.png'))
+      .sort()
+    const probePngs = probeFiles.map((f) => PNG.sync.read(fs.readFileSync(path.join(tmpDir, f))))
+    const adaptive = computeAdaptiveVideoSquareCrop(probePngs, chromaHex)
+
+    const isExpanded = adaptive.squareSide > adaptive.videoHeight
+    const targetOutSize = isExpanded ? Math.max(baseOutSize, 768) : baseOutSize
     const outPattern = path.join(tmpDir, 'frame_%04d.png')
-    // Crop exact center square (matches padSquareAnchorTo16x9PngBuffer framing) and downscale cleanly
-    const filter = `fps=${fps},crop=ih:ih:(iw-ih)/2:0,scale=${outSize}:${outSize}:flags=area`
+
+    let filter: string
+    if (isExpanded) {
+      const side = adaptive.squareSide
+      const cropX = Math.max(0, Math.floor((adaptive.videoWidth - side) / 2))
+      const padTop = Math.max(0, Math.floor((side - adaptive.videoHeight) / 2))
+      const hexColor = `0x${adaptive.padHex.replace(/^#/, '')}`
+      // Crop wide band around center, pad top & bottom with exact video corner chroma into square, then downscale cleanly
+      filter = `fps=${fps},crop=${side}:${adaptive.videoHeight}:${cropX}:0,pad=${side}:${side}:0:${padTop}:color=${hexColor},scale=${targetOutSize}:${targetOutSize}:flags=area`
+    } else {
+      // Exact centered height x height square (matches standard padSquareAnchorTo16x9PngBuffer framing)
+      filter = `fps=${fps},crop=ih:ih:(iw-ih)/2:0,scale=${targetOutSize}:${targetOutSize}:flags=area`
+    }
+
     execFileSync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', filter, outPattern], {
       stdio: 'pipe',
     })
@@ -1274,7 +1403,12 @@ export async function generateOmniWalkStrip(params: {
   }
 
   const mp4Buffer = Buffer.from(video.data, 'base64')
-  const decodedFrames = decodeVideoToSquareFrames(mp4Buffer, { fps: 24, outSize: cellSize })
+  const decodedFrames = decodeVideoToSquareFrames(mp4Buffer, {
+    fps: 24,
+    outSize: cellSize,
+    chromaHex,
+    preferWide: framingProfile === 'wide_attack',
+  })
   if (decodedFrames.length < 2) {
     throw new Error(`解码 ${direction} 方向视频失败：有效帧数不足（${decodedFrames.length}）。`)
   }
@@ -1291,7 +1425,8 @@ export async function generateOmniWalkStrip(params: {
         )
       : selectOneshotActionIndices(decodedFrames, targetFrameCount, chromaHex, loopMode)
   const chosenFrames = cycleMeta.selectedIndices.map((idx) => decodedFrames[idx])
-  const stripBuf = stitchPngFramesHorizontal(chosenFrames, cellSize)
+  const effectiveCellSize = Math.max(cellSize, chosenFrames[0]?.width ?? cellSize)
+  const stripBuf = stitchPngFramesHorizontal(chosenFrames, effectiveCellSize)
 
   return {
     direction,

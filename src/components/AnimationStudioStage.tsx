@@ -58,6 +58,7 @@ import {
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
   MOTION_RENDER_STYLE_LABELS_ZH,
+  resolveActionCanvasScale,
   SOURCE_RENDER_LABELS_ZH,
   type ActionType,
   type CharacterBible,
@@ -586,7 +587,12 @@ export function AnimationStudioStage({
     activeMotionMeta?.framingProfile === 'wide_attack' ||
     activeAction === 'attack' ||
     activeScaleClamped
-  const activeCanvasScaleMult = config.actionCanvasScales?.[activeAction] === 1.5 ? 1.5 : 1
+  const activeCanvasScaleMult = resolveActionCanvasScale(
+    activeAction,
+    config.actionCanvasScales,
+    activeMotionMeta?.framingProfile
+  )
+  const effectiveActionFrameSize = Math.round(frameSize * activeCanvasScaleMult)
   const activeIdlePreset: IdleMotionPreset = config.idleMotionPreset || 'micro_calm'
   const effectiveStdBodyPx =
     standardBodyPx ?? Math.round(processConfig.targetSize * (isHdSmooth ? 0.625 : 0.667))
@@ -1793,7 +1799,11 @@ export function AnimationStudioStage({
                         { mult: 1 as const, label: `标准 ${processConfig.targetSize}px` },
                         {
                           mult: 1.5 as const,
-                          label: `扩宽 ${Math.round(processConfig.targetSize * 1.5)}px · 人物等高`,
+                          label: `扩宽 ${Math.round(processConfig.targetSize * 1.5)}px (1.5×)`,
+                        },
+                        {
+                          mult: 2 as const,
+                          label: `超宽 ${Math.round(processConfig.targetSize * 2)}px (2×)`,
                         },
                       ] as const
                     ).map((opt) => (
@@ -1810,7 +1820,7 @@ export function AnimationStudioStage({
                             },
                           })
                         }
-                        title="宽幅挥剑/长矛横扫可切换到 1.5× 画布格，保证角色人物净高锁死不变的同时完整容纳刀光与武器挥幅（本地 $0）"
+                        title="宽幅长矛/大剑横扫与大范围刀光可切 1.5× 或 2× 扩宽画布，保证角色人物净高锁死不变的同时完整容纳全部挥幅（本地 $0）"
                         className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors ${
                           activeCanvasScaleMult === opt.mult
                             ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
@@ -1821,9 +1831,11 @@ export function AnimationStudioStage({
                       </button>
                     ))}
                   </div>
-                  {activeScaleClamped && activeCanvasScaleMult === 1 && (
+                  {activeScaleClamped && activeCanvasScaleMult < 2 && (
                     <span className="text-[11px] text-amber-300">
-                      检测到武器触边，建议切 1.5× 扩宽画布避免人物被迫缩小
+                      {activeCanvasScaleMult === 1
+                        ? `检测到武器/特效触边，建议切 1.5× 或 2× 扩宽画布避免人物被迫缩小`
+                        : `检测到长武器/刀光仍触边，建议切 2× 超宽画布保住 ${effectiveBodyPx}px 人物原高`}
                     </span>
                   )}
                 </div>
@@ -1893,7 +1905,7 @@ export function AnimationStudioStage({
                   <span aria-hidden="true" className="text-slate-600">
                     →
                   </span>
-                  <span className="text-emerald-300">本地后期 {frameSize}px ($0)</span>
+                  <span className="text-emerald-300">本地后期 {effectiveActionFrameSize}px ($0)</span>
                 </>
               ) : (
                 <>
@@ -1910,7 +1922,7 @@ export function AnimationStudioStage({
                   <span aria-hidden="true" className="text-slate-600">
                     →
                   </span>
-                  <span className="text-emerald-300">本地后期 {frameSize}px ($0)</span>
+                  <span className="text-emerald-300">本地后期 {effectiveActionFrameSize}px ($0)</span>
                 </>
               )}
             </div>
@@ -3209,7 +3221,7 @@ export function AnimationStudioStage({
                   {rawActionFrameSize
                     ? `AI 原帧 ${rawActionFrameSize.width}×${rawActionFrameSize.height}px → `
                     : ''}
-                  本地后期 {frameSize}×{frameSize}px · $0
+                  本地后期 {effectiveActionFrameSize}×{effectiveActionFrameSize}px · $0
                 </span>
                 <span className="text-xs text-slate-400">
                   点缩略图切朝向，点单帧修补；调分辨率/抠图请用右侧「后期精修 ($0)」
@@ -3416,7 +3428,7 @@ export function AnimationStudioStage({
           masterSheet={masterSheet}
           palette={palette}
           frameCount={frameCount}
-          frameSize={frameSize}
+          frameSize={effectiveActionFrameSize}
           fps={fps}
           processConfig={processConfig}
           onProcessConfigChange={onProcessConfigChange}
@@ -3465,8 +3477,8 @@ export function AnimationStudioStage({
             initialPeriodNorm={activeTrimVideo.periodNorm}
             chromaHex={chromaHex}
             processConfig={
-              activeCanvasScaleMult === 1.5
-                ? { ...processConfig, targetSize: Math.round(processConfig.targetSize * 1.5) }
+              activeCanvasScaleMult > 1
+                ? { ...processConfig, targetSize: effectiveActionFrameSize }
                 : processConfig
             }
             fps={fps}

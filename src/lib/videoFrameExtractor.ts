@@ -313,6 +313,129 @@ function selectCycleFramesFromPool(
   }
 }
 
+/**
+ * Probe foreground horizontal span across a widescreen (e.g. 16:9) HTMLVideoElement so
+ * wide weapons, spears, and slash VFX extending outside the center 1:1 square are NEVER clipped!
+ * Returns the exact symmetric square side `[vh .. vw]` and sampled corner chroma RGB fill.
+ */
+async function probeAdaptiveVideoSquareFraming(
+  video: HTMLVideoElement,
+  duration: number,
+  fallbackChromaHex: string
+): Promise<{
+  squareSide: number
+  cropX: number
+  padCss: string
+  expanded: boolean
+}> {
+  const vw = video.videoWidth
+  const vh = video.videoHeight
+  if (vw <= vh) {
+    return { squareSide: vw, cropX: 0, padCss: fallbackChromaHex, expanded: false }
+  }
+
+  const probeW = Math.min(320, vw)
+  const probeH = Math.max(1, Math.round((vh * probeW) / vw))
+  const scaleToOrig = vw / probeW
+  const probeCanvas = document.createElement('canvas')
+  probeCanvas.width = probeW
+  probeCanvas.height = probeH
+  const pCtx = probeCanvas.getContext('2d', { willReadFrequently: true })!
+
+  let bgR = 0
+  let bgG = 255
+  let bgB = 0
+  let bgSampled = false
+  let minPx = probeW
+  let maxPx = -1
+
+  const probeCount = 16
+  for (let i = 0; i < probeCount; i++) {
+    const t = Math.min(duration * 0.96, (duration * 0.92 * i) / Math.max(1, probeCount - 1))
+    await seekVideo(video, t)
+    pCtx.clearRect(0, 0, probeW, probeH)
+    pCtx.drawImage(video, 0, 0, probeW, probeH)
+    const data = pCtx.getImageData(0, 0, probeW, probeH).data
+    if (!bgSampled) {
+      const ci = (2 * probeW + 2) * 4
+      bgR = data[ci]
+      bgG = data[ci + 1]
+      bgB = data[ci + 2]
+      bgSampled = true
+    }
+    for (let y = 2; y < probeH - 2; y++) {
+      const rowOff = y * probeW
+      for (let x = 2; x < probeW - 2; x++) {
+        const p = (rowOff + x) * 4
+        if (data[p + 3] < 128) continue
+        const dist = Math.hypot(data[p] - bgR, data[p + 1] - bgG, data[p + 2] - bgB)
+        if (dist > 64) {
+          if (x < minPx) minPx = x
+          if (x > maxPx) maxPx = x
+        }
+      }
+    }
+  }
+
+  const padCss = `rgb(${bgR}, ${bgG}, ${bgB})`
+  if (maxPx < minPx) {
+    return {
+      squareSide: vh,
+      cropX: Math.floor((vw - vh) / 2),
+      padCss,
+      expanded: false,
+    }
+  }
+
+  const minX = Math.max(0, Math.floor(minPx * scaleToOrig))
+  const maxX = Math.min(vw - 1, Math.ceil((maxPx + 1) * scaleToOrig))
+  const safety = Math.max(16, Math.round(vh * 0.035))
+  const centerX = vw / 2
+  const neededHalfW = Math.max(
+    vh / 2,
+    centerX - Math.max(0, minX - safety),
+    Math.min(vw, maxX + safety) - centerX
+  )
+  const squareSide = Math.min(vw, Math.max(vh, Math.ceil(neededHalfW * 2)))
+  const cropX = Math.max(0, Math.floor((vw - squareSide) / 2))
+  return {
+    squareSide,
+    cropX,
+    padCss,
+    expanded: squareSide > vh,
+  }
+}
+
+function drawAdaptiveVideoSquareFrame(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  outSide: number,
+  framing: { squareSide: number; cropX: number; padCss: string; expanded: boolean }
+) {
+  const vh = video.videoHeight
+  if (!framing.expanded) {
+    const sy = Math.floor((vh - framing.squareSide) / 2)
+    ctx.clearRect(0, 0, outSide, outSide)
+    ctx.drawImage(
+      video,
+      framing.cropX,
+      Math.max(0, sy),
+      framing.squareSide,
+      framing.squareSide,
+      0,
+      0,
+      outSide,
+      outSide
+    )
+    return
+  }
+  ctx.fillStyle = framing.padCss
+  ctx.fillRect(0, 0, outSide, outSide)
+  const dstH = Math.max(1, Math.round((outSide * vh) / framing.squareSide))
+  const dstY = Math.round((outSide - dstH) / 2)
+  ctx.drawImage(video, framing.cropX, 0, framing.squareSide, vh, 0, dstY, outSide, dstH)
+}
+
 export async function extractFramesDetailedFromVideoSource(
   videoSrc: string,
   frameCount: number,
@@ -336,12 +459,14 @@ export async function extractFramesDetailedFromVideoSource(
           return
         }
 
-        const vw = video.videoWidth
-        const vh = video.videoHeight
-        const side = Math.min(vw, vh)
-        const sx = Math.floor((vw - side) / 2)
-        const sy = Math.floor((vh - side) / 2)
-        const outSide = Math.min(384, side)
+        const framing = await probeAdaptiveVideoSquareFraming(
+          video,
+          duration,
+          options?.chromaHex || '#00FF00'
+        )
+        const outSide = framing.expanded
+          ? Math.min(768, framing.squareSide)
+          : Math.min(384, framing.squareSide)
 
         const canvas = document.createElement('canvas')
         canvas.width = outSide
@@ -361,8 +486,7 @@ export async function extractFramesDetailedFromVideoSource(
             const normT = startNorm + (k * periodNorm) / safeCount
             const t = Math.min(duration * 0.98, normT * duration)
             await seekVideo(video, t)
-            ctx.clearRect(0, 0, outSide, outSide)
-            ctx.drawImage(video, sx, sy, side, side, 0, 0, outSide, outSide)
+            drawAdaptiveVideoSquareFrame(ctx, video, outSide, framing)
             const imgData = ctx.getImageData(0, 0, outSide, outSide)
             frames.push({
               width: outSide,
@@ -382,8 +506,7 @@ export async function extractFramesDetailedFromVideoSource(
         for (let i = 0; i < sampleCount; i++) {
           const t = (duration * 0.96 * i) / sampleCount
           await seekVideo(video, t)
-          ctx.clearRect(0, 0, outSide, outSide)
-          ctx.drawImage(video, sx, sy, side, side, 0, 0, outSide, outSide)
+          drawAdaptiveVideoSquareFrame(ctx, video, outSide, framing)
           const imgData = ctx.getImageData(0, 0, outSide, outSide)
           pool.push({
             width: outSide,
@@ -461,12 +584,10 @@ export async function decodeCandidateFilmstripFromVideo(
           return
         }
 
-        const vw = video.videoWidth
-        const vh = video.videoHeight
-        const side = Math.min(vw, vh)
-        const sx = Math.floor((vw - side) / 2)
-        const sy = Math.floor((vh - side) / 2)
-        const outSide = Math.min(512, side)
+        const framing = await probeAdaptiveVideoSquareFraming(video, duration, chromaHex)
+        const outSide = framing.expanded
+          ? Math.min(768, framing.squareSide)
+          : Math.min(512, framing.squareSide)
 
         const fullCanvas = document.createElement('canvas')
         fullCanvas.width = outSide
@@ -488,8 +609,7 @@ export async function decodeCandidateFilmstripFromVideo(
           const timeNorm = (0.96 * i) / Math.max(1, count - 1)
           const timeSec = Math.min(duration * 0.98, timeNorm * duration)
           await seekVideo(video, timeSec)
-          fullCtx.clearRect(0, 0, outSide, outSide)
-          fullCtx.drawImage(video, sx, sy, side, side, 0, 0, outSide, outSide)
+          drawAdaptiveVideoSquareFrame(fullCtx, video, outSide, framing)
           const imgData = fullCtx.getImageData(0, 0, outSide, outSide)
           rawBuffers.push({
             width: outSide,

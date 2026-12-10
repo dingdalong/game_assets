@@ -69,3 +69,11 @@ Verified · Seen: 2× (2026-12-10)
 即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线 `groupGroundMaxY`（仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-018"></a>
+
+### L-018 16:9 视频抽帧严禁硬切中央 1:1 正方形裁掉宽武器/刀光，且 `measureCoreBodySpan` 须用 P55 行宽防水平挥砍误放大人物
+
+Omni 1.2 Flash 返回的 `16:9` 视频（`1280×720`）中，长枪突刺或宽幅弯月刀光常伸出中央 `720×720` 方框外（左右各有近 `200px` 完整绿幕余量）；若后端 `decodeVideoToSquareFrames` 或前端 `videoFrameExtractor.ts` 硬做 `crop=ih:ih:(iw-ih)/2:0`，会直接一刀切掉枪尖与刀光（且后端 `stitchPngFramesHorizontal` 若未跟进 `768px` 会二次邻近缩糊）。同时，在水平宽武器/刀光帧上，单个峰值行的 `maxRowWidth` 会暴涨至躯干宽的 3 倍以上，导致 `measureCoreBodySpan` 的 `headThr = maxRowWidth * 0.25` 高于角色头宽、跳过整个头部并把人物高度误放大 +33%。正确做法：前后端视频抽帧均先快探全片前景水平跨度，超出中央方框时自动扩宽对称方框至全宽并用首帧四角实采绿幕色上下补齐成 `768×768` 正方形（`stitchPngFramesHorizontal` 同步保持 `768px`），`measureCoreBodySpan` 改用非零行宽第 55 百分位（P55）作为稳健躯干参考宽，宽幅动作提供 `1× / 1.5× / 2×` 画布（攻击默认 `1.5×`，导出元数据 Godot `.tres` / Atlas JSON 按单动作真实 `frameSize` 写入），改动后需通过宽武器 16:9 自适应抽帧与 `2×` 锁高单测并在真机 `$0` 重抽现有 MP4 验证无裁切。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 1× (2026-12-10)

@@ -370,6 +370,25 @@ export function pickHydratedProjectView(manifest: ProjectManifest): HydratedProj
   return { step, action, pinnedActions }
 }
 
+export type ActionCanvasScale = 1 | 1.5 | 2
+
+/**
+ * Resolve the expanded square canvas multiplier for an action (`1` / `1.5` / `2`).
+ * Wide weapon/VFX actions (`wide_attack` framing profile or `attack`) default to `1.5×`
+ * when not explicitly overridden so spears, swords, and slash arcs stay unclipped while
+ * `canonicalBodyPx` locks head-to-foot character height identically across all actions.
+ */
+export function resolveActionCanvasScale(
+  action: string,
+  actionCanvasScales?: Record<string, ActionCanvasScale>,
+  framingProfile?: ActionFramingProfile
+): ActionCanvasScale {
+  const raw = actionCanvasScales?.[action]
+  if (raw === 1 || raw === 1.5 || raw === 2) return raw
+  if (framingProfile === 'wide_attack' || action === 'attack') return 1.5
+  return 1
+}
+
 export interface CharacterConfig {
   prompt: string
   style: PixelArtStyle
@@ -403,8 +422,8 @@ export interface CharacterConfig {
   heightScale?: number
   /** Micro-idle amplitude restraint preset ('micro_calm' recommended default vs 'gentle_breeze') */
   idleMotionPreset?: IdleMotionPreset
-  /** Optional per-action expanded square canvas multiplier (e.g. attack: 1.5 -> 384px cell while keeping body height locked!) */
-  actionCanvasScales?: Record<string, 1 | 1.5>
+  /** Optional per-action expanded square canvas multiplier (1 / 1.5 / 2 -> e.g. 256/384/512px cell while keeping body height locked!) */
+  actionCanvasScales?: Record<string, ActionCanvasScale>
 }
 
 /** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
