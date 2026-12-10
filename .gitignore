@@ -8,6 +8,7 @@ styles/
 modular/
 scenes/
 props/
+ui_assets/
 library/
 .cache/
 .agents/experience/

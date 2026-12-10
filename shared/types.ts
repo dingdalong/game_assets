@@ -1664,3 +1664,166 @@ export interface PropIconAsset {
   createdAt: string
   updatedAt: string
 }
+
+// ============================================================================
+// Phase 5: UI Workshop (9-Slice Panels / Buttons / Resource Bars / Action Slots)
+// ============================================================================
+
+export type UiAssetCategory = 'panel' | 'button' | 'bar_frame' | 'slot_frame'
+
+export type UiOutputMode = 'png_rgba' | 'svg_layering'
+
+/** Normalized 9-slice border margins (0.04 .. 0.44 of tightly-cropped asset width/height) */
+export interface NineSliceMargins {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+export const UI_CATEGORY_META: Record<
+  UiAssetCategory,
+  {
+    id: UiAssetCategory
+    label: string
+    shortLabel: string
+    aspectRatio: '1:1' | '4:3' | '16:9'
+    defaultMargins: NineSliceMargins
+    desc: string
+  }
+> = {
+  panel: {
+    id: 'panel',
+    label: '九宫格弹窗 / 对话面板',
+    shortLabel: '九宫格面板',
+    aspectRatio: '4:3',
+    defaultMargins: { left: 0.22, right: 0.22, top: 0.24, bottom: 0.24 },
+    desc: '纯平面 0° 对称四角纹饰 + 干净直边 + 低噪点暗底承字区，支持任意宽高 9-Slice 无损拉伸',
+  },
+  button: {
+    id: 'button',
+    label: '9-Slice 游戏按钮',
+    shortLabel: '游戏按钮',
+    aspectRatio: '16:9',
+    defaultMargins: { left: 0.24, right: 0.24, top: 0.26, bottom: 0.26 },
+    desc: '对称横向圆角/切角牌匾，中部留空承字，本地 $0 自动派生 Normal / Hover / Pressed / Disabled 四态',
+  },
+  bar_frame: {
+    id: 'bar_frame',
+    label: '血条 / 蓝条外框',
+    shortLabel: '血条外框',
+    aspectRatio: '16:9',
+    defaultMargins: { left: 0.16, right: 0.16, top: 0.28, bottom: 0.28 },
+    desc: '横向中空凹槽外框（不烘焙固定红蓝填充），引擎动态叠加血量条与受击白色尾迹',
+  },
+  slot_frame: {
+    id: 'slot_frame',
+    label: '技能栏 / 背包方格槽',
+    shortLabel: '技能/背包槽',
+    aspectRatio: '1:1',
+    defaultMargins: { left: 0.22, right: 0.22, top: 0.22, bottom: 0.22 },
+    desc: '1:1 对称正方形槽位框，低噪点深色槽底，直接承接阶段 2 装备与阶段 4 道具/技能图标',
+  },
+} as const
+
+export interface UiAssetPreset {
+  id: string
+  category: UiAssetCategory
+  label: string
+  desc: string
+  prompt: string
+  paletteNote: string
+}
+
+export const UI_ASSET_PRESETS: readonly UiAssetPreset[] = [
+  // Panels
+  {
+    id: 'rpg_dialog_panel',
+    category: 'panel',
+    label: '圣殿秘银对话框面板',
+    desc: '对称雕花银金四角 + 深蓝夜幕承字底，百搭剧情对话与背包窗口',
+    prompt:
+      '一块对称规整的奇幻 RPG 九宫格弹窗面板：四个边角带有精致克制的秘银与淡金骑士卷草纹包角，四条边框平直均匀无居中凸起装饰，内部为沉静低噪点的深靛蓝半哑光底面，方便叠加白色剧情文字',
+    paletteNote: '深靛夜蓝承字底、冷银边框主体、淡金角饰点缀',
+  },
+  {
+    id: 'parchment_codex_panel',
+    category: 'panel',
+    label: '典雅石木任务面板',
+    desc: '深木边框 + 古典暖棕内衬，适合任务日志与图鉴窗口',
+    prompt:
+      '一块纯平面对称的 RPG 任务书窗口九宫格面板：均匀厚实的深胡桃木与古铜包角边框，四边平直可无缝拉伸，内部为干净低噪点的深暖灰棕纯平底面，零花纹干扰文字',
+    paletteNote: '深暖灰棕底面、深胡桃木框、古铜角饰',
+  },
+  // Buttons
+  {
+    id: 'primary_cta_button',
+    category: 'button',
+    label: '秘银金边主确认按钮',
+    desc: '醒目斜切牌匾按钮，本地自动派生 4 种交互态',
+    prompt:
+      '一枚纯平面正视的奇幻 RPG 横向长条按钮：对称斜切冷银与暖金双层精致边框，左右两端有简洁菱形金属收口，内部为饱满均匀的深海青蓝渐变底面，表面干净无文字、无图标',
+    paletteNote: '深海青蓝按钮底、亮银金边、顶部微弱高光线',
+  },
+  {
+    id: 'secondary_stone_button',
+    category: 'button',
+    label: '沉稳铁灰次级按钮',
+    desc: '适合取消、返回与次级页签切换',
+    prompt:
+      '一枚纯平面正视的奇幻 RPG 横向次级按钮：细密均匀的深钢灰金属切角边框，内部为沉稳炭灰哑光底面，左右完全对称，无任何文字与符号',
+    paletteNote: '深炭灰底面、冷钢灰边框、微弱淡蓝内边线',
+  },
+  // Resource Bars
+  {
+    id: 'hero_hp_bar_frame',
+    category: 'bar_frame',
+    label: '骑士徽记长条血框',
+    desc: '横向镂空长槽 + 对称双端金属护翼，承接动态 HP/MP 填充',
+    prompt:
+      '一条纯平面正视的 RPG 角色横向血条外框组件：左右两端为对称精致的冷银与淡金护翼包头，上下边框细窄平直，中间是一整条干净笔直的深暗空槽轨道，不画任何红色或蓝色填充液体，零数字零文字',
+    paletteNote: '冷银与淡金外框、极暗中空槽底',
+  },
+  // Action Slots
+  {
+    id: 'action_skill_slot',
+    category: 'slot_frame',
+    label: '符文秘银技能方槽',
+    desc: '1:1 对称方格，完美嵌套阶段 4 技能与阶段 2 装备图标',
+    prompt:
+      '一枚纯平面正视的 1:1 正方形奇幻 RPG 技能与背包格框：四边均匀利落的秘银切角边框，四角有细巧金色菱形铆钉点缀，中心为极简深靛暗色凹槽，内部完全空白零图标零数字',
+    paletteNote: '极暗深靛槽底、冷银边框、细巧金角钉',
+  },
+] as const
+
+export interface UiAssetReadabilityAudit {
+  orthographicFlatnessScore: number
+  textContrastScore: number
+  nineSliceReadinessScore: number
+  styleCohesionScore: number
+  passed: boolean
+  summary: string
+  suggestions: string[]
+}
+
+export interface UiAsset {
+  version: 1
+  id: string
+  name: string
+  category: UiAssetCategory
+  outputMode: UiOutputMode
+  aspectRatio: '1:1' | '4:3' | '16:9'
+  prompt: string
+  paletteNote?: string
+  stylePackId: string | null
+  isPixelStyle: boolean
+  file: string
+  imageUrl?: string
+  svgFile?: string
+  svgUrl?: string
+  svgGroupCount?: number
+  sliceMargins: NineSliceMargins
+  lastAudit?: UiAssetReadabilityAudit | null
+  createdAt: string
+  updatedAt: string
+}

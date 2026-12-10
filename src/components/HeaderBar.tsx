@@ -6,8 +6,10 @@ import {
   ChevronDown,
   Compass,
   Contrast,
+  Eye,
   FlaskConical,
   FolderKanban,
+  Frame,
   Gamepad2,
   Gem,
   History,
@@ -35,15 +37,23 @@ import type {
   StylePackSummary,
 } from '@shared/types'
 
-export type StudioModule = 'style' | 'modular' | 'character' | 'scene' | 'prop'
+export type StudioModule = 'style' | 'modular' | 'character' | 'scene' | 'prop' | 'ui'
 export type StudioStep = 'concept' | 'turnaround' | 'studio'
 export type StyleLabStep = 'configure' | 'benchmark' | 'lock'
 export type ModularStep = 'bodies' | 'parts' | 'compose'
 export type SceneStep = 'concept' | 'decompose' | 'playtest'
 export type PropStep = 'create' | 'inspect' | 'export'
+export type UiStep = 'create' | 'preview' | 'export'
 export type SaveIndicatorState = 'demo' | 'saving' | 'saved' | 'error'
 
-const MODULE_ORDER: readonly StudioModule[] = ['style', 'modular', 'character', 'scene', 'prop'] as const
+const MODULE_ORDER: readonly StudioModule[] = [
+  'style',
+  'modular',
+  'character',
+  'scene',
+  'prop',
+  'ui',
+] as const
 
 const CHARACTER_STEPS: {
   id: StudioStep
@@ -105,6 +115,18 @@ const PROP_STEPS: {
   { id: 'export', num: 3, label: '图集与导出', shortLabel: '导出', icon: Archive },
 ]
 
+const UI_STEPS: {
+  id: UiStep
+  num: number
+  label: string
+  shortLabel: string
+  icon: typeof Frame
+}[] = [
+  { id: 'create', num: 1, label: '创作与切线', shortLabel: '创作', icon: Frame },
+  { id: 'preview', num: 2, label: '拉伸与实景HUD', shortLabel: '实景', icon: Eye },
+  { id: 'export', num: 3, label: '引擎主题导出', shortLabel: '导出', icon: Archive },
+]
+
 function formatShortTime(iso?: string | null): string {
   if (!iso) return ''
   try {
@@ -128,6 +150,7 @@ export interface StudioSidebarProps {
   savedProjectCount: number
   sceneCount: number
   propCount: number
+  uiAssetCount: number
   demoMode: boolean
   onToggleDemoMode: (demo: boolean) => void
   status: StudioStatusResponse | null
@@ -154,6 +177,7 @@ export const StudioSidebar = memo(function StudioSidebar({
   savedProjectCount,
   sceneCount,
   propCount,
+  uiAssetCount,
   demoMode,
   onToggleDemoMode,
   status,
@@ -244,6 +268,16 @@ export const StudioSidebar = memo(function StudioSidebar({
       activeClass: 'aria-[selected=true]:bg-rose-500/15 aria-[selected=true]:text-rose-100',
       indicatorClass: 'aria-[selected=true]:before:border-rose-400',
       iconClass: 'text-rose-300',
+    },
+    {
+      id: 'ui',
+      label: 'UI 工坊',
+      subtitle: '九宫格 · 按钮 · HUD',
+      count: uiAssetCount,
+      icon: Frame,
+      activeClass: 'aria-[selected=true]:bg-sky-500/15 aria-[selected=true]:text-sky-100',
+      indicatorClass: 'aria-[selected=true]:before:border-sky-400',
+      iconClass: 'text-sky-300',
     },
   ]
 
@@ -536,6 +570,13 @@ export interface StudioTopBarProps {
   propCount: number
   propFilterStylePackId: string
   onPropFilterStylePackChange: (stylePackId: string) => void
+  // UI Workshop module
+  activeUiStep: UiStep
+  onUiStepChange: (step: UiStep) => void
+  completedUiSteps: Record<UiStep, boolean>
+  uiAssetCount: number
+  uiFilterStylePackId: string
+  onUiFilterStylePackChange: (stylePackId: string) => void
 }
 
 /**
@@ -583,6 +624,12 @@ export const StudioTopBar = memo(function StudioTopBar({
   propCount,
   propFilterStylePackId,
   onPropFilterStylePackChange,
+  activeUiStep,
+  onUiStepChange,
+  completedUiSteps,
+  uiAssetCount,
+  uiFilterStylePackId,
+  onUiFilterStylePackChange,
 }: StudioTopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
@@ -793,6 +840,30 @@ export const StudioTopBar = memo(function StudioTopBar({
               </span>
             </>
           )}
+
+          {activeModule === 'ui' && (
+            <>
+              <label htmlFor="header-ui-style-filter" className="text-[11px] font-medium text-slate-400">
+                绑定画风包
+              </label>
+              <select
+                id="header-ui-style-filter"
+                value={uiFilterStylePackId}
+                onChange={(e) => onUiFilterStylePackChange(e.target.value)}
+                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-sky-400"
+              >
+                <option value="">全部风格（含自由画风 UI）</option>
+                {stylePacks.map((sp) => (
+                  <option key={sp.id} value={sp.id}>
+                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
+                  </option>
+                ))}
+              </select>
+              <span className="inline-flex items-center rounded border border-sky-500/35 bg-sky-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-sky-200 tabular-nums">
+                {uiAssetCount} 个 UI 组件 · 9-Slice 就绪
+              </span>
+            </>
+          )}
         </div>
 
         {/* Right: Spacious Active-Module 3-Step Pipeline Stepper */}
@@ -806,7 +877,9 @@ export const StudioTopBar = memo(function StudioTopBar({
                   ? '场景工坊步骤'
                   : activeModule === 'prop'
                     ? '道具与图标工坊步骤'
-                    : '角色制作流程步骤'
+                    : activeModule === 'ui'
+                      ? 'UI 工坊步骤'
+                      : '角色制作流程步骤'
           }
           className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
         >
@@ -1009,6 +1082,47 @@ export const StudioTopBar = memo(function StudioTopBar({
                     <span>{step.label}</span>
                   </button>
                   {idx < PROP_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+
+          {activeModule === 'ui' &&
+            UI_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeUiStep === step.id
+              const isDone = completedUiSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onUiStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-sky-500/18 text-sky-100 ring-1 ring-sky-400/45'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-sky-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < UI_STEPS.length - 1 && (
                     <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
                   )}
                 </div>

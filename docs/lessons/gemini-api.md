@@ -57,3 +57,11 @@ Verified · Seen: 1× (2026-12-08)
 Node.js 内置 `fetch`（Undici）与 `@google/genai` 默认不读取 macOS 系统代理（`scutil --proxy`）及未启用 `NODE_USE_ENV_PROXY` 的环境变量，未开 TUN 模式时会直接走物理网卡裸连 Google；且 SDK 的 `attempt-count-backoff` 默认对连接错误重试 4 次（共 5 次 × 10 秒 Undici 建连超时 + 退避 ≈ 59 秒，且不检查 `maxElapsedTime`）。后端应通过 `GoogleGenAI({ httpOptions: { fetch } })` 注入纯 Node 标准库 HTTP `CONNECT` 代理转发（`https.request({ socket, servername, agent: false })`，切勿在外层重复 `tls.connect` 导致 `EPROTO`），按「手动配置 → 环境变量 → macOS `scutil --proxy` → 直连」自动解析出口，仅对建连/TLS 握手设 8 秒超时（建连后不截断长视频/出图响应）并将默认 `maxRetries` 降至 1（连通测试为 0）；改动后需实测代理连通、强制直连 8 秒快失败与真实 `/api/generate/master` 出图。 [proxyFetch.ts](../../server/services/proxyFetch.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-015"></a>
+
+### L-015 Nano Banana 3 `svg_layering` 无法传透明底，需服务端外边缘泛洪剥离白底与 SVG 内嵌 PNG
+
+`gemini-nano-banana-3` 的 `generation_config.image_config.task = 'svg_layering'` 不支持 `response_format.background = 'transparent'`，其返回的扁平 PNG 预览图以及 `vector.svg` 内嵌的 `<image href="data:image/png;base64,...">` 都会带一层不透明纯白底（`#FFFFFF`），直接叠到深色游戏 HUD 上会出现明显白框。服务端必须在落盘前对 `svg_layering` 产物同步执行 `peelOpaqueOuterBackdropPng`（四角已透明时零改动直通；四角为均一纯色不透明底时执行四邻域边缘 BFS 泛洪剥离 + 2 轮边缘抗锯齿去白边，避免击穿框内高光）与 `peelSvgEmbeddedBackdropPngs`，改动后需用单测及实景深色 HUD 叠加验证。 [uiDirector.ts](../../server/services/uiDirector.ts)
+
+Verified · Seen: 1× (2026-12-10)

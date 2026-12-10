@@ -32,6 +32,7 @@ import {
   type ModularEquipmentPart,
   type ModularPartSlot,
   type MotionClipMeta,
+  type NineSliceMargins,
   type PixelProcessConfig,
   type ProjectHistoryEntry,
   type ProjectManifest,
@@ -53,9 +54,13 @@ import {
   type SyncExportConfig,
   type SyncExportFilePayload,
   type SyncExportResult,
+  type UiAsset,
+  type UiAssetCategory,
+  type UiOutputMode,
 } from '@shared/types'
 import {
   apiAuditPropIcon,
+  apiAuditUiAsset,
   apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
@@ -71,6 +76,7 @@ import {
   apiDeleteScene,
   apiDeleteSceneProp,
   apiDeleteStylePack,
+  apiDeleteUiAsset,
   apiDuplicateProject,
   apiEditMaster,
   apiEditSingleAnchor,
@@ -87,12 +93,14 @@ import {
   apiGenerateSceneTile,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
+  apiGenerateUiAsset,
   apiGenerateWalkStrip,
   apiListModularBodies,
   apiListModularParts,
   apiListProps,
   apiListScenes,
   apiListStylePacks,
+  apiListUiAssets,
   apiLoadProject,
   apiLoadScene,
   apiLoadStylePack,
@@ -111,6 +119,7 @@ import {
   apiUpdatePropIcon,
   apiUpdateScene,
   apiUpdateStylePack,
+  apiUpdateUiAsset,
   fetchMotionLibrary,
   fetchSavedProjects,
   fetchStudioStatus,
@@ -159,6 +168,7 @@ import {
   type StudioModule,
   type StudioStep,
   type StyleLabStep,
+  type UiStep,
 } from '@/components/HeaderBar'
 import { StyleLabStage } from '@/components/StyleLabStage'
 import {
@@ -167,6 +177,7 @@ import {
 } from '@/components/ModularWorkshopStage'
 import { SceneWorkshopStage } from '@/components/SceneWorkshopStage'
 import { PropIconWorkshopStage } from '@/components/PropIconWorkshopStage'
+import { UiWorkshopStage } from '@/components/UiWorkshopStage'
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
@@ -278,6 +289,7 @@ export default function App() {
   const [activeModularStep, setActiveModularStep] = useState<ModularStep>('bodies')
   const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>('concept')
   const [activePropStep, setActivePropStep] = useState<PropStep>('create')
+  const [activeUiStep, setActiveUiStep] = useState<UiStep>('create')
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
@@ -289,6 +301,8 @@ export default function App() {
   const [activeScene, setActiveScene] = useState<SceneProject>(() => createDraftScene())
   const [propAssets, setPropAssets] = useState<PropIconAsset[]>([])
   const [propFilterStylePackId, setPropFilterStylePackId] = useState<string>('')
+  const [uiAssets, setUiAssets] = useState<UiAsset[]>([])
+  const [uiFilterStylePackId, setUiFilterStylePackId] = useState<string>('')
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
@@ -642,7 +656,7 @@ export default function App() {
 
     void (async () => {
       try {
-        const [wsCfg, projects, packs, bodies, parts, sceneList, propsList] = await Promise.all([
+        const [wsCfg, projects, packs, bodies, parts, sceneList, propsList, uiList] = await Promise.all([
           fetchStudioWorkspaceConfig(),
           refreshSavedProjects(),
           apiListStylePacks().catch(() => [] as StylePackSummary[]),
@@ -650,12 +664,14 @@ export default function App() {
           apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
           apiListScenes().catch(() => [] as SceneProjectSummary[]),
           apiListProps().catch(() => [] as PropIconAsset[]),
+          apiListUiAssets().catch(() => [] as UiAsset[]),
         ])
         setStylePacks(packs)
         setModularBodies(bodies)
         setModularParts(parts)
         setScenes(sceneList)
         setPropAssets(propsList)
+        setUiAssets(uiList)
         let defaultStyleId: string | null = null
         if (packs.length > 0) {
           const targetStyleId =
@@ -665,6 +681,7 @@ export default function App() {
           defaultStyleId = targetStyleId
           setModularFilterStylePackId(targetStyleId)
           setPropFilterStylePackId(targetStyleId)
+          setUiFilterStylePackId(targetStyleId)
           apiLoadStylePack(targetStyleId)
             .then((loadedPack) => setActiveStylePack(loadedPack))
             .catch(() => {})
@@ -983,6 +1000,7 @@ export default function App() {
   const shouldComputeDownstream =
     activeModule === 'scene' ||
     activeModule === 'prop' ||
+    activeModule === 'ui' ||
     activeStep !== 'concept' ||
     settledWalkRef === rawActionFrames
 
@@ -3982,6 +4000,151 @@ export default function App() {
     }
   }
 
+  // --- Phase 5: UI Workshop Handlers ---
+  const handleGenerateUiAsset = async (params: {
+    name?: string
+    category: UiAssetCategory
+    outputMode: UiOutputMode
+    prompt: string
+    paletteNote?: string
+    stylePackId?: string | null
+    suiteRefAssetId?: string | null
+    imageSize: GeminiImageSize
+  }): Promise<UiAsset | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(
+      params.outputMode === 'svg_layering'
+        ? 'Nano Banana 3 正在生成矢量分层 UI (svg_layering，约 30–60 秒)…'
+        : 'Nano Banana 3 正在生成 9-Slice 游戏 UI 组件…'
+    )
+    const started = Date.now()
+    try {
+      const res = await apiGenerateUiAsset({
+        ...params,
+        fallbackStyle: config.style,
+      })
+      setUiAssets((prev) => [res.asset, ...prev.filter((a) => a.id !== res.asset.id)])
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: 'success',
+        title: `已生成 UI 组件「${res.asset.name}」`,
+        detail: res.asset.svgUrl
+          ? '已同步产出可编辑矢量 .SVG 与预览图，可调整 9-Slice 切线后进入实景 HUD 验收。'
+          : '可微调 9-Slice 切线并进入第 2 步叠进实景画面试玩验收。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.asset
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成 UI 组件失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleAuditUiAsset = async (id: string): Promise<UiAsset | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Gemini 4 正在执行 UI 正视平面、承字对比与九宫格体检…')
+    const started = Date.now()
+    try {
+      const res = await apiAuditUiAsset(id, { models })
+      setUiAssets((prev) => prev.map((a) => (a.id === res.asset.id ? res.asset : a)))
+      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: res.audit.passed ? 'success' : 'warning',
+        title: `UI 体检完成（九宫格 ${res.audit.nineSliceReadinessScore} 分 · 承字 ${res.audit.textContrastScore} 分）`,
+        detail: res.audit.summary,
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.asset
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: 'UI 体检失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleUpdateUiAsset = async (
+    id: string,
+    patch: Partial<Pick<UiAsset, 'name'>> & { sliceMargins?: Partial<NineSliceMargins> }
+  ): Promise<UiAsset | null> => {
+    try {
+      const updated = await apiUpdateUiAsset(id, patch)
+      setUiAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+      notify({ level: 'info', title: `已保存「${updated.name}」的 9-Slice 切线参数` })
+      return updated
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      return null
+    }
+  }
+
+  const handleDeleteUiAsset = async (id: string) => {
+    try {
+      await apiDeleteUiAsset(id)
+      setUiAssets((prev) => prev.filter((a) => a.id !== id))
+      notify({ level: 'info', title: '已删除 UI 组件' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleSyncExportUi = async (files: SyncExportFilePayload[], subfolderSlug: string) => {
+    if (!syncExportConfig.targetDir.trim()) {
+      setSettingsOpen(true)
+      notify({
+        level: 'warning',
+        title: '请先配置本地游戏工程导出目录',
+        detail: '在设置弹窗中填入本地游戏工程绝对路径后，即可一键同步 Godot/Unity UI 主题包。',
+      })
+      return
+    }
+    setBusy(true)
+    setBusyLabel('正在同步 UI 九宫格主题包到本地游戏工程…')
+    try {
+      const res = await apiSyncExportToDisk({
+        targetDir: syncExportConfig.targetDir,
+        createSubfolder: syncExportConfig.createSubfolder,
+        subfolderSlug,
+        files,
+      })
+      notify({
+        level: 'success',
+        title: `已同步 ${res.writtenFiles.length} 个 UI 主题文件到工程目录`,
+        detail: res.outputDir,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '同步导出 UI 主题包失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const completedUiSteps: Record<UiStep, boolean> = useMemo(
+    () => ({
+      create: uiAssets.length > 0,
+      preview: uiAssets.length > 0,
+      export: uiAssets.length > 0,
+    }),
+    [uiAssets.length]
+  )
+
   const completedPropSteps: Record<PropStep, boolean> = useMemo(
     () => ({
       create: propAssets.length > 0,
@@ -4095,6 +4258,7 @@ export default function App() {
         savedProjectCount={savedProjects.length}
         sceneCount={scenes.length}
         propCount={propAssets.length}
+        uiAssetCount={uiAssets.length}
         demoMode={demoMode}
         onToggleDemoMode={(isDemo) => {
           setDemoMode(isDemo)
@@ -4177,6 +4341,15 @@ export default function App() {
           propCount={propAssets.length}
           propFilterStylePackId={propFilterStylePackId}
           onPropFilterStylePackChange={setPropFilterStylePackId}
+          activeUiStep={activeUiStep}
+          onUiStepChange={(s) => {
+            setActiveModule('ui')
+            setActiveUiStep(s)
+          }}
+          completedUiSteps={completedUiSteps}
+          uiAssetCount={uiAssets.length}
+          uiFilterStylePackId={uiFilterStylePackId}
+          onUiFilterStylePackChange={setUiFilterStylePackId}
         />
 
         {/* Global Error Alert */}
@@ -4299,6 +4472,35 @@ export default function App() {
               onDeleteProp={handleDeletePropIcon}
               onDeleteVariant={handleDeletePropVariant}
               onSyncExportProps={handleSyncExportProps}
+            />
+          )}
+
+          {activeModule === 'ui' && (
+            <UiWorkshopStage
+              activeStep={activeUiStep}
+              onStepChange={setActiveUiStep}
+              stylePacks={stylePacks}
+              filterStylePackId={uiFilterStylePackId}
+              uiAssets={uiAssets}
+              propAssets={propAssets}
+              modularParts={modularParts}
+              activeScene={activeScene}
+              activeCharacterRuntime={activeCharacterRuntime}
+              activeCharacterPreviewUrl={
+                activeProjectId
+                  ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl || rawMasterDataUrl
+                  : rawMasterDataUrl
+              }
+              imageSize={models.imageSize}
+              onImageSizeChange={handleImageSizeChange}
+              demoMode={demoMode}
+              busy={busy}
+              busyLabel={busyLabel}
+              onGenerateUi={handleGenerateUiAsset}
+              onAuditUi={handleAuditUiAsset}
+              onUpdateUi={handleUpdateUiAsset}
+              onDeleteUi={handleDeleteUiAsset}
+              onSyncExportUi={handleSyncExportUi}
             />
           )}
 

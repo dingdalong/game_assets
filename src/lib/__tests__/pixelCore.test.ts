@@ -2723,4 +2723,181 @@ Frame Time: 0.1
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('builds UI Workshop 9-slice prompts, generates Godot 4 StyleBoxTexture & Unity border configs, and persists UiStore with SVG safely', async () => {
+    const {
+      buildUiPanelPrompt,
+      buildUiButtonPrompt,
+      buildUiBarFramePrompt,
+      buildUiSlotFramePrompt,
+      peelOpaqueOuterBackdropPng,
+      peelSvgEmbeddedBackdropPngs,
+    } = await import('../../../server/services/uiDirector')
+    const {
+      clampNineSliceMargins,
+      createUiStore,
+      sanitizeUiAssetId,
+    } = await import('../../../server/storage/uiStore')
+    const {
+      buildGodot4StyleBoxTextureTres,
+      buildUnityNineSliceManifest,
+      resolvePixelNineSliceMargins,
+    } = await import('../uiExport')
+
+    const stylePack = {
+      version: 1 as const,
+      id: 'style_ui_test',
+      name: '圣殿奇幻赛璐璐',
+      status: 'locked' as const,
+      fusion: { ...DEFAULT_STYLE_FUSION, artRoute: 'hd_2d' as const },
+      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, perspective: 'topdown_34' as const },
+      bible: {
+        ...buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
+        excludedContentTags: ['valkyrie spear'],
+      },
+      benchmarks: {},
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+
+    // 1. Strict 0° flat orthographic + category-specific rules
+    const panelPrompt = buildUiPanelPrompt({ prompt: '银金对称弹窗', stylePack })
+    expect(panelPrompt).toContain('0° FLAT ORTHOGRAPHIC 2D FRONT VIEW')
+    expect(panelPrompt).toContain('CALM LOW-NOISE TEXT INTERIOR')
+    expect(panelPrompt).toContain('valkyrie spear')
+
+    const btnPrompt = buildUiButtonPrompt({ prompt: '确认按钮', stylePack })
+    expect(btnPrompt).toContain('PERFECT LEFT-RIGHT SYMMETRY')
+    expect(btnPrompt).toContain('STRICTLY ZERO text')
+
+    const barPrompt = buildUiBarFramePrompt({ prompt: '骑士血条框', stylePack })
+    expect(barPrompt).toContain('HOLLOW / DARK RECESSED EMPTY TRACK')
+    expect(barPrompt).toContain('DO NOT paint red health liquid')
+
+    const slotPrompt = buildUiSlotFramePrompt({ prompt: '技能方槽', stylePack })
+    expect(slotPrompt).toContain('1:1 square frame')
+
+    // 2. 9-slice pixel math + Godot 4 StyleBoxTexture .tres + Unity border manifest
+    const pm = resolvePixelNineSliceMargins(512, 384, { left: 0.25, right: 0.25, top: 0.2, bottom: 0.2 })
+    expect(pm).toEqual({ left: 128, right: 128, top: 77, bottom: 77 })
+
+    const tres = buildGodot4StyleBoxTextureTres({
+      textureFilename: 'ui/dialog_panel.png',
+      pixelMargins: pm,
+      contentPaddingPx: 16,
+    })
+    expect(tres).toContain('type="StyleBoxTexture"')
+    expect(tres).toContain('texture_margin_left = 128.0')
+    expect(tres).toContain('texture_margin_bottom = 77.0')
+
+    const unityManifest = buildUnityNineSliceManifest([
+      {
+        id: 'dialog_panel',
+        name: '圣殿对话框',
+        category: 'panel',
+        textureFile: 'ui/dialog_panel.png',
+        svgFile: 'ui/dialog_panel.svg',
+        width: 512,
+        height: 384,
+        pixelMargins: pm,
+      },
+    ])
+    expect(unityManifest.assets[0].unitySpriteBorderLBRT).toEqual({
+      left: 128,
+      bottom: 77,
+      right: 128,
+      top: 77,
+    })
+    expect(unityManifest.assets[0].svgFile).toBe('ui/dialog_panel.svg')
+
+    // 3. UiStore persistence (PNG + SVG + 9-slice margins + path traversal protection)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-ui-'))
+    try {
+      const store = createUiStore(tmpDir)
+      const png = new PNG({ width: 16, height: 16 })
+      png.data.fill(255)
+      const dummyUrl = `data:image/png;base64,${PNG.sync.write(png).toString('base64')}`
+
+      expect(sanitizeUiAssetId('../bad/Panel!')).toBe('bad_panel')
+      expect(clampNineSliceMargins({ left: 0.99, right: -1, top: 0.2, bottom: 0.2 })).toEqual({
+        left: 0.44,
+        right: 0.04,
+        top: 0.2,
+        bottom: 0.2,
+      })
+
+      const created = store.createUiAsset({
+        name: '圣殿对话框',
+        category: 'panel',
+        outputMode: 'svg_layering',
+        prompt: '银金对称对话框',
+        stylePackId: stylePack.id,
+        imageDataUrl: dummyUrl,
+        svgText: '<svg xmlns="http://www.w3.org/2000/svg"><g id="frame"></g><g id="bg"></g></svg>',
+        svgGroupCount: 2,
+      })
+      expect(created.imageUrl).toContain(`/api/ui-assets/${created.id}/asset/base.png`)
+      expect(created.svgUrl).toContain(`/api/ui-assets/${created.id}/asset/vector.svg`)
+      expect(created.svgGroupCount).toBe(2)
+      expect(store.resolveAssetPath(created.id, '../ui.json')).toBeNull()
+      expect(store.resolveAssetPath(created.id, 'vector.svg')).not.toBeNull()
+
+      const updated = store.updateUiAsset(created.id, {
+        sliceMargins: { left: 0.18, right: 0.18, top: 0.22, bottom: 0.22 },
+      })
+      expect(updated.sliceMargins.left).toBe(0.18)
+
+      store.deleteUiAsset(created.id)
+      expect(store.listUiAssets()).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+
+    // 4. Universal svg_layering opaque outer backdrop peel (preserves interior bright highlights & skips already-transparent PNGs)
+    const opaqueSlot = new PNG({ width: 32, height: 32 })
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 32; x++) {
+        const i = (y * 32 + x) * 4
+        const inFrame = x >= 6 && x < 26 && y >= 6 && y < 26
+        const inInteriorHighlight = x >= 14 && x < 18 && y >= 14 && y < 18
+        if (!inFrame) {
+          // Opaque solid white outer canvas (simulating Nano Banana 3 svg_layering output)
+          opaqueSlot.data[i] = 255
+          opaqueSlot.data[i + 1] = 255
+          opaqueSlot.data[i + 2] = 255
+          opaqueSlot.data[i + 3] = 255
+        } else if (inInteriorHighlight) {
+          // Pure white specular gleam enclosed inside the frame MUST survive untouched
+          opaqueSlot.data[i] = 255
+          opaqueSlot.data[i + 1] = 255
+          opaqueSlot.data[i + 2] = 255
+          opaqueSlot.data[i + 3] = 255
+        } else {
+          // Dark silver frame bevel
+          opaqueSlot.data[i] = 42
+          opaqueSlot.data[i + 1] = 56
+          opaqueSlot.data[i + 2] = 84
+          opaqueSlot.data[i + 3] = 255
+        }
+      }
+    }
+    const rawSlotB64 = PNG.sync.write(opaqueSlot).toString('base64')
+    const peeledSlotB64 = peelOpaqueOuterBackdropPng(rawSlotB64)
+    const peeledPng = PNG.sync.read(Buffer.from(peeledSlotB64, 'base64'))
+    expect(peeledPng.data[3]).toBe(0) // corner (0,0) peeled to transparent
+    expect(peeledPng.data[(8 * 32 + 8) * 4 + 3]).toBe(255) // dark bevel intact
+    expect(peeledPng.data[(16 * 32 + 16) * 4 + 3]).toBe(255) // enclosed bright white specular intact!
+
+    // Embedded PNG inside layered SVG is also cleaned identically
+    const rawSvg = `<svg xmlns="http://www.w3.org/2000/svg"><g id="slot"><image href="data:image/png;base64,${rawSlotB64}" /></g></svg>`
+    const cleanedSvg = peelSvgEmbeddedBackdropPngs(rawSvg)
+    const matchB64 = cleanedSvg.match(/data:image\/png;base64,([A-Za-z0-9+/=]+)/)
+    expect(matchB64).not.toBeNull()
+    const embeddedPng = PNG.sync.read(Buffer.from(matchB64![1], 'base64'))
+    expect(embeddedPng.data[3]).toBe(0)
+    expect(embeddedPng.data[(16 * 32 + 16) * 4 + 3]).toBe(255)
+
+    // Already natively transparent PNG must return byte-identical (no-op)
+    expect(peelOpaqueOuterBackdropPng(peeledSlotB64)).toBe(peeledSlotB64)
+  })
 })

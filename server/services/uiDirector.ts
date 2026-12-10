@@ -1,0 +1,680 @@
+/**
+ * Phase 5: UI Workshop AI Director
+ * Commercial 9-Slice 2D / HD-2D Game UI Pipeline powered by Gemini Nano Banana 3 (`v1beta`):
+ *
+ * 1. Four Specialized 0° Flat Orthographic UI Builders:
+ *    - `panel` (`4:3`): Symmetrical 4-corner ornamental 9-slice window with clean straight edges & calm text interior.
+ *    - `button` (`16:9`): Horizontal symmetrical 9-slice game plaque/pill with calm text center (derived locally into 4 states at $0).
+ *    - `bar_frame` (`16:9`): Hollow horizontal HP/MP/XP bar outer frame (ZERO baked red/blue liquid fill inside).
+ *    - `slot_frame` (`1:1`): Symmetrical square inventory/skill socket frame ready for Phase 2 & Phase 4 icons.
+ * 2. Dual Output Engines:
+ *    - `png_rgba` (default): Native transparent RGBA PNG (`background: 'transparent'`) matching painted/cel/pixel craft.
+ *    - `svg_layering`: Official Nano Banana 3 `v1beta` `generation_config.image_config.task = 'svg_layering'`
+ *      (`timeoutMs: 300_000`) returning editable layered `image/svg+xml` (`<g>` groups) + flattened PNG preview.
+ * 3. Gemini 4 Vision UI & 9-Slice Readability QA (`auditUiAssetReadability`).
+ */
+
+import { PNG } from 'pngjs'
+import {
+  UI_CATEGORY_META,
+  type GeminiImageSize,
+  type ModelSettings,
+  type PixelArtStyle,
+  type StylePack,
+  type UiAssetCategory,
+  type UiAssetReadabilityAudit,
+  type UiOutputMode,
+} from '../../shared/types.js'
+import { estimateImageCostUsd } from '../config.js'
+import {
+  createGeminiClient,
+  extractAllImagesFromInteraction,
+  extractImageFromInteraction,
+  extractTextFromInteraction,
+  parseDataUrl,
+  toDataUrl,
+  toUserInput,
+  withGeminiRetry,
+} from './geminiClient.js'
+import { compactReferencePngBase64 } from './templateRenderer.js'
+import {
+  buildStyleGrammarPromptBlock,
+  buildStyleOnlyReferenceInstruction,
+} from './styleDirector.js'
+
+const IMAGE_MODEL = 'gemini-nano-banana-3' as const
+
+function buildFreeUiStyleBlock(style: PixelArtStyle, isPixel: boolean): string {
+  return [
+    '2D GAME UI ART DIRECTION (FREE MODE):',
+    `- Style Family: ${style.replace(/_/g, ' ')} 2D RPG game interface art`,
+    '- Camera Projection: STRICT 0-degree flat orthographic 2D front view (ZERO 3D camera perspective, ZERO angled tilt, ZERO drop-shadow ground plane).',
+    isPixel
+      ? '- Pixel Fidelity: Authentic crisp hard-edged pixel UI frame with exact uniform border pixel width, zero soft blur or mixed pixel sizes.'
+      : '- High-Res 2D Fidelity: Crisp clean hand-crafted 2D game UI ornament and metallic/wood trim with subtle top-lit bevel shading, zero photorealistic noise.',
+  ].join('\n')
+}
+
+export function buildUiPanelPrompt(params: {
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+
+  return `${roles}Create ONE flat, perfectly symmetrical 2D RPG 9-SLICE DIALOG / WINDOW PANEL frame on a 100% pure native transparent RGBA background.
+
+PANEL DESIGN BRIEF:
+- ${params.prompt.trim()}
+${params.paletteNote?.trim() ? `- Palette (60-30-10): ${params.paletteNote.trim()}` : ''}
+
+COMMERCIAL 9-SLICE ENGINEERING RULES (CRITICAL):
+- STRICT 0° FLAT ORTHOGRAPHIC 2D FRONT VIEW: Perfectly horizontal top/bottom edges and perfectly vertical left/right edges (ZERO tilt, ZERO 3D perspective).
+- SYMMETRICAL 4 CORNERS & CLEAN STRETCHABLE EDGES: Place ornamental filigree/clasps ONLY in the 4 corners; keep the straight mid-spans of all 4 edges completely uniform and free of single centered crests or asymmetrical notches so 9-slice engine stretching NEVER warps them.
+- CALM LOW-NOISE TEXT INTERIOR: Keep the center panel interior flat, calm, dark/semi-matte, and completely uncluttered so bright RPG dialogue text stays 100% legible.
+- FRAMING: Center cleanly inside the 4:3 canvas (~86% fill, ~7% transparent margin all around, ZERO cropped corners).
+- STRICTLY ZERO text, ZERO letters, ZERO numbers, ZERO buttons, ZERO icons, ZERO portraits, ZERO external drop shadows.
+
+${styleBlock}`
+}
+
+export function buildUiButtonPrompt(params: {
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+
+  return `${roles}Create ONE flat, perfectly symmetrical horizontal 2D RPG 9-SLICE GAME BUTTON plaque on a 100% pure native transparent RGBA background.
+
+BUTTON DESIGN BRIEF:
+- ${params.prompt.trim()}
+${params.paletteNote?.trim() ? `- Palette (60-30-10): ${params.paletteNote.trim()}` : ''}
+
+COMMERCIAL 9-SLICE BUTTON RULES (CRITICAL):
+- STRICT 0° FLAT ORTHOGRAPHIC 2D FRONT VIEW: Clean wide horizontal button (~3:1 button aspect ratio centered cleanly inside the 16:9 transparent canvas with generous transparent margin).
+- PERFECT LEFT-RIGHT SYMMETRY: Identical left/right ornamental endcaps and clean uniform horizontal top/bottom border strips so the button can stretch horizontally to fit short or long text labels without distorting the caps.
+- CALM UNIFORM CENTER BODY: Subtle vertical bevel gradient ready for crisp centered UI label text.
+- STRICTLY ZERO text, ZERO letters, ZERO symbols, ZERO icons, ZERO hand cursors, ZERO external ground shadow.
+
+${styleBlock}`
+}
+
+export function buildUiBarFramePrompt(params: {
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+
+  return `${roles}Create ONE flat, symmetrical horizontal 2D RPG HEALTH / MANA / RESOURCE BAR OUTER FRAME on a 100% pure native transparent RGBA background.
+
+RESOURCE BAR BRIEF:
+- ${params.prompt.trim()}
+${params.paletteNote?.trim() ? `- Palette: ${params.paletteNote.trim()}` : ''}
+
+COMMERCIAL 3-LAYER BAR ANATOMY RULES (CRITICAL):
+- STRICT 0° FLAT ORTHOGRAPHIC 2D FRONT VIEW: Wide sleek horizontal bar frame (~5:1 bar proportions centered inside the 16:9 transparent canvas).
+- HOLLOW / DARK RECESSED EMPTY TRACK: The long rectangular center track MUST be completely empty/dark recessed (or clean hollow) ready for the game engine to render dynamic HP/MP fill shaders inside — STRICTLY DO NOT paint red health liquid, blue mana liquid, or green stamina fill inside the track!
+- SYMMETRICAL END-CAPS & CLEAN HORIZONTAL RAILS: Crisp ornamental left/right metal caps and uniform straight top/bottom rails.
+- STRICTLY ZERO numbers, ZERO "HP/MP" letters, ZERO hearts/potions, ZERO portrait circles attached, ZERO external drop shadow.
+
+${styleBlock}`
+}
+
+export function buildUiSlotFramePrompt(params: {
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+
+  return `${roles}Create ONE flat, perfectly symmetrical 1:1 square 2D RPG SKILL / INVENTORY SLOT FRAME on a 100% pure native transparent RGBA background.
+
+SLOT FRAME BRIEF:
+- ${params.prompt.trim()}
+${params.paletteNote?.trim() ? `- Palette: ${params.paletteNote.trim()}` : ''}
+
+COMMERCIAL INVENTORY / SKILL SLOT RULES (CRITICAL):
+- STRICT 0° FLAT ORTHOGRAPHIC 2D FRONT VIEW: Exact 1:1 square frame centered cleanly inside the canvas (~86% fill, ~7% transparent margin).
+- PERFECT 4-WAY SYMMETRY: Crisp bevelled rim and subtle corner accents leaving a clean, calm, dark recessed inner square socket (~76% interior area) so any RPG sword, potion, or skill icon dropped inside pops immediately with zero clutter.
+- STRICTLY ZERO item inside the slot, ZERO hotkey number ("1", "Q"), ZERO text, ZERO external cast shadow.
+
+${styleBlock}`
+}
+
+export function buildUiAssetPrompt(params: {
+  category: UiAssetCategory
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  roleNotes?: string[]
+}): string {
+  if (params.category === 'button') return buildUiButtonPrompt(params)
+  if (params.category === 'bar_frame') return buildUiBarFramePrompt(params)
+  if (params.category === 'slot_frame') return buildUiSlotFramePrompt(params)
+  return buildUiPanelPrompt(params)
+}
+
+function countSvgGroups(svgText: string): number {
+  const matches = svgText.match(/<g\b/gi)
+  return matches ? matches.length : 0
+}
+
+/**
+ * Universal outer-edge flood-fill transparency peeler for UI sprites.
+ *
+ * Nano Banana 3's `svg_layering` task does not support `response_format.background = 'transparent'`,
+ * so both its flattened PNG preview and embedded `<image href="data:image/png;base64,...">` layers
+ * are rendered on an opaque uniform backdrop (typically `#FFFFFF`).
+ *
+ * Behavior:
+ * - No-op (returns untouched) if >=3 corners are already transparent (`alpha < 16`).
+ * - No-op if the 4 corners are not an opaque uniform solid backdrop (avoids harming full-bleed art).
+ * - Otherwise runs a 4-connected perimeter BFS flood-fill clearing outer backdrop pixels to `alpha = 0`
+ *   (never puncturing enclosed interior sockets or bright highlights inside the frame) plus a gentle
+ *   2-pass anti-alias fringe decontamination along the cleared outer boundary.
+ */
+export function peelOpaqueOuterBackdropPng(base64Png: string): string {
+  const rawBuf = Buffer.from(base64Png, 'base64')
+  let png: PNG
+  try {
+    png = PNG.sync.read(rawBuf)
+  } catch {
+    return base64Png
+  }
+  const { width: w, height: h, data } = png
+  if (w < 4 || h < 4) return base64Png
+
+  const cornerCoords: Array<[number, number]> = [
+    [0, 0],
+    [w - 1, 0],
+    [0, h - 1],
+    [w - 1, h - 1],
+  ]
+  let transparentCorners = 0
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  const cornerRgb: Array<[number, number, number]> = []
+
+  for (const [cx, cy] of cornerCoords) {
+    const o = (cy * w + cx) * 4
+    const a = data[o + 3]
+    if (a < 16) {
+      transparentCorners++
+    } else if (a < 240) {
+      return base64Png
+    } else {
+      const r = data[o]
+      const g = data[o + 1]
+      const b = data[o + 2]
+      cornerRgb.push([r, g, b])
+      sumR += r
+      sumG += g
+      sumB += b
+    }
+  }
+
+  // Already natively alpha-transparent -> zero modification
+  if (transparentCorners >= 3) return base64Png
+  if (cornerRgb.length < 4) return base64Png
+
+  const bgR = Math.round(sumR / 4)
+  const bgG = Math.round(sumG / 4)
+  const bgB = Math.round(sumB / 4)
+
+  // Ensure all 4 corners share one uniform backdrop color
+  for (const [r, g, b] of cornerRgb) {
+    if (
+      Math.abs(r - bgR) > 24 ||
+      Math.abs(g - bgG) > 24 ||
+      Math.abs(b - bgB) > 24
+    ) {
+      return base64Png
+    }
+  }
+
+  const total = w * h
+  const visited = new Uint8Array(total)
+  const cleared = new Uint8Array(total)
+  const queue = new Int32Array(total)
+  let qHead = 0
+  let qTail = 0
+  const BG_TOLERANCE = 30
+
+  const isBackdropMatch = (idx: number): boolean => {
+    const o = idx * 4
+    if (data[o + 3] < 200) return false
+    return (
+      Math.abs(data[o] - bgR) <= BG_TOLERANCE &&
+      Math.abs(data[o + 1] - bgG) <= BG_TOLERANCE &&
+      Math.abs(data[o + 2] - bgB) <= BG_TOLERANCE
+    )
+  }
+
+  const trySeed = (x: number, y: number) => {
+    const idx = y * w + x
+    if (visited[idx]) return
+    visited[idx] = 1
+    if (isBackdropMatch(idx)) {
+      queue[qTail++] = idx
+    }
+  }
+
+  for (let x = 0; x < w; x++) {
+    trySeed(x, 0)
+    trySeed(x, h - 1)
+  }
+  for (let y = 1; y < h - 1; y++) {
+    trySeed(0, y)
+    trySeed(w - 1, y)
+  }
+
+  let clearedCount = 0
+  while (qHead < qTail) {
+    const idx = queue[qHead++]
+    cleared[idx] = 1
+    clearedCount++
+
+    const x = idx % w
+    const y = (idx - x) / w
+
+    if (x > 0) {
+      const n = idx - 1
+      if (!visited[n]) {
+        visited[n] = 1
+        if (isBackdropMatch(n)) queue[qTail++] = n
+      }
+    }
+    if (x + 1 < w) {
+      const n = idx + 1
+      if (!visited[n]) {
+        visited[n] = 1
+        if (isBackdropMatch(n)) queue[qTail++] = n
+      }
+    }
+    if (y > 0) {
+      const n = idx - w
+      if (!visited[n]) {
+        visited[n] = 1
+        if (isBackdropMatch(n)) queue[qTail++] = n
+      }
+    }
+    if (y + 1 < h) {
+      const n = idx + w
+      if (!visited[n]) {
+        visited[n] = 1
+        if (isBackdropMatch(n)) queue[qTail++] = n
+      }
+    }
+  }
+
+  // Bail out if nothing cleared or if nearly the whole image matched backdrop
+  if (clearedCount === 0 || clearedCount >= total * 0.96) return base64Png
+
+  for (let idx = 0; idx < total; idx++) {
+    if (cleared[idx]) {
+      const o = idx * 4
+      data[o] = 0
+      data[o + 1] = 0
+      data[o + 2] = 0
+      data[o + 3] = 0
+    }
+  }
+
+  // 2-pass outer anti-alias fringe soft-alpha & color decontamination (strictly adjacent to cleared outer border)
+  const fringeMask = new Uint8Array(cleared)
+  const FRINGE_HARD = 30
+  const FRINGE_SOFT = 76
+  for (let pass = 0; pass < 2; pass++) {
+    const nextCleared: number[] = []
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * w
+      for (let x = 0; x < w; x++) {
+        const idx = rowOff + x
+        if (fringeMask[idx]) continue
+        const touchesCleared =
+          (x > 0 && fringeMask[idx - 1]) ||
+          (x + 1 < w && fringeMask[idx + 1]) ||
+          (y > 0 && fringeMask[idx - w]) ||
+          (y + 1 < h && fringeMask[idx + w])
+        if (!touchesCleared) continue
+
+        const o = idx * 4
+        const origA = data[o + 3]
+        if (origA === 0) continue
+
+        const maxDiff = Math.max(
+          Math.abs(data[o] - bgR),
+          Math.abs(data[o + 1] - bgG),
+          Math.abs(data[o + 2] - bgB)
+        )
+        if (maxDiff < FRINGE_SOFT) {
+          const factor = Math.max(0, Math.min(1, (maxDiff - FRINGE_HARD) / (FRINGE_SOFT - FRINGE_HARD)))
+          const newA = Math.round((origA / 255) * factor * 255)
+          if (newA <= 8) {
+            data[o] = 0
+            data[o + 1] = 0
+            data[o + 2] = 0
+            data[o + 3] = 0
+            nextCleared.push(idx)
+          } else {
+            const effA = Math.max(0.25, newA / 255)
+            data[o] = Math.max(0, Math.min(255, Math.round((data[o] - (1 - effA) * bgR) / effA)))
+            data[o + 1] = Math.max(0, Math.min(255, Math.round((data[o + 1] - (1 - effA) * bgG) / effA)))
+            data[o + 2] = Math.max(0, Math.min(255, Math.round((data[o + 2] - (1 - effA) * bgB) / effA)))
+            data[o + 3] = newA
+          }
+        }
+      }
+    }
+    for (const idx of nextCleared) {
+      fringeMask[idx] = 1
+    }
+  }
+
+  return PNG.sync.write(png).toString('base64')
+}
+
+/** Clean embedded `data:image/png;base64,...` bitmaps inside Nano Banana 3 layered SVGs so outer opaque white backdrops become transparent. */
+export function peelSvgEmbeddedBackdropPngs(svgText: string): string {
+  return svgText.replace(
+    /data:image\/png;base64,([A-Za-z0-9+/=\r\n]+)/g,
+    (_full, b64: string) => {
+      const cleaned = peelOpaqueOuterBackdropPng(b64.replace(/\s+/g, ''))
+      return `data:image/png;base64,${cleaned}`
+    }
+  )
+}
+
+/**
+ * Generate a 9-Slice Game UI Asset via Gemini Nano Banana 3 (`v1beta`).
+ * Supports BOTH:
+ * - `png_rgba`: Native alpha-transparent RGBA PNG (default, crispest match for painted/cel/pixel art)
+ * - `svg_layering`: Official Nano Banana 3 native layered SVG (`image/svg+xml` + flattened PNG preview)
+ */
+export async function generateUiAsset(params: {
+  category: UiAssetCategory
+  outputMode?: UiOutputMode
+  prompt: string
+  paletteNote?: string
+  stylePack?: StylePack | null
+  styleAnchorDataUrl?: string | null
+  suiteRefDataUrl?: string | null
+  suiteRefName?: string | null
+  fallbackStyle?: PixelArtStyle
+  imageSize?: GeminiImageSize
+}): Promise<{
+  imageDataUrl: string
+  svgText?: string
+  svgGroupCount?: number
+  outputMode: UiOutputMode
+  aspectRatio: '1:1' | '4:3' | '16:9'
+  estimatedCostUsd: number
+}> {
+  const outputMode: UiOutputMode =
+    params.outputMode === 'svg_layering' ? 'svg_layering' : 'png_rgba'
+  const catMeta = UI_CATEGORY_META[params.category]
+  const aspectRatio = catMeta.aspectRatio
+  const imageSize = params.imageSize || '1K'
+
+  const ai = createGeminiClient(
+    undefined,
+    outputMode === 'svg_layering' ? { timeoutMs: 300_000 } : undefined
+  )
+
+  const input: Array<Record<string, unknown>> = []
+  const roleNotes: string[] = []
+  let imgIdx = 1
+
+  if (params.stylePack && params.styleAnchorDataUrl) {
+    const raw = parseDataUrl(params.styleAnchorDataUrl)
+    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'ui_frame'))
+    imgIdx++
+  }
+
+  if (params.suiteRefDataUrl) {
+    const raw = parseDataUrl(params.suiteRefDataUrl)
+    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(
+      `Image ${imgIdx} is an existing UI SUITE CO-REFERENCE ("${params.suiteRefName || 'main UI frame'}"). Match its exact metal/wood trim material, corner ornament style, border color palette, and bevel weight so both UI elements form one cohesive commercial RPG interface theme — while strictly obeying the requested ${params.category} shape.`
+    )
+    imgIdx++
+  }
+
+  const prompt = buildUiAssetPrompt({
+    category: params.category,
+    prompt: params.prompt,
+    paletteNote: params.paletteNote,
+    stylePack: params.stylePack,
+    fallbackStyle: params.fallbackStyle,
+    roleNotes,
+  })
+  input.push({ type: 'text', text: prompt })
+
+  if (outputMode === 'svg_layering') {
+    const interaction = await withGeminiRetry(() =>
+      ai.interactions.create({
+        model: IMAGE_MODEL,
+        input: toUserInput(input) as never,
+        response_modalities: ['text', 'image'] as never,
+        generation_config: {
+          image_config: { task: 'svg_layering' },
+          thinking_level: 'medium',
+        } as never,
+        response_format: {
+          type: 'image',
+          aspect_ratio: aspectRatio,
+          image_size: imageSize,
+        } as never,
+        store: false,
+      })
+    )
+
+    const allOutputs = extractAllImagesFromInteraction(interaction)
+    let svgText: string | undefined
+    let pngImg: { data: string; mimeType: string } | null = null
+
+    for (const item of allOutputs) {
+      if (item.mimeType.toLowerCase().includes('svg')) {
+        svgText = Buffer.from(item.data, 'base64').toString('utf8')
+      } else {
+        pngImg = item
+      }
+    }
+
+    if (!pngImg && !svgText) {
+      throw new Error('矢量分层 UI 生成失败：模型未返回 SVG 或预览图。')
+    }
+
+    // Peel opaque outer canvas backdrop (usually solid #FFFFFF) from both PNG preview & embedded SVG bitmaps
+    if (pngImg && pngImg.mimeType.toLowerCase().includes('png')) {
+      pngImg = {
+        ...pngImg,
+        data: peelOpaqueOuterBackdropPng(pngImg.data),
+      }
+    }
+    if (svgText) {
+      svgText = peelSvgEmbeddedBackdropPngs(svgText)
+    }
+
+    const imageDataUrl = pngImg
+      ? toDataUrl(pngImg.data, pngImg.mimeType)
+      : toDataUrl(Buffer.from(svgText!, 'utf8').toString('base64'), 'image/svg+xml')
+
+    return {
+      imageDataUrl,
+      svgText,
+      svgGroupCount: svgText ? countSvgGroups(svgText) : undefined,
+      outputMode: 'svg_layering',
+      aspectRatio,
+      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    }
+  }
+
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: IMAGE_MODEL,
+      input: toUserInput(input) as never,
+      response_modalities: ['text', 'image'] as never,
+      generation_config: { thinking_level: 'high' } as never,
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: aspectRatio,
+        image_size: imageSize,
+        background: 'transparent',
+      } as never,
+      store: false,
+    })
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) throw new Error('生成 UI 组件失败：模型未返回图像。')
+  const cleanedPngData = img.mimeType.toLowerCase().includes('png')
+    ? peelOpaqueOuterBackdropPng(img.data)
+    : img.data
+  return {
+    imageDataUrl: toDataUrl(cleanedPngData, img.mimeType),
+    outputMode: 'png_rgba',
+    aspectRatio,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+const UI_AUDIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    orthographicFlatnessScore: {
+      type: 'number',
+      description: '0-100 score for strict 0-degree flat 2D front alignment with zero 3D tilt',
+    },
+    textContrastScore: {
+      type: 'number',
+      description: '0-100 score for calm low-noise interior ready to hold crisp white/gold UI text or icons',
+    },
+    nineSliceReadinessScore: {
+      type: 'number',
+      description: '0-100 score for symmetrical corners & uniform stretchable edge strips suitable for 9-slice scaling',
+    },
+    styleCohesionScore: {
+      type: 'number',
+      description: '0-100 score for craft quality and worldbuilding cohesion with the Style Pack',
+    },
+    passed: { type: 'boolean' },
+    summary: { type: 'string', description: 'Concise 1-2 sentence Chinese verdict' },
+    suggestions: { type: 'array', items: { type: 'string' } },
+  },
+  required: [
+    'orthographicFlatnessScore',
+    'textContrastScore',
+    'nineSliceReadinessScore',
+    'styleCohesionScore',
+    'passed',
+    'summary',
+    'suggestions',
+  ],
+}
+
+/** Run Gemini 4 Vision 9-slice & text-legibility QA on a UI asset. */
+export async function auditUiAssetReadability(params: {
+  imageDataUrl: string
+  category: UiAssetCategory
+  name: string
+  stylePack?: StylePack | null
+  styleAnchorDataUrl?: string | null
+  settings: ModelSettings
+}): Promise<{ audit: UiAssetReadabilityAudit; estimatedCostUsd: number }> {
+  const ai = createGeminiClient()
+  const raw = parseDataUrl(params.imageDataUrl)
+  const compactUi = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+
+  const input: Array<Record<string, unknown>> = [
+    { type: 'image', data: compactUi.data, mime_type: compactUi.mime_type },
+  ]
+  if (params.styleAnchorDataUrl) {
+    const rawAnchor = parseDataUrl(params.styleAnchorDataUrl)
+    const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 256)
+    input.push({ type: 'image', data: compactAnchor.data, mime_type: compactAnchor.mime_type })
+  }
+
+  input.push({
+    type: 'text',
+    text: `You are a Principal 2D Game UI Technical Artist auditing Image 1 ("${params.name}", category: ${params.category})${
+      params.stylePack ? ` against Style Pack "${params.stylePack.name}"${params.styleAnchorDataUrl ? ' (Image 2 style anchor)' : ''}` : ''
+    }.
+Score objectively (0-100):
+1. orthographicFlatnessScore: Is it strictly flat 0-degree 2D orthographic with clean horizontal/vertical borders (no 3D perspective)?
+2. textContrastScore: Is the center interior calm, low-noise, free of baked text/fill, and high-contrast for future UI text or icons?
+3. nineSliceReadinessScore: Are the 4 corners symmetrical and the straight edges uniform enough for clean 9-slice stretching in Godot/Unity?
+4. styleCohesionScore: Does its trim craft & ornamental grammar fit commercial RPG UI${params.stylePack ? ' and the Style Pack' : ''}?
+Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actionable Chinese suggestions.`,
+  })
+
+  const resp = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: params.settings.textModel,
+      input: toUserInput(input) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: UI_AUDIT_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
+
+  const parsed = JSON.parse(extractTextFromInteraction(resp)) as Partial<UiAssetReadabilityAudit>
+  const clamp = (v: unknown, def: number) => Math.max(0, Math.min(100, Math.round(Number(v) || def)))
+  const orthographicFlatnessScore = clamp(parsed.orthographicFlatnessScore, 88)
+  const textContrastScore = clamp(parsed.textContrastScore, 86)
+  const nineSliceReadinessScore = clamp(parsed.nineSliceReadinessScore, 84)
+  const styleCohesionScore = clamp(parsed.styleCohesionScore, 86)
+
+  const audit: UiAssetReadabilityAudit = {
+    orthographicFlatnessScore,
+    textContrastScore,
+    nineSliceReadinessScore,
+    styleCohesionScore,
+    passed:
+      typeof parsed.passed === 'boolean'
+        ? parsed.passed
+        : orthographicFlatnessScore >= 75 &&
+          textContrastScore >= 75 &&
+          nineSliceReadinessScore >= 75,
+    summary: String(parsed.summary || 'UI 九宫格与承字可读性体检完成。'),
+    suggestions: Array.isArray(parsed.suggestions)
+      ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
+      : [],
+  }
+  return { audit, estimatedCostUsd: 0.001 }
+}

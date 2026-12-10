@@ -16,6 +16,7 @@ import type {
   ModularPartSlot,
   MotionClipMeta,
   MotionLoopMode,
+  NineSliceMargins,
   PerspectiveMode,
   PixelArtStyle,
   PixelProcessConfig,
@@ -48,6 +49,10 @@ import type {
   SyncExportFilePayload,
   SyncExportResult,
   TurnaroundResult,
+  UiAsset,
+  UiAssetCategory,
+  UiAssetReadabilityAudit,
+  UiOutputMode,
   WalkStripResult,
 } from '@shared/types'
 
@@ -868,4 +873,58 @@ export async function apiDeletePropVariant(id: string, variantId: string): Promi
     'DELETE'
   )
   return data.prop
+}
+
+// --- Phase 5: UI Workshop APIs (9-Slice Panels / Buttons / Bars / Slots + SVG Layering) ---
+
+export async function apiListUiAssets(filter?: {
+  stylePackId?: string
+  category?: UiAssetCategory
+}): Promise<UiAsset[]> {
+  const sp = new URLSearchParams()
+  if (filter?.stylePackId) sp.set('stylePackId', filter.stylePackId)
+  if (filter?.category) sp.set('category', filter.category)
+  const qs = sp.toString() ? `?${sp.toString()}` : ''
+  const data = await requestJson<{ assets: UiAsset[] }>(`/api/ui-assets${qs}`, 'GET')
+  return data.assets
+}
+
+export async function apiGenerateUiAsset(params: {
+  name?: string
+  category: UiAssetCategory
+  outputMode?: UiOutputMode
+  prompt: string
+  paletteNote?: string
+  stylePackId?: string | null
+  suiteRefAssetId?: string | null
+  fallbackStyle?: PixelArtStyle
+  imageSize?: GeminiImageSize
+}): Promise<{ asset: UiAsset; estimatedCostUsd: number }> {
+  return postJson<{ asset: UiAsset; estimatedCostUsd: number }>('/api/ui-assets/generate', params)
+}
+
+export async function apiAuditUiAsset(
+  id: string,
+  params?: { models?: Partial<ModelSettings> }
+): Promise<{ asset: UiAsset; audit: UiAssetReadabilityAudit; estimatedCostUsd: number }> {
+  return postJson<{ asset: UiAsset; audit: UiAssetReadabilityAudit; estimatedCostUsd: number }>(
+    `/api/ui-assets/${encodeURIComponent(id)}/audit`,
+    params || {}
+  )
+}
+
+export async function apiUpdateUiAsset(
+  id: string,
+  patch: Partial<Pick<UiAsset, 'name'>> & { sliceMargins?: Partial<NineSliceMargins> }
+): Promise<UiAsset> {
+  const data = await requestJson<{ asset: UiAsset }>(
+    `/api/ui-assets/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.asset
+}
+
+export async function apiDeleteUiAsset(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/ui-assets/${encodeURIComponent(id)}`, 'DELETE')
 }
