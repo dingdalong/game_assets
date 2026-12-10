@@ -378,6 +378,28 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     }
   }
 
+  const replaceBodyImage = (id: string, imageDataUrl: string): ModularBaseBody => {
+    const existing = loadBaseBody(id)
+    if (!existing) throw new Error('体模不存在')
+    const { dir } = getItemDir('bodies', existing.id)
+    const { imageUrl: _ignored, ...clean } = existing
+    const updated: ModularBaseBody = { ...clean, updatedAt: new Date().toISOString() }
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify(updated, null, 2))
+    return hydrateBodyUrl(updated)
+  }
+
+  const replacePartImage = (id: string, imageDataUrl: string): ModularEquipmentPart => {
+    const existing = loadEquipmentPart(id)
+    if (!existing) throw new Error('装备散件不存在')
+    const { dir } = getItemDir('parts', existing.id)
+    const { imageUrl: _ignored, ...clean } = existing
+    const updated: ModularEquipmentPart = { ...clean, updatedAt: new Date().toISOString() }
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify(updated, null, 2))
+    return hydratePartUrl(updated)
+  }
+
   const resolveModularAssetPath = (
     kind: 'bodies' | 'parts',
     id: string,
@@ -401,12 +423,14 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     loadBaseBody,
     saveBaseBody,
     updateBaseBody,
+    replaceBodyImage,
     deleteBaseBody,
     readBaseBodyDataUrl,
     listEquipmentParts,
     loadEquipmentPart,
     saveEquipmentPart,
     updateEquipmentPart,
+    replacePartImage,
     deleteEquipmentPart,
     readEquipmentPartDataUrl,
     resolveModularAssetPath,
@@ -419,12 +443,14 @@ export const listBaseBodies = defaultStore.listBaseBodies
 export const loadBaseBody = defaultStore.loadBaseBody
 export const saveBaseBody = defaultStore.saveBaseBody
 export const updateBaseBody = defaultStore.updateBaseBody
+export const replaceBodyImage = defaultStore.replaceBodyImage
 export const deleteBaseBody = defaultStore.deleteBaseBody
 export const readBaseBodyDataUrl = defaultStore.readBaseBodyDataUrl
 export const listEquipmentParts = defaultStore.listEquipmentParts
 export const loadEquipmentPart = defaultStore.loadEquipmentPart
 export const saveEquipmentPart = defaultStore.saveEquipmentPart
 export const updateEquipmentPart = defaultStore.updateEquipmentPart
+export const replacePartImage = defaultStore.replacePartImage
 export const deleteEquipmentPart = defaultStore.deleteEquipmentPart
 export const readEquipmentPartDataUrl = defaultStore.readEquipmentPartDataUrl
 export const resolveModularAssetPath = defaultStore.resolveModularAssetPath

@@ -232,6 +232,14 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
     return writeAsset(dir, merged)
   }
 
+  const replacePropImage = (id: string, imageDataUrl: string): PropIconAsset => {
+    const existing = loadProp(id)
+    if (!existing) throw new Error('道具资产不存在')
+    const { dir } = getPropDir(existing.id)
+    atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeAsset(dir, existing)
+  }
+
   const addVariant = (
     id: string,
     params: { label: string; prompt: string; imageDataUrl: string }
@@ -299,6 +307,7 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
     loadProp,
     createProp,
     updateProp,
+    replacePropImage,
     addVariant,
     deleteVariant,
     deleteProp,

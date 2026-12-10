@@ -1,0 +1,324 @@
+import fs from 'node:fs'
+import { Router } from 'express'
+import { getModelSettings } from '../config.js'
+import {
+  decomposeSceneIntoLayers,
+  extractSceneProp,
+  generateMasterScene,
+  generateSeamlessGroundTile,
+} from '../services/sceneDirector.js'
+import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
+import {
+  createScene,
+  deleteScene,
+  deleteSceneProp,
+  listScenes,
+  loadScene,
+  readSceneAssetDataUrl,
+  resolveSceneAssetPath,
+  saveSceneLayers,
+  saveSceneMaster,
+  saveSceneProp,
+  saveSceneTile,
+  updateScene,
+  type UpdateScenePatch,
+} from '../storage/sceneStore.js'
+import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
+import type {
+  GeminiImageSize,
+  ModelSettings,
+  PerspectiveMode,
+  PixelArtStyle,
+  SceneAspectRatio,
+} from '../../shared/types.js'
+import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+
+export function createSceneRouter(): Router {
+  const router = Router()
+
+  router.get('/api/scenes', (_req, res) => {
+    res.json({ scenes: listScenes() })
+  })
+
+  router.post('/api/scenes', (req, res) => {
+    try {
+      const body = req.body as {
+        id?: string
+        name: string
+        stylePackId?: string | null
+        perspective?: PerspectiveMode
+        aspectRatio?: SceneAspectRatio
+        masterPrompt?: string
+        tilePrompt?: string
+      }
+      const scene = createScene(body)
+      updateStudioConfig({ lastOpenedSceneId: scene.id })
+      res.json({ scene })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.get('/api/scenes/:id', (req, res) => {
+    const scene = loadScene(req.params.id)
+    if (!scene) {
+      res.status(404).json({ error: '场景不存在' })
+      return
+    }
+    updateStudioConfig({ lastOpenedSceneId: scene.id })
+    res.json({ scene })
+  })
+
+  router.patch('/api/scenes/:id', (req, res) => {
+    try {
+      const scene = updateScene(req.params.id, req.body as UpdateScenePatch)
+      res.json({ scene })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.delete('/api/scenes/:id', (req, res) => {
+    const ok = deleteScene(req.params.id)
+    if (!ok) {
+      res.status(404).json({ error: '场景不存在' })
+      return
+    }
+    const ws = getStudioConfig()
+    if (ws.lastOpenedSceneId === req.params.id) {
+      updateStudioConfig({ lastOpenedSceneId: null })
+    }
+    res.json({ ok: true })
+  })
+
+  router.get('/api/scenes/:id/asset/{*relPath}', (req, res) => {
+    const rawRel = (req.params as Record<string, string | string[]>).relPath
+    const relPath = Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel || '')
+    const filePath = resolveSceneAssetPath(req.params.id, relPath)
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: '场景资产文件不存在' })
+      return
+    }
+    res.sendFile(filePath, {
+      dotfiles: 'allow',
+      maxAge: '1h',
+      headers: { 'Content-Type': 'image/png' },
+    })
+  })
+
+  router.post('/api/scenes/:id/generate-master', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/generate-master', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const { prompt, aspectRatio, stylePackId, fallbackStyle, imageSize } = req.body as {
+        prompt?: string
+        aspectRatio?: SceneAspectRatio
+        stylePackId?: string | null
+        fallbackStyle?: PixelArtStyle
+        imageSize?: GeminiImageSize
+      }
+      const finalPrompt = (prompt ?? scene.masterPrompt).trim()
+      if (!finalPrompt) {
+        res.status(400).json({ error: '请输入场景整体画面描述。' })
+        return
+      }
+      const finalAspect = aspectRatio || scene.aspectRatio || '16:9'
+      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
+      const pack = packId ? loadStylePack(packId) : null
+      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
+      const size = imageSize || getModelSettings().imageSize || '1K'
+
+      const result = await generateMasterScene({
+        prompt: finalPrompt,
+        aspectRatio: finalAspect,
+        stylePack: pack,
+        styleAnchorDataUrl: anchorUrl,
+        fallbackStyle,
+        fallbackPerspective: scene.perspective,
+        imageSize: size,
+      })
+
+      if (stylePackId !== undefined && stylePackId !== scene.stylePackId) {
+        updateScene(scene.id, { stylePackId })
+      }
+      const updated = saveSceneMaster(scene.id, result.imageDataUrl, {
+        masterPrompt: finalPrompt,
+        aspectRatio: finalAspect,
+      })
+      logApiDone(
+        'POST /api/scenes/:id/generate-master',
+        startedAt,
+        `cost=$${result.estimatedCostUsd}`
+      )
+      res.json({ scene: updated, estimatedCostUsd: result.estimatedCostUsd })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/generate-master', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/generate-tile', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/generate-tile', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const { prompt, stylePackId, fallbackStyle, imageSize, matchMasterScene = true } = req.body as {
+        prompt?: string
+        stylePackId?: string | null
+        fallbackStyle?: PixelArtStyle
+        imageSize?: GeminiImageSize
+        matchMasterScene?: boolean
+      }
+      const finalPrompt = (prompt ?? scene.tilePrompt).trim()
+      if (!finalPrompt) {
+        res.status(400).json({ error: '请输入无缝地面贴图材质描述。' })
+        return
+      }
+      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
+      const pack = packId ? loadStylePack(packId) : null
+      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
+      const masterDataUrl =
+        matchMasterScene && scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const size = imageSize || getModelSettings().imageSize || '1K'
+
+      const result = await generateSeamlessGroundTile({
+        prompt: finalPrompt,
+        stylePack: pack,
+        styleAnchorDataUrl: anchorUrl,
+        masterSceneDataUrl: masterDataUrl,
+        fallbackStyle,
+        fallbackPerspective: scene.perspective,
+        imageSize: size,
+      })
+
+      const updated = saveSceneTile(scene.id, result.imageDataUrl, { tilePrompt: finalPrompt })
+      logApiDone(
+        'POST /api/scenes/:id/generate-tile',
+        startedAt,
+        `cost=$${result.estimatedCostUsd}`
+      )
+      res.json({ scene: updated, estimatedCostUsd: result.estimatedCostUsd })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/generate-tile', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/decompose', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/decompose', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      if (!masterDataUrl) {
+        res.status(400).json({ error: '请先在第 1 步生成「整张场景定调图」，再执行一键多图层拆解。' })
+        return
+      }
+      const { layerCount = 4, imageSize, models } = req.body as {
+        layerCount?: number
+        imageSize?: GeminiImageSize
+        models?: Partial<ModelSettings>
+      }
+      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
+      const settings = { ...getModelSettings(), ...(models || {}) }
+      const size = imageSize || settings.imageSize || '1K'
+
+      const result = await decomposeSceneIntoLayers({
+        masterSceneDataUrl: masterDataUrl,
+        aspectRatio: scene.aspectRatio,
+        layerCount,
+        stylePack: pack,
+        imageSize: size,
+        settings,
+      })
+
+      let updated = saveSceneLayers(scene.id, result.layers)
+      updated = updateScene(scene.id, { lastAudit: result.audit })
+      logApiDone(
+        'POST /api/scenes/:id/decompose',
+        startedAt,
+        `layers=${result.layers.length}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json({
+        scene: updated,
+        layerCount: result.layers.length,
+        audit: result.audit,
+        estimatedCostUsd: result.estimatedCostUsd,
+      })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/decompose', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/extract-prop', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/extract-prop', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      if (!masterDataUrl) {
+        res.status(400).json({ error: '请先生成整张场景定调图，再从中提取透明场景物件。' })
+        return
+      }
+      const { propName, propHint, imageSize } = req.body as {
+        propName: string
+        propHint?: string
+        imageSize?: GeminiImageSize
+      }
+      if (!propName?.trim()) {
+        res
+          .status(400)
+          .json({ error: '请输入要从场景中提取的物件名称（例如：石碑拱门、发光古树）。' })
+        return
+      }
+      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
+      const size = imageSize || getModelSettings().imageSize || '1K'
+      const result = await extractSceneProp({
+        masterSceneDataUrl: masterDataUrl,
+        propName,
+        propHint,
+        stylePack: pack,
+        imageSize: size,
+      })
+      const updated = saveSceneProp(scene.id, {
+        name: propName.trim(),
+        prompt: propHint?.trim() || propName.trim(),
+        imageDataUrl: result.imageDataUrl,
+      })
+      logApiDone(
+        'POST /api/scenes/:id/extract-prop',
+        startedAt,
+        `prop=${propName}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json({ scene: updated, estimatedCostUsd: result.estimatedCostUsd })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/extract-prop', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.delete('/api/scenes/:id/props/:propId', (req, res) => {
+    try {
+      const updated = deleteSceneProp(req.params.id, req.params.propId)
+      res.json({ scene: updated })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  return router
+}

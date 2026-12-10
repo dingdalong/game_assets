@@ -554,6 +554,9 @@ export interface StudioWorkspaceConfig {
   lastOpenedProjectId?: string | null
   lastOpenedStylePackId?: string | null
   lastOpenedSceneId?: string | null
+  globalColorGrade?: ColorGradeConfig
+  paperDollRig?: PaperDollRigConfig
+  lastBundleAudit?: CrossAssetStyleAudit | null
 }
 
 export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
@@ -1826,4 +1829,287 @@ export interface UiAsset {
   lastAudit?: UiAssetReadabilityAudit | null
   createdAt: string
   updatedAt: string
+}
+
+// ============================================================================
+// Phase 6: Global Bundle Hub, Unified LUT Grading, Native Upscale & 2D Socket Rig
+// ============================================================================
+
+export type ColorGradePresetId =
+  | 'neutral'
+  | 'jrpg_sunlit'
+  | 'hd2d_filmic'
+  | 'dungeon_steel'
+  | 'ghibli_mist'
+  | 'retro_vivid'
+  | 'custom'
+
+export interface ColorGradeConfig {
+  enabled: boolean
+  presetId: ColorGradePresetId
+  /** Warm (+100) vs Cool (-100) color temperature shift */
+  temperature: number
+  /** Magenta (+100) vs Green (-100) tint balance */
+  tint: number
+  /** Global saturation adjustment (-100..100) */
+  saturation: number
+  /** Global S-curve/linear contrast adjustment (-100..100) */
+  contrast: number
+  /** Exposure gain (-50..50) */
+  exposure: number
+  /** Shadow split-toning hex color */
+  shadowTintHex: string
+  /** Shadow split-toning strength (0..100) */
+  shadowTintStrength: number
+  /** Highlight split-toning hex color */
+  highlightTintHex: string
+  /** Highlight split-toning strength (0..100) */
+  highlightTintStrength: number
+  /** Extra background contrast/saturation softening on scene layer so characters & UI pop (0..100) */
+  sceneRecession: number
+  /** Cinematic edge vignette intensity (0..100) */
+  vignette: number
+}
+
+export const DEFAULT_COLOR_GRADE_CONFIG: ColorGradeConfig = {
+  enabled: false,
+  presetId: 'neutral',
+  temperature: 0,
+  tint: 0,
+  saturation: 0,
+  contrast: 0,
+  exposure: 0,
+  shadowTintHex: '#1D2B4A',
+  shadowTintStrength: 0,
+  highlightTintHex: '#FFF0D4',
+  highlightTintStrength: 0,
+  sceneRecession: 12,
+  vignette: 14,
+}
+
+export interface ColorGradePresetDefinition {
+  id: Exclude<ColorGradePresetId, 'custom'>
+  label: string
+  desc: string
+  config: ColorGradeConfig
+}
+
+export const COLOR_GRADE_PRESETS: readonly ColorGradePresetDefinition[] = [
+  {
+    id: 'neutral',
+    label: '原片直出',
+    desc: '关闭调色滤镜，保留各工坊原始直出色彩',
+    config: { ...DEFAULT_COLOR_GRADE_CONFIG, enabled: false, presetId: 'neutral' },
+  },
+  {
+    id: 'jrpg_sunlit',
+    label: '日系暖阳赛璐璐',
+    desc: '微暖阳光高光 + 深靛蓝暗部，角色甲胄与皮肤通透明亮',
+    config: {
+      enabled: true,
+      presetId: 'jrpg_sunlit',
+      temperature: 14,
+      tint: -4,
+      saturation: 10,
+      contrast: 8,
+      exposure: 4,
+      shadowTintHex: '#1E2D52',
+      shadowTintStrength: 18,
+      highlightTintHex: '#FFE8B8',
+      highlightTintStrength: 20,
+      sceneRecession: 16,
+      vignette: 16,
+    },
+  },
+  {
+    id: 'hd2d_filmic',
+    label: 'HD-2D 胶片青橙',
+    desc: '歧路旅人风经典暗青阴影 + 琥珀暖光 + 强烈主体景深层次',
+    config: {
+      enabled: true,
+      presetId: 'hd2d_filmic',
+      temperature: 10,
+      tint: 4,
+      saturation: 6,
+      contrast: 18,
+      exposure: 0,
+      shadowTintHex: '#13314A',
+      shadowTintStrength: 32,
+      highlightTintHex: '#FFD599',
+      highlightTintStrength: 26,
+      sceneRecession: 24,
+      vignette: 30,
+    },
+  },
+  {
+    id: 'dungeon_steel',
+    label: '暗黑地牢冷钢',
+    desc: '低饱和冷铁蓝调 + 锐利暗角，突出火把、技能与稀有度流光',
+    config: {
+      enabled: true,
+      presetId: 'dungeon_steel',
+      temperature: -22,
+      tint: 6,
+      saturation: -16,
+      contrast: 22,
+      exposure: -6,
+      shadowTintHex: '#12192E',
+      shadowTintStrength: 36,
+      highlightTintHex: '#BFDFFF',
+      highlightTintStrength: 18,
+      sceneRecession: 28,
+      vignette: 42,
+    },
+  },
+  {
+    id: 'ghibli_mist',
+    label: '吉卜力晨雾柔光',
+    desc: '轻柔和煦翡翠青绿 + 低反差空气透视，适合冒险田野与森林遗迹',
+    config: {
+      enabled: true,
+      presetId: 'ghibli_mist',
+      temperature: 8,
+      tint: -12,
+      saturation: 8,
+      contrast: -6,
+      exposure: 8,
+      shadowTintHex: '#203E42',
+      shadowTintStrength: 22,
+      highlightTintHex: '#FFF6D8',
+      highlightTintStrength: 24,
+      sceneRecession: 20,
+      vignette: 12,
+    },
+  },
+  {
+    id: 'retro_vivid',
+    label: '复古 16-bit 鲜艳',
+    desc: '高饱和脆亮对比，模拟 CRT/掌机高识别度像素色盘张力',
+    config: {
+      enabled: true,
+      presetId: 'retro_vivid',
+      temperature: 6,
+      tint: 2,
+      saturation: 26,
+      contrast: 16,
+      exposure: 2,
+      shadowTintHex: '#22153D',
+      shadowTintStrength: 22,
+      highlightTintHex: '#FFF4C2',
+      highlightTintStrength: 14,
+      sceneRecession: 18,
+      vignette: 10,
+    },
+  },
+] as const
+
+export type PaperDollSlotId = 'cloak' | 'legs' | 'chest' | 'head' | 'weapon_off' | 'weapon_main'
+
+export interface PaperDollSocketTransform {
+  /** Horizontal offset normalized to base body width (-0.6 .. 0.6) */
+  x: number
+  /** Vertical offset normalized to base body height (-0.6 .. 0.6) */
+  y: number
+  /** Uniform scale multiplier relative to base body (0.15 .. 1.6) */
+  scale: number
+  /** Rotation in degrees (-180 .. 180) */
+  rotationDeg: number
+  /** Render depth order (body sits at 0; cloak is negative; foreground weapons positive) */
+  zIndex: number
+  flipX?: boolean
+}
+
+export interface PaperDollRigConfig {
+  baseBodyId: string | null
+  equippedPartIds: Partial<Record<PaperDollSlotId, string>>
+  sockets: Record<PaperDollSlotId, PaperDollSocketTransform>
+}
+
+export const DEFAULT_PAPER_DOLL_SOCKETS: Record<PaperDollSlotId, PaperDollSocketTransform> = {
+  cloak: { x: 0, y: 0.04, scale: 0.88, rotationDeg: 0, zIndex: -10 },
+  legs: { x: 0, y: 0.24, scale: 0.56, rotationDeg: 0, zIndex: 10 },
+  chest: { x: 0, y: -0.02, scale: 0.58, rotationDeg: 0, zIndex: 20 },
+  head: { x: 0, y: -0.32, scale: 0.42, rotationDeg: 0, zIndex: 30 },
+  weapon_off: { x: 0.28, y: 0.05, scale: 0.48, rotationDeg: 0, zIndex: 35 },
+  weapon_main: { x: -0.3, y: 0.04, scale: 0.62, rotationDeg: -8, zIndex: 40 },
+}
+
+export type UpscalableAssetKind =
+  | 'character_master'
+  | 'modular_body'
+  | 'modular_part'
+  | 'scene_master'
+  | 'scene_tile'
+  | 'prop'
+  | 'ui'
+
+export type AssetUpscaleTargetSize = '2K' | '4K'
+
+export interface BundleAssetInventoryItem {
+  kind: UpscalableAssetKind
+  module: 'character' | 'modular' | 'scene' | 'prop' | 'ui'
+  id: string
+  name: string
+  categoryLabel: string
+  stylePackId: string | null
+  imageUrl: string
+  width: number
+  height: number
+  hasAlphaBorder: boolean
+  hasSvg?: boolean
+  updatedAt: string
+}
+
+export interface BundleInventoryResponse {
+  stylePackId: string | null
+  items: BundleAssetInventoryItem[]
+  counts: {
+    character: number
+    modular: number
+    scene: number
+    prop: number
+    ui: number
+    total: number
+  }
+}
+
+export interface CrossAssetAuditIssue {
+  assetKind: UpscalableAssetKind
+  module: 'character' | 'modular' | 'scene' | 'prop' | 'ui'
+  assetId: string
+  assetName: string
+  severity: 'high' | 'medium' | 'low'
+  problem: string
+  fixAction: string
+}
+
+export interface CrossAssetStyleAudit {
+  auditedAt: string
+  stylePackId: string | null
+  stylePackName: string
+  assetCount: number
+  overallScore: number
+  characterCohesion: number
+  sceneRecession: number
+  propHarmony: number
+  uiIntegration: number
+  paletteUnity: number
+  verdict: 'pass' | 'warn' | 'needs_work'
+  summary: string
+  issues: CrossAssetAuditIssue[]
+  recommendedPresetId: Exclude<ColorGradePresetId, 'custom'>
+  recommendedReason: string
+  contactSheetDataUrl?: string
+}
+
+export interface AssetUpscaleResult {
+  assetKind: UpscalableAssetKind
+  assetId: string
+  beforeWidth: number
+  beforeHeight: number
+  afterWidth: number
+  afterHeight: number
+  targetSize: AssetUpscaleTargetSize
+  imageUrl: string
+  estimatedCostUsd: number
 }

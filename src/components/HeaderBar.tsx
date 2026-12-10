@@ -18,14 +18,17 @@ import {
   Loader2,
   Lock,
   Map as MapIcon,
+  PackageCheck,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
   PersonStanding,
   Play,
   Plus,
+  ScanSearch,
   Settings,
   Shirt,
+  SlidersHorizontal,
   Sparkles,
   User,
   Wand2,
@@ -37,13 +40,14 @@ import type {
   StylePackSummary,
 } from '@shared/types'
 
-export type StudioModule = 'style' | 'modular' | 'character' | 'scene' | 'prop' | 'ui'
+export type StudioModule = 'style' | 'modular' | 'character' | 'scene' | 'prop' | 'ui' | 'bundle'
 export type StudioStep = 'concept' | 'turnaround' | 'studio'
 export type StyleLabStep = 'configure' | 'benchmark' | 'lock'
 export type ModularStep = 'bodies' | 'parts' | 'compose'
 export type SceneStep = 'concept' | 'decompose' | 'playtest'
 export type PropStep = 'create' | 'inspect' | 'export'
 export type UiStep = 'create' | 'preview' | 'export'
+export type BundleStep = 'audit' | 'grade' | 'export'
 export type SaveIndicatorState = 'demo' | 'saving' | 'saved' | 'error'
 
 const MODULE_ORDER: readonly StudioModule[] = [
@@ -53,6 +57,7 @@ const MODULE_ORDER: readonly StudioModule[] = [
   'scene',
   'prop',
   'ui',
+  'bundle',
 ] as const
 
 const CHARACTER_STEPS: {
@@ -127,6 +132,18 @@ const UI_STEPS: {
   { id: 'export', num: 3, label: '引擎主题导出', shortLabel: '导出', icon: Archive },
 ]
 
+const BUNDLE_STEPS: {
+  id: BundleStep
+  num: number
+  label: string
+  shortLabel: string
+  icon: typeof ScanSearch
+}[] = [
+  { id: 'audit', num: 1, label: '全景巡检与超分', shortLabel: '巡检', icon: ScanSearch },
+  { id: 'grade', num: 2, label: '调色LUT与换装试玩', shortLabel: '调色', icon: SlidersHorizontal },
+  { id: 'export', num: 3, label: '全品类整包交付', shortLabel: '整包', icon: PackageCheck },
+]
+
 function formatShortTime(iso?: string | null): string {
   if (!iso) return ''
   try {
@@ -151,6 +168,8 @@ export interface StudioSidebarProps {
   sceneCount: number
   propCount: number
   uiAssetCount: number
+  totalBundleAssetCount?: number
+  colorGradeEnabled?: boolean
   demoMode: boolean
   onToggleDemoMode: (demo: boolean) => void
   status: StudioStatusResponse | null
@@ -178,6 +197,8 @@ export const StudioSidebar = memo(function StudioSidebar({
   sceneCount,
   propCount,
   uiAssetCount,
+  totalBundleAssetCount = 0,
+  colorGradeEnabled = false,
   demoMode,
   onToggleDemoMode,
   status,
@@ -278,6 +299,16 @@ export const StudioSidebar = memo(function StudioSidebar({
       activeClass: 'aria-[selected=true]:bg-sky-500/15 aria-[selected=true]:text-sky-100',
       indicatorClass: 'aria-[selected=true]:before:border-sky-400',
       iconClass: 'text-sky-300',
+    },
+    {
+      id: 'bundle',
+      label: '整包总控台',
+      subtitle: colorGradeEnabled ? '巡检 · LUT已启 · 整包' : '巡检 · 调色 · 整包',
+      count: totalBundleAssetCount,
+      icon: PackageCheck,
+      activeClass: 'aria-[selected=true]:bg-teal-500/16 aria-[selected=true]:text-teal-100',
+      indicatorClass: 'aria-[selected=true]:before:border-teal-300',
+      iconClass: 'text-teal-300',
     },
   ]
 
@@ -577,6 +608,14 @@ export interface StudioTopBarProps {
   uiAssetCount: number
   uiFilterStylePackId: string
   onUiFilterStylePackChange: (stylePackId: string) => void
+  // Global Bundle Hub module (Phase 6)
+  activeBundleStep: BundleStep
+  onBundleStepChange: (step: BundleStep) => void
+  completedBundleSteps: Record<BundleStep, boolean>
+  bundleTotalAssets: number
+  bundleFilterStylePackId: string
+  onBundleFilterStylePackChange: (stylePackId: string) => void
+  colorGradeEnabled: boolean
 }
 
 /**
@@ -630,6 +669,13 @@ export const StudioTopBar = memo(function StudioTopBar({
   uiAssetCount,
   uiFilterStylePackId,
   onUiFilterStylePackChange,
+  activeBundleStep,
+  onBundleStepChange,
+  completedBundleSteps,
+  bundleTotalAssets,
+  bundleFilterStylePackId,
+  onBundleFilterStylePackChange,
+  colorGradeEnabled,
 }: StudioTopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
@@ -844,7 +890,7 @@ export const StudioTopBar = memo(function StudioTopBar({
           {activeModule === 'ui' && (
             <>
               <label htmlFor="header-ui-style-filter" className="text-[11px] font-medium text-slate-400">
-                绑定画风包
+                全局画风上下文
               </label>
               <select
                 id="header-ui-style-filter"
@@ -864,6 +910,38 @@ export const StudioTopBar = memo(function StudioTopBar({
               </span>
             </>
           )}
+
+          {activeModule === 'bundle' && (
+            <>
+              <label
+                htmlFor="header-bundle-style-filter"
+                className="text-[11px] font-medium text-slate-400"
+              >
+                全局项目画风
+              </label>
+              <select
+                id="header-bundle-style-filter"
+                value={bundleFilterStylePackId}
+                onChange={(e) => onBundleFilterStylePackChange(e.target.value)}
+                className="max-w-[240px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-teal-400"
+              >
+                <option value="">全部本地资产（跨风格整包）</option>
+                {stylePacks.map((sp) => (
+                  <option key={sp.id} value={sp.id}>
+                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
+                  </option>
+                ))}
+              </select>
+              <span className="inline-flex items-center rounded border border-teal-500/35 bg-teal-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-teal-200 tabular-nums">
+                {bundleTotalAssets} 项跨品类资产
+              </span>
+              {colorGradeEnabled && (
+                <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/12 px-2 py-1 text-[10px] font-semibold text-amber-200">
+                  LUT 统一调色已启
+                </span>
+              )}
+            </>
+          )}
         </div>
 
         {/* Right: Spacious Active-Module 3-Step Pipeline Stepper */}
@@ -879,7 +957,9 @@ export const StudioTopBar = memo(function StudioTopBar({
                     ? '道具与图标工坊步骤'
                     : activeModule === 'ui'
                       ? 'UI 工坊步骤'
-                      : '角色制作流程步骤'
+                      : activeModule === 'bundle'
+                        ? '整包总控台步骤'
+                        : '角色制作流程步骤'
           }
           className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
         >
@@ -1123,6 +1203,47 @@ export const StudioTopBar = memo(function StudioTopBar({
                     <span>{step.label}</span>
                   </button>
                   {idx < UI_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+
+          {activeModule === 'bundle' &&
+            BUNDLE_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeBundleStep === step.id
+              const isDone = completedBundleSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onBundleStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-teal-500/18 text-teal-100 ring-1 ring-teal-400/45'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-teal-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < BUNDLE_STEPS.length - 1 && (
                     <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
                   )}
                 </div>

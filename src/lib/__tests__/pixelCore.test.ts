@@ -2900,4 +2900,195 @@ Frame Time: 0.1
     // Already natively transparent PNG must return byte-identical (no-op)
     expect(peelOpaqueOuterBackdropPng(peeledSlotB64)).toBe(peeledSlotB64)
   })
+
+  it('generates 17x17x17 .cube 3D LUTs, Godot/Unity grading & 2D Paper-Doll rigs, composites audit contact sheets, and persists workspace grading config', async () => {
+    const {
+      applyColorGradeToRgbaBuffer,
+      buildColorGradeCubeLutText,
+      buildGodot4ColorGradeShader,
+      buildUnityUrpGradingJson,
+      getColorGradePresetConfig,
+      gradeRgbNorm,
+    } = await import('../colorGrading')
+    const {
+      buildGodot4PaperDollTscn,
+      buildSpineCompatibleRigJson,
+      mapModularSlotToPaperDollSlot,
+    } = await import('../paperDollRig')
+    const { buildGameBundleManifest, buildGodot4SceneParallaxTscn } = await import('../bundleExport')
+    const { composeCrossAssetContactSheetPng, inspectPngMetrics } = await import(
+      '../../../server/services/bundleDirector'
+    )
+
+    // 1. Color Grading LUT math + 17^3 .cube + Godot .gdshader + Unity URP JSON
+    const neutral = getColorGradePresetConfig('neutral')
+    expect(gradeRgbNorm(0.5, 0.25, 0.75, neutral)).toEqual([0.5, 0.25, 0.75])
+
+    const filmic = getColorGradePresetConfig('hd2d_filmic')
+    expect(filmic.enabled).toBe(true)
+    const [rOut, gOut, bOut] = gradeRgbNorm(0.6, 0.5, 0.4, filmic)
+    expect(rOut).toBeGreaterThan(0.5)
+    expect(rOut).toBeLessThanOrEqual(1)
+    expect(bOut).toBeGreaterThanOrEqual(0)
+    expect(gOut).toBeGreaterThanOrEqual(0)
+
+    const rgba = new Uint8ClampedArray([0, 0, 0, 0, 128, 128, 128, 255])
+    const gradedRgba = applyColorGradeToRgbaBuffer(rgba, filmic)
+    expect(gradedRgba[3]).toBe(0) // transparent pixel strictly untouched
+    expect(gradedRgba[7]).toBe(255) // opaque pixel alpha preserved
+
+    const cubeText = buildColorGradeCubeLutText(filmic, 17, 'Test_HD2D')
+    expect(cubeText).toContain('TITLE "Test_HD2D"')
+    expect(cubeText).toContain('LUT_3D_SIZE 17')
+    const dataLines = cubeText
+      .split('\n')
+      .filter((l) => /^\d+\.\d{6} \d+\.\d{6} \d+\.\d{6}$/.test(l))
+    expect(dataLines).toHaveLength(17 * 17 * 17)
+
+    const gdShader = buildGodot4ColorGradeShader(filmic)
+    expect(gdShader).toContain('shader_type canvas_item;')
+    expect(gdShader).toContain('uniform bool grade_enabled = true;')
+
+    const unityProfile = buildUnityUrpGradingJson(filmic, 'test_lut17.cube')
+    expect(unityProfile.recommendedLutFile).toBe('test_lut17.cube')
+    expect(unityProfile.splitToning.shadowsHex).toBe(filmic.shadowTintHex)
+
+    // 2. 2D Modular Paper-Doll Socket Rig (Spine JSON + Godot 4 Node2D .tscn)
+    expect(mapModularSlotToPaperDollSlot('back_or_offhand')).toBe('cloak')
+    expect(mapModularSlotToPaperDollSlot('outfit')).toBe('chest')
+    expect(mapModularSlotToPaperDollSlot('weapon_main')).toBe('weapon_main')
+
+    const equippedRefs = [
+      {
+        slotId: 'cloak' as const,
+        partId: 'part_cloak',
+        partName: '星辰披风',
+        textureRelPath: 'modular/parts/back_or_offhand_cloak.png',
+        transform: { x: 0, y: 0.04, scale: 0.9, rotationDeg: 0, zIndex: -10 },
+      },
+      {
+        slotId: 'weapon_main' as const,
+        partId: 'part_bow',
+        partName: '翡翠符文战弓',
+        textureRelPath: 'modular/parts/weapon_main_bow.png',
+        transform: { x: -0.3, y: 0.04, scale: 0.62, rotationDeg: -8, zIndex: 40 },
+      },
+    ]
+    const spineJson = buildSpineCompatibleRigJson({
+      rigName: 'valkyrie_rig',
+      bodyTextureRelPath: 'modular/bodies/base.png',
+      equippedParts: equippedRefs,
+    })
+    expect(spineJson.slots.map((s) => s.name)).toEqual([
+      'socket_cloak',
+      'base_body',
+      'socket_weapon_main',
+    ])
+    expect(spineJson.animations.idle_breathe).toBeDefined()
+
+    const dollTscn = buildGodot4PaperDollTscn({
+      nodeName: 'ValkyrieRig',
+      bodyResPath: 'modular/bodies/base.png',
+      equippedParts: equippedRefs,
+    })
+    expect(dollTscn).toContain('[gd_scene load_steps=4 format=3]')
+    expect(dollTscn).toContain('[node name="CloakSocket" type="Sprite2D" parent="."]')
+    expect(dollTscn).toContain('z_index = -10')
+    expect(dollTscn).toContain('[node name="MainWeaponSocket" type="Sprite2D" parent="."]')
+
+    // 3. Godot Parallax Stage .tscn + Full-Game Bundle Manifest
+    const parallaxTscn = buildGodot4SceneParallaxTscn({
+      sceneSlug: 'forest_ruins',
+      sceneName: 'ForestRuins',
+      masterRelPath: 'scenes/forest_ruins/master.png',
+      layers: [
+        {
+          id: 'bg',
+          labelZh: '远景',
+          relPath: 'scenes/forest_ruins/layers/0_bg.png',
+          parallaxFactor: 0.35,
+          zIndex: 0,
+        },
+        {
+          id: 'fg',
+          labelZh: '前景',
+          relPath: 'scenes/forest_ruins/layers/1_fg.png',
+          parallaxFactor: 1.2,
+          zIndex: 1,
+        },
+      ],
+    })
+    expect(parallaxTscn).toContain('type="Parallax2D"')
+    expect(parallaxTscn).toContain('scroll_scale = Vector2(0.35, 0.17)')
+
+    const manifest = buildGameBundleManifest({
+      selection: {
+        includeCharacters: true,
+        includeModularRig: true,
+        includeScenes: true,
+        includeProps: true,
+        includeUi: true,
+        includeColorGrading: true,
+        bakeColorGradeIntoPngs: false,
+        targetEngine: 'all',
+      },
+      colorGrade: filmic,
+      counts: {
+        characters: 1,
+        modularBodies: 1,
+        modularParts: 2,
+        scenes: 1,
+        props: 3,
+        uiAssets: 4,
+      },
+      files: ['grading/game_lut17.cube'],
+    })
+    expect(manifest.counts.totalFiles).toBe(2)
+    expect(manifest.colorGrading.godotShader).toBe('grading/godot_color_grade.gdshader')
+
+    // 4. Server PNG Inspector + Multi-Category Contact Sheet Compositor + Workspace Grading Persistence
+    const alphaPng = new PNG({ width: 32, height: 32 })
+    alphaPng.data.fill(0)
+    for (let y = 8; y < 24; y++) {
+      for (let x = 8; x < 24; x++) {
+        const i = (y * 32 + x) * 4
+        alphaPng.data[i] = 200
+        alphaPng.data[i + 1] = 80
+        alphaPng.data[i + 2] = 90
+        alphaPng.data[i + 3] = 255
+      }
+    }
+    const alphaBuf = PNG.sync.write(alphaPng)
+    const opaquePng = new PNG({ width: 48, height: 27 })
+    opaquePng.data.fill(120)
+    const opaqueBuf = PNG.sync.write(opaquePng)
+
+    expect(inspectPngMetrics(alphaBuf)).toEqual({ width: 32, height: 32, hasAlphaBorder: true })
+    expect(inspectPngMetrics(opaqueBuf)).toEqual({ width: 48, height: 27, hasAlphaBorder: false })
+
+    const sheetBuf = composeCrossAssetContactSheetPng(
+      [
+        { label: 'Hero', categoryColor: [16, 185, 129], pngBuffer: alphaBuf },
+        { label: 'Ruins', categoryColor: [20, 184, 166], pngBuffer: opaqueBuf },
+      ],
+      { cellSize: 96, padding: 8, columns: 2 }
+    )
+    const sheetMeta = inspectPngMetrics(sheetBuf)
+    expect(sheetMeta.width).toBe(2 * 96 + 3 * 8)
+    expect(sheetMeta.height).toBe(96 + 2 * 8)
+    expect(sheetMeta.hasAlphaBorder).toBe(false)
+
+    // Workspace config persists globalColorGrade cleanly
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-ws-'))
+    try {
+      const store = createProjectStore(tmpWs)
+      const savedWs = store.updateStudioConfig({ globalColorGrade: filmic })
+      expect(savedWs.globalColorGrade?.presetId).toBe('hd2d_filmic')
+      const reloadedWs = store.getStudioConfig()
+      expect(reloadedWs.globalColorGrade?.enabled).toBe(true)
+      expect(reloadedWs.globalColorGrade?.contrast).toBe(filmic.contrast)
+    } finally {
+      fs.rmSync(tmpWs, { recursive: true, force: true })
+    }
+  })
 })

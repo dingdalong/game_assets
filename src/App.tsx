@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import {
   ACTION_LABELS_ZH,
@@ -32,19 +32,13 @@ import {
   type ModularEquipmentPart,
   type ModularPartSlot,
   type MotionClipMeta,
-  type NineSliceMargins,
   type PixelProcessConfig,
   type ProjectHistoryEntry,
   type ProjectManifest,
   type PropIconAsset,
-  type PropIconCategory,
-  type PropRarityTier,
   type QAFrameReport,
   type SavedProjectSummary,
-  type SceneAspectRatio,
-  type SceneProject,
   type SceneProjectSummary,
-  type SkillIconFraming,
   type StudioStatusResponse,
   type StyleArtRoute,
   type StyleBenchmarkMode,
@@ -52,48 +46,31 @@ import {
   type StylePack,
   type StylePackSummary,
   type SyncExportConfig,
-  type SyncExportFilePayload,
   type SyncExportResult,
   type UiAsset,
-  type UiAssetCategory,
-  type UiOutputMode,
+  type UpscalableAssetKind,
 } from '@shared/types'
 import {
-  apiAuditPropIcon,
-  apiAuditUiAsset,
   apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
-  apiCreateScene,
   apiCreateStylePack,
-  apiDecomposeSceneLayers,
   apiDeleteModularBody,
   apiDeleteModularPart,
   apiDeleteProject,
   apiDeleteProjectHistory,
-  apiDeletePropIcon,
-  apiDeletePropVariant,
-  apiDeleteScene,
-  apiDeleteSceneProp,
   apiDeleteStylePack,
-  apiDeleteUiAsset,
   apiDuplicateProject,
   apiEditMaster,
   apiEditSingleAnchor,
   apiEvaluateQA,
   apiExtractModularPart,
-  apiExtractSceneProp,
   apiExtractStyle,
   apiGenerateMaster,
   apiGenerateModularBody,
   apiGenerateModularPart,
-  apiGeneratePropIcon,
-  apiGeneratePropVariant,
-  apiGenerateSceneMaster,
-  apiGenerateSceneTile,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
-  apiGenerateUiAsset,
   apiGenerateWalkStrip,
   apiListModularBodies,
   apiListModularParts,
@@ -116,10 +93,7 @@ import {
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
   apiUpdateProjectMeta,
-  apiUpdatePropIcon,
-  apiUpdateScene,
   apiUpdateStylePack,
-  apiUpdateUiAsset,
   fetchMotionLibrary,
   fetchSavedProjects,
   fetchStudioStatus,
@@ -161,6 +135,7 @@ import {
 import {
   StudioSidebar,
   StudioTopBar,
+  type BundleStep,
   type ModularStep,
   type PropStep,
   type SaveIndicatorState,
@@ -170,14 +145,32 @@ import {
   type StyleLabStep,
   type UiStep,
 } from '@/components/HeaderBar'
-import { StyleLabStage } from '@/components/StyleLabStage'
+import type { ModularComposeSeed } from '@/components/ModularWorkshopStage'
 import {
-  ModularWorkshopStage,
-  type ModularComposeSeed,
-} from '@/components/ModularWorkshopStage'
-import { SceneWorkshopStage } from '@/components/SceneWorkshopStage'
-import { PropIconWorkshopStage } from '@/components/PropIconWorkshopStage'
-import { UiWorkshopStage } from '@/components/UiWorkshopStage'
+  createDraftScene,
+  useScenePropUiWorkshops,
+} from '@/hooks/useScenePropUiWorkshops'
+import { useBundleStudio } from '@/hooks/useBundleStudio'
+
+// On-demand route-level code splitting for heavy secondary studio stages (keeps initial JS fast & lean)
+const StyleLabStage = lazy(() =>
+  import('@/components/StyleLabStage').then((m) => ({ default: m.StyleLabStage }))
+)
+const ModularWorkshopStage = lazy(() =>
+  import('@/components/ModularWorkshopStage').then((m) => ({ default: m.ModularWorkshopStage }))
+)
+const SceneWorkshopStage = lazy(() =>
+  import('@/components/SceneWorkshopStage').then((m) => ({ default: m.SceneWorkshopStage }))
+)
+const PropIconWorkshopStage = lazy(() =>
+  import('@/components/PropIconWorkshopStage').then((m) => ({ default: m.PropIconWorkshopStage }))
+)
+const UiWorkshopStage = lazy(() =>
+  import('@/components/UiWorkshopStage').then((m) => ({ default: m.UiWorkshopStage }))
+)
+const BundleHubStage = lazy(() =>
+  import('@/components/BundleHubStage').then((m) => ({ default: m.BundleHubStage }))
+)
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
@@ -256,25 +249,6 @@ function createDraftStylePack(name = '新建游戏风格包'): StylePack {
   }
 }
 
-function createDraftScene(name = '新建场景包', stylePackId: string | null = null): SceneProject {
-  const now = new Date().toISOString()
-  return {
-    version: 1,
-    id: '',
-    name,
-    stylePackId,
-    perspective: 'topdown_34',
-    aspectRatio: '16:9',
-    masterPrompt: '',
-    tilePrompt: '',
-    layers: [],
-    props: [],
-    lastAudit: null,
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
 export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -290,19 +264,14 @@ export default function App() {
   const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>('concept')
   const [activePropStep, setActivePropStep] = useState<PropStep>('create')
   const [activeUiStep, setActiveUiStep] = useState<UiStep>('create')
+  const [activeBundleStep, setActiveBundleStep] = useState<BundleStep>('audit')
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
+  const [globalStylePackId, setGlobalStylePackId] = useState<string>('')
   const [modularBodies, setModularBodies] = useState<ModularBaseBody[]>([])
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
-  const [modularFilterStylePackId, setModularFilterStylePackId] = useState<string>('')
   const [modularComposeSeed, setModularComposeSeed] = useState<ModularComposeSeed | null>(null)
-  const [scenes, setScenes] = useState<SceneProjectSummary[]>([])
-  const [activeScene, setActiveScene] = useState<SceneProject>(() => createDraftScene())
-  const [propAssets, setPropAssets] = useState<PropIconAsset[]>([])
-  const [propFilterStylePackId, setPropFilterStylePackId] = useState<string>('')
-  const [uiAssets, setUiAssets] = useState<UiAsset[]>([])
-  const [uiFilterStylePackId, setUiFilterStylePackId] = useState<string>('')
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
@@ -420,14 +389,123 @@ export default function App() {
     }
   }, [activeTaskLabel])
 
-  const notify = (input: NotifyInput) => {
+  const notify = useCallback((input: NotifyInput) => {
     const record = createNotificationRecord(input)
     setNotifications((prev) => appendNotification(prev, record))
     if (input.toast !== false) {
       const toast = createToastFromNotification(record, input.persistent)
       setToasts((prev) => [toast, ...prev].slice(0, MAX_VISIBLE_TOASTS))
     }
-  }
+  }, [])
+
+  const addCost = useCallback((delta: Partial<CostMetrics>) => {
+    setCost((prev) => ({
+      imageCalls: prev.imageCalls + (delta.imageCalls || 0),
+      textCalls: prev.textCalls + (delta.textCalls || 0),
+      videoCalls: prev.videoCalls + (delta.videoCalls || 0),
+      estimatedUsd: Number((prev.estimatedUsd + (delta.estimatedUsd || 0)).toFixed(5)),
+    }))
+  }, [])
+
+  const {
+    scenes,
+    setScenes,
+    activeScene,
+    setActiveScene,
+    propAssets,
+    setPropAssets,
+    uiAssets,
+    setUiAssets,
+    syncFilesToEngineDir,
+    refreshScenes,
+    refreshProps,
+    refreshUiAssets,
+    handleSelectScene,
+    handleCreateNewScene,
+    handlePersistScene,
+    handleDeleteScene,
+    handleGenerateSceneMaster,
+    handleGenerateSceneTile,
+    handleDecomposeSceneLayers,
+    handleExtractSceneProp,
+    handleDeleteSceneProp,
+    handleSyncExportScene,
+    handleGeneratePropIcon,
+    handleGeneratePropVariant,
+    handleAuditPropIcon,
+    handleUpdatePropIcon,
+    handleDeletePropIcon,
+    handleDeletePropVariant,
+    handleSyncExportProps,
+    handleGenerateUiAsset,
+    handleAuditUiAsset,
+    handleUpdateUiAsset,
+    handleDeleteUiAsset,
+    handleSyncExportUi,
+    completedSceneSteps,
+    completedPropSteps,
+    completedUiSteps,
+    customSceneTiles,
+  } = useScenePropUiWorkshops({
+    config,
+    models,
+    activeStylePackId: activeStylePack.id || globalStylePackId || null,
+    modularParts,
+    syncExportConfig,
+    setActiveModule,
+    setActiveSceneStep,
+    setErrorBanner,
+    setBusy,
+    setBusyLabel,
+    setSettingsOpen,
+    addCost,
+    notify,
+  })
+
+  const afterUpscaleRefreshRef = useRef<(kind: UpscalableAssetKind, id: string) => Promise<void>>(
+    async () => {}
+  )
+
+  const {
+    globalColorGrade,
+    handleUpdateColorGrade,
+    paperDollRig,
+    handleUpdatePaperDollRig,
+    bundleInventory,
+    inventoryLoading,
+    refreshBundleInventory,
+    bundleAudit,
+    upscalingKey,
+    hydrateFromWorkspaceConfig,
+    handleRunBundleAudit,
+    handleUpscaleAsset,
+    handleSyncExportFullBundle,
+  } = useBundleStudio({
+    activeModule,
+    globalStylePackId,
+    models,
+    modularBodies,
+    modularParts,
+    setErrorBanner,
+    setBusy,
+    setBusyLabel,
+    addCost,
+    notify,
+    syncFilesToEngineDir,
+    onAfterUpscaleRefresh: (kind, id) => afterUpscaleRefreshRef.current(kind, id),
+  })
+
+  const handleGlobalStylePackChange = useCallback(
+    (nextStylePackId: string) => {
+      setGlobalStylePackId(nextStylePackId)
+      if (nextStylePackId && nextStylePackId !== activeStylePack.id) {
+        void apiLoadStylePack(nextStylePackId)
+          .then((loaded) => setActiveStylePack(loaded))
+          .catch(() => {})
+      }
+    },
+    [activeStylePack.id]
+  )
 
   const dismissToast = (id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -679,13 +757,12 @@ export default function App() {
               ? wsCfg.lastOpenedStylePackId
               : packs[0].id
           defaultStyleId = targetStyleId
-          setModularFilterStylePackId(targetStyleId)
-          setPropFilterStylePackId(targetStyleId)
-          setUiFilterStylePackId(targetStyleId)
+          setGlobalStylePackId(targetStyleId)
           apiLoadStylePack(targetStyleId)
             .then((loadedPack) => setActiveStylePack(loadedPack))
             .catch(() => {})
         }
+        hydrateFromWorkspaceConfig(wsCfg)
         if (sceneList.length > 0) {
           const targetSceneId =
             wsCfg.lastOpenedSceneId && sceneList.some((sc) => sc.id === wsCfg.lastOpenedSceneId)
@@ -1001,6 +1078,7 @@ export default function App() {
     activeModule === 'scene' ||
     activeModule === 'prop' ||
     activeModule === 'ui' ||
+    activeModule === 'bundle' ||
     activeStep !== 'concept' ||
     settledWalkRef === rawActionFrames
 
@@ -1357,15 +1435,6 @@ export default function App() {
     if (isCoreStudioAction(action)) return
     setPinnedActions((prev) => normalizePinnedActions(prev.filter((a) => a !== action)))
     if (activeAction === action) setActiveAction('walk')
-  }
-
-  const addCost = (delta: Partial<CostMetrics>) => {
-    setCost((prev) => ({
-      imageCalls: prev.imageCalls + (delta.imageCalls || 0),
-      textCalls: prev.textCalls + (delta.textCalls || 0),
-      videoCalls: prev.videoCalls + (delta.videoCalls || 0),
-      estimatedUsd: Number((prev.estimatedUsd + (delta.estimatedUsd || 0)).toFixed(5)),
-    }))
   }
 
   // Ensure a real `projects/<id>/` folder exists before persisting paid AI generations or edits.
@@ -2811,6 +2880,7 @@ export default function App() {
     try {
       const loaded = await apiLoadStylePack(id)
       setActiveStylePack(loaded)
+      setGlobalStylePackId(loaded.id)
       if (loaded.benchmarks.neutral_char) {
         setActiveStyleStep(loaded.status === 'locked' ? 'lock' : 'benchmark')
       } else {
@@ -3508,7 +3578,7 @@ export default function App() {
   }
 
   const handleOpenModularFromCharacter = (preferSwap = false) => {
-    if (config.stylePackId) setModularFilterStylePackId(config.stylePackId)
+    if (config.stylePackId) setGlobalStylePackId(config.stylePackId)
     if (preferSwap && config.modularRecipe?.baseBodyId) {
       setModularComposeSeed({
         recipe: config.modularRecipe,
@@ -3535,640 +3605,63 @@ export default function App() {
     [modularBodies.length, modularParts.length, savedProjects]
   )
 
-  // --- Phase 3: Scene Workshop Handlers ---
-  const refreshScenes = async () => {
-    try {
-      const list = await apiListScenes()
-      setScenes(list)
-      return list
-    } catch {
-      return [] as SceneProjectSummary[]
-    }
-  }
-
-  const handleSelectScene = async (id: string) => {
-    try {
-      const loaded = await apiLoadScene(id)
-      setActiveScene(loaded)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-    }
-  }
-
-  const handleCreateNewScene = () => {
-    setActiveScene(createDraftScene(`关卡场景 ${scenes.length + 1}`, activeStylePack.id || null))
-    setActiveSceneStep('concept')
-    setActiveModule('scene')
-  }
-
-  const ensurePersistedScene = async (draft: SceneProject): Promise<SceneProject> => {
-    if (draft.id) {
-      const saved = await apiUpdateScene(draft.id, {
-        name: draft.name,
-        stylePackId: draft.stylePackId,
-        perspective: draft.perspective,
-        aspectRatio: draft.aspectRatio,
-        masterPrompt: draft.masterPrompt,
-        tilePrompt: draft.tilePrompt,
-        layers: draft.layers,
-      })
-      setActiveScene(saved)
-      void refreshScenes()
-      return saved
-    }
-    const created = await apiCreateScene({
-      name: draft.name.trim() || `关卡场景 ${scenes.length + 1}`,
-      stylePackId: draft.stylePackId,
-      perspective: draft.perspective,
-      aspectRatio: draft.aspectRatio,
-      masterPrompt: draft.masterPrompt,
-      tilePrompt: draft.tilePrompt,
-    })
-    setActiveScene(created)
-    void refreshScenes()
-    return created
-  }
-
-  const handlePersistScene = async (sceneToSave: SceneProject): Promise<SceneProject | null> => {
-    try {
-      return await ensurePersistedScene(sceneToSave)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      return null
-    }
-  }
-
-  const handleDeleteScene = async (id: string) => {
-    try {
-      await apiDeleteScene(id)
-      const list = await refreshScenes()
-      if (list.length > 0) {
-        const next = await apiLoadScene(list[0].id)
-        setActiveScene(next)
-      } else {
-        setActiveScene(createDraftScene('新建场景包', activeStylePack.id || null))
+  // --- Phase 6: Cross-Workshop Upscale Refresh & Direct Asset Jump ---
+  afterUpscaleRefreshRef.current = async (kind, id) => {
+    if (kind === 'character_master') {
+      await refreshSavedProjects()
+      if (activeProjectIdRef.current === id) {
+        const reloaded = await apiLoadProject(id)
+        await hydrateProjectFromManifest(reloaded)
       }
-      notify({ level: 'info', title: '已删除场景包' })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
+    } else if (kind === 'modular_body' || kind === 'modular_part') {
+      await refreshModularAssets()
+    } else if (kind === 'scene_master' || kind === 'scene_tile') {
+      await refreshScenes()
+      if (activeScene.id === id) {
+        await handleSelectScene(id)
+      }
+    } else if (kind === 'prop') {
+      await refreshProps()
+    } else if (kind === 'ui') {
+      await refreshUiAssets()
     }
   }
 
-  const handleGenerateSceneMaster = async (params: {
-    prompt: string
-    aspectRatio: SceneAspectRatio
-    stylePackId: string | null
-    imageSize: GeminiImageSize
-  }) => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Nano Banana 3 正在生成同画风场景定调图…')
-    const started = Date.now()
-    try {
-      const persisted = await ensurePersistedScene({
-        ...activeScene,
-        masterPrompt: params.prompt,
-        aspectRatio: params.aspectRatio,
-        stylePackId: params.stylePackId,
-      })
-      const res = await apiGenerateSceneMaster(persisted.id, {
-        ...params,
-        fallbackStyle: config.style,
-      })
-      setActiveScene(res.scene)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      void refreshScenes()
-      notify({
-        level: 'success',
-        title: `已生成场景定调图「${res.scene.name}」`,
-        detail: '满意后点击「下一步：一键多图层拆解」即可拆成多层透明视差图。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '生成场景定调图失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
+  const handleJumpToAsset = (module: StudioModule, assetId?: string) => {
+    setActiveModule(module)
+    if (!assetId) return
+    if (module === 'character' && savedProjects.some((p) => p.id === assetId)) {
+      void handleSelectSavedProject(assetId)
+      setActiveStep('concept')
+    } else if (module === 'scene' && scenes.some((s) => s.id === assetId)) {
+      void handleSelectScene(assetId)
+      setActiveSceneStep('concept')
+    } else if (module === 'style' && stylePacks.some((s) => s.id === assetId)) {
+      void handleSelectStylePack(assetId)
+    } else if (module === 'modular') {
+      setActiveModularStep(modularBodies.some((b) => b.id === assetId) ? 'bodies' : 'parts')
+    } else if (module === 'prop') {
+      setActivePropStep('create')
+    } else if (module === 'ui') {
+      setActiveUiStep('create')
     }
   }
 
-  const handleGenerateSceneTile = async (params: {
-    prompt: string
-    stylePackId: string | null
-    imageSize: GeminiImageSize
-    matchMasterScene: boolean
-  }) => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Nano Banana 3 正在生成无缝拼接地砖…')
-    const started = Date.now()
-    try {
-      const persisted = await ensurePersistedScene({
-        ...activeScene,
-        tilePrompt: params.prompt,
-        stylePackId: params.stylePackId,
-      })
-      const res = await apiGenerateSceneTile(persisted.id, {
-        ...params,
-        fallbackStyle: config.style,
-      })
-      setActiveScene(res.scene)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      void refreshScenes()
-      notify({
-        level: 'success',
-        title: `已生成无缝地砖「${res.scene.name}」`,
-        detail: '已同步接入「角色 → 动画试玩预览」自定义实景地面，可在右侧 3×3 验收拼缝。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '生成无缝地砖失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
+  const totalStudioAssetsCount =
+    savedProjects.length +
+    modularBodies.length +
+    modularParts.length +
+    scenes.length +
+    propAssets.length +
+    uiAssets.length
 
-  const handleDecomposeSceneLayers = async (params: {
-    layerCount: number
-    imageSize: GeminiImageSize
-  }) => {
-    if (!activeScene.id) return
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel(`Nano Banana 3 正在一键拆解为 ${params.layerCount} 张对齐图层（约 40–90 秒）…`)
-    const started = Date.now()
-    try {
-      const res = await apiDecomposeSceneLayers(activeScene.id, {
-        layerCount: params.layerCount,
-        imageSize: params.imageSize,
-        models,
-      })
-      setActiveScene(res.scene)
-      addCost({ imageCalls: res.layerCount, textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      void refreshScenes()
-      notify({
-        level: res.audit && !res.audit.passed ? 'warning' : 'success',
-        title: `一键拆图完成（共产出 ${res.layerCount} 层）`,
-        detail: res.audit?.summary || '可拖动视差镜头检验多层纵深，或进入第 3 步角色入景试跑。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '多图层拆解失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleExtractSceneProp = async (params: {
-    propName: string
-    propHint?: string
-    imageSize: GeminiImageSize
-  }) => {
-    if (!activeScene.id) return
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel(`Nano Banana 3 正在提取透明物件「${params.propName}」…`)
-    const started = Date.now()
-    try {
-      const res = await apiExtractSceneProp(activeScene.id, params)
-      setActiveScene(res.scene)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      void refreshScenes()
-      notify({
-        level: 'success',
-        title: `已提取透明物件「${params.propName}」`,
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '提取场景物件失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleDeleteSceneProp = async (propId: string) => {
-    if (!activeScene.id) return
-    try {
-      const updated = await apiDeleteSceneProp(activeScene.id, propId)
-      setActiveScene(updated)
-      void refreshScenes()
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-    }
-  }
-
-  const handleSyncExportScene = async (files: SyncExportFilePayload[], subfolderSlug: string) => {
-    if (!syncExportConfig.targetDir.trim()) {
-      setSettingsOpen(true)
-      notify({
-        level: 'warning',
-        title: '请先配置本地游戏工程导出目录',
-        detail: '在设置弹窗中填入本地游戏工程绝对路径后，即可一键同步场景资源包。',
-      })
-      return
-    }
-    setBusy(true)
-    setBusyLabel('正在同步场景资源包到本地游戏工程…')
-    try {
-      const res = await apiSyncExportToDisk({
-        targetDir: syncExportConfig.targetDir,
-        createSubfolder: syncExportConfig.createSubfolder,
-        subfolderSlug,
-        files,
-      })
-      notify({
-        level: 'success',
-        title: `已同步 ${res.writtenFiles.length} 个场景文件到工程目录`,
-        detail: res.outputDir,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '同步导出场景失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  // --- Phase 4: Prop & Icon Workshop Handlers ---
-  const refreshProps = async () => {
-    try {
-      const list = await apiListProps()
-      setPropAssets(list)
-      return list
-    } catch {
-      return propAssets
-    }
-  }
-
-  const handleGeneratePropIcon = async (params: {
-    name?: string
-    category: PropIconCategory
-    framing?: SkillIconFraming
-    rarityHint?: PropRarityTier
-    prompt: string
-    paletteNote?: string
-    stylePackId?: string | null
-    seriesRefPropId?: string | null
-    seriesRefPartId?: string | null
-    imageSize: GeminiImageSize
-  }): Promise<PropIconAsset | null> => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Nano Banana 3 正在生成同画风游戏道具/图标…')
-    const started = Date.now()
-    try {
-      const res = await apiGeneratePropIcon({
-        ...params,
-        fallbackStyle: config.style,
-        fallbackPerspective: config.perspective,
-      })
-      setPropAssets((prev) => [res.prop, ...prev.filter((p) => p.id !== res.prop.id)])
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
-        level: 'success',
-        title: `已生成道具/图标「${res.prop.name}」`,
-        detail: '可直接生成交互状态变体，或进入第 2 步做纯黑剪影盲测与实景比例尺检验。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-      return res.prop
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '生成道具/图标失败', detail: msg })
-      return null
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleGeneratePropVariant = async (
-    id: string,
-    params: { label?: string; variantPrompt: string; imageSize: GeminiImageSize }
-  ): Promise<PropIconAsset | null> => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Nano Banana 3 正在生成像素对齐状态变体…')
-    const started = Date.now()
-    try {
-      const res = await apiGeneratePropVariant(id, params)
-      setPropAssets((prev) => prev.map((p) => (p.id === res.prop.id ? res.prop : p)))
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
-        level: 'success',
-        title: `已生成状态变体「${res.prop.name}」`,
-        detail: '可在预览区与第 2 步实景检验中一键切换默认态与变体态。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-      return res.prop
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '生成状态变体失败', detail: msg })
-      return null
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleAuditPropIcon = async (id: string): Promise<PropIconAsset | null> => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Gemini 4 正在执行 64px 剪影与小图可读性体检…')
-    const started = Date.now()
-    try {
-      const res = await apiAuditPropIcon(id, { models })
-      setPropAssets((prev) => prev.map((p) => (p.id === res.prop.id ? res.prop : p)))
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
-        level: res.audit.passed ? 'success' : 'warning',
-        title: `图标可读性体检完成（小图 ${res.audit.smallSizeReadabilityScore} 分）`,
-        detail: res.audit.summary,
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-      return res.prop
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '图标可读性体检失败', detail: msg })
-      return null
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleUpdatePropIcon = async (
-    id: string,
-    patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint'>>
-  ): Promise<PropIconAsset | null> => {
-    try {
-      const updated = await apiUpdatePropIcon(id, patch)
-      setPropAssets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-      return updated
-    } catch {
-      return null
-    }
-  }
-
-  const handleDeletePropIcon = async (id: string) => {
-    try {
-      await apiDeletePropIcon(id)
-      setPropAssets((prev) => prev.filter((p) => p.id !== id))
-      void refreshProps()
-      notify({ level: 'info', title: '已删除道具/图标资产' })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-    }
-  }
-
-  const handleDeletePropVariant = async (
-    id: string,
-    variantId: string
-  ): Promise<PropIconAsset | null> => {
-    try {
-      const updated = await apiDeletePropVariant(id, variantId)
-      setPropAssets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-      return updated
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      return null
-    }
-  }
-
-  const handleSyncExportProps = async (
-    files: SyncExportFilePayload[],
-    subfolderSlug: string
-  ) => {
-    if (!syncExportConfig.targetDir.trim()) {
-      setSettingsOpen(true)
-      notify({
-        level: 'warning',
-        title: '请先配置本地游戏工程导出目录',
-        detail: '在设置弹窗中填入本地游戏工程绝对路径后，即可一键同步道具与图标图集。',
-      })
-      return
-    }
-    setBusy(true)
-    setBusyLabel('正在同步道具与图标图集到本地游戏工程…')
-    try {
-      const res = await apiSyncExportToDisk({
-        targetDir: syncExportConfig.targetDir,
-        createSubfolder: syncExportConfig.createSubfolder,
-        subfolderSlug,
-        files,
-      })
-      notify({
-        level: 'success',
-        title: `已同步 ${res.writtenFiles.length} 个道具与图标文件到工程目录`,
-        detail: res.outputDir,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '同步导出图标包失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  // --- Phase 5: UI Workshop Handlers ---
-  const handleGenerateUiAsset = async (params: {
-    name?: string
-    category: UiAssetCategory
-    outputMode: UiOutputMode
-    prompt: string
-    paletteNote?: string
-    stylePackId?: string | null
-    suiteRefAssetId?: string | null
-    imageSize: GeminiImageSize
-  }): Promise<UiAsset | null> => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel(
-      params.outputMode === 'svg_layering'
-        ? 'Nano Banana 3 正在生成矢量分层 UI (svg_layering，约 30–60 秒)…'
-        : 'Nano Banana 3 正在生成 9-Slice 游戏 UI 组件…'
-    )
-    const started = Date.now()
-    try {
-      const res = await apiGenerateUiAsset({
-        ...params,
-        fallbackStyle: config.style,
-      })
-      setUiAssets((prev) => [res.asset, ...prev.filter((a) => a.id !== res.asset.id)])
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
-        level: 'success',
-        title: `已生成 UI 组件「${res.asset.name}」`,
-        detail: res.asset.svgUrl
-          ? '已同步产出可编辑矢量 .SVG 与预览图，可调整 9-Slice 切线后进入实景 HUD 验收。'
-          : '可微调 9-Slice 切线并进入第 2 步叠进实景画面试玩验收。',
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-      return res.asset
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '生成 UI 组件失败', detail: msg })
-      return null
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleAuditUiAsset = async (id: string): Promise<UiAsset | null> => {
-    setErrorBanner(null)
-    setBusy(true)
-    setBusyLabel('Gemini 4 正在执行 UI 正视平面、承字对比与九宫格体检…')
-    const started = Date.now()
-    try {
-      const res = await apiAuditUiAsset(id, { models })
-      setUiAssets((prev) => prev.map((a) => (a.id === res.asset.id ? res.asset : a)))
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
-        level: res.audit.passed ? 'success' : 'warning',
-        title: `UI 体检完成（九宫格 ${res.audit.nineSliceReadinessScore} 分 · 承字 ${res.audit.textContrastScore} 分）`,
-        detail: res.audit.summary,
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
-      })
-      return res.asset
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: 'UI 体检失败', detail: msg })
-      return null
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const handleUpdateUiAsset = async (
-    id: string,
-    patch: Partial<Pick<UiAsset, 'name'>> & { sliceMargins?: Partial<NineSliceMargins> }
-  ): Promise<UiAsset | null> => {
-    try {
-      const updated = await apiUpdateUiAsset(id, patch)
-      setUiAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
-      notify({ level: 'info', title: `已保存「${updated.name}」的 9-Slice 切线参数` })
-      return updated
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      return null
-    }
-  }
-
-  const handleDeleteUiAsset = async (id: string) => {
-    try {
-      await apiDeleteUiAsset(id)
-      setUiAssets((prev) => prev.filter((a) => a.id !== id))
-      notify({ level: 'info', title: '已删除 UI 组件' })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-    }
-  }
-
-  const handleSyncExportUi = async (files: SyncExportFilePayload[], subfolderSlug: string) => {
-    if (!syncExportConfig.targetDir.trim()) {
-      setSettingsOpen(true)
-      notify({
-        level: 'warning',
-        title: '请先配置本地游戏工程导出目录',
-        detail: '在设置弹窗中填入本地游戏工程绝对路径后，即可一键同步 Godot/Unity UI 主题包。',
-      })
-      return
-    }
-    setBusy(true)
-    setBusyLabel('正在同步 UI 九宫格主题包到本地游戏工程…')
-    try {
-      const res = await apiSyncExportToDisk({
-        targetDir: syncExportConfig.targetDir,
-        createSubfolder: syncExportConfig.createSubfolder,
-        subfolderSlug,
-        files,
-      })
-      notify({
-        level: 'success',
-        title: `已同步 ${res.writtenFiles.length} 个 UI 主题文件到工程目录`,
-        detail: res.outputDir,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '同步导出 UI 主题包失败', detail: msg })
-    } finally {
-      setBusy(false)
-      setBusyLabel('')
-    }
-  }
-
-  const completedUiSteps: Record<UiStep, boolean> = useMemo(
+  const completedBundleSteps: Record<BundleStep, boolean> = useMemo(
     () => ({
-      create: uiAssets.length > 0,
-      preview: uiAssets.length > 0,
-      export: uiAssets.length > 0,
+      audit: Boolean(bundleAudit),
+      grade: globalColorGrade.enabled || Boolean(paperDollRig.baseBodyId),
+      export: totalStudioAssetsCount > 0,
     }),
-    [uiAssets.length]
-  )
-
-  const completedPropSteps: Record<PropStep, boolean> = useMemo(
-    () => ({
-      create: propAssets.length > 0,
-      inspect: propAssets.length > 0 || modularParts.length > 0,
-      export: propAssets.length > 0 || modularParts.length > 0,
-    }),
-    [propAssets.length, modularParts.length]
-  )
-
-  const completedSceneSteps: Record<SceneStep, boolean> = useMemo(
-    () => ({
-      concept: Boolean(activeScene.masterUrl || activeScene.tileUrl),
-      decompose: activeScene.layers.length > 0 || activeScene.props.length > 0,
-      playtest: Boolean(activeScene.layers.length > 0 || activeScene.tileUrl),
-    }),
-    [activeScene.masterUrl, activeScene.tileUrl, activeScene.layers.length, activeScene.props.length]
-  )
-
-  const customSceneTiles = useMemo(
-    () =>
-      scenes
-        .filter((s) => Boolean(s.tileUrl))
-        .map((s) => ({ id: s.id, name: s.name, tileUrl: s.tileUrl! })),
-    [scenes]
+    [bundleAudit, globalColorGrade.enabled, paperDollRig.baseBodyId, totalStudioAssetsCount]
   )
 
   const handleToggleSidebar = () => {
@@ -4259,6 +3752,8 @@ export default function App() {
         sceneCount={scenes.length}
         propCount={propAssets.length}
         uiAssetCount={uiAssets.length}
+        totalBundleAssetCount={totalStudioAssetsCount}
+        colorGradeEnabled={globalColorGrade.enabled}
         demoMode={demoMode}
         onToggleDemoMode={(isDemo) => {
           setDemoMode(isDemo)
@@ -4320,8 +3815,8 @@ export default function App() {
           completedModularSteps={completedModularSteps}
           modularBodyCount={modularBodies.length}
           modularPartCount={modularParts.length}
-          modularFilterStylePackId={modularFilterStylePackId}
-          onModularFilterStylePackChange={setModularFilterStylePackId}
+          modularFilterStylePackId={globalStylePackId}
+          onModularFilterStylePackChange={handleGlobalStylePackChange}
           activeSceneStep={activeSceneStep}
           onSceneStepChange={(s) => {
             setActiveModule('scene')
@@ -4339,8 +3834,8 @@ export default function App() {
           }}
           completedPropSteps={completedPropSteps}
           propCount={propAssets.length}
-          propFilterStylePackId={propFilterStylePackId}
-          onPropFilterStylePackChange={setPropFilterStylePackId}
+          propFilterStylePackId={globalStylePackId}
+          onPropFilterStylePackChange={handleGlobalStylePackChange}
           activeUiStep={activeUiStep}
           onUiStepChange={(s) => {
             setActiveModule('ui')
@@ -4348,8 +3843,18 @@ export default function App() {
           }}
           completedUiSteps={completedUiSteps}
           uiAssetCount={uiAssets.length}
-          uiFilterStylePackId={uiFilterStylePackId}
-          onUiFilterStylePackChange={setUiFilterStylePackId}
+          uiFilterStylePackId={globalStylePackId}
+          onUiFilterStylePackChange={handleGlobalStylePackChange}
+          activeBundleStep={activeBundleStep}
+          onBundleStepChange={(s) => {
+            setActiveModule('bundle')
+            setActiveBundleStep(s)
+          }}
+          completedBundleSteps={completedBundleSteps}
+          bundleTotalAssets={bundleInventory?.counts.total ?? totalStudioAssetsCount}
+          bundleFilterStylePackId={globalStylePackId}
+          onBundleFilterStylePackChange={handleGlobalStylePackChange}
+          colorGradeEnabled={globalColorGrade.enabled}
         />
 
         {/* Global Error Alert */}
@@ -4378,6 +3883,13 @@ export default function App() {
 
         {/* Main Studio Stage */}
         <main id="studio-main" className="mx-auto w-full max-w-[1560px] flex-1 px-4 py-5 lg:px-6">
+          <Suspense
+            fallback={
+              <div className="flex h-64 items-center justify-center rounded-2xl border border-slate-800/80 bg-[#0F141F] text-xs text-slate-400">
+                正在按需加载工坊模块…
+              </div>
+            }
+          >
           {activeModule === 'style' && (
             <StyleLabStage
               pack={activeStylePack}
@@ -4402,7 +3914,7 @@ export default function App() {
               activeStep={activeModularStep}
               onStepChange={setActiveModularStep}
               stylePacks={stylePacks}
-              filterStylePackId={modularFilterStylePackId}
+              filterStylePackId={globalStylePackId}
               bodies={modularBodies}
               parts={modularParts}
               savedProjects={savedProjects}
@@ -4454,7 +3966,7 @@ export default function App() {
               activeStep={activePropStep}
               onStepChange={setActivePropStep}
               stylePacks={stylePacks}
-              filterStylePackId={propFilterStylePackId}
+              filterStylePackId={globalStylePackId}
               propsList={propAssets}
               modularParts={modularParts}
               scenes={scenes}
@@ -4480,7 +3992,7 @@ export default function App() {
               activeStep={activeUiStep}
               onStepChange={setActiveUiStep}
               stylePacks={stylePacks}
-              filterStylePackId={uiFilterStylePackId}
+              filterStylePackId={globalStylePackId}
               uiAssets={uiAssets}
               propAssets={propAssets}
               modularParts={modularParts}
@@ -4501,6 +4013,48 @@ export default function App() {
               onUpdateUi={handleUpdateUiAsset}
               onDeleteUi={handleDeleteUiAsset}
               onSyncExportUi={handleSyncExportUi}
+            />
+          )}
+
+          {activeModule === 'bundle' && (
+            <BundleHubStage
+              activeStep={activeBundleStep}
+              onStepChange={setActiveBundleStep}
+              stylePacks={stylePacks}
+              activeStylePack={activeStylePack.id ? activeStylePack : null}
+              globalStylePackId={globalStylePackId}
+              inventory={bundleInventory}
+              inventoryLoading={inventoryLoading}
+              onRefreshInventory={() => refreshBundleInventory(globalStylePackId || null)}
+              bundleAudit={bundleAudit}
+              onRunBundleAudit={handleRunBundleAudit}
+              upscalingKey={upscalingKey}
+              onUpscaleAsset={handleUpscaleAsset}
+              colorGrade={globalColorGrade}
+              onColorGradeChange={handleUpdateColorGrade}
+              paperDollRig={paperDollRig}
+              onPaperDollRigChange={handleUpdatePaperDollRig}
+              savedProjects={savedProjects}
+              modularBodies={modularBodies}
+              modularParts={modularParts}
+              scenes={scenes}
+              activeScene={activeScene}
+              onSelectScene={(id) => void handleSelectScene(id)}
+              propAssets={propAssets}
+              uiAssets={uiAssets}
+              activeCharacterRuntime={activeCharacterRuntime}
+              activeCharacterPreviewUrl={
+                activeProjectId
+                  ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl ||
+                    rawMasterDataUrl
+                  : rawMasterDataUrl
+              }
+              syncExportConfig={syncExportConfig}
+              onSyncExportFullBundle={handleSyncExportFullBundle}
+              onJumpToAsset={handleJumpToAsset}
+              demoMode={demoMode}
+              busy={busy}
+              busyLabel={busyLabel}
             />
           )}
 
@@ -4634,6 +4188,7 @@ export default function App() {
             customSceneTiles={customSceneTiles}
           />
         )}
+          </Suspense>
       </main>
       </div>
 

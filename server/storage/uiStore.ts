@@ -246,6 +246,14 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
     return writeAsset(dir, merged)
   }
 
+  const replaceUiImage = (id: string, imageDataUrl: string): UiAsset => {
+    const existing = loadUiAsset(id)
+    if (!existing) throw new Error('UI 资产不存在')
+    const { dir } = getAssetDir(existing.id)
+    atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeAsset(dir, existing)
+  }
+
   const deleteUiAsset = (id: string): void => {
     const { dir } = getAssetDir(id)
     if (fs.existsSync(dir)) {
@@ -275,6 +283,7 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
     loadUiAsset,
     createUiAsset,
     updateUiAsset,
+    replaceUiImage,
     deleteUiAsset,
     resolveAssetPath,
     readBaseImageDataUrl,

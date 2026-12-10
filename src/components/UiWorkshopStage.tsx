@@ -96,7 +96,7 @@ function triggerBlobDownload(blob: Blob, filename: string) {
  * Reusable live 9-Slice Canvas box that draws a cropped UI asset at arbitrary `(width, height)`
  * without distorting its 4 corners, optionally applying one of the 4 engine button states.
  */
-function NineSliceBox({
+export function NineSliceBox({
   imageUrl,
   margins,
   width,

@@ -336,6 +336,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         lastOpenedProjectId: parsed.lastOpenedProjectId ?? null,
         lastOpenedStylePackId: parsed.lastOpenedStylePackId ?? null,
         lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
+        globalColorGrade: parsed.globalColorGrade,
+        paperDollRig: parsed.paperDollRig,
+        lastBundleAudit: parsed.lastBundleAudit ?? null,
       }
     } catch {
       return {
@@ -343,6 +346,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         lastOpenedProjectId: null,
         lastOpenedStylePackId: null,
         lastOpenedSceneId: null,
+        lastBundleAudit: null,
       }
     }
   }
@@ -370,6 +374,14 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         patch.lastOpenedSceneId !== undefined
           ? patch.lastOpenedSceneId
           : current.lastOpenedSceneId,
+      globalColorGrade:
+        patch.globalColorGrade !== undefined
+          ? patch.globalColorGrade
+          : current.globalColorGrade,
+      paperDollRig:
+        patch.paperDollRig !== undefined ? patch.paperDollRig : current.paperDollRig,
+      lastBundleAudit:
+        patch.lastBundleAudit !== undefined ? patch.lastBundleAudit : current.lastBundleAudit,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
     return next

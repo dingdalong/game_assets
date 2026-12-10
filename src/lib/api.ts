@@ -1,8 +1,12 @@
 import type {
   ActionType,
+  AssetUpscaleResult,
+  AssetUpscaleTargetSize,
+  BundleInventoryResponse,
   CharacterBible,
   CharacterConfig,
   ChromaKeyColor,
+  CrossAssetStyleAudit,
   Direction8,
   FrameOffset,
   GeminiImageSize,
@@ -53,6 +57,7 @@ import type {
   UiAssetCategory,
   UiAssetReadabilityAudit,
   UiOutputMode,
+  UpscalableAssetKind,
   WalkStripResult,
 } from '@shared/types'
 
@@ -927,4 +932,31 @@ export async function apiUpdateUiAsset(
 
 export async function apiDeleteUiAsset(id: string): Promise<void> {
   await requestJson<{ ok: boolean }>(`/api/ui-assets/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+// --- Phase 6: Global Bundle Hub, Cross-Asset Audit & Native 2K/4K Upscaling ---
+
+export async function apiFetchBundleInventory(
+  stylePackId?: string | null
+): Promise<BundleInventoryResponse> {
+  const qs = stylePackId ? `?stylePackId=${encodeURIComponent(stylePackId)}` : ''
+  return requestJson<BundleInventoryResponse>(`/api/bundle/inventory${qs}`, 'GET')
+}
+
+export async function apiAuditCrossAssetBundle(params: {
+  stylePackId?: string | null
+  models?: Partial<ModelSettings>
+}): Promise<{ audit: CrossAssetStyleAudit; estimatedCostUsd: number }> {
+  return postJson<{ audit: CrossAssetStyleAudit; estimatedCostUsd: number }>(
+    '/api/bundle/audit',
+    params
+  )
+}
+
+export async function apiUpscaleAsset(params: {
+  assetKind: UpscalableAssetKind
+  assetId: string
+  targetSize: AssetUpscaleTargetSize
+}): Promise<AssetUpscaleResult> {
+  return postJson<AssetUpscaleResult>('/api/assets/upscale', params)
 }
