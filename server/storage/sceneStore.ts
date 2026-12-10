@@ -19,6 +19,7 @@ import type {
   SceneProjectSummary,
   ScenePropCutout,
   SceneReadabilityAudit,
+  SeamlessTileSeamMetrics,
 } from '../../shared/types.js'
 import {
   listAssetSnapshots,
@@ -77,6 +78,7 @@ export interface UpdateScenePatch {
   tilePrompt?: string
   decompositionPlan?: SceneDecompositionPlan | null
   lastAudit?: SceneReadabilityAudit | null
+  tileSeamMetrics?: SeamlessTileSeamMetrics | null
   layers?: SceneLayerAsset[]
 }
 
@@ -182,6 +184,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         tilePrompt: String(parsed.tilePrompt || ''),
         masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
         tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
+        tileSeamMetrics: parsed.tileSeamMetrics ?? null,
         recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
         diffHeatmapFile: parsed.diffHeatmapFile ? String(parsed.diffHeatmapFile) : undefined,
         partSegFile: parsed.partSegFile ? String(parsed.partSegFile) : undefined,
@@ -311,6 +314,8 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
           ? patch.decompositionPlan
           : existing.decompositionPlan,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,
+      tileSeamMetrics:
+        patch.tileSeamMetrics !== undefined ? patch.tileSeamMetrics : existing.tileSeamMetrics,
       layers: patch.layers ?? existing.layers,
     }
     return writeScene(dir, next)
@@ -349,7 +354,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   const saveSceneTile = (
     id: string,
     imageDataUrl: string,
-    meta?: { tilePrompt?: string }
+    meta?: { tilePrompt?: string; tileSeamMetrics?: SeamlessTileSeamMetrics | null }
   ): SceneProject => {
     const existing = loadScene(id)
     if (!existing) throw new Error('场景不存在')
@@ -361,6 +366,8 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       ...existing,
       tileFile: rel,
       tilePrompt: meta?.tilePrompt ?? existing.tilePrompt,
+      tileSeamMetrics:
+        meta?.tileSeamMetrics !== undefined ? meta.tileSeamMetrics : existing.tileSeamMetrics,
     })
   }
 

@@ -11,6 +11,7 @@ import {
   type SceneLayerOverlapPair,
   type SceneLayerPixelMetrics,
   type SceneLayerRole,
+  type SeamlessTileSeamMetrics,
 } from '../../shared/types.js'
 
 export interface PngAlphaStats {
@@ -1096,4 +1097,167 @@ export function analyzeSceneLayersQuality(params: {
     recompositedPngBuffer: recompositedPng ? PNG.sync.write(recompositedPng) : null,
     diffHeatmapPngBuffer,
   }
+}
+
+export type TileRollAxis = 'both' | 'x' | 'y'
+
+/**
+ * Pure Node ($0) objective seamless tile quality evaluator.
+ * Measures the wrap-edge RGB jump (`col W-1 <-> col 0` and `row H-1 <-> row 0`) normalized
+ * by the tile's own interior adjacent-pixel step (`1.0` = mathematically invisible seam,
+ * `<= 1.6` = seamless, `1.6..2.6` = minor seam, `> 2.6` = clearly visible grid seam).
+ */
+export function measureSeamlessTileScore(pngBuffer: Buffer): SeamlessTileSeamMetrics {
+  const png = decodePngBuffer(pngBuffer)
+  const { width: w, height: h, data } = png
+  const now = new Date().toISOString()
+  if (w < 4 || h < 4) {
+    return {
+      scoreX: 1,
+      scoreY: 1,
+      overallScore: 1,
+      passed: true,
+      verdict: 'seamless',
+      measuredAt: now,
+    }
+  }
+
+  const pixelDiff = (i1: number, i2: number): number =>
+    (Math.abs(data[i1] - data[i2]) +
+      Math.abs(data[i1 + 1] - data[i2 + 1]) +
+      Math.abs(data[i1 + 2] - data[i2 + 2])) /
+    3
+
+  // Horizontal wrap boundary (left <-> right) vs interior horizontal steps
+  let wrapXSum = 0
+  for (let y = 0; y < h; y++) {
+    const leftIdx = (y * w) * 4
+    const rightIdx = (y * w + (w - 1)) * 4
+    wrapXSum += pixelDiff(leftIdx, rightIdx)
+  }
+  const wrapXMean = wrapXSum / h
+
+  let interiorXSum = 0
+  let interiorXCount = 0
+  const xStride = Math.max(1, Math.floor(w / 64))
+  const yStride = Math.max(1, Math.floor(h / 64))
+  for (let y = 0; y < h; y += yStride) {
+    for (let x = 1; x < w - 1; x += xStride) {
+      const cur = (y * w + x) * 4
+      const nxt = (y * w + x + 1) * 4
+      interiorXSum += pixelDiff(cur, nxt)
+      interiorXCount++
+    }
+  }
+  const interiorXMean = interiorXCount > 0 ? interiorXSum / interiorXCount : 1
+
+  // Vertical wrap boundary (top <-> bottom) vs interior vertical steps
+  let wrapYSum = 0
+  for (let x = 0; x < w; x++) {
+    const topIdx = x * 4
+    const botIdx = ((h - 1) * w + x) * 4
+    wrapYSum += pixelDiff(topIdx, botIdx)
+  }
+  const wrapYMean = wrapYSum / w
+
+  let interiorYSum = 0
+  let interiorYCount = 0
+  for (let y = 1; y < h - 1; y += yStride) {
+    for (let x = 0; x < w; x += xStride) {
+      const cur = (y * w + x) * 4
+      const nxt = ((y + 1) * w + x) * 4
+      interiorYSum += pixelDiff(cur, nxt)
+      interiorYCount++
+    }
+  }
+  const interiorYMean = interiorYCount > 0 ? interiorYSum / interiorYCount : 1
+
+  // Guard flat/solid tiles where interior step is ~0: if wrap diff is also tiny (< 1.5), seam is 1.0!
+  const computeAxisScore = (wrapMean: number, intMean: number): number => {
+    if (wrapMean < 1.5 && intMean < 1.5) return 1.0
+    const denom = Math.max(2.0, intMean)
+    return Number(Math.max(0.5, wrapMean / denom).toFixed(2))
+  }
+
+  const scoreX = computeAxisScore(wrapXMean, interiorXMean)
+  const scoreY = computeAxisScore(wrapYMean, interiorYMean)
+  const overallScore = Number(Math.max(scoreX, scoreY).toFixed(2))
+  const verdict: SeamlessTileSeamMetrics['verdict'] =
+    overallScore <= 1.6 ? 'seamless' : overallScore <= 2.6 ? 'minor_seam' : 'visible_seam'
+
+  return {
+    scoreX,
+    scoreY,
+    overallScore,
+    passed: overallScore <= 1.6,
+    verdict,
+    measuredAt: now,
+  }
+}
+
+/**
+ * Toroidal half-offset roll (`+W/2, +H/2` forward; exact inverse when `reverse=true`).
+ * Moves the outer wrap seam to the exact center of the canvas so AI can seamlessly mend it
+ * while outer edges remain 100% locked by `applyLocalizedEditPatch`.
+ */
+export function rollPngHalfOffset(
+  pngBuffer: Buffer,
+  axis: TileRollAxis = 'both',
+  reverse = false
+): Buffer {
+  const src = decodePngBuffer(pngBuffer)
+  const { width: w, height: h, data } = src
+  const shiftX = axis === 'y' ? 0 : Math.floor(w / 2)
+  const shiftY = axis === 'x' ? 0 : Math.floor(h / 2)
+  const dx = reverse ? (w - shiftX) % w : shiftX
+  const dy = reverse ? (h - shiftY) % h : shiftY
+
+  const out = new PNG({ width: w, height: h })
+  for (let y = 0; y < h; y++) {
+    const destY = (y + dy) % h
+    for (let x = 0; x < w; x++) {
+      const destX = (x + dx) % w
+      const so = (y * w + x) * 4
+      const doff = (destY * w + destX) * 4
+      out.data[doff] = data[so]
+      out.data[doff + 1] = data[so + 1]
+      out.data[doff + 2] = data[so + 2]
+      out.data[doff + 3] = data[so + 3]
+    }
+  }
+  return PNG.sync.write(out)
+}
+
+/**
+ * Build a binary white-on-black center-cross mask PNG covering ONLY the rolled wrap seam band,
+ * keeping all outer border regions strictly black (100% locked to original pixels).
+ */
+export function buildCenterCrossSeamMaskPng(
+  width: number,
+  height: number,
+  axis: TileRollAxis = 'both',
+  bandRatio = 0.22
+): Buffer {
+  const clampedBand = Math.max(0.08, Math.min(0.42, bandRatio))
+  const mask = new PNG({ width, height })
+  const halfBandX = Math.max(4, Math.round((width * clampedBand) / 2))
+  const halfBandY = Math.max(4, Math.round((height * clampedBand) / 2))
+  const cx = (width - 1) / 2
+  const cy = (height - 1) / 2
+
+  for (let y = 0; y < height; y++) {
+    const inHorizBand = axis !== 'x' && Math.abs(y - cy) <= halfBandY
+    for (let x = 0; x < width; x++) {
+      const inVertBand = axis !== 'y' && Math.abs(x - cx) <= halfBandX
+      const white =
+        axis === 'both' ? inVertBand || inHorizBand : axis === 'x' ? inVertBand : inHorizBand
+      const o = (y * width + x) * 4
+      const v = white ? 255 : 0
+      mask.data[o] = v
+      mask.data[o + 1] = v
+      mask.data[o + 2] = v
+      mask.data[o + 3] = 255
+    }
+  }
+  return PNG.sync.write(mask)
 }

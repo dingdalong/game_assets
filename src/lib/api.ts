@@ -44,6 +44,7 @@ import type {
   SceneProject,
   SceneProjectSummary,
   SceneReadabilityAudit,
+  SeamlessTileSeamMetrics,
   SkillIconFraming,
   StudioStatusResponse,
   StudioWorkspaceConfig,
@@ -825,11 +826,36 @@ export async function apiGenerateSceneTile(
     imageSize?: GeminiImageSize
     matchMasterScene?: boolean
   }
-): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
-  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
-    `/api/scenes/${encodeURIComponent(id)}/generate-tile`,
-    params
-  )
+): Promise<{
+  scene: SceneProject
+  tileSeamMetrics?: SeamlessTileSeamMetrics
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    tileSeamMetrics?: SeamlessTileSeamMetrics
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/generate-tile`, params)
+}
+
+export async function apiMendSceneTileSeam(
+  id: string,
+  params?: {
+    axis?: 'both' | 'x' | 'y'
+    imageSize?: GeminiImageSize
+  }
+): Promise<{
+  scene: SceneProject
+  beforeMetrics: SeamlessTileSeamMetrics
+  afterMetrics: SeamlessTileSeamMetrics
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    beforeMetrics: SeamlessTileSeamMetrics
+    afterMetrics: SeamlessTileSeamMetrics
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/mend-tile-seam`, params || {})
 }
 
 export async function apiDecomposeSceneLayers(

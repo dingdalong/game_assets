@@ -46,6 +46,7 @@ import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
 } from './styleDirector.js'
+import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 
 const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
@@ -370,8 +371,28 @@ export async function generatePropStateVariant(params: {
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error('生成状态变体失败：模型未返回图像。')
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  if (img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const origBuf = Buffer.from(raw.data, 'base64')
+      const editBuf = Buffer.from(img.data, 'base64')
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: editBuf,
+        featherPx: params.stylePack?.fusion.artRoute === 'pixel' ? 0 : 4,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
   return {
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: finalDataUrl,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }

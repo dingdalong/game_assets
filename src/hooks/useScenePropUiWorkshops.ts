@@ -20,6 +20,7 @@ import {
   apiListScenes,
   apiListUiAssets,
   apiLoadScene,
+  apiMendSceneTileSeam,
   apiPromoteScenePropToProp,
   apiRecomputeSceneAudit,
   apiRegenerateSceneLayer,
@@ -326,10 +327,15 @@ export function useScenePropUiWorkshops({
         setActiveScene(res.scene)
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
+        const seamInfo = res.scene.tileSeamMetrics
+          ? `接缝比 ${res.scene.tileSeamMetrics.overallScore.toFixed(2)}（${
+              res.scene.tileSeamMetrics.passed ? '无缝通过' : '建议点一键半格修缝'
+            }）。`
+          : ''
         notify({
           level: 'success',
           title: `已生成无缝地砖「${res.scene.name}」`,
-          detail: '已同步接入「角色 → 动画试玩预览」自定义实景地面，可在右侧 3×3 验收拼缝。',
+          detail: `${seamInfo}可在右侧 3×3 验收拼缝。`,
           durationMs: Date.now() - started,
           costUsd: res.estimatedCostUsd,
         })
@@ -346,6 +352,49 @@ export function useScenePropUiWorkshops({
       activeScene,
       config.style,
       ensurePersistedScene,
+      addCost,
+      refreshScenes,
+      notify,
+      setErrorBanner,
+      setBusy,
+      setBusyLabel,
+    ]
+  )
+
+  const handleMendSceneTileSeam = useCallback(
+    async (params?: { axis?: 'both' | 'x' | 'y'; imageSize?: GeminiImageSize }) => {
+      if (!activeScene.id) return
+      setErrorBanner(null)
+      setBusy(true)
+      setBusyLabel('正在执行半格偏移 + 中心十字修缝（外缘像素 100% 锁定）…')
+      const started = Date.now()
+      try {
+        const res = await apiMendSceneTileSeam(activeScene.id, {
+          axis: params?.axis || 'both',
+          imageSize: params?.imageSize || models.imageSize,
+        })
+        setActiveScene(res.scene)
+        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        void refreshScenes()
+        notify({
+          level: 'success',
+          title: `半格修缝完成「${res.scene.name}」`,
+          detail: `接缝比 ${res.beforeMetrics.overallScore.toFixed(2)} → ${res.afterMetrics.overallScore.toFixed(2)}（原版已自动留档可撤回）`,
+          durationMs: Date.now() - started,
+          costUsd: res.estimatedCostUsd,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: '半格修缝失败', detail: msg })
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [
+      activeScene.id,
+      models.imageSize,
       addCost,
       refreshScenes,
       notify,
@@ -980,6 +1029,7 @@ export function useScenePropUiWorkshops({
     handleDeleteScene,
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
+    handleMendSceneTileSeam,
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,

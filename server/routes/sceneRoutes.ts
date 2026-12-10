@@ -8,8 +8,13 @@ import {
   extractSingleSceneLayer,
   generateMasterScene,
   generateSeamlessGroundTile,
+  mendSeamlessTileSeam,
 } from '../services/sceneDirector.js'
-import { applyOpticalAnchoringToSceneLayers } from '../services/sceneLayerMetrics.js'
+import {
+  applyOpticalAnchoringToSceneLayers,
+  measureSeamlessTileScore,
+  type TileRollAxis,
+} from '../services/sceneLayerMetrics.js'
 import { generateRelightMaps } from '../services/relightDirector.js'
 import { parseDataUrl, toDataUrl } from '../services/geminiClient.js'
 import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
@@ -71,10 +76,21 @@ export function createSceneRouter(): Router {
   })
 
   router.get('/api/scenes/:id', (req, res) => {
-    const scene = loadScene(req.params.id)
+    let scene = loadScene(req.params.id)
     if (!scene) {
       res.status(404).json({ error: '场景不存在' })
       return
+    }
+    if (scene.tileFile && !scene.tileSeamMetrics) {
+      const tileAbs = resolveSceneAssetPath(scene.id, scene.tileFile)
+      if (tileAbs && fs.existsSync(tileAbs)) {
+        try {
+          const metrics = measureSeamlessTileScore(fs.readFileSync(tileAbs))
+          scene = updateScene(scene.id, { tileSeamMetrics: metrics })
+        } catch {
+          // Non-fatal metric compute skip
+        }
+      }
     }
     updateStudioConfig({ lastOpenedSceneId: scene.id })
     res.json({ scene })
@@ -301,15 +317,72 @@ export function createSceneRouter(): Router {
         imageSize: size,
       })
 
-      const updated = saveSceneTile(scene.id, result.imageDataUrl, { tilePrompt: finalPrompt })
+      const tileBuf = Buffer.from(parseDataUrl(result.imageDataUrl).data, 'base64')
+      const tileSeamMetrics = measureSeamlessTileScore(tileBuf)
+      const updated = saveSceneTile(scene.id, result.imageDataUrl, {
+        tilePrompt: finalPrompt,
+        tileSeamMetrics,
+      })
       logApiDone(
         'POST /api/scenes/:id/generate-tile',
         startedAt,
-        `cost=$${result.estimatedCostUsd}`
+        `seam=${tileSeamMetrics.overallScore}, cost=$${result.estimatedCostUsd}`
       )
-      res.json({ scene: updated, estimatedCostUsd: result.estimatedCostUsd })
+      res.json({ scene: updated, tileSeamMetrics, estimatedCostUsd: result.estimatedCostUsd })
     } catch (err) {
       const error = logApiError('POST /api/scenes/:id/generate-tile', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/mend-tile-seam', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/mend-tile-seam', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      if (!scene.tileFile) {
+        res.status(400).json({ error: '当前场景尚未生成无缝地砖，无法执行半格修缝。' })
+        return
+      }
+      const tileDataUrl = readSceneAssetDataUrl(scene.id, scene.tileFile)
+      if (!tileDataUrl) {
+        res.status(404).json({ error: '无法读取地砖 PNG 文件。' })
+        return
+      }
+      const { axis = 'both', imageSize } = (req.body || {}) as {
+        axis?: TileRollAxis
+        imageSize?: GeminiImageSize
+      }
+      const safeAxis: TileRollAxis = axis === 'x' || axis === 'y' ? axis : 'both'
+      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
+      const size = imageSize || getModelSettings().imageSize || '1K'
+
+      const result = await mendSeamlessTileSeam({
+        tileDataUrl,
+        axis: safeAxis,
+        stylePack: pack,
+        imageSize: size,
+      })
+
+      const updated = saveSceneTile(scene.id, result.imageDataUrl, {
+        tileSeamMetrics: result.afterMetrics,
+      })
+      logApiDone(
+        'POST /api/scenes/:id/mend-tile-seam',
+        startedAt,
+        `seam ${result.beforeMetrics.overallScore} -> ${result.afterMetrics.overallScore}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json({
+        scene: updated,
+        beforeMetrics: result.beforeMetrics,
+        afterMetrics: result.afterMetrics,
+        estimatedCostUsd: result.estimatedCostUsd,
+      })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/mend-tile-seam', startedAt, err)
       res.status(500).json({ error })
     }
   })

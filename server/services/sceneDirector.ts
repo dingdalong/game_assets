@@ -26,6 +26,7 @@ import {
   type SceneLayerPlanItem,
   type SceneLayerRole,
   type SceneReadabilityAudit,
+  type SeamlessTileSeamMetrics,
   type StylePack,
 } from '../../shared/types.js'
 import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
@@ -46,10 +47,15 @@ import {
   analyzeSceneLayersQuality,
   applyOpticalAnchoringToSceneLayers,
   applySafeSemanticGateToSceneLayers,
+  buildCenterCrossSeamMaskPng,
   decodePngBuffer,
   DEFAULT_OVERLAP_FAIL_THRESHOLD,
   measurePngAlphaStats,
+  measureSeamlessTileScore,
+  rollPngHalfOffset,
+  type TileRollAxis,
 } from './sceneLayerMetrics.js'
+import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import { getPerspectivePromptText } from './characterDirector.js'
 import {
@@ -1601,6 +1607,109 @@ export async function extractSceneProp(params: {
   if (!img) throw new Error(`提取场景物件「${params.propName}」失败：模型未返回图像。`)
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/**
+ * Pure-Node half-roll + Nano Banana 3 center-cross seam mend + locked-border patch composite:
+ * 1. Measures objective seam jump (`beforeMetrics`, $0).
+ * 2. Toroidally rolls the tile by `(W/2, H/2)` so the wrap seam sits dead-center.
+ * 3. Sends `[rolled tile, center-cross white-on-black mask]` to NB3 to heal ONLY the center seam.
+ * 4. Composites ONLY the center-cross patch onto the rolled original via `applyLocalizedEditPatch`
+ *    (locking outer borders 100% pixel-identical to eliminate exposure drift).
+ * 5. Rolls back by `(-W/2, -H/2)` and re-measures `afterMetrics` ($0).
+ */
+export async function mendSeamlessTileSeam(params: {
+  tileDataUrl: string
+  axis?: TileRollAxis
+  stylePack?: StylePack | null
+  imageSize?: GeminiImageSize
+}): Promise<{
+  imageDataUrl: string
+  beforeMetrics: SeamlessTileSeamMetrics
+  afterMetrics: SeamlessTileSeamMetrics
+  estimatedCostUsd: number
+}> {
+  const axis: TileRollAxis = params.axis || 'both'
+  const imageSize: GeminiImageSize = params.imageSize || '1K'
+  const raw = parseDataUrl(params.tileDataUrl)
+  const origBuf = Buffer.from(raw.data, 'base64')
+  const origPng = decodePngBuffer(origBuf)
+  const beforeMetrics = measureSeamlessTileScore(origBuf)
+
+  const rolledBuf = rollPngHalfOffset(origBuf, axis, false)
+  const maskBuf = buildCenterCrossSeamMaskPng(origPng.width, origPng.height, axis, 0.24)
+  const compactRolled = compactReferencePngBase64(rolledBuf.toString('base64'), 'image/png', 1024)
+  const compactMask = compactReferencePngBase64(maskBuf.toString('base64'), 'image/png', 1024)
+
+  const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
+  const axisDesc =
+    axis === 'x'
+      ? 'ONLY the vertical seam line running down the center'
+      : axis === 'y'
+        ? 'ONLY the horizontal seam line running across the center'
+        : 'ONLY the vertical and horizontal seam cross intersecting at the center'
+
+  const prompt = `SEAMLESS TILE HALF-ROLL SEAM MEND TASK:
+- Image 1 is a 2D game texture tile that has been shifted by half a tile so its repeating seam edge sits visibly in the center.
+- Image 2 is a binary edit mask: WHITE marks the narrow center seam band to heal, BLACK marks the outer regions that MUST remain 100% unchanged.
+
+MENDING RULES (CRITICAL):
+1. Seamlessly paint over and heal ${axisDesc} inside the WHITE band of Image 2 so stone slabs, grass blades, dirt cracks, moss, or floor patterns flow continuously across the center with ZERO visible straight cut, ZERO step discontinuity, and ZERO brightness jump.
+2. Preserve EVERY pixel in the BLACK regions of Image 2 identically — exact same colors, brightness, scale, perspective, and ${
+    isPixel ? 'crisp hard-edged pixel grid density (zero blur)' : 'brushwork and surface lighting'
+  }.
+3. Keep the outer 4 image borders identical to Image 1 so when shifted back, the tile wraps 100% seamlessly in all directions.
+4. Output a 100% OPAQUE edge-to-edge PNG with ZERO borders, ZERO frames, ZERO text.`
+
+  const aspectRatio: '1:1' | '16:9' =
+    origPng.width > origPng.height * 1.35 ? '16:9' : '1:1'
+
+  const ai = createGeminiClient()
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: compactRolled.data, mime_type: compactRolled.mime_type },
+        { type: 'image', data: compactMask.data, mime_type: compactMask.mime_type },
+        { type: 'text', text: prompt },
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_tile') },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: aspectRatio,
+        image_size: imageSize,
+        background: 'opaque',
+      },
+    },
+    { label: `scene:mend-seam:${axis}` }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error('半格修缝失败：模型未返回图像。')
+  }
+  const aiEditedBuf = Buffer.from(img.data, 'base64')
+
+  const patched = applyLocalizedEditPatch({
+    originalPngBuffer: rolledBuf,
+    editedPngBuffer: aiEditedBuf,
+    maskPngBuffer: maskBuf,
+    featherPx: isPixel ? 2 : 10,
+    matchBorderColor: true,
+  })
+
+  const unrolledBuf = rollPngHalfOffset(patched.compositedPngBuffer, axis, true)
+  const afterMetrics = measureSeamlessTileScore(unrolledBuf)
+
+  return {
+    imageDataUrl: toDataUrl(unrolledBuf.toString('base64'), 'image/png'),
+    beforeMetrics,
+    afterMetrics,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }

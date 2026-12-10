@@ -76,6 +76,10 @@ interface SceneWorkshopStageProps {
     imageSize: GeminiImageSize
     matchMasterScene: boolean
   }) => Promise<void>
+  onMendTileSeam?: (params?: {
+    axis?: 'both' | 'x' | 'y'
+    imageSize?: GeminiImageSize
+  }) => Promise<void>
   onDecomposeLayers: (params: {
     layerCount: number | 'auto'
     imageSize: GeminiImageSize
@@ -142,6 +146,7 @@ export function SceneWorkshopStage({
   onDeleteScene,
   onGenerateMaster,
   onGenerateTile,
+  onMendTileSeam,
   onDecomposeLayers,
   onRegenerateLayer,
   onRecomputeAudit,
@@ -945,15 +950,56 @@ export function SceneWorkshopStage({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                  <span>3×3 真实平铺验收：关闭拼缝参考线后应看不到明显格子接缝。</span>
-                  <button
-                    type="button"
-                    onClick={() => triggerUrlDownload(scene.tileUrl!, `${scene.id}_ground_tile.png`)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-400/50"
-                  >
-                    <Download className="h-3 w-3" aria-hidden="true" />
-                    <span>下载无缝地砖 PNG</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {scene.tileSeamMetrics ? (
+                      <span
+                        title={`左右接缝比 ${scene.tileSeamMetrics.scoreX.toFixed(2)} · 上下接缝比 ${scene.tileSeamMetrics.scoreY.toFixed(2)}（越接近 1.0 越无缝，≤ 1.6 为通过）`}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          scene.tileSeamMetrics.verdict === 'seamless'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                            : scene.tileSeamMetrics.verdict === 'minor_seam'
+                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                              : 'border-rose-500/45 bg-rose-500/15 text-rose-200'
+                        }`}
+                      >
+                        <span>
+                          接缝比 {scene.tileSeamMetrics.overallScore.toFixed(2)} (X:{scene.tileSeamMetrics.scoreX.toFixed(1)} / Y:{scene.tileSeamMetrics.scoreY.toFixed(1)})
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {scene.tileSeamMetrics.verdict === 'seamless'
+                            ? '无缝通过'
+                            : scene.tileSeamMetrics.verdict === 'minor_seam'
+                              ? '轻微拼缝'
+                              : '明显拼缝'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span>3×3 真实平铺验收：关闭拼缝参考线后应看不到明显格子接缝。</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onMendTileSeam && (
+                      <button
+                        type="button"
+                        disabled={busy || demoMode}
+                        title="半格偏移把外缘拼缝移到画面正中，仅修复中心十字缝并 100% 锁定外缘像素后移回"
+                        onClick={() => void onMendTileSeam({ axis: 'both', imageSize })}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 transition-colors hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        <span>一键半格修缝 ({unitCostLabel})</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => triggerUrlDownload(scene.tileUrl!, `${scene.id}_ground_tile.png`)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-400/50"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      <span>下载无缝地砖 PNG</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (

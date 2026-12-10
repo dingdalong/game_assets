@@ -479,6 +479,7 @@ export default function App() {
     handleDeleteScene,
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
+    handleMendSceneTileSeam,
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,
@@ -4905,6 +4906,7 @@ export default function App() {
               onDeleteScene={handleDeleteScene}
               onGenerateMaster={handleGenerateSceneMaster}
               onGenerateTile={handleGenerateSceneTile}
+              onMendTileSeam={handleMendSceneTileSeam}
               onDecomposeLayers={handleDecomposeSceneLayers}
               onRegenerateLayer={handleRegenerateSceneLayer}
               onRecomputeAudit={handleRecomputeSceneAudit}

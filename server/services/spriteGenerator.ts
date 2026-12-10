@@ -47,6 +47,7 @@ import {
   renderTurnaroundMannequinProxyBase64,
 } from './mannequinRasterizer.js'
 import { generateOmniWalkStrip } from './videoWalkPipeline.js'
+import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 
 const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
@@ -228,6 +229,8 @@ export async function editMasterConcept(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
+  maskDataUrl?: string | null
+  skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
   const { previousInteractionId, currentMasterDataUrl, editInstruction, settings } = params
@@ -281,9 +284,31 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     throw new Error('修改角色定妆图失败：模型未返回图像。')
   }
 
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  if (!params.skipLocalizedPatch && img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const origBuf = Buffer.from(parseDataUrl(currentMasterDataUrl).data, 'base64')
+      const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = params.maskDataUrl
+        ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
+        : null
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: editBuf,
+        maskPngBuffer: maskBuf,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+      }
+    } catch {
+      // Non-fatal: fall back to raw model output if PNG diff patch cannot parse
+    }
+  }
+
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: finalDataUrl,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
   }
 }
@@ -689,6 +714,8 @@ export async function editSingleDirectionAnchor(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
+  maskDataUrl?: string | null
+  skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
   const {
@@ -759,9 +786,32 @@ ANATOMICAL CONSISTENCY:
     throw new Error(`微调 ${direction} 方向锚点失败：模型未返回图像。`)
   }
 
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  if (!params.skipLocalizedPatch && img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const origBuf = Buffer.from(parseDataUrl(currentAnchorDataUrl).data, 'base64')
+      const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = params.maskDataUrl
+        ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
+        : null
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: editBuf,
+        maskPngBuffer: maskBuf,
+        featherPx: config.sourceRenderMode === 'native_pixel' ? 0 : 4,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
   return {
     interactionId: (interaction as { id?: string }).id || '',
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: finalDataUrl,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, anchorSize),
   }
 }

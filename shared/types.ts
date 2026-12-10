@@ -1982,6 +1982,19 @@ export interface RelightMapsInfo {
   updatedAt?: string
 }
 
+export interface SeamlessTileSeamMetrics {
+  /** Horizontal wrap seam ratio (edge jump / interior step; 1.0 ideal, <= 1.6 seamless) */
+  scoreX: number
+  /** Vertical wrap seam ratio (edge jump / interior step; 1.0 ideal, <= 1.6 seamless) */
+  scoreY: number
+  /** Worst-axis seam ratio `max(scoreX, scoreY)` */
+  overallScore: number
+  /** True when overallScore <= 1.6 */
+  passed: boolean
+  verdict: 'seamless' | 'minor_seam' | 'visible_seam'
+  measuredAt: string
+}
+
 export interface SceneProject {
   version: 1
   id: string
@@ -1999,6 +2012,8 @@ export interface SceneProject {
   masterUrl?: string
   tileFile?: string
   tileUrl?: string
+  /** Pure-Node ($0) wrap-boundary seam smoothness metrics for `tile.png` */
+  tileSeamMetrics?: SeamlessTileSeamMetrics | null
   /** Saved 0-offset recomposited PNG of current layers for instant Master vs Re-Composite visual QA */
   recompositedFile?: string
   recompositedUrl?: string
