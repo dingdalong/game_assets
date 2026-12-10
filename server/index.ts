@@ -7,7 +7,9 @@ import {
   getKeySource,
   getMaskedApiKey,
   getModelSettings,
+  getNetworkProxyStatus,
   saveApiKeyToLocalEnv,
+  saveProxyUrlToLocalEnv,
   updateModelSettings,
 } from './config.js'
 import { formatGeminiError, testGeminiConnection } from './services/geminiClient.js'
@@ -87,9 +89,14 @@ function logApiDone(route: string, startedAt: number, meta?: string): void {
   console.log(`[PixelForge API] <- ${route} OK in ${sec}s${meta ? ` (${meta})` : ''}`)
 }
 
-function logApiError(route: string, startedAt: number, err: unknown): string {
+function logApiError(
+  route: string,
+  startedAt: number,
+  err: unknown,
+  overrideProxyUrl?: string
+): string {
   const sec = ((Date.now() - startedAt) / 1000).toFixed(1)
-  const formatted = formatGeminiError(err)
+  const formatted = formatGeminiError(err, overrideProxyUrl)
   console.error(`[PixelForge API] !! ${route} FAILED in ${sec}s: ${formatted}`)
   return formatted
 }
@@ -114,18 +121,24 @@ app.get('/api/status', (_req, res) => {
     maskedKey: getMaskedApiKey(),
     models: getModelSettings(),
     sdkVersion: getSdkVersion(),
+    network: getNetworkProxyStatus(),
   }
   res.json(payload)
 })
 
 app.post('/api/settings', (req, res) => {
   try {
-    const { apiKey, models } = req.body as {
+    const { apiKey, proxyUrl, models } = req.body as {
       apiKey?: string
+      proxyUrl?: string
       models?: Partial<ModelSettings>
     }
     if (typeof apiKey === 'string') {
       saveApiKeyToLocalEnv(apiKey)
+    }
+    if (typeof proxyUrl === 'string') {
+      const nextNet = saveProxyUrlToLocalEnv(proxyUrl)
+      console.log(`[PixelForge API] Network Egress updated: ${nextNet.label}`)
     }
     if (models && typeof models === 'object') {
       updateModelSettings(models)
@@ -136,24 +149,29 @@ app.post('/api/settings', (req, res) => {
       maskedKey: getMaskedApiKey(),
       models: getModelSettings(),
       sdkVersion: getSdkVersion(),
+      network: getNetworkProxyStatus(),
     }
     res.json(payload)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    res.status(400).json({ error: formatGeminiError(err) })
   }
 })
 
 app.post('/api/test-connection', async (req, res) => {
+  const { apiKey, proxyUrl } = req.body as { apiKey?: string; proxyUrl?: string }
   const startedAt = logApiStart('POST /api/test-connection')
   try {
-    const { apiKey } = req.body as { apiKey?: string }
     const keyToTest = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : getApiKey()
     const settings = getModelSettings()
-    const result = await testGeminiConnection(keyToTest, settings.textModel)
-    logApiDone('POST /api/test-connection', startedAt, `model=${settings.textModel}`)
+    const result = await testGeminiConnection(keyToTest, settings.textModel, proxyUrl)
+    logApiDone(
+      'POST /api/test-connection',
+      startedAt,
+      `model=${settings.textModel}, egress=${result.egressLabel}`
+    )
     res.json(result)
   } catch (err) {
-    const error = logApiError('POST /api/test-connection', startedAt, err)
+    const error = logApiError('POST /api/test-connection', startedAt, err, proxyUrl)
     res.status(400).json({ ok: false, error })
   }
 })
@@ -823,6 +841,7 @@ const server = app.listen(PORT, () => {
   console.log(
     `[PixelForge API] Gemini Key: ${getApiKey() ? `${getMaskedApiKey()} (${getKeySource()})` : 'Not configured (Demo Mode ready)'}`
   )
+  console.log(`[PixelForge API] Network Egress: ${getNetworkProxyStatus().label}`)
 })
 server.requestTimeout = 300_000
 server.headersTimeout = 305_000

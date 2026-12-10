@@ -10,7 +10,13 @@ import {
   type GeminiVideoModel,
   type GeminiVideoResolution,
   type ModelSettings,
+  type NetworkProxyStatus,
 } from '../shared/types.js'
+import {
+  invalidateMacOsProxyCache,
+  normalizeProxyInput,
+  resolveEffectiveProxy,
+} from './services/proxyFetch.js'
 
 const ROOT_DIR = process.cwd()
 const ENV_PATH = path.join(ROOT_DIR, '.env')
@@ -24,10 +30,19 @@ if (fs.existsSync(ENV_LOCAL_PATH)) {
 
 let runtimeApiKey: string = (process.env.GEMINI_API_KEY || '').trim()
 let runtimeKeySource: 'env' | 'local_file' | 'none' = runtimeApiKey
-  ? fs.existsSync(ENV_LOCAL_PATH) && readEnvFileKey(ENV_LOCAL_PATH)
+  ? fs.existsSync(ENV_LOCAL_PATH) && readEnvFileKey(ENV_LOCAL_PATH, 'GEMINI_API_KEY')
     ? 'local_file'
     : 'env'
   : 'none'
+let runtimeConfiguredProxyUrl: string = (() => {
+  const raw = (process.env.GEMINI_PROXY_URL || '').trim()
+  if (!raw) return ''
+  try {
+    return normalizeProxyInput(raw)
+  } catch {
+    return ''
+  }
+})()
 
 let runtimeModels: ModelSettings = {
   imageModel: 'gemini-nano-banana-3',
@@ -37,14 +52,52 @@ let runtimeModels: ModelSettings = {
   batchImageSize: '1K',
 }
 
-function readEnvFileKey(filePath: string): string {
+function readEnvFileKey(filePath: string, keyName: string): string {
   try {
     const raw = fs.readFileSync(filePath, 'utf-8')
-    const match = raw.match(/^GEMINI_API_KEY=(.*)$/m)
+    const match = raw.match(new RegExp(`^${keyName}=(.*)$`, 'm'))
     return match ? match[1].trim().replace(/^["']|["']$/g, '') : ''
   } catch {
     return ''
   }
+}
+
+function upsertLocalEnvVar(keyName: string, value: string): void {
+  let existing = ''
+  if (fs.existsSync(ENV_LOCAL_PATH)) {
+    existing = fs.readFileSync(ENV_LOCAL_PATH, 'utf-8')
+  }
+  const lines = existing
+    .split(/\r?\n/)
+    .filter((l) => !l.startsWith(`${keyName}=`) && l.trim() !== '')
+
+  if (value) {
+    lines.push(`${keyName}=${value}`)
+  }
+  fs.writeFileSync(ENV_LOCAL_PATH, lines.join('\n') + (lines.length ? '\n' : ''), 'utf-8')
+}
+
+export function getConfiguredProxyUrl(): string {
+  return runtimeConfiguredProxyUrl
+}
+
+export function getNetworkProxyStatus(overrideProxyUrl?: string): NetworkProxyStatus {
+  const target =
+    overrideProxyUrl !== undefined ? overrideProxyUrl : runtimeConfiguredProxyUrl
+  return resolveEffectiveProxy({ configuredProxyUrl: target })
+}
+
+export function saveProxyUrlToLocalEnv(rawProxyUrl: string): NetworkProxyStatus {
+  const normalized = normalizeProxyInput(rawProxyUrl)
+  runtimeConfiguredProxyUrl = normalized
+  if (normalized) {
+    process.env.GEMINI_PROXY_URL = normalized
+  } else {
+    delete process.env.GEMINI_PROXY_URL
+  }
+  upsertLocalEnvVar('GEMINI_PROXY_URL', normalized)
+  invalidateMacOsProxyCache()
+  return getNetworkProxyStatus()
 }
 
 export function getApiKey(): string {
@@ -79,21 +132,7 @@ export function saveApiKeyToLocalEnv(newKey: string): void {
   runtimeApiKey = cleaned
   runtimeKeySource = cleaned ? 'local_file' : 'none'
   process.env.GEMINI_API_KEY = cleaned
-
-  let existing = ''
-  if (fs.existsSync(ENV_LOCAL_PATH)) {
-    existing = fs.readFileSync(ENV_LOCAL_PATH, 'utf-8')
-  }
-
-  const lines = existing
-    .split(/\r?\n/)
-    .filter((l) => !l.startsWith('GEMINI_API_KEY=') && l.trim() !== '')
-
-  if (cleaned) {
-    lines.push(`GEMINI_API_KEY=${cleaned}`)
-  }
-
-  fs.writeFileSync(ENV_LOCAL_PATH, lines.join('\n') + (lines.length ? '\n' : ''), 'utf-8')
+  upsertLocalEnvVar('GEMINI_API_KEY', cleaned)
 }
 
 export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: GeminiImageSize): number {

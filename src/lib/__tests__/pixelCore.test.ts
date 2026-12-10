@@ -30,6 +30,13 @@ import {
 import { buildAnatomicalSideProjectionRule } from '../../../server/services/spriteGenerator'
 import { formatGeminiError } from '../../../server/services/geminiClient'
 import {
+  createProxyAwareFetch,
+  maskProxyUrl,
+  normalizeProxyInput,
+  parseMacOsScutilProxy,
+  resolveEffectiveProxy,
+} from '../../../server/services/proxyFetch'
+import {
   appendNotification,
   countUnreadNotifications,
   createNotificationRecord,
@@ -1709,5 +1716,84 @@ Frame Time: 0.1
 
     const readList = markAllNotificationsRead(list)
     expect(countUnreadNotifications(readList)).toEqual({ total: 0, errors: 0 })
+  })
+
+  it('auto-detects macOS system proxy, honors manual/env/direct precedence, and masks proxy credentials cleanly', () => {
+    const scutilSample = `
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}
+`
+    expect(parseMacOsScutilProxy(scutilSample)).toBe('http://127.0.0.1:7897')
+    expect(parseMacOsScutilProxy('<dictionary> {\n  HTTPSEnable : 0\n}\n')).toBeNull()
+
+    expect(normalizeProxyInput('')).toBe('')
+    expect(normalizeProxyInput('direct')).toBe('direct')
+    expect(normalizeProxyInput('NONE')).toBe('direct')
+    expect(normalizeProxyInput('127.0.0.1:7897')).toBe('http://127.0.0.1:7897')
+    expect(normalizeProxyInput('https://proxy.example.com:8443/')).toBe(
+      'https://proxy.example.com:8443'
+    )
+    expect(() => normalizeProxyInput('socks5://127.0.0.1:7897')).toThrow(/HTTP \/ HTTPS/)
+    expect(maskProxyUrl('http://alice:secret@127.0.0.1:7897')).toBe(
+      'http://***:***@127.0.0.1:7897'
+    )
+
+    // Precedence: manual 'direct' overrides env & macOS system proxy
+    expect(
+      resolveEffectiveProxy({
+        configuredProxyUrl: 'direct',
+        env: { HTTPS_PROXY: 'http://127.0.0.1:9999' },
+        platform: 'darwin',
+        readMacOsProxy: () => 'http://127.0.0.1:7897',
+      })
+    ).toMatchObject({ effectiveProxyUrl: null, source: 'direct' })
+
+    // Precedence: manual URL overrides env & macOS system proxy
+    expect(
+      resolveEffectiveProxy({
+        configuredProxyUrl: '127.0.0.1:6152',
+        env: { HTTPS_PROXY: 'http://127.0.0.1:9999' },
+        platform: 'darwin',
+        readMacOsProxy: () => 'http://127.0.0.1:7897',
+      })
+    ).toMatchObject({ effectiveProxyUrl: 'http://127.0.0.1:6152', source: 'manual' })
+
+    // Precedence: env HTTPS_PROXY overrides macOS system proxy
+    expect(
+      resolveEffectiveProxy({
+        configuredProxyUrl: '',
+        env: { HTTPS_PROXY: 'http://127.0.0.1:9999' },
+        platform: 'darwin',
+        readMacOsProxy: () => 'http://127.0.0.1:7897',
+      })
+    ).toMatchObject({ effectiveProxyUrl: 'http://127.0.0.1:9999', source: 'env' })
+
+    // Precedence: macOS system proxy auto-detected when no manual/env configured
+    expect(
+      resolveEffectiveProxy({
+        configuredProxyUrl: '',
+        env: {},
+        platform: 'darwin',
+        readMacOsProxy: () => 'http://127.0.0.1:7897',
+      })
+    ).toMatchObject({ effectiveProxyUrl: 'http://127.0.0.1:7897', source: 'macos_system' })
+
+    // Direct fallback when nothing detected
+    expect(
+      resolveEffectiveProxy({
+        configuredProxyUrl: '',
+        env: {},
+        platform: 'linux',
+      })
+    ).toMatchObject({ effectiveProxyUrl: null, source: 'direct' })
+
+    // Pure proxy-aware fetch factory returns a callable fetch function
+    expect(typeof createProxyAwareFetch({ proxyUrl: 'http://127.0.0.1:7897' })).toBe('function')
   })
 })

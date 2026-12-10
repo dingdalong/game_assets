@@ -419,12 +419,26 @@ export interface CostMetrics {
   estimatedUsd: number
 }
 
+export type ProxySource = 'manual' | 'env' | 'macos_system' | 'direct'
+
+export interface NetworkProxyStatus {
+  /** User-configured value saved in .env.local ('' = auto-detect, 'direct' = force direct, or 'http://...') */
+  configuredProxyUrl: string
+  /** Currently effective HTTP(S) proxy URL, or null when connecting directly */
+  effectiveProxyUrl: string | null
+  /** Origin of the active egress rule */
+  source: ProxySource
+  /** Human-readable Chinese label describing the active egress */
+  label: string
+}
+
 export interface StudioStatusResponse {
   configured: boolean
   keySource: 'env' | 'local_file' | 'none'
   maskedKey: string | null
   models: ModelSettings
   sdkVersion: string
+  network?: NetworkProxyStatus
 }
 
 export interface MasterConceptResult {

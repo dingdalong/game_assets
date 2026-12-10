@@ -46,18 +46,26 @@ export async function fetchStudioStatus(): Promise<StudioStatusResponse> {
 
 export async function saveStudioSettings(params: {
   apiKey?: string
+  proxyUrl?: string
   models?: Partial<ModelSettings>
 }): Promise<StudioStatusResponse> {
   return postJson<StudioStatusResponse>('/api/settings', params)
 }
 
 export async function testApiConnection(
-  apiKey?: string
-): Promise<{ ok: boolean; reply?: string; latencyMs?: number; error?: string }> {
+  apiKey?: string,
+  proxyUrl?: string
+): Promise<{
+  ok: boolean
+  reply?: string
+  latencyMs?: number
+  egressLabel?: string
+  error?: string
+}> {
   const resp = await fetch('/api/test-connection', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ apiKey }),
+    body: JSON.stringify({ apiKey, proxyUrl }),
   })
   return resp.json()
 }

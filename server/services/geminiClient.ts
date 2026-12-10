@@ -1,14 +1,50 @@
 import { GoogleGenAI } from '@google/genai'
-import { getApiKey } from '../config.js'
+import { getApiKey, getNetworkProxyStatus } from '../config.js'
+import { createProxyAwareFetch, DEFAULT_CONNECT_TIMEOUT_MS } from './proxyFetch.js'
 
-export function createGeminiClient(overrideKey?: string): GoogleGenAI {
+export interface GeminiClientOptions {
+  proxyUrl?: string
+  maxRetries?: number
+  connectTimeoutMs?: number
+}
+
+export function createGeminiClient(
+  overrideKey?: string,
+  options?: GeminiClientOptions
+): GoogleGenAI {
   const apiKey = (overrideKey ?? getApiKey()).trim()
   if (!apiKey) {
     throw new Error(
       '尚未配置 GEMINI_API_KEY。请在右上角「设置」中填入从 Google AI Studio 获取的 API Key（支持使用 Google AI Ultra 月度赠送额度）。'
     )
   }
-  return new GoogleGenAI({ apiKey, apiVersion: 'v1beta' })
+  const network = getNetworkProxyStatus(options?.proxyUrl)
+  const customFetch = createProxyAwareFetch({
+    proxyUrl: network.effectiveProxyUrl,
+    connectTimeoutMs: options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+  })
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      fetch: customFetch,
+    },
+  })
+
+  // Cap SDK's default 4x connection-error retries (~59s blind hang when unreachable)
+  // to 1 quick retry (or caller-specified value) so dead networks fail clearly in ~8-16s.
+  const maxRetries = options?.maxRetries ?? 1
+  const origCreate = ai.interactions.create.bind(ai.interactions)
+  ai.interactions.create = ((
+    params: Parameters<typeof origCreate>[0],
+    reqOpts?: Parameters<typeof origCreate>[1]
+  ) =>
+    origCreate(params, {
+      maxRetries,
+      ...reqOpts,
+    })) as typeof ai.interactions.create
+
+  return ai
 }
 
 export function parseDataUrl(dataUrl: string): { data: string; mime_type: string } {
@@ -116,8 +152,23 @@ export function extractVideoFromInteraction(
   return found
 }
 
-export function formatGeminiError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err)
+function unwrapErrorChain(err: unknown): string {
+  const parts: string[] = []
+  let cur: unknown = err
+  let depth = 0
+  while (cur && depth < 4) {
+    const msg = cur instanceof Error ? cur.message : String(cur)
+    if (msg && !parts.some((p) => p.includes(msg))) {
+      parts.push(msg)
+    }
+    cur = cur instanceof Error ? (cur as { cause?: unknown }).cause : undefined
+    depth++
+  }
+  return parts.join(' | ') || String(err)
+}
+
+export function formatGeminiError(err: unknown, overrideProxyUrl?: string): string {
+  const msg = unwrapErrorChain(err)
   if (msg.includes('API_KEY_INVALID') || msg.includes('401') || msg.includes('403')) {
     return `Gemini API Key 鉴权失败（请检查 Key 是否正确，或在 Google AI Studio 确认已绑定计费账户并领取 Ultra 赠送额度）。原始信息：${msg}`
   }
@@ -128,6 +179,11 @@ export function formatGeminiError(err: unknown): string {
     return `目标模型暂不可用或版本不匹配，请在设置中确认模型名。原始信息：${msg}`
   }
   if (
+    msg.includes('PROXY_CONNECT_TIMEOUT') ||
+    msg.includes('PROXY_CONNECT_FAILED') ||
+    msg.includes('PROXY_CONNECTION_ERROR') ||
+    msg.includes('CONNECT_TIMEOUT') ||
+    msg.includes('NETWORK_ERROR') ||
     msg.includes('fetch failed') ||
     msg.includes('Unable to make request') ||
     msg.includes('ETIMEDOUT') ||
@@ -136,29 +192,43 @@ export function formatGeminiError(err: unknown): string {
     msg.includes('ENOTFOUND') ||
     msg.includes('UND_ERR_CONNECT_TIMEOUT')
   ) {
-    return `无法连接 Gemini API（网络超时或代理未连通，请检查本机网络/代理设置后重试）。原始信息：${msg}`
+    let egress = '未知'
+    try {
+      egress = getNetworkProxyStatus(overrideProxyUrl).label
+    } catch {
+      egress = overrideProxyUrl || '未知'
+    }
+    return `无法连接 Gemini API（当前出口：${egress}；请检查网络或代理设置后重试）。详细信息：${msg}`
   }
   return msg
 }
 
 /**
- * Retry wrapper for transient network / 5xx errors when calling Gemini API.
+ * Retry wrapper for transient server/socket errors when calling Gemini API.
+ * Skips redundant retries on deterministic local connect failures (ECONNREFUSED / CONNECT_TIMEOUT)
+ * so unreachable networks report quickly instead of hanging for a minute.
  */
-export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastErr: unknown
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn()
     } catch (err) {
       lastErr = err
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = unwrapErrorChain(err)
+      const nonRetryableLocalNet =
+        msg.includes('ECONNREFUSED') ||
+        msg.includes('PROXY_CONNECT_TIMEOUT') ||
+        msg.includes('PROXY_CONNECT_FAILED') ||
+        msg.includes('PROXY_CONNECTION_ERROR') ||
+        msg.includes('CONNECT_TIMEOUT') ||
+        msg.includes('ENOTFOUND')
       const transient =
-        msg.includes('fetch failed') ||
-        msg.includes('ECONNRESET') ||
-        msg.includes('ETIMEDOUT') ||
-        msg.includes('503') ||
-        msg.includes('500') ||
-        msg.includes('502')
+        !nonRetryableLocalNet &&
+        (msg.includes('ECONNRESET') ||
+          msg.includes('503') ||
+          msg.includes('500') ||
+          msg.includes('502'))
       if (!transient || attempt === maxRetries) {
         throw err
       }
@@ -170,10 +240,16 @@ export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): 
 
 export async function testGeminiConnection(
   apiKey: string,
-  textModel: string
-): Promise<{ ok: boolean; reply: string; latencyMs: number }> {
+  textModel: string,
+  overrideProxyUrl?: string
+): Promise<{ ok: boolean; reply: string; latencyMs: number; egressLabel: string }> {
   const started = Date.now()
-  const ai = createGeminiClient(apiKey)
+  const network = getNetworkProxyStatus(overrideProxyUrl)
+  const ai = createGeminiClient(apiKey, {
+    proxyUrl: overrideProxyUrl,
+    maxRetries: 0,
+    connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
+  })
   const interaction = await ai.interactions.create({
     model: textModel,
     input: 'Reply with exactly: PIXELFORGE_OK',
@@ -184,5 +260,6 @@ export async function testGeminiConnection(
     ok: true,
     reply: reply || 'Connected',
     latencyMs: Date.now() - started,
+    egressLabel: network.label,
   }
 }

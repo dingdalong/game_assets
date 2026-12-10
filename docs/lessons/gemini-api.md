@@ -49,3 +49,11 @@ Verified · Seen: 1× (2026-12-08)
 用单张 `4:1` `2K` 宽图一次生成 `SE/E/NE/N` 转向表时，中间格（`E`/`NE`）极易出现半透明重影、局部模糊与肩部染色雾块；且深靛蓝/赛博霓虹题材配 `#FF00FF` 洋红底会诱发模型把背景当霓虹灯反光涂进深蓝肩甲。`generateTurnaroundSheet` 应改为并行调用 `generateSingleDirectionAnchor` 生成独立 `1:1`（`1K`）单人方图再拼接，`buildBackgroundRules` 强禁背景反光染色，且 `buildCharacterBible` 对蓝紫/赛博系默认选 `#00FF00` 绿幕，改动后需目视验收 5 向锚点无重影、无雾块。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [characterDirector.ts](../../server/services/characterDirector.ts)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-014"></a>
+
+### L-014 Node 后端直连 Gemini 会忽略 macOS 系统代理并因 SDK 5 次建连重试卡死约 59 秒
+
+Node.js 内置 `fetch`（Undici）与 `@google/genai` 默认不读取 macOS 系统代理（`scutil --proxy`）及未启用 `NODE_USE_ENV_PROXY` 的环境变量，未开 TUN 模式时会直接走物理网卡裸连 Google；且 SDK 的 `attempt-count-backoff` 默认对连接错误重试 4 次（共 5 次 × 10 秒 Undici 建连超时 + 退避 ≈ 59 秒，且不检查 `maxElapsedTime`）。后端应通过 `GoogleGenAI({ httpOptions: { fetch } })` 注入纯 Node 标准库 HTTP `CONNECT` 代理转发（`https.request({ socket, servername, agent: false })`，切勿在外层重复 `tls.connect` 导致 `EPROTO`），按「手动配置 → 环境变量 → macOS `scutil --proxy` → 直连」自动解析出口，仅对建连/TLS 握手设 8 秒超时（建连后不截断长视频/出图响应）并将默认 `maxRetries` 降至 1（连通测试为 0）；改动后需实测代理连通、强制直连 8 秒快失败与真实 `/api/generate/master` 出图。 [proxyFetch.ts](../../server/services/proxyFetch.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
+
+Verified · Seen: 1× (2026-12-10)

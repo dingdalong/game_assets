@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   ExternalLink,
   FolderSync,
+  Globe,
   KeyRound,
   Loader2,
   ShieldCheck,
@@ -43,11 +44,15 @@ export function SettingsModal({
   onSyncExportConfigSaved,
 }: SettingsModalProps) {
   const [apiKeyInput, setApiKeyInput] = useState('')
+  const [proxyInput, setProxyInput] = useState(status?.network?.configuredProxyUrl || '')
   const [syncDraft, setSyncDraft] = useState<SyncExportConfig>(syncExportConfig)
   const [prevOpen, setPrevOpen] = useState(open)
   if (open !== prevOpen) {
     setPrevOpen(open)
-    if (open) setSyncDraft(syncExportConfig)
+    if (open) {
+      setSyncDraft(syncExportConfig)
+      setProxyInput(status?.network?.configuredProxyUrl || '')
+    }
   }
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -65,6 +70,7 @@ export function SettingsModal({
     try {
       const updated = await saveStudioSettings({
         apiKey: apiKeyInput.trim() ? apiKeyInput.trim() : undefined,
+        proxyUrl: proxyInput,
         models,
       })
       onStatusUpdated(updated)
@@ -73,9 +79,10 @@ export function SettingsModal({
       })
       onSyncExportConfigSaved(wsCfg.defaultSyncExport)
       setApiKeyInput('')
+      setProxyInput(updated.network?.configuredProxyUrl || '')
       setTestResult({
         ok: true,
-        message: '配置已保存（API Key 仅存于本机 .env.local，同步目录配置已写入 projects/_studio_config.json）。',
+        message: `配置已保存（当前出口：${updated.network?.label || '自动识别'}；API Key 与代理配置仅存于本机 .env.local）。`,
       })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -89,11 +96,11 @@ export function SettingsModal({
     setTestResult(null)
     setError(null)
     try {
-      const res = await testApiConnection(apiKeyInput.trim() || undefined)
+      const res = await testApiConnection(apiKeyInput.trim() || undefined, proxyInput)
       if (res.ok) {
         setTestResult({
           ok: true,
-          message: `连通成功！模型响应: "${res.reply}" (${res.latencyMs}ms)`,
+          message: `连通成功！模型响应: "${res.reply}" (${res.latencyMs}ms${res.egressLabel ? ` · 出口：${res.egressLabel}` : ''})`,
         })
       } else {
         setTestResult({ ok: false, message: res.error || '连通测试失败' })
@@ -205,6 +212,41 @@ export function SettingsModal({
                 测试连通
               </button>
             </div>
+          </div>
+
+          {/* Network Proxy / Outbound Egress */}
+          <div className="space-y-2 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="gemini-proxy-url"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200"
+              >
+                <Globe className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                <span>API 网络代理（可选）</span>
+              </label>
+              {status?.network && (
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-cyan-300">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      status.network.effectiveProxyUrl ? 'bg-emerald-400' : 'bg-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  当前出口：{status.network.label}
+                </span>
+              )}
+            </div>
+            <input
+              id="gemini-proxy-url"
+              type="text"
+              value={proxyInput}
+              onChange={(e) => setProxyInput(e.target.value)}
+              placeholder="留空 = 自动识别（环境变量 / macOS 系统代理）；或填 http://127.0.0.1:7897，填 direct 强制直连"
+              className="w-full rounded-lg border border-slate-700 bg-[#111622] px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+            />
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              默认留空即可自动走本机系统代理（如 Clash 7897 / 7890）或环境变量 <code className="text-slate-300">HTTPS_PROXY</code>；建连超时 8 秒快速报错，无需干等 1 分钟。
+            </p>
           </div>
 
           {/* Model Selection Grid */}
