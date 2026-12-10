@@ -107,6 +107,9 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       recompositedUrl: scene.recompositedFile
         ? `${base}/${scene.recompositedFile}?v=${ver}`
         : undefined,
+      diffHeatmapUrl: scene.diffHeatmapFile
+        ? `${base}/${scene.diffHeatmapFile}?v=${ver}`
+        : undefined,
       layers: (scene.layers || []).map((l) => ({
         ...l,
         imageUrl: `${base}/${l.file}?v=${ver}`,
@@ -119,7 +122,13 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   }
 
   const stripTransientUrls = (scene: SceneProject): SceneProject => {
-    const { masterUrl: _m, tileUrl: _t, recompositedUrl: _r, ...rest } = scene
+    const {
+      masterUrl: _m,
+      tileUrl: _t,
+      recompositedUrl: _r,
+      diffHeatmapUrl: _dh,
+      ...rest
+    } = scene
     return {
       ...rest,
       layers: (rest.layers || []).map(({ imageUrl: _iu, ...l }) => l),
@@ -154,6 +163,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
         tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
         recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
+        diffHeatmapFile: parsed.diffHeatmapFile ? String(parsed.diffHeatmapFile) : undefined,
         decompositionPlan: parsed.decompositionPlan ?? null,
         layers: Array.isArray(parsed.layers) ? parsed.layers : [],
         props: Array.isArray(parsed.props) ? parsed.props : [],
@@ -338,6 +348,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     options?: {
       decompositionPlan?: SceneDecompositionPlan | null
       recompositedPngBuffer?: Buffer | null
+      diffHeatmapPngBuffer?: Buffer | null
     }
   ): SceneProject => {
     const existing = loadScene(id)
@@ -377,6 +388,13 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     } else if (options && 'recompositedPngBuffer' in options && !options.recompositedPngBuffer) {
       recompositedFile = undefined
     }
+    let diffHeatmapFile = existing.diffHeatmapFile
+    if (options?.diffHeatmapPngBuffer) {
+      diffHeatmapFile = 'diff_heatmap.png'
+      atomicWriteFile(path.join(dir, diffHeatmapFile), options.diffHeatmapPngBuffer)
+    } else if (options && 'diffHeatmapPngBuffer' in options && !options.diffHeatmapPngBuffer) {
+      diffHeatmapFile = undefined
+    }
     return writeScene(dir, {
       ...existing,
       decompositionPlan:
@@ -384,6 +402,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
           ? options.decompositionPlan
           : existing.decompositionPlan,
       recompositedFile,
+      diffHeatmapFile,
       layers: savedLayers,
     })
   }
@@ -456,16 +475,23 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   const saveSceneRecomposited = (
     id: string,
     recompositedPngBuffer: Buffer,
-    audit?: SceneReadabilityAudit | null
+    audit?: SceneReadabilityAudit | null,
+    diffHeatmapPngBuffer?: Buffer | null
   ): SceneProject => {
     const existing = loadScene(id)
     if (!existing) throw new Error('场景不存在')
     const { dir } = getSceneDir(existing.id)
     const rel = 'recomposited.png'
     atomicWriteFile(path.join(dir, rel), recompositedPngBuffer)
+    let diffHeatmapFile = existing.diffHeatmapFile
+    if (diffHeatmapPngBuffer) {
+      diffHeatmapFile = 'diff_heatmap.png'
+      atomicWriteFile(path.join(dir, diffHeatmapFile), diffHeatmapPngBuffer)
+    }
     return writeScene(dir, {
       ...existing,
       recompositedFile: rel,
+      diffHeatmapFile,
       lastAudit: audit !== undefined ? audit : existing.lastAudit,
     })
   }

@@ -77,7 +77,10 @@ interface SceneWorkshopStageProps {
     userInstruction?: string
     imageSize: GeminiImageSize
   }) => Promise<void>
-  onRecomputeAudit?: () => Promise<void>
+  onRecomputeAudit?: (options?: {
+    applyOpticalAnchoring?: boolean
+    runVisionAudit?: boolean
+  }) => Promise<void>
   onExtractProp: (params: {
     propName: string
     propHint?: string
@@ -155,7 +158,9 @@ export function SceneWorkshopStage({
 
   // Step 2 UI state (camera pan driven directly via DOM refs — 0 React re-renders/sec during 60fps autoPan!)
   const [decomposeCount, setDecomposeCount] = useState<number | 'auto'>('auto')
-  const [stageViewMode, setStageViewMode] = useState<'parallax' | 'recomposite' | 'master'>('parallax')
+  const [stageViewMode, setStageViewMode] = useState<
+    'parallax' | 'recomposite' | 'heatmap' | 'master'
+  >('parallax')
   const parallaxCameraXRef = useRef<number>(0)
   const parallaxSliderRef = useRef<HTMLInputElement>(null)
   const parallaxStageRef = useRef<HTMLDivElement>(null)
@@ -224,6 +229,12 @@ export function SceneWorkshopStage({
   useEffect(() => {
     if (scene.tileUrl && !scene.masterUrl) setStep1PreviewTab('tile')
   }, [scene.tileUrl, scene.masterUrl])
+
+  useEffect(() => {
+    if (stageViewMode === 'heatmap' && !scene.diffHeatmapUrl) {
+      setStageViewMode('parallax')
+    }
+  }, [stageViewMode, scene.diffHeatmapUrl])
 
   useEffect(() => {
     if (scene.layers.length > 0) setPlaytestBgMode('layers')
@@ -1012,6 +1023,17 @@ export function SceneWorkshopStage({
                           {scene.lastAudit.pixelMetrics.recompositeDiffRatio !== null && (
                             <span className="rounded bg-slate-950/75 px-2 py-0.5 text-slate-300">
                               回叠偏差 {Math.round(scene.lastAudit.pixelMetrics.recompositeDiffRatio * 100)}%
+                              {scene.lastAudit.pixelMetrics.opticalAnchoringApplied &&
+                              typeof scene.lastAudit.pixelMetrics.rawRecompositeDiffRatio === 'number' &&
+                              scene.lastAudit.pixelMetrics.rawRecompositeDiffRatio >
+                                scene.lastAudit.pixelMetrics.recompositeDiffRatio + 0.004
+                                ? ` (锚定前 ${Math.round(scene.lastAudit.pixelMetrics.rawRecompositeDiffRatio * 100)}%)`
+                                : ''}
+                            </span>
+                          )}
+                          {scene.lastAudit.pixelMetrics.opticalAnchoringApplied && (
+                            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-200">
+                              已光学锚定
                             </span>
                           )}
                         </>
@@ -1019,15 +1041,27 @@ export function SceneWorkshopStage({
                     </>
                   )}
                   {onRecomputeAudit && scene.layers.length > 0 && scene.id && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void onRecomputeAudit()}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2 py-0.5 font-sans text-[10px] text-slate-200 hover:border-cyan-400/60 hover:text-cyan-200 disabled:opacity-50"
-                    >
-                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                      <span>像素体检 ($0)</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onRecomputeAudit({ applyOpticalAnchoring: false })}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2 py-0.5 font-sans text-[10px] text-slate-200 hover:border-cyan-400/60 hover:text-cyan-200 disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                        <span>像素体检 ($0)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !scene.masterUrl}
+                        title="免费在本地计算各层平滑光照/色偏场并贴回定调原图，不把缺失前景印到底图上 ($0)"
+                        onClick={() => void onRecomputeAudit({ applyOpticalAnchoring: true })}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-sans text-[10px] text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-45"
+                      >
+                        <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        <span>光学锚定 ($0)</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1038,6 +1072,36 @@ export function SceneWorkshopStage({
                   ))}
                 </ul>
               )}
+              {scene.lastAudit?.autoActions &&
+                scene.lastAudit.autoActions.length > 0 &&
+                onRegenerateLayer && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
+                    <span className="text-[10px] font-medium text-amber-200/90">
+                      定位修复建议：
+                    </span>
+                    {scene.lastAudit.autoActions.slice(0, 3).map((act, idx) => (
+                      <button
+                        key={`${act.layerId}-${idx}`}
+                        type="button"
+                        disabled={busy}
+                        title={act.instruction}
+                        onClick={() =>
+                          void onRegenerateLayer({
+                            layerId: act.layerId,
+                            userInstruction: act.instruction,
+                            imageSize,
+                          })
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/12 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/22 disabled:opacity-45"
+                      >
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          一键修复：{act.layerLabel}（{act.reason}）
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
             </div>
           )}
 
@@ -1052,9 +1116,11 @@ export function SceneWorkshopStage({
                       ? `单层透明体检：${scene.layers.find((l) => l.id === soloLayerId)?.label || soloLayerId}`
                       : stageViewMode === 'recomposite'
                         ? '0 偏移原位回叠体检（检错位与漏拆）'
-                        : stageViewMode === 'master'
-                          ? '定调原图参照（快速 A/B 对比）'
-                          : '实时 2.5D 视差叠层预览（防露边 · $0）'}
+                        : stageViewMode === 'heatmap'
+                          ? '5× 差异热力图三联对比（左原图 · 中回叠 · 右 5× 差异）'
+                          : stageViewMode === 'master'
+                            ? '定调原图参照（快速 A/B 对比）'
+                            : '实时 2.5D 视差叠层预览（防露边 · $0）'}
                   </span>
                   {soloLayerId ? (
                     <button
@@ -1071,13 +1137,17 @@ export function SceneWorkshopStage({
                           [
                             ['parallax', '2.5D 视差'],
                             ['recomposite', '0偏移回叠'],
+                            ['heatmap', '5×热力图'],
                             ['master', '定调原图'],
                           ] as const
                         ).map(([modeId, modeLabel]) => (
                           <button
                             key={modeId}
                             type="button"
-                            disabled={modeId === 'master' && !scene.masterUrl}
+                            disabled={
+                              (modeId === 'master' && !scene.masterUrl) ||
+                              (modeId === 'heatmap' && !scene.diffHeatmapUrl)
+                            }
                             aria-pressed={stageViewMode === modeId}
                             onClick={() => {
                               if (modeId !== 'parallax' && autoPan) setAutoPan(false)
@@ -1085,7 +1155,9 @@ export function SceneWorkshopStage({
                             }}
                             className={`cursor-pointer rounded px-2 py-0.5 font-medium disabled:opacity-40 ${
                               stageViewMode === modeId
-                                ? 'bg-emerald-500/20 text-emerald-100'
+                                ? modeId === 'heatmap'
+                                  ? 'bg-amber-500/20 text-amber-100'
+                                  : 'bg-emerald-500/20 text-emerald-100'
                                 : 'text-slate-400 hover:text-slate-200'
                             }`}
                           >
@@ -1156,6 +1228,18 @@ export function SceneWorkshopStage({
                         />
                       ) : null
                     })()
+                  ) : stageViewMode === 'heatmap' && scene.diffHeatmapUrl ? (
+                    <div className="relative flex h-full w-full items-center justify-center bg-[#090C12] p-2">
+                      <img
+                        src={scene.diffHeatmapUrl}
+                        alt="5× 差异热力图三联对比"
+                        className="max-h-full max-w-full object-contain"
+                      />
+                      <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300">
+                        <span>左：定调原图 ｜ 中：0 偏移回叠 ｜ 右：5× 差异热力图</span>
+                        <span className="text-amber-300">黑 = 完美吻合 · 亮黄/白 = 错位或漏拆</span>
+                      </div>
+                    </div>
                   ) : stageViewMode === 'master' && scene.masterUrl ? (
                     <img
                       src={scene.masterUrl}

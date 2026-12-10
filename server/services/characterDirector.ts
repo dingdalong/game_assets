@@ -1,8 +1,12 @@
+import { PNG } from 'pngjs'
 import {
   normalizeHexColor,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
+  type MasterEntryAuditIssue,
+  type MasterEntryAuditReport,
+  type MasterEntryPixelStats,
   type ModelSettings,
   type QAFrameReport,
   type StylePack,
@@ -13,8 +17,75 @@ import {
   extractTextFromInteraction,
   parseDataUrl,
   toUserInput,
+  withGeminiRetry,
 } from './geminiClient.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
+
+/**
+ * Single Source of Truth for front-facing master character pipeline readiness rules.
+ * Reused BOTH inside `generateMasterConcept` prompts (upfront prevention) AND inside
+ * `auditMasterConceptEntry` VLM evaluation (downstream gate) so generation & QA never drift.
+ */
+export interface MasterEntryRule {
+  id: string
+  category: MasterEntryAuditIssue['category']
+  ruleEn: string
+  whyEn: string
+}
+
+export const MASTER_ENTRY_RULES: readonly MasterEntryRule[] = [
+  {
+    id: 'straight_front_pose',
+    category: 'pose_symmetry',
+    ruleEn:
+      'Character faces dead-straight 0-degree South with level shoulders and symmetrically planted forward feet (ZERO 3/4 torso twist).',
+    whyEn:
+      'An angled 3/4 South master collapses into SE/SW during 8-direction turnaround generation.',
+  },
+  {
+    id: 'full_body_margins',
+    category: 'framing',
+    ruleEn:
+      'Complete full body from head crown/hat tip to boots AND full weapon tips sit cleanly inside the 1:1 canvas with comfortable padding (~10–14% margin on all 4 edges, zero clipping).',
+    whyEn:
+      'Clipped feet, hats, or weapon tips break cross-direction height locking and 16:9 video framing.',
+  },
+  {
+    id: 'clean_transparent_silhouette',
+    category: 'transparency',
+    ruleEn:
+      'Crisp outer silhouette on 100% pure native transparent RGBA background with ZERO floor shadow, ZERO solid backdrop remnant, ZERO white fringe halo, and ZERO translucent mist/glow aura.',
+    whyEn:
+      'Baked drop shadows or foggy outer auras turn into dirty solid blocks during chroma/pixel post-processing and video extraction.',
+  },
+  {
+    id: 'clear_limb_prop_separation',
+    category: 'occlusion',
+    ruleEn:
+      'Arms stay slightly separated from the torso; held weapons/shields are clearly defined in their anatomical hand without merging into cloaks or cutting off behind clothing.',
+    whyEn:
+      'Tangled arms or obscured held items cause chirality flips and missing props in side/back views and walk cycles.',
+  },
+  {
+    id: 'crisp_target_craft',
+    category: 'art_quality',
+    ruleEn:
+      'Clean readable face/eyes, well-formed hands/anatomy, consistent shading craft matching the chosen style, and ZERO text labels, watermarks, or multiple characters.',
+    whyEn:
+      'Upstream anatomical errors or muddy faces get amplified across all 8 directions and 32–64 animation frames.',
+  },
+] as const
+
+export function buildMasterEntryRulesPromptBlock(): string {
+  return [
+    'UPSTREAM PIPELINE READINESS RULES (SHARED WITH ENTRY AUDIT GATE):',
+    ...MASTER_ENTRY_RULES.map((r) => `- ${r.ruleEn}`),
+  ].join('\n')
+}
+
+export function buildMasterEntryAuditChecklist(): string {
+  return MASTER_ENTRY_RULES.map((r) => `  - [${r.id}] ${r.ruleEn} (Why: ${r.whyEn})`).join('\n')
+}
 
 const STYLE_LABELS: Record<CharacterConfig['style'], string> = {
   snes_16bit: '16-bit SNES/Chrono Trigger crisp pixel art with vibrant shading and dark colored outlines',
@@ -504,6 +575,269 @@ Evaluate visual consistency, direction accuracy, animation smoothness, and trans
 
   const rawText = extractTextFromInteraction(interaction)
   return JSON.parse(rawText) as QAFrameReport
+}
+
+export function inspectMasterEntryPixels(pngBuffer: Buffer): {
+  stats: MasterEntryPixelStats
+  darkSlatePreviewPng: Buffer
+} {
+  const png = PNG.sync.read(pngBuffer)
+  const { width: w, height: h, data } = png
+  const total = Math.max(1, w * h)
+
+  const corners: Array<[number, number]> = [
+    [0, 0],
+    [w - 1, 0],
+    [0, h - 1],
+    [w - 1, h - 1],
+  ]
+  let transparentCorners = 0
+  for (const [cx, cy] of corners) {
+    if (data[(cy * w + cx) * 4 + 3] < 24) transparentCorners++
+  }
+  const hasNativeAlpha = transparentCorners >= 3
+
+  let opaqueCount = 0
+  let semiHaloCount = 0
+  let touchesCanvasEdge = false
+
+  // Composite onto dark slate #1A1F27 (26, 31, 39) so white cutout halos & translucent fog pop visually
+  const preview = new PNG({ width: w, height: h })
+  const marginBand = Math.max(2, Math.round(Math.min(w, h) * 0.008))
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4
+      const a = data[o + 3]
+      const af = a / 255
+      if (hasNativeAlpha) {
+        if (a > 200) {
+          opaqueCount++
+          if (x < marginBand || x >= w - marginBand || y < marginBand || y >= h - marginBand) {
+            touchesCanvasEdge = true
+          }
+        } else if (a >= 16 && a <= 200) {
+          semiHaloCount++
+        }
+      }
+      preview.data[o] = Math.round(data[o] * af + 26 * (1 - af))
+      preview.data[o + 1] = Math.round(data[o + 1] * af + 31 * (1 - af))
+      preview.data[o + 2] = Math.round(data[o + 2] * af + 39 * (1 - af))
+      preview.data[o + 3] = 255
+    }
+  }
+
+  return {
+    stats: {
+      width: w,
+      height: h,
+      hasNativeAlpha,
+      touchesCanvasEdge,
+      opaqueFillRatio: Number((opaqueCount / total).toFixed(3)),
+      semiHaloRatio: Number((semiHaloCount / total).toFixed(3)),
+    },
+    darkSlatePreviewPng: PNG.sync.write(preview),
+  }
+}
+
+const MASTER_ENTRY_AUDIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    passed: { type: 'boolean' },
+    artQualityScore: { type: 'number', description: '0 to 100 overall art craft & readability score' },
+    turnaroundReadinessScore: {
+      type: 'number',
+      description: '0 to 100 suitability for 8-direction turnaround and walk animation generation',
+    },
+    framingScore: {
+      type: 'number',
+      description: '0 to 100 framing, margin safety, and straight-on front pose score',
+    },
+    issues: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { type: 'string', enum: ['blocker', 'major', 'minor'] },
+          category: {
+            type: 'string',
+            enum: ['framing', 'transparency', 'pose_symmetry', 'occlusion', 'art_quality'],
+          },
+          description: { type: 'string', description: 'Concise Chinese diagnosis' },
+        },
+        required: ['severity', 'category', 'description'],
+      },
+    },
+    summary: { type: 'string', description: 'Concise 1-2 sentence Chinese verdict' },
+    suggestedEditPrompt: {
+      type: 'string',
+      description:
+        'If there are any issues, one concise Chinese edit instruction that can be fed directly to master local refinement; empty string if clean.',
+    },
+  },
+  required: [
+    'passed',
+    'artQualityScore',
+    'turnaroundReadinessScore',
+    'framingScore',
+    'issues',
+    'summary',
+    'suggestedEditPrompt',
+  ],
+}
+
+/**
+ * Low-cost (<$0.001) Entry Artwork Audit Gate before committing to expensive 8-dir turnaround & Omni video.
+ * Composites transparent RGBA master onto dark slate #1A1F27 so white halos/fog stand out, then
+ * enforces server-side `strictPass` combining deterministic pixel checks + VLM rubric scores.
+ */
+export async function auditMasterConceptEntry(params: {
+  masterImageDataUrl: string
+  bible?: CharacterBible | null
+  settings?: ModelSettings
+  skipVisionAudit?: boolean
+}): Promise<{ report: MasterEntryAuditReport; estimatedCostUsd: number }> {
+  const raw = parseDataUrl(params.masterImageDataUrl)
+  const rawBuf = Buffer.from(raw.data, 'base64')
+  const { stats, darkSlatePreviewPng } = inspectMasterEntryPixels(rawBuf)
+
+  const deterministicIssues: MasterEntryAuditIssue[] = []
+  if (stats.hasNativeAlpha && stats.touchesCanvasEdge) {
+    deterministicIssues.push({
+      severity: 'major',
+      category: 'framing',
+      description: '角色头顶、脚底或武器边缘紧贴画布边界，转向或走步时可能被裁切。',
+    })
+  }
+  if (stats.hasNativeAlpha && stats.semiHaloRatio > 0.08) {
+    deterministicIssues.push({
+      severity: 'major',
+      category: 'transparency',
+      description: `外围存在较多半透明雾边/光晕（占画布 ${Math.round(stats.semiHaloRatio * 100)}%），易在像素化或视频抽帧时产生脏边。`,
+    })
+  }
+  if (stats.hasNativeAlpha && stats.opaqueFillRatio < 0.03) {
+    deterministicIssues.push({
+      severity: 'blocker',
+      category: 'framing',
+      description: '前景有效像素占比过低（疑似空图或主体极小），建议重新生成正面定妆。',
+    })
+  }
+
+  if (params.skipVisionAudit || !params.settings) {
+    const hasBad = deterministicIssues.some((i) => i.severity === 'blocker' || i.severity === 'major')
+    const framingScore = stats.touchesCanvasEdge ? 62 : 90
+    const strictPass = !hasBad
+    return {
+      report: {
+        passed: strictPass,
+        strictPass,
+        artQualityScore: strictPass ? 85 : 68,
+        turnaroundReadinessScore: strictPass ? 86 : 64,
+        framingScore,
+        summary: strictPass
+          ? '本地像素入口体检通过（透明边界干净、四边留白安全），可直接进入 8 方位转向。'
+          : deterministicIssues[0]?.description || '检测到构图或透明边缘问题，建议先微调再进入转向。',
+        issues: deterministicIssues,
+        suggestedEditPrompt: stats.touchesCanvasEdge
+          ? '将角色整体略微缩小居中，确保头顶、鞋底和武器尖端四周各留出 12% 以上纯透明安全边距'
+          : stats.semiHaloRatio > 0.08
+            ? '清除角色外围所有半透明光晕、发光雾气和地面投影，保持利落干净的纯透明外轮廓'
+            : '',
+        pixelStats: stats,
+        auditedAt: new Date().toISOString(),
+      },
+      estimatedCostUsd: 0,
+    }
+  }
+
+  const compactPreview = compactReferencePngBase64(
+    darkSlatePreviewPng.toString('base64'),
+    'image/png',
+    512
+  )
+  const ai = createGeminiClient()
+  const resp = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: params.settings!.textModel,
+      input: toUserInput([
+        { type: 'image', data: compactPreview.data, mime_type: compactPreview.mime_type },
+        {
+          type: 'text',
+          text: `You are an uncompromising 2D Game Character Art Director performing an ENTRY AUDIT GATE before expensive 8-direction turnaround & animation generation.
+NOTE: Transparent alpha pixels have been composited over uniform dark slate (#1A1F27) so white cutout fringes, opaque remnants, and foggy auras are clearly visible. Do NOT flag the uniform dark slate backdrop itself as an error — ONLY flag leftover white fringes, colored chroma halos, baked floor shadows, or missing transparency.
+${params.bible ? `Character brief: "${params.bible.name}" — ${params.bible.englishPrompt}` : ''}
+
+Measured local pixel telemetry:
+- Native transparent corners: ${stats.hasNativeAlpha ? 'YES' : 'NO (opaque backdrop)'}
+- Touches canvas border (clipping risk): ${stats.touchesCanvasEdge ? 'YES' : 'NO'}
+- Translucent halo ratio: ${(stats.semiHaloRatio * 100).toFixed(1)}%
+
+Check EVERY shared pipeline rule strictly (any clear violation is a "major" or "blocker" issue):
+${buildMasterEntryAuditChecklist()}
+
+Set passed=true ONLY if artQualityScore >= 75, turnaroundReadinessScore >= 72, framingScore >= 72, and ZERO blocker/major issues exist.
+Return strict JSON in concise Chinese.`,
+        },
+      ]) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: MASTER_ENTRY_AUDIT_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
+
+  const parsed = JSON.parse(extractTextFromInteraction(resp)) as Partial<MasterEntryAuditReport>
+  const clampScore = (v: unknown, def: number) =>
+    Math.max(0, Math.min(100, Math.round(Number(v) || def)))
+  const artQualityScore = clampScore(parsed.artQualityScore, 80)
+  const turnaroundReadinessScore = clampScore(parsed.turnaroundReadinessScore, 80)
+  const framingScore = clampScore(parsed.framingScore, stats.touchesCanvasEdge ? 65 : 85)
+
+  const vlmIssues: MasterEntryAuditIssue[] = Array.isArray(parsed.issues)
+    ? parsed.issues
+        .map((it) => ({
+          severity: (it.severity === 'blocker' || it.severity === 'major'
+            ? it.severity
+            : 'minor') as MasterEntryAuditIssue['severity'],
+          category: (it.category || 'art_quality') as MasterEntryAuditIssue['category'],
+          description: String(it.description || '').trim(),
+        }))
+        .filter((it) => Boolean(it.description))
+    : []
+
+  const mergedIssues = [...deterministicIssues, ...vlmIssues].slice(0, 6)
+  const hasBlockerOrMajor = mergedIssues.some(
+    (it) => it.severity === 'blocker' || it.severity === 'major'
+  )
+  const strictPass =
+    Boolean(parsed.passed) &&
+    artQualityScore >= 75 &&
+    turnaroundReadinessScore >= 72 &&
+    framingScore >= 72 &&
+    !hasBlockerOrMajor
+
+  return {
+    report: {
+      passed: strictPass,
+      strictPass,
+      artQualityScore,
+      turnaroundReadinessScore,
+      framingScore,
+      summary:
+        String(parsed.summary || '').trim() ||
+        (strictPass
+          ? '正面定妆构图端正、轮廓干净，满足 8 方位转向与动作管线标准。'
+          : '检测到构图、朝向或边缘隐患，建议先局部微调再进入 8 方位转向。'),
+      issues: mergedIssues,
+      suggestedEditPrompt: String(parsed.suggestedEditPrompt || '').trim() || undefined,
+      pixelStats: stats,
+      auditedAt: new Date().toISOString(),
+    },
+    estimatedCostUsd: 0.001,
+  }
 }
 
 export function getStylePromptText(style: CharacterConfig['style']): string {

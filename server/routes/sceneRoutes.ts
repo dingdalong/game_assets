@@ -9,6 +9,8 @@ import {
   generateMasterScene,
   generateSeamlessGroundTile,
 } from '../services/sceneDirector.js'
+import { applyOpticalAnchoringToSceneLayers } from '../services/sceneLayerMetrics.js'
+import { parseDataUrl, toDataUrl } from '../services/geminiClient.js'
 import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
 import { propStore } from '../storage/propStore.js'
 import {
@@ -76,15 +78,25 @@ export function createSceneRouter(): Router {
     res.json({ scene })
   })
 
-  async function recomputeLocalRecompositeAndAudit(scene: SceneProject): Promise<SceneProject> {
+  async function recomputeLocalRecompositeAndAudit(
+    scene: SceneProject,
+    options?: { applyOpticalAnchoring?: boolean; runVisionAudit?: boolean }
+  ): Promise<SceneProject> {
     if (!scene.masterFile || scene.layers.length === 0) return scene
     const masterDataUrl = readSceneAssetDataUrl(scene.id, scene.masterFile)
     if (!masterDataUrl) return scene
     const loadedLayers: Array<{
       id: string
+      index: number
       label: string
       role: SceneLayerPlanItem['role']
       isOpaque: boolean
+      transparentRatio: number
+      parallaxSpeed: number
+      inFrontOfCharacter: boolean
+      keepObjects?: string[]
+      removeObjects?: string[]
+      inpaintHint?: string
       imageDataUrl: string
     }> = []
     for (const l of scene.layers) {
@@ -92,20 +104,59 @@ export function createSceneRouter(): Router {
       if (!dataUrl) continue
       loadedLayers.push({
         id: l.id,
+        index: l.index,
         label: l.label,
         role: l.role,
         isOpaque: l.isOpaque,
+        transparentRatio: l.transparentRatio,
+        parallaxSpeed: l.parallaxSpeed,
+        inFrontOfCharacter: l.inFrontOfCharacter,
+        keepObjects: l.keepObjects,
+        removeObjects: l.removeObjects,
+        inpaintHint: l.inpaintHint,
         imageDataUrl: dataUrl,
       })
     }
     if (loadedLayers.length === 0) return scene
+
+    let rawRecompositeDiffRatio: number | null | undefined = undefined
+    let opticalAnchoringApplied = false
+    if (options?.applyOpticalAnchoring) {
+      const masterBuf = Buffer.from(parseDataUrl(masterDataUrl).data, 'base64')
+      const anchored = applyOpticalAnchoringToSceneLayers({
+        masterPngBuffer: masterBuf,
+        layers: loadedLayers.map((l) => ({
+          id: l.id,
+          isOpaque: l.isOpaque,
+          pngBuffer: Buffer.from(parseDataUrl(l.imageDataUrl).data, 'base64'),
+        })),
+      })
+      rawRecompositeDiffRatio = anchored.rawRecompositeDiffRatio
+      opticalAnchoringApplied = true
+      for (const l of loadedLayers) {
+        const buf = anchored.anchoredBuffers.get(l.id)
+        if (buf) {
+          l.imageDataUrl = toDataUrl(buf.toString('base64'), 'image/png')
+          saveSingleSceneLayer(scene.id, l)
+        }
+      }
+    }
+
     const qa = await evaluateSceneLayersAudit({
       masterSceneDataUrl: masterDataUrl,
       layers: loadedLayers,
-      skipVisionAudit: true,
+      settings: options?.runVisionAudit ? getModelSettings() : undefined,
+      skipVisionAudit: !options?.runVisionAudit,
+      rawRecompositeDiffRatio,
+      opticalAnchoringApplied: opticalAnchoringApplied || undefined,
     })
     if (qa.recompositedPngBuffer) {
-      return saveSceneRecomposited(scene.id, qa.recompositedPngBuffer, qa.audit)
+      return saveSceneRecomposited(
+        scene.id,
+        qa.recompositedPngBuffer,
+        qa.audit,
+        qa.diffHeatmapPngBuffer
+      )
     }
     return updateScene(scene.id, { lastAudit: qa.audit })
   }
@@ -295,6 +346,7 @@ export function createSceneRouter(): Router {
       let updated = saveSceneLayers(scene.id, result.layers, {
         decompositionPlan: result.plan,
         recompositedPngBuffer: result.recompositedPngBuffer,
+        diffHeatmapPngBuffer: result.diffHeatmapPngBuffer,
       })
       updated = updateScene(scene.id, { lastAudit: result.audit })
       logApiDone(
@@ -384,7 +436,7 @@ export function createSceneRouter(): Router {
         transparentRatio: extracted.transparentRatio,
         imageDataUrl: extracted.imageDataUrl,
       })
-      updated = await recomputeLocalRecompositeAndAudit(updated)
+      updated = await recomputeLocalRecompositeAndAudit(updated, { applyOpticalAnchoring: true })
 
       logApiDone(
         'POST /api/scenes/:id/layers/:layerId/regenerate',
@@ -410,7 +462,14 @@ export function createSceneRouter(): Router {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const updated = await recomputeLocalRecompositeAndAudit(scene)
+      const { applyOpticalAnchoring = false, runVisionAudit = false } = (req.body || {}) as {
+        applyOpticalAnchoring?: boolean
+        runVisionAudit?: boolean
+      }
+      const updated = await recomputeLocalRecompositeAndAudit(scene, {
+        applyOpticalAnchoring,
+        runVisionAudit,
+      })
       res.json({ scene: updated, audit: updated.lastAudit ?? null })
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) })

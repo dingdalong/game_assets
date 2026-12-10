@@ -459,21 +459,33 @@ export function useScenePropUiWorkshops({
     ]
   )
 
-  const handleRecomputeSceneAudit = useCallback(async () => {
-    if (!activeScene.id) return
-    try {
-      const res = await apiRecomputeSceneAudit(activeScene.id)
-      setActiveScene(res.scene)
-      notify({
-        level: res.audit && !res.audit.passed ? 'warning' : 'success',
-        title: '本地像素重叠体检与回叠图已刷新 ($0)',
-        detail: res.audit?.summary,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-    }
-  }, [activeScene.id, notify, setErrorBanner])
+  const handleRecomputeSceneAudit = useCallback(
+    async (options?: { applyOpticalAnchoring?: boolean; runVisionAudit?: boolean }) => {
+      if (!activeScene.id) return
+      const runOptical = Boolean(options?.applyOpticalAnchoring)
+      const runVision = Boolean(options?.runVisionAudit)
+      try {
+        const res = await apiRecomputeSceneAudit(activeScene.id, options)
+        setActiveScene(res.scene)
+        if (runVision) {
+          addCost({ textCalls: 1, estimatedUsd: 0.001 })
+        }
+        notify({
+          level: res.audit && !(res.audit.strictPass ?? res.audit.passed) ? 'warning' : 'success',
+          title: runOptical
+            ? '光学锚定与 5× 差异热力图已刷新 ($0)'
+            : runVision
+              ? '5× 热力图 AI 视觉质检已完成'
+              : '本地像素重叠体检与热力图已刷新 ($0)',
+          detail: res.audit?.summary,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+      }
+    },
+    [activeScene.id, addCost, notify, setErrorBanner]
+  )
 
   const handleExtractSceneProp = useCallback(
     async (params: { propName: string; propHint?: string; imageSize: GeminiImageSize }) => {

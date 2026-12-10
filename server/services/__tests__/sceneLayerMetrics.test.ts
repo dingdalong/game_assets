@@ -2,9 +2,18 @@ import { describe, expect, it } from 'vitest'
 import { PNG } from 'pngjs'
 import {
   analyzeSceneLayersQuality,
+  applyOpticalAnchoringToSceneLayers,
   compositeSceneLayersPng,
   measurePngAlphaStats,
+  renderSceneDiffHeatmapSheetPng,
 } from '../sceneLayerMetrics.js'
+import {
+  auditMasterConceptEntry,
+  buildMasterEntryAuditChecklist,
+  buildMasterEntryRulesPromptBlock,
+  inspectMasterEntryPixels,
+  MASTER_ENTRY_RULES,
+} from '../characterDirector.js'
 import {
   buildSingleLayerExtractionPrompt,
   normalizeSceneDecompositionPlan,
@@ -264,5 +273,149 @@ describe('sceneDirector plan normalization & exclusive prompts', () => {
     expect(promptL2).toContain('移除底部碎石残影')
     expect(promptL2).not.toContain('#00FF00')
     expect(promptL2.toLowerCase()).not.toContain('green screen')
+  })
+})
+
+describe('Step 1: 5x diff heatmap, optical anchoring & master entry gate', () => {
+  it('renders a 3-panel 5x diff heatmap highlighting RGB drift while keeping identical regions dark', () => {
+    const w = 160
+    const h = 90
+    const master = makeRectPng(w, h, [60, 90, 120, 255], {
+      x0: 20,
+      y0: 20,
+      x1: 60,
+      y1: 70,
+      rgba: [200, 150, 90, 255],
+    })
+    const shifted = makeRectPng(w, h, [60, 90, 120, 255], {
+      x0: 20,
+      y0: 20,
+      x1: 60,
+      y1: 70,
+      rgba: [150, 100, 40, 255],
+    })
+    const sheetBuf = renderSceneDiffHeatmapSheetPng(PNG.sync.read(master), PNG.sync.read(shifted), {
+      panelWidth: 160,
+      amplify: 5,
+    })
+    const sheet = PNG.sync.read(sheetBuf)
+    expect(sheet.width).toBe(160 * 3 + 4)
+    expect(sheet.height).toBe(90)
+
+    // Heatmap panel starts at x = 160 * 2 + 4 = 324
+    const heatOx = 324
+    const unchangedIdx = (5 * sheet.width + (heatOx + 5)) * 4
+    const driftedIdx = (40 * sheet.width + (heatOx + 40)) * 4
+    expect(sheet.data[unchangedIdx]).toBe(0)
+    expect(sheet.data[driftedIdx]).toBeGreaterThan(200)
+  })
+
+  it('optically anchors mild color/brightness drift without stamping missing foreground objects onto lower layers', () => {
+    const w = 120
+    const h = 80
+    // Master = blue-grey sky + warm stone pillar on right + bright red lantern on left
+    const baseSky = makeRectPng(w, h, [60, 90, 130, 255])
+    const pillarMaster = makeRectPng(w, h, [0, 0, 0, 0], {
+      x0: 70,
+      y0: 16,
+      x1: 110,
+      y1: 72,
+      rgba: [165, 145, 120, 255],
+    })
+    const redLanternMaster = makeRectPng(w, h, [0, 0, 0, 0], {
+      x0: 12,
+      y0: 20,
+      x1: 42,
+      y1: 58,
+      rgba: [240, 55, 45, 255],
+    })
+    const masterComp = compositeSceneLayersPng([
+      PNG.sync.read(baseSky),
+      PNG.sync.read(pillarMaster),
+      PNG.sync.read(redLanternMaster),
+    ])!
+    const masterBuf = PNG.sync.write(masterComp)
+
+    // Extracted layers:
+    // - L0 sky drifted slightly darker (-18 RGB) and cleanly omitted the missing red lantern!
+    // - L1 pillar drifted slightly cooler/darker (-16 RGB)
+    const driftedL0 = makeRectPng(w, h, [42, 72, 112, 255])
+    const driftedL1 = makeRectPng(w, h, [0, 0, 0, 0], {
+      x0: 70,
+      y0: 16,
+      x1: 110,
+      y1: 72,
+      rgba: [149, 129, 104, 255],
+    })
+
+    const res = applyOpticalAnchoringToSceneLayers({
+      masterPngBuffer: masterBuf,
+      layers: [
+        { id: 'layer_0', isOpaque: true, pngBuffer: driftedL0 },
+        { id: 'layer_1', isOpaque: false, pngBuffer: driftedL1 },
+      ],
+    })
+
+    expect(res.rawRecompositeDiffRatio).not.toBeNull()
+    expect(res.anchoredRecompositeDiffRatio).not.toBeNull()
+    expect(res.anchoredRecompositeDiffRatio!).toBeLessThan(res.rawRecompositeDiffRatio!)
+
+    // Material gate check: inside the missing red lantern zone (x=25, y=35),
+    // L0 must NOT have bright red stamped onto the blue sky!
+    const anchoredL0 = PNG.sync.read(res.anchoredBuffers.get('layer_0')!)
+    const lanternIdx = (35 * w + 25) * 4
+    expect(anchoredL0.data[lanternIdx]).toBeLessThan(110)
+    // Inside the visible sky zone (x=55, y=10), L0 should move close to master [60, 90, 130]
+    const skyIdx = (10 * w + 55) * 4
+    expect(Math.abs(anchoredL0.data[skyIdx] - 60)).toBeLessThan(8)
+    expect(Math.abs(anchoredL0.data[skyIdx + 1] - 90)).toBeLessThan(8)
+    expect(Math.abs(anchoredL0.data[skyIdx + 2] - 130)).toBeLessThan(8)
+  })
+
+  it('shares single-source MASTER_ENTRY_RULES and enforces deterministic framing/halo checks in local entry audit', async () => {
+    expect(MASTER_ENTRY_RULES.length).toBeGreaterThanOrEqual(5)
+    const promptBlock = buildMasterEntryRulesPromptBlock()
+    const checklist = buildMasterEntryAuditChecklist()
+    for (const rule of MASTER_ENTRY_RULES) {
+      expect(promptBlock).toContain(rule.ruleEn)
+      expect(checklist).toContain(rule.id)
+    }
+
+    // 1) Clean centered transparent sprite -> passes strict local gate ($0)
+    const cleanPng = makeRectPng(64, 64, [0, 0, 0, 0], {
+      x0: 16,
+      y0: 10,
+      x1: 48,
+      y1: 54,
+      rgba: [180, 120, 90, 255],
+    })
+    const cleanStats = inspectMasterEntryPixels(cleanPng).stats
+    expect(cleanStats.hasNativeAlpha).toBe(true)
+    expect(cleanStats.touchesCanvasEdge).toBe(false)
+    expect(cleanStats.semiHaloRatio).toBe(0)
+
+    const cleanAudit = await auditMasterConceptEntry({
+      masterImageDataUrl: `data:image/png;base64,${cleanPng.toString('base64')}`,
+      skipVisionAudit: true,
+    })
+    expect(cleanAudit.estimatedCostUsd).toBe(0)
+    expect(cleanAudit.report.strictPass).toBe(true)
+    expect(cleanAudit.report.issues).toHaveLength(0)
+
+    // 2) Sprite clipped against bottom border -> fails strict local gate with framing issue
+    const clippedPng = makeRectPng(64, 64, [0, 0, 0, 0], {
+      x0: 16,
+      y0: 12,
+      x1: 48,
+      y1: 64,
+      rgba: [180, 120, 90, 255],
+    })
+    const clippedAudit = await auditMasterConceptEntry({
+      masterImageDataUrl: `data:image/png;base64,${clippedPng.toString('base64')}`,
+      skipVisionAudit: true,
+    })
+    expect(clippedAudit.report.strictPass).toBe(false)
+    expect(clippedAudit.report.issues.some((i) => i.category === 'framing')).toBe(true)
+    expect(clippedAudit.report.suggestedEditPrompt).toBeTruthy()
   })
 })

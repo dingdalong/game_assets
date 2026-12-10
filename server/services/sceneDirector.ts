@@ -20,6 +20,7 @@ import {
   type PerspectiveMode,
   type PixelArtStyle,
   type SceneAspectRatio,
+  type SceneAuditAutoAction,
   type SceneDecompositionPlan,
   type SceneLayerPlanItem,
   type SceneLayerRole,
@@ -41,6 +42,7 @@ import {
 } from './geminiClient.js'
 import {
   analyzeSceneLayersQuality,
+  applyOpticalAnchoringToSceneLayers,
   decodePngBuffer,
   DEFAULT_OVERLAP_FAIL_THRESHOLD,
   measurePngAlphaStats,
@@ -759,6 +761,20 @@ const SCENE_AUDIT_SCHEMA = {
     passed: { type: 'boolean' },
     summary: { type: 'string', description: 'Concise 1-2 sentence Chinese verdict' },
     suggestions: { type: 'array', items: { type: 'string' } },
+    autoActions: {
+      type: 'array',
+      description: '0 to 4 concrete per-layer repair actions referencing exact layer IDs (e.g. layer_1, layer_2) when genuine defects are visible in the 5x diff heatmap or layers',
+      items: {
+        type: 'object',
+        properties: {
+          layerId: { type: 'string', description: 'Exact layer ID from the provided list (e.g. layer_0, layer_1, layer_2)' },
+          severity: { type: 'string', enum: ['blocker', 'major', 'minor'] },
+          reason: { type: 'string', description: 'Concise Chinese diagnosis of the defect in this layer' },
+          instruction: { type: 'string', description: 'Specific repair instruction to pass directly into single-layer regeneration' },
+        },
+        required: ['layerId', 'severity', 'reason', 'instruction'],
+      },
+    },
   },
   required: [
     'styleCohesionScore',
@@ -767,6 +783,7 @@ const SCENE_AUDIT_SCHEMA = {
     'passed',
     'summary',
     'suggestions',
+    'autoActions',
   ],
 }
 
@@ -875,9 +892,12 @@ export async function evaluateSceneLayersAudit(params: {
   }>
   settings?: ModelSettings
   skipVisionAudit?: boolean
+  rawRecompositeDiffRatio?: number | null
+  opticalAnchoringApplied?: boolean
 }): Promise<{
   audit: SceneReadabilityAudit
   recompositedPngBuffer: Buffer | null
+  diffHeatmapPngBuffer: Buffer | null
   estimatedCostUsd: number
 }> {
   const rawMaster = parseDataUrl(params.masterSceneDataUrl)
@@ -891,26 +911,49 @@ export async function evaluateSceneLayersAudit(params: {
       isOpaque: l.isOpaque,
       pngBuffer: Buffer.from(parseDataUrl(l.imageDataUrl).data, 'base64'),
     })),
+    rawRecompositeDiffRatio: params.rawRecompositeDiffRatio,
+    opticalAnchoringApplied: params.opticalAnchoringApplied,
   })
   const pm = analysis.metrics
+  const layerLabelMap = new Map(params.layers.map((l) => [l.id, l.label]))
 
-  // Build deterministic Chinese pixel-level warnings
+  // Build deterministic Chinese pixel-level warnings & actionable one-click repair actions
   const pixelSuggestions: string[] = []
+  const autoActionMap = new Map<string, SceneAuditAutoAction>()
+
   for (const badId of pm.nonTransparentLayerIds) {
-    const label = params.layers.find((l) => l.id === badId)?.label || badId
+    const label = layerLabelMap.get(badId) || badId
     pixelSuggestions.push(
       `图层「${label}」未输出有效透明底（存在实色底），建议点击该层「单层重拆」重新提取原生透明 PNG。`
     )
+    autoActionMap.set(badId, {
+      type: 'regenerate_layer',
+      layerId: badId,
+      layerLabel: label,
+      severity: 'blocker',
+      reason: '该透明层输出了不透明实底，会遮挡下层画面',
+      instruction: `严格仅保留「${label}」专属物件，其余所有背景区域必须输出 100% 原生透明 RGBA，禁止出现任何实色底或天空底。`,
+    })
   }
   for (const pair of pm.overlapPairs.slice(0, 3)) {
     const pct = Math.round(pair.overlapRatio * 100)
     pixelSuggestions.push(
       `图层「${pair.layerALabel}」与「${pair.layerBLabel}」存在 ${pct}% 像素重叠，建议对其中一层点「单层重拆」并写明排除重复物件。`
     )
+    if (!autoActionMap.has(pair.layerBId)) {
+      autoActionMap.set(pair.layerBId, {
+        type: 'regenerate_layer',
+        layerId: pair.layerBId,
+        layerLabel: pair.layerBLabel,
+        severity: pair.overlapRatio > DEFAULT_OVERLAP_FAIL_THRESHOLD ? 'major' : 'minor',
+        reason: `与「${pair.layerALabel}」存在 ${pct}% 同色像素重复绘制`,
+        instruction: `彻底清除与「${pair.layerALabel}」重复的物件与残留重影，仅保留「${pair.layerBLabel}」自身独有物体并保持 100% 透明底。`,
+      })
+    }
   }
   if (pm.recompositeDiffRatio !== null && pm.recompositeDiffRatio > 0.14) {
     pixelSuggestions.push(
-      `原位回叠图与定调原图偏差偏高（${Math.round(pm.recompositeDiffRatio * 100)}%），建议切换「0偏移回叠」对比排查缺失或错位层。`
+      `原位回叠图与定调原图偏差偏高（${Math.round(pm.recompositeDiffRatio * 100)}%），建议切换「5×热力图」排查红黄高亮缺失或错位层。`
     )
   }
 
@@ -919,18 +962,27 @@ export async function evaluateSceneLayersAudit(params: {
   let visionCleanlinessScore = pm.objectiveCleanlinessScore
   let summary = ''
   let visionSuggestions: string[] = []
+  let vlmPassedFlag = true
   let auditCost = 0
 
   if (!params.skipVisionAudit && params.settings && params.layers.length > 0) {
     try {
       const qaAi = createGeminiClient()
-      const qaInput: Array<Record<string, unknown>> = [
-        {
+      const qaInput: Array<Record<string, unknown>> = []
+      const hasHeatmap = Boolean(analysis.diffHeatmapPngBuffer)
+      if (analysis.diffHeatmapPngBuffer) {
+        qaInput.push({
+          type: 'image',
+          data: analysis.diffHeatmapPngBuffer.toString('base64'),
+          mime_type: 'image/png',
+        })
+      } else {
+        qaInput.push({
           type: 'image',
           data: compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 384).data,
           mime_type: 'image/png',
-        },
-      ]
+        })
+      }
       params.layers.slice(0, 5).forEach((l) => {
         const r = parseDataUrl(l.imageDataUrl)
         qaInput.push({
@@ -939,19 +991,37 @@ export async function evaluateSceneLayersAudit(params: {
           mime_type: 'image/png',
         })
       })
+      const layerLegend = params.layers
+        .slice(0, 5)
+        .map((l, idx) => `  - Image ${idx + 2}: id="${l.id}" (${l.label}, role=${l.role || 'midground'}, opaque=${l.isOpaque})`)
+        .join('\n')
+      const panel1Desc = hasHeatmap
+        ? 'Image 1 is a 3-PANEL FORENSIC AUDIT SHEET left-to-right: (Left) Original Master Scene | (Middle) 0-offset Layer Recomposite | (Right) 5x Amplified RGB Difference Heatmap (dark navy = exact match; glowing red/yellow = missing objects, shifted geometry, or color/lighting drift).'
+        : 'Image 1 is the Original Master Scene.'
+
       qaInput.push({
         type: 'text',
-        text: `You are a 2D Game Environment Art Director auditing Image 1 (Master Scene) and Images 2..${qaInput.length} (${params.layers.length} decomposed full-canvas layers).
+        text: `You are an unforgiving 2D Game Environment Art Director auditing a decomposed multi-layer scene.
+${panel1Desc}
+Individual decomposed layers:
+${layerLegend}
+
 Measured pixel telemetry (ground truth):
-- Max pairwise overlap ratio between transparent layers: ${(pm.maxPairOverlapRatio * 100).toFixed(1)}%
+- Max pairwise overlap ratio between standing transparent layers: ${(pm.maxPairOverlapRatio * 100).toFixed(1)}%
 - Non-transparent foreground layers: ${pm.nonTransparentLayerIds.length}
-- 0-offset recomposite diff vs master: ${pm.recompositeDiffRatio !== null ? `${(pm.recompositeDiffRatio * 100).toFixed(1)}%` : 'N/A'}
+- 0-offset recomposite diff vs master: ${pm.recompositeDiffRatio !== null ? `${(pm.recompositeDiffRatio * 100).toFixed(1)}%` : 'N/A'}${
+          pm.rawRecompositeDiffRatio !== undefined && pm.rawRecompositeDiffRatio !== null
+            ? ` (before optical anchoring: ${(pm.rawRecompositeDiffRatio * 100).toFixed(1)}%)`
+            : ''
+        }
 
 Score objectively (0-100):
 1. styleCohesionScore: Do all layers preserve the master scene's art style and color palette?
 2. figureGroundScore: Is the walkable ground calm and uncluttered enough for playable characters to stand out clearly?
-3. layerCleanlinessScore: Are layers cleanly mutually exclusive with zero duplicate structures, intact whole trees, clean Layer 0 inpainting, and crisp transparent alpha edges?
-Return strict JSON with concise Chinese summary & actionable tips.`,
+3. layerCleanlinessScore: Inspect the 5x diff heatmap closely — are there bright red/yellow missing objects, z-order inversions, duplicated pillars/trees, split trunks/canopies, dirty opaque halos, or seam artifacts?
+4. autoActions: Report ONLY real layer defects using exact layerId values from the list above, with severity (blocker|major|minor) and a concrete repair instruction.
+Set passed=true ONLY if scores >= 75 and ZERO blocker/major defects exist.
+Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
       })
       const qaResp = await withGeminiRetry(() =>
         qaAi.interactions.create({
@@ -965,29 +1035,72 @@ Return strict JSON with concise Chinese summary & actionable tips.`,
           store: false,
         })
       )
-      const parsed = JSON.parse(extractTextFromInteraction(qaResp)) as Partial<SceneReadabilityAudit>
+      const parsed = JSON.parse(extractTextFromInteraction(qaResp)) as Partial<SceneReadabilityAudit> & {
+        autoActions?: Array<{
+          layerId?: string
+          severity?: 'blocker' | 'major' | 'minor'
+          reason?: string
+          instruction?: string
+        }>
+      }
       styleCohesionScore = Math.max(0, Math.min(100, Math.round(Number(parsed.styleCohesionScore) || 85)))
       figureGroundScore = Math.max(0, Math.min(100, Math.round(Number(parsed.figureGroundScore) || 83)))
       visionCleanlinessScore = Math.max(
         0,
         Math.min(100, Math.round(Number(parsed.layerCleanlinessScore) || pm.objectiveCleanlinessScore))
       )
+      if (typeof parsed.passed === 'boolean') {
+        vlmPassedFlag = parsed.passed
+      }
       summary = String(parsed.summary || '').trim()
       visionSuggestions = Array.isArray(parsed.suggestions)
         ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
         : []
+      if (Array.isArray(parsed.autoActions)) {
+        for (const rawAct of parsed.autoActions.slice(0, 4)) {
+          const lid = String(rawAct.layerId || '').trim()
+          const label = layerLabelMap.get(lid)
+          if (!lid || !label) continue
+          const sev: SceneAuditAutoAction['severity'] =
+            rawAct.severity === 'blocker' || rawAct.severity === 'major' ? rawAct.severity : 'minor'
+          const reason = String(rawAct.reason || '').trim()
+          const instruction = String(rawAct.instruction || '').trim()
+          if (!reason || !instruction) continue
+          const prev = autoActionMap.get(lid)
+          // Keep higher-severity action when both deterministic pixel check & VLM flagged same layer
+          const rank = (s: SceneAuditAutoAction['severity']) =>
+            s === 'blocker' ? 3 : s === 'major' ? 2 : 1
+          if (!prev || rank(sev) > rank(prev.severity)) {
+            autoActionMap.set(lid, {
+              type: 'regenerate_layer',
+              layerId: lid,
+              layerLabel: label,
+              severity: sev,
+              reason,
+              instruction,
+            })
+          }
+        }
+      }
       auditCost = 0.001
     } catch {
       // Non-fatal vision audit skip; deterministic pixel metrics still apply!
     }
   }
 
-  // Hard pixel cap: objective cleanliness prevents optimistic vision scores from hiding overlap/alpha errors
+  const autoActions = Array.from(autoActionMap.values())
+  const hasBlockerOrMajor = autoActions.some(
+    (a) => a.severity === 'blocker' || a.severity === 'major'
+  )
+
+  // Hard pixel cap + strict gate: never let optimistic VLM pass hide blocker/major/pixel failures
   const layerCleanlinessScore = Math.min(visionCleanlinessScore, pm.objectiveCleanlinessScore)
   const pixelHardPass =
     pm.nonTransparentLayerIds.length === 0 && pm.maxPairOverlapRatio <= DEFAULT_OVERLAP_FAIL_THRESHOLD
-  const passed =
+  const strictPass =
     pixelHardPass &&
+    vlmPassedFlag &&
+    !hasBlockerOrMajor &&
     styleCohesionScore >= 75 &&
     figureGroundScore >= 72 &&
     layerCleanlinessScore >= 70
@@ -998,9 +1111,16 @@ Return strict JSON with concise Chinese summary & actionable tips.`,
   }
 
   if (!summary) {
-    summary = pixelHardPass
-      ? `像素体检通过（最高层间重叠 ${Math.round(pm.maxPairOverlapRatio * 100)}%，纯净度 ${layerCleanlinessScore} 分）。`
-      : `检测到图层重叠或透明异常（最高层间重叠 ${Math.round(pm.maxPairOverlapRatio * 100)}%，客观纯净度 ${pm.objectiveCleanlinessScore} 分），建议对标注层执行「单层重拆」。`
+    const anchorNote =
+      pm.opticalAnchoringApplied &&
+      pm.rawRecompositeDiffRatio !== undefined &&
+      pm.rawRecompositeDiffRatio !== null &&
+      pm.recompositeDiffRatio !== null
+        ? `（光学锚定已将回叠偏差 ${(pm.rawRecompositeDiffRatio * 100).toFixed(1)}% → ${(pm.recompositeDiffRatio * 100).toFixed(1)}%）`
+        : ''
+    summary = strictPass
+      ? `像素体检通过（最高层间重叠 ${Math.round(pm.maxPairOverlapRatio * 100)}%，纯净度 ${layerCleanlinessScore} 分）${anchorNote}。`
+      : `检测到图层重叠、透明异常或热力图偏差（最高层间重叠 ${Math.round(pm.maxPairOverlapRatio * 100)}%，客观纯净度 ${pm.objectiveCleanlinessScore} 分），建议点击下方一键修复对应层。`
   }
 
   return {
@@ -1008,12 +1128,15 @@ Return strict JSON with concise Chinese summary & actionable tips.`,
       styleCohesionScore,
       figureGroundScore,
       layerCleanlinessScore,
-      passed,
+      passed: strictPass,
+      strictPass,
       summary,
       suggestions: mergedSuggestions.slice(0, 6),
+      autoActions,
       pixelMetrics: pm,
     },
     recompositedPngBuffer: analysis.recompositedPngBuffer,
+    diffHeatmapPngBuffer: analysis.diffHeatmapPngBuffer,
     estimatedCostUsd: auditCost,
   }
 }
@@ -1056,6 +1179,7 @@ export async function decomposeSceneIntoLayers(params: {
   quotaWarning?: string
   audit: SceneReadabilityAudit | null
   recompositedPngBuffer: Buffer | null
+  diffHeatmapPngBuffer: Buffer | null
   estimatedCostUsd: number
 }> {
   const imageSize = params.imageSize || '1K'
@@ -1150,7 +1274,38 @@ export async function decomposeSceneIntoLayers(params: {
     throw new Error(failedLayers[0]?.message || '多图层拆解失败：模型未返回任何图层图像。')
   }
 
-  // Stage 3: Deterministic pixel metrics + optional Vision audit (skip Vision when aborted by quota)
+  // Stage 2.5 ($0 Pure Node): Optical Anchoring locks unoccluded visible pixels back to Master RGB
+  // while smoothly color-matching hidden inpainted regions behind foreground occluders.
+  let rawRecompositeDiffRatio: number | null = null
+  let opticalAnchoringApplied = false
+  try {
+    const masterBuf = Buffer.from(rawMaster.data, 'base64')
+    const anchored = applyOpticalAnchoringToSceneLayers({
+      masterPngBuffer: masterBuf,
+      layers: layers.map((l) => ({
+        id: l.id,
+        isOpaque: l.isOpaque,
+        pngBuffer: Buffer.from(parseDataUrl(l.imageDataUrl).data, 'base64'),
+      })),
+    })
+    rawRecompositeDiffRatio = anchored.rawRecompositeDiffRatio
+    for (const layer of layers) {
+      const anchoredBuf = anchored.anchoredBuffers.get(layer.id)
+      if (anchoredBuf) {
+        layer.imageDataUrl = toDataUrl(anchoredBuf.toString('base64'), 'image/png')
+      }
+    }
+    opticalAnchoringApplied = true
+    if (rawRecompositeDiffRatio !== null && anchored.anchoredRecompositeDiffRatio !== null) {
+      console.log(
+        `[sceneDirector] Optical anchoring ($0): diff ${(rawRecompositeDiffRatio * 100).toFixed(2)}% -> ${(anchored.anchoredRecompositeDiffRatio * 100).toFixed(2)}%`
+      )
+    }
+  } catch (anchorErr) {
+    console.warn('[sceneDirector] Optical anchoring skipped (non-fatal):', anchorErr)
+  }
+
+  // Stage 3: Deterministic pixel metrics + 3-panel 5x Diff Heatmap + Vision audit
   const qa = await evaluateSceneLayersAudit({
     masterSceneDataUrl: params.masterSceneDataUrl,
     layers: layers.map((l) => ({
@@ -1162,6 +1317,8 @@ export async function decomposeSceneIntoLayers(params: {
     })),
     settings: params.settings,
     skipVisionAudit: batch.abortedByQuota,
+    rawRecompositeDiffRatio,
+    opticalAnchoringApplied,
   })
   totalCost += qa.estimatedCostUsd
 
@@ -1174,6 +1331,7 @@ export async function decomposeSceneIntoLayers(params: {
     quotaWarning: batch.abortedByQuota ? batch.abortReason : undefined,
     audit: qa.audit,
     recompositedPngBuffer: qa.recompositedPngBuffer,
+    diffHeatmapPngBuffer: qa.diffHeatmapPngBuffer,
     estimatedCostUsd: Number(totalCost.toFixed(4)),
   }
 }

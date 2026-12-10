@@ -15,6 +15,7 @@ import {
 } from '../../shared/types.js'
 import { estimateImageCostUsd } from '../config.js'
 import {
+  buildMasterEntryRulesPromptBlock,
   getPerspectivePromptText,
   getStylePromptText,
   syncBibleFromBackImage,
@@ -158,6 +159,7 @@ ${styleBlock}
 - Framing: Centered horizontally, feet resting near 84% down from the top edge, head clear of top edge with comfortable padding (~14% margin all around). Full body visible from head to boots.
 
 ${buildTransparentBackgroundRules(renderMode)}
+${buildMasterEntryRulesPromptBlock()}
 - Avoid: ${bible.negativeConstraints}${activeStylePack?.bible.negativeStyleRules ? `, ${activeStylePack.bible.negativeStyleRules}` : ''}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
 
   // Ordered multi-image role binding for Nano Banana 3 (supports up to 14 refs cleanly):

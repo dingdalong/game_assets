@@ -31,6 +31,7 @@ import {
   type Direction8,
   type FrameOffset,
   type GeminiImageSize,
+  type MasterEntryAuditReport,
   type ModelSettings,
   type ModularBaseBody,
   type ModularBodyType,
@@ -61,6 +62,7 @@ import {
   type UpscalableAssetKind,
 } from '@shared/types'
 import {
+  apiAuditMasterEntry,
   apiCalibrateSprites,
   apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
@@ -357,6 +359,8 @@ export default function App() {
   >({})
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<QAFrameReport | null>(null)
+  const [masterAuditBusy, setMasterAuditBusy] = useState(false)
+  const [masterEntryAudit, setMasterEntryAudit] = useState<MasterEntryAuditReport | null>(null)
   const [calibrations, setCalibrations] = useState<CharacterCalibrationMap>(() =>
     createEmptyCalibrationMap()
   )
@@ -424,9 +428,11 @@ export default function App() {
         ? 'Gemini 4 正在看图重写一致性描述…'
         : qaBusy
           ? 'Gemini 4 正在执行 8 方向视觉质检…'
-          : calibratingScope
-            ? 'Gemini 4 正在执行 AI 视觉定标…'
-            : null
+          : masterAuditBusy
+            ? '正在执行正面定妆入口体检…'
+            : calibratingScope
+              ? 'Gemini 4 正在执行 AI 视觉定标…'
+              : null
 
   useEffect(() => {
     if (activeTaskLabel) {
@@ -3443,6 +3449,50 @@ export default function App() {
     }
   }
 
+  // --- Step 1B: Master Concept Entry Gate Audit (Single-Source Rules + Dark-Slate Halo Check) ---
+  useEffect(() => {
+    setMasterEntryAudit(null)
+  }, [rawMasterDataUrl])
+
+  const handleAuditMasterEntry = useCallback(async () => {
+    if (!rawMasterDataUrl) return
+    setMasterAuditBusy(true)
+    setErrorBanner(null)
+    const startedAt = Date.now()
+    try {
+      const res = await apiAuditMasterEntry({
+        masterImageDataUrl: rawMasterDataUrl,
+        bible,
+        models,
+        skipVisionAudit: demoMode,
+      })
+      setMasterEntryAudit(res.report)
+      if (res.estimatedCostUsd > 0) {
+        addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      }
+      notify({
+        level: res.report.strictPass ? 'success' : 'warning',
+        title: res.report.strictPass
+          ? `正面定妆入口体检通过（画质 ${res.report.artQualityScore} 分）`
+          : `正面定妆入口体检发现 ${res.report.issues.length} 项待修`,
+        detail: res.report.summary,
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd || undefined,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '正面定妆入口体检失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
+    } finally {
+      setMasterAuditBusy(false)
+    }
+  }, [rawMasterDataUrl, bible, models, demoMode, addCost, notify])
+
   // --- Step 3C: Run Gemini 4 Vision QA on Active 8-Dir Sheet ---
   const handleRunQA = async () => {
     if (!bible) return
@@ -5008,6 +5058,9 @@ export default function App() {
             standardBodyPx={standardBodyPx}
             masterCalibration={masterCalibration}
             onOpenMasterCalibrator={() => setCalibratorTarget({ scope: 'master', direction: 'S' })}
+            masterEntryAudit={masterEntryAudit}
+            masterAuditBusy={masterAuditBusy}
+            onAuditMasterEntry={handleAuditMasterEntry}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
             onImageSizeChange={handleImageSizeChange}

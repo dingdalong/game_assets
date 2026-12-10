@@ -12,6 +12,7 @@ import {
   Palette,
   RefreshCw,
   Ruler,
+  ShieldCheck,
   Shirt,
   SlidersHorizontal,
   Sparkles,
@@ -40,6 +41,7 @@ import {
   type CharacterScaleClass,
   type ChromaKeyColor,
   type GeminiImageSize,
+  type MasterEntryAuditReport,
   type PerspectiveMode,
   type PixelArtStyle,
   type PixelProcessConfig,
@@ -91,6 +93,9 @@ interface ConceptStageProps {
   standardBodyPx?: number
   masterCalibration?: SpriteCalibrationAnchor | null
   onOpenMasterCalibrator?: () => void
+  masterEntryAudit?: MasterEntryAuditReport | null
+  masterAuditBusy?: boolean
+  onAuditMasterEntry?: () => Promise<void>
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -150,6 +155,9 @@ export function ConceptStage({
   standardBodyPx,
   masterCalibration,
   onOpenMasterCalibrator,
+  masterEntryAudit = null,
+  masterAuditBusy = false,
+  onAuditMasterEntry,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
@@ -1436,6 +1444,42 @@ export function ConceptStage({
                       </span>
                     </button>
                   )}
+                  {onAuditMasterEntry && rawMasterDataUrl && (
+                    <button
+                      type="button"
+                      disabled={busy || masterAuditBusy}
+                      onClick={() => void onAuditMasterEntry()}
+                      title={
+                        demoMode
+                          ? '在演示模式下免费检查透明边缘白边/裁切与脚底留白（$0）'
+                          : '把正视图铺在暗底 #1A1F27 上做单源入口体检：查白边、脚底裁切、画风与下游可行性（约 $0.001）'
+                      }
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                        masterEntryAudit
+                          ? masterEntryAudit.strictPass
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                            : 'border-amber-400/55 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                          : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-cyan-400/55 hover:text-cyan-200'
+                      }`}
+                    >
+                      {masterAuditBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>
+                        {masterAuditBusy
+                          ? '体检中…'
+                          : masterEntryAudit
+                            ? masterEntryAudit.strictPass
+                              ? `入口通过 · ${masterEntryAudit.artQualityScore}`
+                              : `入口待修 · ${masterEntryAudit.artQualityScore}`
+                            : demoMode
+                              ? '入口体检 ($0)'
+                              : '入口体检'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1470,6 +1514,78 @@ export function ConceptStage({
               本地后期 {processConfig.targetSize}px ($0)
             </span>
           </div>
+
+          {/* Master Entry Gate Audit Report Strip */}
+          {masterEntryAudit && rawMasterDataUrl && (
+            <div
+              className={`mt-3 space-y-2 rounded-lg border p-3 text-xs ${
+                masterEntryAudit.strictPass
+                  ? 'border-emerald-500/35 bg-emerald-500/8 text-emerald-100'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-100'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {masterEntryAudit.strictPass
+                      ? '正面定妆入口体检通过'
+                      : '入口体检发现需修复项（建议先微调再进入 8 方向/动作）'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] tabular-nums">
+                  <span className="rounded bg-slate-950/75 px-2 py-0.5 text-emerald-200">
+                    画质 {masterEntryAudit.artQualityScore}
+                  </span>
+                  <span className="rounded bg-slate-950/75 px-2 py-0.5 text-cyan-200">
+                    转向就绪 {masterEntryAudit.turnaroundReadinessScore}
+                  </span>
+                  <span className="rounded bg-slate-950/75 px-2 py-0.5 text-violet-200">
+                    构图安全 {masterEntryAudit.framingScore}
+                  </span>
+                  {masterEntryAudit.pixelStats && (
+                    <span className="rounded bg-slate-950/75 px-2 py-0.5 text-slate-300">
+                      主体占比 {Math.round(masterEntryAudit.pixelStats.opaqueFillRatio * 100)}%
+                    </span>
+                  )}
+                </div>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-200">
+                {masterEntryAudit.summary}
+              </p>
+              {masterEntryAudit.issues.length > 0 && (
+                <ul className="space-y-1 pl-4 text-[11px] list-disc">
+                  {masterEntryAudit.issues.slice(0, 4).map((iss, idx) => (
+                    <li
+                      key={`${iss.category}-${idx}`}
+                      className={
+                        iss.severity === 'blocker' ? 'text-rose-200' : 'text-amber-100/90'
+                      }
+                    >
+                      <span className="font-semibold">
+                        [{iss.severity === 'blocker' ? '硬阻断' : iss.severity === 'major' ? '需修复' : '建议'}]
+                      </span>{' '}
+                      {iss.description}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {masterEntryAudit.suggestedEditPrompt && !demoMode && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-300">
+                    推荐微调：{masterEntryAudit.suggestedEditPrompt}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditPrompt(masterEntryAudit.suggestedEditPrompt || '')}
+                    className="cursor-pointer rounded border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    填入下方微调框
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Conversational Local Refinement (clean inline bar) */}
           {rawMasterDataUrl && (

@@ -704,6 +704,36 @@ export interface QAFrameReport {
   suggestion: string
 }
 
+export type MasterEntryIssueSeverity = 'blocker' | 'major' | 'minor'
+
+export interface MasterEntryAuditIssue {
+  severity: MasterEntryIssueSeverity
+  category: 'framing' | 'transparency' | 'pose_symmetry' | 'occlusion' | 'art_quality'
+  description: string
+}
+
+export interface MasterEntryPixelStats {
+  width: number
+  height: number
+  hasNativeAlpha: boolean
+  touchesCanvasEdge: boolean
+  opaqueFillRatio: number
+  semiHaloRatio: number
+}
+
+export interface MasterEntryAuditReport {
+  passed: boolean
+  strictPass: boolean
+  artQualityScore: number
+  turnaroundReadinessScore: number
+  framingScore: number
+  summary: string
+  issues: MasterEntryAuditIssue[]
+  suggestedEditPrompt?: string
+  pixelStats?: MasterEntryPixelStats
+  auditedAt: string
+}
+
 export type SyncExportPreset = 'godot4' | 'unity_phaser' | 'all'
 
 export interface SyncExportConfig {
@@ -1769,8 +1799,21 @@ export interface SceneLayerPixelMetrics {
   nonTransparentLayerIds: string[]
   /** Mean absolute pixel diff (0..1, lower is closer) between 0-offset recomposite and master */
   recompositeDiffRatio: number | null
+  /** Optional raw recomposite diff before optical anchoring (for quantifying anchoring gain) */
+  rawRecompositeDiffRatio?: number | null
+  /** Whether optical anchoring was applied to lock visible pixels back to Master RGB */
+  opticalAnchoringApplied?: boolean
   /** Deterministic 0..100 cleanliness score derived from alpha hygiene, overlap, and recomposite diff */
   objectiveCleanlinessScore: number
+}
+
+export interface SceneAuditAutoAction {
+  type: 'regenerate_layer'
+  layerId: string
+  layerLabel: string
+  severity: 'blocker' | 'major' | 'minor'
+  reason: string
+  instruction: string
 }
 
 export interface SceneLayerAsset {
@@ -1809,8 +1852,11 @@ export interface SceneReadabilityAudit {
   figureGroundScore: number
   layerCleanlinessScore: number
   passed: boolean
+  strictPass?: boolean
   summary: string
   suggestions: string[]
+  /** Actionable targeted regeneration recommendations surfaced as one-click fix buttons */
+  autoActions?: SceneAuditAutoAction[]
   /** Deterministic pixel-level overlap & alpha metrics computed locally via pngjs ($0) */
   pixelMetrics?: SceneLayerPixelMetrics | null
 }
@@ -1847,6 +1893,9 @@ export interface SceneProject {
   /** Saved 0-offset recomposited PNG of current layers for instant Master vs Re-Composite visual QA */
   recompositedFile?: string
   recompositedUrl?: string
+  /** Saved 3-panel [Master | Recomposite | 5x Diff Heatmap] sheet for VLM & user inspection */
+  diffHeatmapFile?: string
+  diffHeatmapUrl?: string
   /** Saved mutually-exclusive depth plan produced before per-layer extraction */
   decompositionPlan?: SceneDecompositionPlan | null
   layers: SceneLayerAsset[]

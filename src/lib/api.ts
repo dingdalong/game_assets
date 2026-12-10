@@ -16,6 +16,7 @@ import type {
   FrameOffset,
   GeminiImageSize,
   MasterConceptResult,
+  MasterEntryAuditReport,
   ModelSettings,
   ModularBaseBody,
   ModularBodyType,
@@ -233,6 +234,18 @@ export async function apiGenerateWalkBatch(params: {
   quotaWarning?: string
 }> {
   return postJson('/api/generate/walk-batch', params)
+}
+
+export async function apiAuditMasterEntry(params: {
+  masterImageDataUrl: string
+  bible?: CharacterBible | null
+  models?: Partial<ModelSettings>
+  skipVisionAudit?: boolean
+}): Promise<{ report: MasterEntryAuditReport; estimatedCostUsd: number }> {
+  return postJson<{ report: MasterEntryAuditReport; estimatedCostUsd: number }>(
+    '/api/generate/audit-master',
+    params
+  )
 }
 
 export async function apiEvaluateQA(params: {
@@ -853,9 +866,10 @@ export async function apiRegenerateSceneLayer(
 }
 
 export async function apiRecomputeSceneAudit(
-  id: string
+  id: string,
+  options?: { applyOpticalAnchoring?: boolean; runVisionAudit?: boolean }
 ): Promise<{ scene: SceneProject; audit: SceneReadabilityAudit | null }> {
-  return postJson(`/api/scenes/${encodeURIComponent(id)}/recompute-audit`, {})
+  return postJson(`/api/scenes/${encodeURIComponent(id)}/recompute-audit`, options || {})
 }
 
 export async function apiExtractSceneProp(

@@ -3,6 +3,7 @@ import { Router } from 'express'
 import { getModelSettings } from '../config.js'
 import { formatGeminiError } from '../services/geminiClient.js'
 import {
+  auditMasterConceptEntry,
   buildCharacterBible,
   evaluateSpriteSheetQA,
   syncBibleFromBackImage,
@@ -552,6 +553,38 @@ export function createCharacterRouter(): Router {
       res.json(result)
     } catch (err) {
       const error = logApiError('POST /api/generate/walk-batch', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/generate/audit-master', async (req, res) => {
+    const startedAt = logApiStart('POST /api/generate/audit-master')
+    try {
+      const { masterImageDataUrl, bible, models, skipVisionAudit } = req.body as {
+        masterImageDataUrl: string
+        bible?: CharacterBible | null
+        models?: Partial<ModelSettings>
+        skipVisionAudit?: boolean
+      }
+      if (!masterImageDataUrl) {
+        res.status(400).json({ error: '缺少正面定妆图，无法执行入口体检。' })
+        return
+      }
+      const settings = { ...getModelSettings(), ...(models || {}) }
+      const result = await auditMasterConceptEntry({
+        masterImageDataUrl,
+        bible,
+        settings,
+        skipVisionAudit: Boolean(skipVisionAudit),
+      })
+      logApiDone(
+        'POST /api/generate/audit-master',
+        startedAt,
+        `strictPass=${result.report.strictPass}, art=${result.report.artQualityScore}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json(result)
+    } catch (err) {
+      const error = logApiError('POST /api/generate/audit-master', startedAt, err)
       res.status(500).json({ error })
     }
   })
