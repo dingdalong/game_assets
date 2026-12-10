@@ -1437,9 +1437,10 @@ export function processSpriteBatch(
   const isHdSmooth = config.outputMode === 'hd_smooth'
 
   // 1. Chroma key removal (skipped automatically when user turned off or asset already has native RGBA alpha from Nano Banana 3!)
+  // Downstream measurement & resampling are strictly read-only, so skip 4MB/frame clones here.
   const matted = rawFrames.map((frame) => {
-    if (!config.removeBackground) return clonePixelBuffer(frame)
-    if (hasNativeTransparentBorder(frame)) return clonePixelBuffer(frame)
+    if (!config.removeBackground) return frame
+    if (hasNativeTransparentBorder(frame)) return frame
     return removeChromaBackground(
       frame,
       config.chromaHex,
@@ -1529,7 +1530,7 @@ export function processSpriteBatch(
       frame.width === config.targetSize &&
       frame.height === config.targetSize
     ) {
-      return frame
+      return frame === rawFrames[i] ? clonePixelBuffer(frame) : frame
     }
     const gid = groupIds?.[i] ?? '__all__'
     const explicitScale = groupScaleMap.get(gid)

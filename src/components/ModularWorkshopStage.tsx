@@ -264,10 +264,13 @@ export function ModularWorkshopStage({
   )
 
   // Live zero-cost icon sizing preview (`128px / 64px / 32px` cropped square icons)
+  // Only run on Step 2 (`parts`) where the Icon Inspector is actually mounted.
   useEffect(() => {
     let cancelled = false
-    if (!selectedPart?.imageUrl) {
-      setIconPreviews({ s128: null, s64: null, s32: null })
+    if (activeStep !== 'parts' || !selectedPart?.imageUrl) {
+      if (!selectedPart?.imageUrl) {
+        setIconPreviews({ s128: null, s64: null, s32: null })
+      }
       return
     }
     const url = selectedPart.imageUrl
@@ -285,7 +288,7 @@ export function ModularWorkshopStage({
     return () => {
       cancelled = true
     }
-  }, [selectedPart?.imageUrl, iconRarity, isPixelStyle])
+  }, [activeStep, selectedPart?.imageUrl, iconRarity, isPixelStyle])
 
   const filteredGalleryParts = useMemo(
     () =>

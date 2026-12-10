@@ -11,6 +11,24 @@ export default defineConfig({
       '@shared': path.resolve(__dirname, 'shared'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'react-vendor'
+          }
+          if (id.includes('node_modules/jszip') || id.includes('node_modules/gifenc')) {
+            return 'export-vendor'
+          }
+          if (id.includes('node_modules/lucide-react')) {
+            return 'icons-vendor'
+          }
+          return undefined
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

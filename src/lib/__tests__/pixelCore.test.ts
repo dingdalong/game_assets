@@ -2543,4 +2543,62 @@ Frame Time: 0.1
       }
     }
   })
+
+  it('processSpriteBatch avoids mutating native-transparent inputs and clones safely on passthrough', () => {
+    const src = createPixelBuffer(32, 32)
+    // Native transparent border + opaque character box in center
+    for (let y = 6; y <= 26; y++) {
+      for (let x = 10; x <= 21; x++) {
+        const idx = (y * 32 + x) * 4
+        src.data[idx] = 80
+        src.data[idx + 1] = 180
+        src.data[idx + 2] = 240
+        src.data[idx + 3] = 255
+      }
+    }
+    const snapshot = new Uint8ClampedArray(src.data)
+
+    // Passthrough branch: pixel mode, quantizeToGrid=false, exact targetSize
+    const passRes = processSpriteBatch([src], {
+      outputMode: 'pixel',
+      targetSize: 32,
+      removeBackground: true,
+      chromaHex: '#00FF00',
+      chromaTolerance: 0.25,
+      despillStrength: 0.5,
+      quantizeToGrid: false,
+      sampleMethod: 'center',
+      lockGlobalPalette: false,
+      maxColors: 16,
+      alignFeetBaseline: false,
+      verticalAlignMode: 'lock_feet',
+      footMarginPx: 2,
+      addOutline: true,
+      outlineColor: '#111111',
+    })
+    expect(passRes.frames[0]).not.toBe(src)
+    expect(Array.from(src.data)).toEqual(Array.from(snapshot))
+
+    // HD smooth branch also keeps input immutable while skipping unnecessary upfront clone
+    const hdRes = processSpriteBatch([src], {
+      outputMode: 'hd_smooth',
+      targetSize: 64,
+      removeBackground: true,
+      chromaHex: '#00FF00',
+      chromaTolerance: 0.25,
+      despillStrength: 0.5,
+      quantizeToGrid: false,
+      sampleMethod: 'center',
+      lockGlobalPalette: false,
+      maxColors: 16,
+      alignFeetBaseline: true,
+      verticalAlignMode: 'lock_feet',
+      footMarginPx: 2,
+      addOutline: false,
+      outlineColor: '#111111',
+    })
+    expect(hdRes.frames[0].width).toBe(64)
+    expect(getOpaqueBBox(hdRes.frames[0])).not.toBeNull()
+    expect(Array.from(src.data)).toEqual(Array.from(snapshot))
+  })
 })

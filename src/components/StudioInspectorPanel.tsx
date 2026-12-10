@@ -28,7 +28,8 @@ import {
   type VerticalAlignMode,
   type WalkFrameCount,
 } from '@shared/types'
-import type { PixelBuffer } from '@/lib/pixelCore'
+import { composeSpriteSheet, type PixelBuffer } from '@/lib/pixelCore'
+import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
   buildAtlasJson,
   buildGodot4SpriteFramesTres,
@@ -97,26 +98,64 @@ export function StudioInspectorPanel({
     setSyncDirInput(syncExportConfig.targetDir)
   }, [syncExportConfig.targetDir])
 
-  // Render Master Sheet preview canvas whenever tab is 'export' or sheet updates
+  const isHdSmooth = processConfig.outputMode === 'hd_smooth'
+  const sizeOptions: SpriteSize[] = isHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
+  const sheetWidth = frameSize * frameCount
+  const sheetHeight = frameSize * DIRECTIONS_8.length
+
+  // L-005 & L-013: Always compute both width and height from one unified scale factor,
+  // and never upscale HD 2D sprite sheets past 1:1 physical device pixels on Retina displays.
+  const deviceDpr =
+    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const previewScale = Math.min(
+    240 / Math.max(1, sheetHeight),
+    360 / Math.max(1, sheetWidth),
+    isHdSmooth ? 1 / deviceDpr : 2
+  )
+  const previewCssW = Math.max(1, Math.round(sheetWidth * previewScale))
+  const previewCssH = Math.max(1, Math.round(sheetHeight * previewScale))
+
+  const resolveMasterSheet = (): PixelBuffer =>
+    masterSheet && masterSheet.width > 0 && masterSheet.height > 0
+      ? masterSheet
+      : composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d] || []))
+
+  // Render Master Sheet thumbnail directly from WeakMap-cached per-frame canvases at exact
+  // physical thumbnail size (~480x480px) instead of allocating & uploading a 2048x2048 (16MB) sheet!
   useEffect(() => {
     if (inspectorTab !== 'export') return
     const c = sheetPreviewRef.current
-    if (!c || !masterSheet || masterSheet.width <= 0 || masterSheet.height <= 0) return
-    c.width = masterSheet.width
-    c.height = masterSheet.height
-    const ctx = c.getContext('2d')!
-    ctx.clearRect(0, 0, c.width, c.height)
-    ctx.putImageData(
-      new ImageData(new Uint8ClampedArray(masterSheet.data), masterSheet.width, masterSheet.height),
-      0,
-      0
-    )
-  }, [masterSheet, inspectorTab])
+    if (!c) return
+    const backingW = Math.max(1, Math.round(previewCssW * deviceDpr))
+    const backingH = Math.max(1, Math.round(previewCssH * deviceDpr))
+    if (c.width !== backingW) c.width = backingW
+    if (c.height !== backingH) c.height = backingH
+    const ctx = c.getContext('2d')
+    if (!ctx) return
+    ctx.clearRect(0, 0, backingW, backingH)
+    ctx.imageSmoothingEnabled = isHdSmooth
+    if (isHdSmooth) ctx.imageSmoothingQuality = 'medium'
+
+    const cellW = backingW / Math.max(1, frameCount)
+    const cellH = backingH / DIRECTIONS_8.length
+    for (let r = 0; r < DIRECTIONS_8.length; r++) {
+      const row = framesByDir[DIRECTIONS_8[r]] || []
+      const dy = Math.round(r * cellH)
+      const dh = Math.max(1, Math.round((r + 1) * cellH) - dy)
+      for (let col = 0; col < frameCount; col++) {
+        const buf = row[col]
+        if (!buf || buf.width <= 0 || buf.height <= 0) continue
+        const dx = Math.round(col * cellW)
+        const dw = Math.max(1, Math.round((col + 1) * cellW) - dx)
+        ctx.drawImage(pixelBufferToCanvas(buf), dx, dy, dw, dh)
+      }
+    }
+  }, [framesByDir, frameCount, inspectorTab, previewCssW, previewCssH, deviceDpr, isHdSmooth])
 
   const handleExportPng = async () => {
     setExporting('png')
     try {
-      const blob = await pixelBufferToPngBlob(masterSheet)
+      const blob = await pixelBufferToPngBlob(resolveMasterSheet())
       triggerDownloadBlob(blob, `${slug}_${activeAction}_8dir_${frameSize}px.png`)
     } finally {
       setExporting(null)
@@ -178,7 +217,7 @@ export function StudioInspectorPanel({
       const blob = await exportFullAssetBundleZip({
         characterName,
         bible,
-        masterSheet,
+        masterSheet: resolveMasterSheet(),
         framesByDir,
         frameSize,
         frameCount,
@@ -215,19 +254,6 @@ export function StudioInspectorPanel({
       setExporting(null)
     }
   }
-
-  const isHdSmooth = processConfig.outputMode === 'hd_smooth'
-  const sizeOptions: SpriteSize[] = isHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
-
-  // L-005 & L-013: Always compute both width and height from one unified scale factor,
-  // and never upscale HD 2D sprite sheets past 1:1 physical device pixels on Retina displays.
-  const deviceDpr =
-    typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
-  const previewScale = Math.min(
-    240 / Math.max(1, masterSheet.height),
-    360 / Math.max(1, masterSheet.width),
-    isHdSmooth ? 1 / deviceDpr : 2
-  )
 
   return (
     <aside className="xl:col-span-5" aria-label="导出与像素精修面板">
@@ -286,7 +312,7 @@ export function StudioInspectorPanel({
                   8×{frameCount} 透明精灵总表
                 </h2>
                 <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {masterSheet.width}×{masterSheet.height}px ·{' '}
+                  {sheetWidth}×{sheetHeight}px ·{' '}
                   {isHdSmooth ? '高清柔边真彩' : `${palette.length} 色`}
                 </span>
               </div>
@@ -296,8 +322,8 @@ export function StudioInspectorPanel({
                   ref={sheetPreviewRef}
                   className={`${isHdSmooth ? '' : 'pixel-crisp '}block rounded border border-white/10`}
                   style={{
-                    width: Math.round(masterSheet.width * previewScale),
-                    height: Math.round(masterSheet.height * previewScale),
+                    width: previewCssW,
+                    height: previewCssH,
                   }}
                 />
               </div>

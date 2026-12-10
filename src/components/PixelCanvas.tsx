@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef } from 'react'
 import type { PixelBuffer } from '@/lib/pixelCore'
+import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 
 interface PixelCanvasProps {
   buffer: PixelBuffer | null
@@ -27,7 +28,6 @@ export const PixelCanvas = memo(function PixelCanvas({
   smooth = false,
 }: PixelCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const offscreenRef = useRef<HTMLCanvasElement | null>(null)
 
   // L-013: Always back canvas with physical device pixels on HiDPI/Retina displays
   // so HD 2D avoids 2x stretch blur and Pixel Art snaps cleanly to integer physical multiples (zero mixels).
@@ -44,18 +44,8 @@ export const PixelCanvas = memo(function PixelCanvas({
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     if (!buffer || buffer.width === 0 || buffer.height === 0) return
 
-    if (!offscreenRef.current) {
-      offscreenRef.current = document.createElement('canvas')
-    }
-    const off = offscreenRef.current
-    if (off.width !== buffer.width) off.width = buffer.width
-    if (off.height !== buffer.height) off.height = buffer.height
-    const octx = off.getContext('2d')!
-    octx.putImageData(
-      new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height),
-      0,
-      0
-    )
+    // Reuse WeakMap-cached offscreen canvas (eliminates per-cell Uint8ClampedArray copies & putImageData)
+    const off = pixelBufferToCanvas(buffer)
 
     ctx.imageSmoothingEnabled = smooth
     if (smooth) {

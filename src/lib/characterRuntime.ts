@@ -171,6 +171,7 @@ export function buildPlayableCharacterRuntime(params: {
           frameCount: config.walkFrameCount,
           processConfig: resolvedProcess,
           fallbackAnchors: staticAnchors8Dir,
+          skipMasterSheet: true,
           offsets: actionOffsets[state],
           manualOverrides: actionManualOverrides[state],
         }).framesByDir

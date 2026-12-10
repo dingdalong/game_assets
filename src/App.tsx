@@ -1033,12 +1033,11 @@ export default function App() {
       const anchor = staticAnchors8Dir[d] || blank
       framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
     }
-    const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
-    return { framesByDir, masterSheet, palette: paletteHint }
+    return { framesByDir, palette: paletteHint }
   }
 
   // Real-time processed 8-Direction Matrices for the 3 fixed core actions (`walk`, `idle`, `attack`)
-  // Every ungenerated direction automatically falls back to its static 8-direction anchor (zero blanks!).
+  // Skip 16MB masterSheet composition here; compose on demand ONLY for activeAction & real exports!
   const processedWalk = useMemo(() => {
     if (!hasWalkFrames || !shouldComputeDownstream) {
       return buildStaticActionFallback([])
@@ -1049,6 +1048,7 @@ export default function App() {
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       fallbackAnchors: staticAnchors8Dir,
+      skipMasterSheet: true,
       offsets: actionOffsets.walk,
       manualOverrides: actionManualOverrides.walk,
     })
@@ -1074,6 +1074,7 @@ export default function App() {
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       fallbackAnchors: staticAnchors8Dir,
+      skipMasterSheet: true,
       offsets: actionOffsets.idle,
       manualOverrides: actionManualOverrides.idle,
     })
@@ -1100,6 +1101,7 @@ export default function App() {
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       fallbackAnchors: staticAnchors8Dir,
+      skipMasterSheet: true,
       offsets: actionOffsets.attack,
       manualOverrides: actionManualOverrides.attack,
     })
@@ -1134,6 +1136,7 @@ export default function App() {
       processConfig: resolvedProcessConfig,
       actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
       fallbackAnchors: staticAnchors8Dir,
+      skipMasterSheet: true,
       offsets: actionOffsets[activeAction],
       manualOverrides: actionManualOverrides[activeAction],
     })
@@ -1153,7 +1156,20 @@ export default function App() {
     actionManualOverrides,
   ])
 
-  const activeProcessed = processedActiveCustom
+  const isStudioStepMounted = activeModule === 'character' && activeStep === 'studio'
+
+  // Never allocate a 16MB 2048x2048 composed sheet during React render/mount!
+  // Export PNG/ZIP, Sync Export, and AI QA compose `masterSheet` on demand when clicked.
+  const emptyMasterSheet = useMemo(() => createPixelBuffer(0, 0), [])
+
+  const activeProcessed = useMemo(
+    () => ({
+      framesByDir: processedActiveCustom.framesByDir,
+      masterSheet: emptyMasterSheet,
+      palette: processedActiveCustom.palette,
+    }),
+    [processedActiveCustom.framesByDir, processedActiveCustom.palette, emptyMasterSheet]
+  )
   const previewPools: Record<PreviewActionState, PreviewActionPool> = useMemo(
     () => ({
       walk: {
@@ -1228,9 +1244,8 @@ export default function App() {
     return counts
   }, [pinnedActions, rawActionFrames, canonicalDirsForCount])
 
-  // Build extra export actions for ALL other actions that actually have generated frames
-  const extraExportActions: ExportActionPayload[] = useMemo(() => {
-    if (!shouldComputeDownstream) return []
+  // Helper to build extra export actions (shared by Step 3 UI & on-demand sync export from drawer)
+  const buildExtraExportActionsList = (): ExportActionPayload[] => {
     const extras: ExportActionPayload[] = []
     for (const act of Object.keys(rawActionFrames)) {
       if (act === activeAction) continue
@@ -1252,12 +1267,13 @@ export default function App() {
                   processConfig: resolvedProcessConfig,
                   actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
                   fallbackAnchors: staticAnchors8Dir,
+                  skipMasterSheet: true,
                   offsets: actionOffsets[act],
                   manualOverrides: actionManualOverrides[act],
                 })
       extras.push({
         actionType: act,
-        masterSheet: built.masterSheet,
+        masterSheet: composeSpriteSheet(DIRECTIONS_8.map((d) => built.framesByDir[d])),
         framesByDir: built.framesByDir,
         frameCount: config.walkFrameCount,
         fps: actionFps[act] ?? meta?.recommendedFps ?? 10,
@@ -1265,8 +1281,15 @@ export default function App() {
       })
     }
     return extras
+  }
+
+  // Build extra export actions ONLY when Step 3 (`动画与导出`) is mounted
+  const extraExportActions: ExportActionPayload[] = useMemo(() => {
+    if (!shouldComputeDownstream || !isStudioStepMounted) return []
+    return buildExtraExportActionsList()
   }, [
     shouldComputeDownstream,
+    isStudioStepMounted,
     rawActionFrames,
     activeAction,
     motionCatalog,
@@ -1681,17 +1704,22 @@ export default function App() {
     const activeMeta = motionCatalog.find((m) => m.id === activeAction)
     const isActiveLoop =
       (activeMeta?.loopMode ?? (activeAction === 'death' ? 'oneshot_hold' : 'loop')) === 'loop'
+    const syncMasterSheet =
+      activeProcessed.masterSheet.width > 0
+        ? activeProcessed.masterSheet
+        : composeSpriteSheet(DIRECTIONS_8.map((d) => activeProcessed.framesByDir[d]))
+    const syncExtras = isStudioStepMounted ? extraExportActions : buildExtraExportActionsList()
     const { slug, files } = await buildSyncExportFiles({
       characterName: activeProjectName || bible?.name || 'pixel_hero',
       bible,
-      masterSheet: activeProcessed.masterSheet,
+      masterSheet: syncMasterSheet,
       framesByDir: activeProcessed.framesByDir,
       frameSize: processConfig.targetSize,
       frameCount: config.walkFrameCount,
       fps: actionFps[activeAction] ?? 10,
       actionType: activeAction,
       loop: isActiveLoop,
-      extraActions: extraExportActions,
+      extraActions: syncExtras,
       preset: cfg.preset,
     })
     const startedAt = Date.now()
@@ -2541,12 +2569,15 @@ export default function App() {
 
   // --- Step 3C: Run Gemini 4 Vision QA on Active 8-Dir Sheet ---
   const handleRunQA = async () => {
-    if (!bible || !activeProcessed.masterSheet) return
+    if (!bible) return
     setQaBusy(true)
     setErrorBanner(null)
     const startedAt = Date.now()
     try {
-      const sheetDataUrl = pixelBufferToDataUrl(activeProcessed.masterSheet)
+      const qaMasterSheet = composeSpriteSheet(
+        DIRECTIONS_8.map((d) => activeProcessed.framesByDir[d])
+      )
+      const sheetDataUrl = pixelBufferToDataUrl(qaMasterSheet)
       const report = await apiEvaluateQA({ sheetDataUrl, bible, models })
       setQaReport(report)
       addCost({ textCalls: 1, estimatedUsd: 0.002 })
@@ -3455,11 +3486,14 @@ export default function App() {
     setActiveModule('modular')
   }
 
-  const completedModularSteps: Record<ModularStep, boolean> = {
-    bodies: modularBodies.length > 0,
-    parts: modularParts.length > 0,
-    compose: savedProjects.some((p) => p.hasModularRecipe),
-  }
+  const completedModularSteps: Record<ModularStep, boolean> = useMemo(
+    () => ({
+      bodies: modularBodies.length > 0,
+      parts: modularParts.length > 0,
+      compose: savedProjects.some((p) => p.hasModularRecipe),
+    }),
+    [modularBodies.length, modularParts.length, savedProjects]
+  )
 
   // --- Phase 3: Scene Workshop Handlers ---
   const refreshScenes = async () => {
@@ -3736,11 +3770,14 @@ export default function App() {
     }
   }
 
-  const completedSceneSteps: Record<SceneStep, boolean> = {
-    concept: Boolean(activeScene.masterUrl || activeScene.tileUrl),
-    decompose: activeScene.layers.length > 0 || activeScene.props.length > 0,
-    playtest: Boolean(activeScene.layers.length > 0 || activeScene.tileUrl),
-  }
+  const completedSceneSteps: Record<SceneStep, boolean> = useMemo(
+    () => ({
+      concept: Boolean(activeScene.masterUrl || activeScene.tileUrl),
+      decompose: activeScene.layers.length > 0 || activeScene.props.length > 0,
+      playtest: Boolean(activeScene.layers.length > 0 || activeScene.tileUrl),
+    }),
+    [activeScene.masterUrl, activeScene.tileUrl, activeScene.layers.length, activeScene.props.length]
+  )
 
   const customSceneTiles = useMemo(
     () =>
@@ -3762,19 +3799,55 @@ export default function App() {
     })
   }
 
-  const completedSteps: Record<StudioStep, boolean> = {
-    concept: Boolean(rawMasterBuf && bible),
-    turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
-    studio: Object.values(rawActionFrames).some((actMap) =>
-      Object.values(actMap || {}).some((frames) => frames && frames.length > 0)
-    ),
-  }
+  const completedSteps: Record<StudioStep, boolean> = useMemo(
+    () => ({
+      concept: Boolean(rawMasterBuf && bible),
+      turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
+      studio: Object.values(rawActionFrames).some((actMap) =>
+        Object.values(actMap || {}).some((frames) => frames && frames.length > 0)
+      ),
+    }),
+    [rawMasterBuf, bible, rawAnchors.S, rawAnchors.N, rawAnchors.E, rawActionFrames]
+  )
 
-  const completedStyleSteps: Record<StyleLabStep, boolean> = {
-    configure: Boolean(activeStylePack.id || activeStylePack.bible.renderingCraft),
-    benchmark: Boolean(activeStylePack.benchmarks.neutral_char),
-    lock: activeStylePack.status === 'locked',
-  }
+  const completedStyleSteps: Record<StyleLabStep, boolean> = useMemo(
+    () => ({
+      configure: Boolean(activeStylePack.id || activeStylePack.bible.renderingCraft),
+      benchmark: Boolean(activeStylePack.benchmarks.neutral_char),
+      lock: activeStylePack.status === 'locked',
+    }),
+    [
+      activeStylePack.id,
+      activeStylePack.bible.renderingCraft,
+      activeStylePack.benchmarks.neutral_char,
+      activeStylePack.status,
+    ]
+  )
+
+  const readyActionDirs = useMemo(
+    () => DIRECTIONS_8.filter((d) => (rawActionFrames[activeAction]?.[d]?.length || 0) > 0),
+    [rawActionFrames, activeAction]
+  )
+
+  const rawActionFrameSize = useMemo(() => {
+    const dirMap = rawActionFrames[activeAction] || {}
+    const firstArr = Object.values(dirMap).find((arr) => arr && arr.length > 0)
+    const first = firstArr?.[0]
+    return first ? { width: first.width, height: first.height } : null
+  }, [rawActionFrames, activeAction])
+
+  const activeActionOffsets = useMemo(
+    () => actionOffsets[activeAction] || {},
+    [actionOffsets, activeAction]
+  )
+  const activeActionDirProgress = useMemo(
+    () => actionDirProgress[activeAction] || {},
+    [actionDirProgress, activeAction]
+  )
+  const activeActionCachedVideos = useMemo(
+    () => actionCachedVideos[activeAction] || {},
+    [actionCachedVideos, activeAction]
+  )
 
   const boundCharacterStyleSummary = useMemo(
     () => (config.stylePackId ? stylePacks.find((s) => s.id === config.stylePackId) || null : null),
@@ -4063,9 +4136,7 @@ export default function App() {
             onMotionsChanged={refreshMotionLibrary}
             activeAction={activeAction}
             activeActionHasFrames={activeActionHasFrames}
-            readyActionDirs={DIRECTIONS_8.filter(
-              (d) => (rawActionFrames[activeAction]?.[d]?.length || 0) > 0
-            )}
+            readyActionDirs={readyActionDirs}
             onActionChange={setActiveAction}
             actionReadyCounts={actionReadyCounts}
             previewPools={previewPools}
@@ -4075,25 +4146,20 @@ export default function App() {
             bible={bible}
             chromaHex={chromaHex}
             framesByDir={activeProcessed.framesByDir}
-            rawActionFrameSize={(() => {
-              const dirMap = rawActionFrames[activeAction] || {}
-              const firstArr = Object.values(dirMap).find((arr) => arr && arr.length > 0)
-              const first = firstArr?.[0]
-              return first ? { width: first.width, height: first.height } : null
-            })()}
+            rawActionFrameSize={rawActionFrameSize}
             masterSheet={activeProcessed.masterSheet}
             palette={activeProcessed.palette}
             processConfig={processConfig}
             onProcessConfigChange={setProcessConfig}
-            offsets={actionOffsets[activeAction] || {}}
+            offsets={activeActionOffsets}
             fps={actionFps[activeAction] ?? 10}
             onFpsChange={(nextFps) =>
               setActionFps((prev) => ({ ...prev, [activeAction]: nextFps }))
             }
             demoMode={demoMode}
             busy={busy}
-            dirProgress={actionDirProgress[activeAction] || {}}
-            cachedVideos={actionCachedVideos[activeAction] || {}}
+            dirProgress={activeActionDirProgress}
+            cachedVideos={activeActionCachedVideos}
             qaReport={qaReport}
             qaBusy={qaBusy}
             onGenerateDirections={handleGenerateDirections}

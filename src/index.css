@@ -243,6 +243,29 @@ dialog.pf-drawer-dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Isolated interactive canvas/stage widget containment (above-the-fold safe) */
+.pf-contain-widget {
+  contain: layout style paint;
+}
+
+/* Below-the-fold heavy 8-direction frame matrix: defer layout/paint until near viewport */
+.pf-deferred-matrix {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 680px;
+}
+
+.pf-deferred-matrix-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 74px;
+}
+
+@supports not (content-visibility: auto) {
+  .pf-deferred-matrix,
+  .pf-deferred-matrix-row {
+    contain: layout style paint;
+  }
+}
+
 /* Respect user reduced-motion preference across studio controls */
 @media (prefers-reduced-motion: reduce) {
   *,

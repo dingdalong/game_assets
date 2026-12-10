@@ -1,4 +1,15 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import {
+  lazy,
+  memo,
+  startTransition,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -80,11 +91,20 @@ import {
 } from '@/lib/previewState'
 import { slugifyName, type ExportActionPayload } from '@/lib/exporters'
 import { PixelCanvas } from './PixelCanvas'
-import { PixelFrameEditorModal } from './PixelFrameEditorModal'
-import { VideoCycleTrimmerModal } from './VideoCycleTrimmerModal'
-import { MotionLibraryModal } from './MotionLibraryModal'
-import { loadCachedSkeletonClip, Puppet3DCanvas } from './Puppet3DCanvas'
 import { StudioInspectorPanel } from './StudioInspectorPanel'
+
+const PixelFrameEditorModal = lazy(() =>
+  import('./PixelFrameEditorModal').then((m) => ({ default: m.PixelFrameEditorModal }))
+)
+const VideoCycleTrimmerModal = lazy(() =>
+  import('./VideoCycleTrimmerModal').then((m) => ({ default: m.VideoCycleTrimmerModal }))
+)
+const MotionLibraryModal = lazy(() =>
+  import('./MotionLibraryModal').then((m) => ({ default: m.MotionLibraryModal }))
+)
+const Puppet3DCanvas = lazy(() =>
+  import('./Puppet3DCanvas').then((m) => ({ default: m.Puppet3DCanvas }))
+)
 
 export type DirTaskStatus = 'idle' | 'queued' | 'running' | 'done' | 'error'
 
@@ -174,20 +194,29 @@ const STAGE_MODE_ORDER: readonly SandboxMode[] = ['free', 'treadmill', 'live3d',
 
 const PAD_LAYOUT: (Direction8 | 'STOP')[] = ['NW', 'N', 'NE', 'W', 'STOP', 'E', 'SW', 'S', 'SE']
 
+/** Fast early-exit visibility test (avoids full-frame getOpaqueBBox scan when only checking presence) */
+function hasAnyOpaquePixel(buf: PixelBuffer, alphaThreshold = 128): boolean {
+  const data = buf.data
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] >= alphaThreshold) return true
+  }
+  return false
+}
+
 /**
  * Lightweight zero-React-re-render animated thumbnail canvas for each row in the 8-direction matrix.
- * Draws directly from already-rasterized offscreen HTMLCanvasElement frames on a clean timer.
+ * Subscribes to ONE shared visibility-aware matrix clock instead of spawning 8 independent setIntervals.
  */
 const AnimatedRowThumb = memo(function AnimatedRowThumb({
   canvases,
   playing,
-  fps,
+  subscribeTick,
   size = 48,
   smooth = false,
 }: {
   canvases: HTMLCanvasElement[]
   playing: boolean
-  fps: number
+  subscribeTick: (listener: (tick: number) => void) => () => void
   size?: number
   smooth?: boolean
 }) {
@@ -202,10 +231,11 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
     const ctx = el.getContext('2d')
     if (!ctx) return
 
-    let idx = 0
-    const draw = () => {
+    const draw = (tick: number) => {
       ctx.clearRect(0, 0, backingSize, backingSize)
-      const src = canvases[idx % Math.max(1, canvases.length)]
+      const len = canvases.length
+      if (len === 0) return
+      const src = canvases[tick % len]
       if (!src || src.width === 0 || src.height === 0) return
       ctx.imageSmoothingEnabled = smooth
       if (smooth) ctx.imageSmoothingQuality = 'high'
@@ -222,16 +252,10 @@ const AnimatedRowThumb = memo(function AnimatedRowThumb({
       )
     }
 
-    draw()
+    draw(0)
     if (!playing || canvases.length <= 1) return
-
-    const ms = Math.max(50, Math.round(1000 / Math.max(1, fps)))
-    const timer = window.setInterval(() => {
-      idx = (idx + 1) % canvases.length
-      draw()
-    }, ms)
-    return () => window.clearInterval(timer)
-  }, [canvases, playing, fps, backingSize, smooth])
+    return subscribeTick(draw)
+  }, [canvases, playing, subscribeTick, backingSize, smooth])
 
   return (
     <canvas
@@ -544,6 +568,15 @@ export function AnimationStudioStage({
   const [autoWalk, setAutoWalk] = useState(false)
   const [padDir, setPadDir] = useState<Direction8 | null>(null)
   const [matrixPlaying, setMatrixPlaying] = useState(true)
+  // Paint above-the-fold Arena + Inspector on Frame 1, then mount the 64 below-the-fold matrix
+  // canvases inside a low-priority React transition on the next animation frame (zero click block!).
+  const [matrixMounted, setMatrixMounted] = useState(false)
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      startTransition(() => setMatrixMounted(true))
+    })
+    return () => cancelAnimationFrame(id)
+  }, [])
   const actionTablistRef = useRef<HTMLDivElement>(null)
   const stageTablistRef = useRef<HTMLDivElement>(null)
 
@@ -555,7 +588,18 @@ export function AnimationStudioStage({
   const [trimmingDir, setTrimmingDir] = useState<Direction8 | null>(null)
   const [pendingImportDir, setPendingImportDir] = useState<Direction8>('E')
   const videoFileRef = useRef<HTMLInputElement>(null)
+  const arenaBoxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const matrixSectionRef = useRef<HTMLElement>(null)
+  const matrixTickListenersRef = useRef<Set<(tick: number) => void>>(new Set())
+  const wakeMatrixTickerRef = useRef<(() => void) | null>(null)
+  const subscribeMatrixTick = useCallback((listener: (tick: number) => void) => {
+    matrixTickListenersRef.current.add(listener)
+    wakeMatrixTickerRef.current?.()
+    return () => {
+      matrixTickListenersRef.current.delete(listener)
+    }
+  }, [])
 
   useEffect(() => {
     setScale(defaultArenaScale(frameSize, isHdSmooth))
@@ -666,23 +710,32 @@ export function AnimationStudioStage({
     return bg
   }, [theme, customTileUrl, loadedCustomTileImg, isHdSmooth])
 
-  // Pre-convert active action frames and 3-state preview pools to offscreen canvases
-  // (deduplicates repeated static 8-dir fallback buffers via Map so idle/missing pools stay < 1ms)
+  // Compile 3-state preview pools once; reuse directly for `walk | idle | attack` active action (0 duplicate work!)
+  const {
+    canvases: previewCanvasPools,
+    lifts: previewLiftPools,
+    animatedSets: previewAnimatedSets,
+  } = useMemo(
+    () => compileRuntimeCanvases(previewPools, processConfig.footMarginPx),
+    [previewPools, processConfig.footMarginPx]
+  )
+
   const { frameCanvases, frameLiftRatios } = useMemo(() => {
+    if (
+      (activeAction === 'walk' || activeAction === 'idle' || activeAction === 'attack') &&
+      framesByDir === previewPools[activeAction].framesByDir
+    ) {
+      return {
+        frameCanvases: previewCanvasPools[activeAction],
+        frameLiftRatios: previewLiftPools[activeAction],
+      }
+    }
     const map = {} as Record<Direction8, HTMLCanvasElement[]>
     const lifts = {} as Record<Direction8, number[]>
-    const canvasCache = new Map<PixelBuffer, HTMLCanvasElement>()
     const liftCache = new Map<PixelBuffer, number>()
     for (const dir of DIRECTIONS_8) {
       const bufs = framesByDir[dir] || []
-      map[dir] = bufs.map((b) => {
-        let c = canvasCache.get(b)
-        if (!c) {
-          c = pixelBufferToCanvas(b)
-          canvasCache.set(b, c)
-        }
-        return c
-      })
+      map[dir] = bufs.map((b) => pixelBufferToCanvas(b))
       lifts[dir] = bufs.map((b) => {
         const cached = liftCache.get(b)
         if (cached !== undefined) return cached
@@ -696,25 +749,104 @@ export function AnimationStudioStage({
       })
     }
     return { frameCanvases: map, frameLiftRatios: lifts }
-  }, [framesByDir, processConfig.footMarginPx])
+  }, [activeAction, framesByDir, previewPools, previewCanvasPools, previewLiftPools, processConfig.footMarginPx])
 
-  const {
-    canvases: previewCanvasPools,
-    lifts: previewLiftPools,
-    animatedSets: previewAnimatedSets,
-  } = useMemo(
-    () => compileRuntimeCanvases(previewPools, processConfig.footMarginPx),
-    [previewPools, processConfig.footMarginPx]
-  )
+  // Single shared synchronized clock for all 8 below-the-fold AnimatedRowThumb canvases.
+  // Pauses completely when `contentvisibilityautostatechange` reports `event.skipped === true`
+  // (with IntersectionObserver fallback when `content-visibility` is unsupported) or tab is hidden.
+  useEffect(() => {
+    if (!matrixPlaying) {
+      wakeMatrixTickerRef.current = null
+      return
+    }
+    let rafId = 0
+    let tick = 0
+    let lastAdvanceTs = performance.now()
+    let isSkipped = false
+    let pageVisible = typeof document === 'undefined' ? true : !document.hidden
+    const intervalMs = Math.max(50, Math.round(1000 / Math.max(1, fps)))
+
+    const stop = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const step = (now: number) => {
+      rafId = 0
+      if (isSkipped || !pageVisible || matrixTickListenersRef.current.size === 0) return
+      if (now - lastAdvanceTs >= intervalMs) {
+        tick = (tick + 1) % 100000
+        lastAdvanceTs = now
+        matrixTickListenersRef.current.forEach((cb) => cb(tick))
+      }
+      rafId = requestAnimationFrame(step)
+    }
+
+    const start = () => {
+      if (rafId !== 0 || isSkipped || !pageVisible || matrixTickListenersRef.current.size === 0) return
+      lastAdvanceTs = performance.now()
+      rafId = requestAnimationFrame(step)
+    }
+
+    wakeMatrixTickerRef.current = start
+
+    const onVisibilityChange = () => {
+      pageVisible = !document.hidden
+      if (!pageVisible) stop()
+      else start()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    const matrixEl = matrixSectionRef.current
+    const supportsCV =
+      typeof document !== 'undefined' && 'contentVisibility' in document.documentElement.style
+    let io: IntersectionObserver | null = null
+    const onCVStateChange = (event: Event) => {
+      const skipped = Boolean((event as Event & { skipped?: boolean }).skipped)
+      isSkipped = skipped
+      if (skipped) stop()
+      else start()
+    }
+
+    if (matrixEl) {
+      if (supportsCV) {
+        // Direct listener on the `content-visibility: auto` container (event does not reliably bubble)
+        matrixEl.addEventListener('contentvisibilityautostatechange', onCVStateChange)
+      } else if (typeof IntersectionObserver !== 'undefined') {
+        io = new IntersectionObserver(
+          (entries) => {
+            const visible = entries.some((e) => e.isIntersecting)
+            isSkipped = !visible
+            if (isSkipped) stop()
+            else start()
+          },
+          { rootMargin: '200px' }
+        )
+        io.observe(matrixEl)
+      }
+    }
+
+    start()
+    return () => {
+      wakeMatrixTickerRef.current = null
+      stop()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      matrixEl?.removeEventListener('contentvisibilityautostatechange', onCVStateChange)
+      io?.disconnect()
+    }
+  }, [matrixPlaying, fps])
 
   const activeAnimatedSet = useMemo(() => new Set<Direction8>(activeAnimatedDirs), [activeAnimatedDirs])
 
-  // Refs for 60fps Sandbox loop
+  // Refs for 60fps Sandbox loop + on-demand wake (0% CPU when static idle or off-screen)
   const keysRef = useRef<Set<string>>(new Set())
   const padDirRef = useRef<Direction8 | null>(null)
   const autoWalkRef = useRef<boolean>(false)
   const attackPendingRef = useRef<boolean>(false)
   const forceIdlePendingRef = useRef<boolean>(false)
+  const wakeArenaRef = useRef<(() => void) | null>(null)
   const previewCtrlRef = useRef<PreviewControllerState>(createInitialPreviewState('S'))
   const posRef = useRef({ x: 320, y: 215 })
   const dirRef = useRef<Direction8>('S')
@@ -724,10 +856,12 @@ export function AnimationStudioStage({
 
   useEffect(() => {
     padDirRef.current = padDir
+    wakeArenaRef.current?.()
   }, [padDir])
 
   useEffect(() => {
     autoWalkRef.current = autoWalk
+    if (autoWalk) wakeArenaRef.current?.()
   }, [autoWalk])
 
   useEffect(() => {
@@ -735,10 +869,12 @@ export function AnimationStudioStage({
     if (sandboxMode === 'treadmill') {
       posRef.current = { x: 320, y: 215 }
     }
+    wakeArenaRef.current?.()
   }, [sandboxMode])
 
   useEffect(() => {
     treadmillWalkingRef.current = treadmillWalking
+    wakeArenaRef.current?.()
   }, [treadmillWalking])
 
   const triggerPreviewAttack = () => {
@@ -746,6 +882,7 @@ export function AnimationStudioStage({
       setSandboxMode('free')
     }
     attackPendingRef.current = true
+    wakeArenaRef.current?.()
   }
 
   const triggerPreviewIdle = () => {
@@ -754,6 +891,7 @@ export function AnimationStudioStage({
     setPadDir(null)
     keysRef.current.clear()
     forceIdlePendingRef.current = true
+    wakeArenaRef.current?.()
   }
 
   const togglePreviewWalk = () => {
@@ -766,6 +904,7 @@ export function AnimationStudioStage({
       if (!next) {
         forceIdlePendingRef.current = true
       }
+      wakeArenaRef.current?.()
       return next
     })
   }
@@ -777,6 +916,7 @@ export function AnimationStudioStage({
     if (sandboxModeRef.current === 'treadmill') {
       setTreadmillWalking(true)
     }
+    wakeArenaRef.current?.()
   }
 
   const handleTablistKeyDown = <T extends string>(
@@ -805,12 +945,12 @@ export function AnimationStudioStage({
     btn?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 
-  // Track which directions actually contain visible pixels for the current action
+  // Track which directions actually contain visible pixels for the current action (fast early-exit scan)
   const populatedDirs = useMemo(() => {
     const out: Direction8[] = []
     for (const dir of DIRECTIONS_8) {
       const frames = framesByDir[dir]
-      if (frames && frames.some((f) => getOpaqueBBox(f) !== null)) {
+      if (frames && frames.some((f) => hasAnyOpaquePixel(f))) {
         out.push(dir)
       }
     }
@@ -943,6 +1083,7 @@ export function AnimationStudioStage({
         if (sandboxModeRef.current === 'treadmill') {
           setSandboxMode('free')
         }
+        wakeArenaRef.current?.()
         return
       }
 
@@ -950,6 +1091,7 @@ export function AnimationStudioStage({
         if (sandboxModeRef.current === 'free' || sandboxModeRef.current === 'treadmill') {
           if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
           attackPendingRef.current = true
+          wakeArenaRef.current?.()
         }
         return
       }
@@ -963,13 +1105,18 @@ export function AnimationStudioStage({
           e.preventDefault()
           if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
           attackPendingRef.current = true
+          wakeArenaRef.current?.()
         }
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
       keysRef.current.delete(e.key.toLowerCase())
+      wakeArenaRef.current?.()
     }
-    const onBlur = () => keysRef.current.clear()
+    const onBlur = () => {
+      keysRef.current.clear()
+      wakeArenaRef.current?.()
+    }
 
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
@@ -990,6 +1137,7 @@ export function AnimationStudioStage({
     setLive3dScrub(null)
     void (async () => {
       try {
+        const { loadCachedSkeletonClip } = await import('./Puppet3DCanvas')
         const clip = await loadCachedSkeletonClip(activeMotionMeta)
         if (!cancelled) {
           setLive3dClip(clip)
@@ -1010,7 +1158,10 @@ export function AnimationStudioStage({
   }, [sandboxMode, activeMotionMeta])
 
   useEffect(() => {
-    if (sandboxMode === 'video' || sandboxMode === 'live3d') return
+    if (sandboxMode === 'video' || sandboxMode === 'live3d') {
+      wakeArenaRef.current = null
+      return
+    }
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -1020,6 +1171,9 @@ export function AnimationStudioStage({
     let lastTs = performance.now()
     let lastPreviewModeState: PreviewActionState = previewCtrlRef.current.mode
     let lastDirState: Direction8 = dirRef.current
+    let lastRenderSig = ''
+    let inViewport = true
+    let pageVisible = typeof document === 'undefined' ? true : !document.hidden
 
     const fpsByState: Record<PreviewActionState, number> = {
       idle: previewPools.idle.fps,
@@ -1029,8 +1183,24 @@ export function AnimationStudioStage({
     const hasRealPreviewFrames = (state: PreviewActionState, dir: Direction8) =>
       previewAnimatedSets[state].has(dir)
 
+    const cancelPending = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const scheduleFrame = () => {
+      if (rafId !== 0 || !inViewport || !pageVisible) return
+      lastTs = performance.now()
+      rafId = requestAnimationFrame(loop)
+    }
+
     const loop = (ts: number) => {
-      const dt = Math.min(0.05, (ts - lastTs) / 1000)
+      rafId = 0
+      if (!inViewport || !pageVisible) return
+
+      const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000))
       lastTs = ts
 
       const drawW = (frameSize * scale) / arenaDpr
@@ -1040,6 +1210,8 @@ export function AnimationStudioStage({
       let liftNorm = 0
       let hudColor = '#22D3EE'
       let hudLabel = ''
+      let canSleepStatic = false
+      let renderSig = ''
 
       if (sandboxModeRef.current === 'treadmill') {
         posRef.current.x = ARENA_W / 2
@@ -1071,6 +1243,8 @@ export function AnimationStudioStage({
         hudLabel = isAnimatedDir
           ? `DIR:${dir.padEnd(2, ' ')}  ${actionLabelShort}  F${frameIdx + 1}/${frameCount}`
           : `DIR:${dir.padEnd(2, ' ')}  ${actionLabelShort} · 静态8向`
+        renderSig = `tm|${dir}|${frameIdx}|${isAnimatedDir ? 1 : 0}`
+        canSleepStatic = !isAnimatedDir || !treadmillWalkingRef.current
       } else {
         let dx = 0
         let dy = 0
@@ -1145,37 +1319,87 @@ export function AnimationStudioStage({
         hudLabel = stepped.isStaticFallback
           ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
           : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${frameCount}`
+
+        const pxX = Math.round(posRef.current.x * arenaDpr)
+        const pxY = Math.round(posRef.current.y * arenaDpr)
+        renderSig = `fr|${mode}|${dir}|${stepped.frameIndex}|${stepped.isStaticFallback ? 1 : 0}|${pxX},${pxY}`
+        canSleepStatic =
+          mode === 'idle' &&
+          stepped.isStaticFallback &&
+          !stepped.shouldTranslate &&
+          keysRef.current.size === 0 &&
+          !padDirRef.current &&
+          !autoWalkRef.current &&
+          !attackPendingRef.current &&
+          !forceIdlePendingRef.current
       }
 
-      ctx.setTransform(arenaDpr, 0, 0, arenaDpr, 0, 0)
-      ctx.imageSmoothingEnabled = false
-      ctx.drawImage(arenaBgCanvas, 0, 0, ARENA_W, ARENA_H)
+      if (renderSig !== lastRenderSig) {
+        lastRenderSig = renderSig
+        ctx.setTransform(arenaDpr, 0, 0, arenaDpr, 0, 0)
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(arenaBgCanvas, 0, 0, ARENA_W, ARENA_H)
 
-      drawCharacterFrameOnCanvas(ctx, {
-        sprite,
-        x: posRef.current.x,
-        y: posRef.current.y,
-        drawW,
-        drawH,
-        frameSize,
-        dpr: arenaDpr,
-        isHdSmooth,
-        liftNorm,
-        showShadow,
-        showHitbox,
-      })
+        drawCharacterFrameOnCanvas(ctx, {
+          sprite,
+          x: posRef.current.x,
+          y: posRef.current.y,
+          drawW,
+          drawH,
+          frameSize,
+          dpr: arenaDpr,
+          isHdSmooth,
+          liftNorm,
+          showShadow,
+          showHitbox,
+        })
 
-      ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
-      ctx.fillRect(10, 10, 248, 28)
-      ctx.fillStyle = hudColor
-      ctx.font = '600 12px "JetBrains Mono", monospace'
-      ctx.fillText(hudLabel, 18, 28)
+        ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+        ctx.fillRect(10, 10, 248, 28)
+        ctx.fillStyle = hudColor
+        ctx.font = '600 12px "JetBrains Mono", monospace'
+        ctx.fillText(hudLabel, 18, 28)
+      }
 
-      rafId = requestAnimationFrame(loop)
+      if (!canSleepStatic) {
+        rafId = requestAnimationFrame(loop)
+      }
     }
 
-    rafId = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(rafId)
+    wakeArenaRef.current = () => {
+      lastRenderSig = ''
+      scheduleFrame()
+    }
+
+    const onVisibilityChange = () => {
+      pageVisible = !document.hidden
+      if (!pageVisible) cancelPending()
+      else scheduleFrame()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    let io: IntersectionObserver | null = null
+    const box = arenaBoxRef.current
+    if (box && typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.some((e) => e.isIntersecting)
+          inViewport = visible
+          if (!visible) cancelPending()
+          else scheduleFrame()
+        },
+        { rootMargin: '150px' }
+      )
+      io.observe(box)
+    }
+
+    scheduleFrame()
+    return () => {
+      wakeArenaRef.current = null
+      cancelPending()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      io?.disconnect()
+    }
   }, [
     sandboxMode,
     frameCanvases,
@@ -2084,6 +2308,7 @@ export function AnimationStudioStage({
                         setPadDir(null)
                         setLivePreviewState('idle')
                         setCurrentDir('S')
+                        wakeArenaRef.current?.()
                       }}
                       className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 text-xs text-slate-300 transition-colors duration-150 hover:bg-slate-800 hover:text-white"
                     >
@@ -2171,22 +2396,30 @@ export function AnimationStudioStage({
                   </div>
                 ) : (
                   <>
-                    <Puppet3DCanvas
-                      clip={live3dClip}
-                      direction={currentDir}
-                      perspective={config.perspective}
-                      renderStyle={motionRenderStyle}
-                      yawOffsetDeg={activeMotionMeta?.yawOffsetDeg ?? 0}
-                      loopMode={activeLoopMode}
-                      playing={live3dPlaying}
-                      speed={live3dSpeed}
-                      autoTurntable={live3dTurntable}
-                      width={960}
-                      height={540}
-                      scrubNorm={live3dScrub}
-                      onTimeUpdate={(t, dur) => setLive3dTime({ t, dur })}
-                      className="block h-auto w-full"
-                    />
+                    <Suspense
+                      fallback={
+                        <div className="flex aspect-video w-full items-center justify-center bg-[#070A10]">
+                          <Loader2 className="h-6 w-6 animate-spin text-cyan-400" aria-hidden="true" />
+                        </div>
+                      }
+                    >
+                      <Puppet3DCanvas
+                        clip={live3dClip}
+                        direction={currentDir}
+                        perspective={config.perspective}
+                        renderStyle={motionRenderStyle}
+                        yawOffsetDeg={activeMotionMeta?.yawOffsetDeg ?? 0}
+                        loopMode={activeLoopMode}
+                        playing={live3dPlaying}
+                        speed={live3dSpeed}
+                        autoTurntable={live3dTurntable}
+                        width={960}
+                        height={540}
+                        scrubNorm={live3dScrub}
+                        onTimeUpdate={(t, dur) => setLive3dTime({ t, dur })}
+                        className="block h-auto w-full"
+                      />
+                    </Suspense>
                     {live3dLoading && (
                       <div className="absolute inset-0 flex items-center justify-center bg-slate-950/60">
                         <Loader2 className="h-6 w-6 animate-spin text-cyan-400" aria-hidden="true" />
@@ -2331,7 +2564,10 @@ export function AnimationStudioStage({
                 )}
               </div>
             ) : (
-              <div className="overflow-hidden rounded-lg border border-slate-800 bg-black">
+              <div
+                ref={arenaBoxRef}
+                className="pf-contain-widget overflow-hidden rounded-lg border border-slate-800 bg-black"
+              >
                 <canvas
                   ref={canvasRef}
                   width={Math.round(ARENA_W * arenaDpr)}
@@ -2759,8 +2995,11 @@ export function AnimationStudioStage({
             </div>
           </section>
 
-          {/* 2. 8-Direction x N-Frame Sequence Matrix (Post-Processed Sprites) */}
-          <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
+          {/* 2. 8-Direction x N-Frame Sequence Matrix (Post-Processed Sprites — below-the-fold deferred) */}
+          <section
+            ref={matrixSectionRef}
+            className="pf-deferred-matrix space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-semibold text-white">
@@ -2791,7 +3030,15 @@ export function AnimationStudioStage({
             </div>
 
             <div className="studio-scroll space-y-1.5 overflow-x-auto pb-1">
-              {DIRECTIONS_8.map((dir) => {
+              {!matrixMounted ? (
+                <div
+                  aria-hidden="true"
+                  className="flex min-h-[600px] items-center justify-center rounded-lg border border-slate-800/70 bg-[#0D111A] text-xs text-slate-500"
+                >
+                  正在载入 8 方向帧序列…
+                </div>
+              ) : (
+                DIRECTIONS_8.map((dir) => {
                 const rowFrames = framesByDir[dir] || []
                 const rowCanvases = frameCanvases[dir] || []
                 const mirroredFrom =
@@ -2804,7 +3051,7 @@ export function AnimationStudioStage({
                 return (
                   <div
                     key={dir}
-                    className={`flex min-w-[560px] items-center gap-2.5 rounded-lg border p-2 transition-colors duration-150 ${
+                    className={`pf-deferred-matrix-row flex min-w-[560px] items-center gap-2.5 rounded-lg border p-2 transition-colors duration-150 ${
                       isFocused
                         ? 'border-cyan-400/50 bg-cyan-950/15'
                         : 'border-slate-800/80 bg-[#0D111A] hover:border-slate-700'
@@ -2826,7 +3073,7 @@ export function AnimationStudioStage({
                         <AnimatedRowThumb
                           canvases={rowCanvases}
                           playing={matrixPlaying && isRowAnimated}
-                          fps={fps}
+                          subscribeTick={subscribeMatrixTick}
                           size={48}
                           smooth={isHdSmooth}
                         />
@@ -2952,7 +3199,7 @@ export function AnimationStudioStage({
                     </div>
                   </div>
                 )
-              })}
+              }))}
             </div>
           </section>
         </div>
@@ -2980,57 +3227,65 @@ export function AnimationStudioStage({
         />
       </div>
 
-      {/* Per-Frame Pixel Brush & Offset Editor Modal */}
+      {/* Per-Frame Pixel Brush & Offset Editor Modal (lazy-loaded on demand) */}
       {editingTarget && activeBuffer && (
-        <PixelFrameEditorModal
-          open={Boolean(editingTarget)}
-          direction={editingTarget.dir}
-          frameIndex={editingTarget.frameIdx}
-          buffer={activeBuffer}
-          offset={activeOffset}
-          palette={palette}
-          onClose={() => setEditingTarget(null)}
-          onApply={(newBuf, newOffset) => {
-            onApplyFrameEdit(editingTarget.dir, editingTarget.frameIdx, newBuf, newOffset)
-            setEditingTarget(null)
-          }}
-          onReset={() => {
-            onResetFrameEdit(editingTarget.dir, editingTarget.frameIdx)
-            setEditingTarget(null)
-          }}
-        />
+        <Suspense fallback={null}>
+          <PixelFrameEditorModal
+            open={Boolean(editingTarget)}
+            direction={editingTarget.dir}
+            frameIndex={editingTarget.frameIdx}
+            buffer={activeBuffer}
+            offset={activeOffset}
+            palette={palette}
+            onClose={() => setEditingTarget(null)}
+            onApply={(newBuf, newOffset) => {
+              onApplyFrameEdit(editingTarget.dir, editingTarget.frameIdx, newBuf, newOffset)
+              setEditingTarget(null)
+            }}
+            onReset={() => {
+              onResetFrameEdit(editingTarget.dir, editingTarget.frameIdx)
+              setEditingTarget(null)
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Zero-Cost Video Timeline Cycle Trimmer Modal */}
+      {/* Zero-Cost Video Timeline Cycle Trimmer Modal (lazy-loaded on demand) */}
       {trimmingDir && activeTrimVideo && (
-        <VideoCycleTrimmerModal
-          open={Boolean(trimmingDir)}
-          direction={trimmingDir}
-          videoUrl={activeTrimVideo.videoUrl}
-          initialFrameCount={config.walkFrameCount}
-          initialStartNorm={activeTrimVideo.startNorm}
-          initialPeriodNorm={activeTrimVideo.periodNorm}
-          chromaHex={chromaHex}
-          processConfig={processConfig}
-          fps={fps}
-          onClose={() => setTrimmingDir(null)}
-          onApply={onApplyVideoTrim}
-        />
+        <Suspense fallback={null}>
+          <VideoCycleTrimmerModal
+            open={Boolean(trimmingDir)}
+            direction={trimmingDir}
+            videoUrl={activeTrimVideo.videoUrl}
+            initialFrameCount={config.walkFrameCount}
+            initialStartNorm={activeTrimVideo.startNorm}
+            initialPeriodNorm={activeTrimVideo.periodNorm}
+            chromaHex={chromaHex}
+            processConfig={processConfig}
+            fps={fps}
+            onClose={() => setTrimmingDir(null)}
+            onApply={onApplyVideoTrim}
+          />
+        </Suspense>
       )}
 
-      {/* 3D Motion Library & Custom .glb/.bvh Upload Modal */}
-      <MotionLibraryModal
-        open={motionLibraryOpen}
-        onClose={() => setMotionLibraryOpen(false)}
-        motions={motionCatalog}
-        pinnedActions={pinnedActions}
-        activeAction={activeAction}
-        perspective={config.perspective}
-        renderStyle={motionRenderStyle}
-        onRenderStyleChange={(st) => onConfigChange({ ...config, motionRenderStyle: st })}
-        onSelectMotion={(motion) => onPinMotion(motion)}
-        onMotionsChanged={onMotionsChanged}
-      />
+      {/* 3D Motion Library & Custom .glb/.bvh Upload Modal (lazy-loaded on demand) */}
+      {motionLibraryOpen && (
+        <Suspense fallback={null}>
+          <MotionLibraryModal
+            open={motionLibraryOpen}
+            onClose={() => setMotionLibraryOpen(false)}
+            motions={motionCatalog}
+            pinnedActions={pinnedActions}
+            activeAction={activeAction}
+            perspective={config.perspective}
+            renderStyle={motionRenderStyle}
+            onRenderStyleChange={(st) => onConfigChange({ ...config, motionRenderStyle: st })}
+            onSelectMotion={(motion) => onPinMotion(motion)}
+            onMotionsChanged={onMotionsChanged}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

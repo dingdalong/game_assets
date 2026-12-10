@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
@@ -134,9 +134,14 @@ export function SceneWorkshopStage({
   const [matchMasterForTile, setMatchMasterForTile] = useState(true)
   const [confirmDeleteScene, setConfirmDeleteScene] = useState(false)
 
-  // Step 2 UI state
+  // Step 2 UI state (camera pan driven directly via DOM refs — 0 React re-renders/sec during 60fps autoPan!)
   const [decomposeCount, setDecomposeCount] = useState<number>(4)
-  const [parallaxCameraX, setParallaxCameraX] = useState<number>(0)
+  const parallaxCameraXRef = useRef<number>(0)
+  const parallaxSliderRef = useRef<HTMLInputElement>(null)
+  const parallaxStageRef = useRef<HTMLDivElement>(null)
+  const parallaxLayerImgRefs = useRef<Record<string, HTMLImageElement | null>>({})
+  const sceneLayersRef = useRef<SceneLayerAsset[]>(scene.layers)
+  sceneLayersRef.current = scene.layers
   const [autoPan, setAutoPan] = useState(false)
   const [soloLayerId, setSoloLayerId] = useState<string | null>(null)
   const [propName, setPropName] = useState('')
@@ -203,19 +208,89 @@ export function SceneWorkshopStage({
     else if (scene.masterUrl) setPlaytestBgMode('master')
   }, [scene.layers.length, scene.tileUrl, scene.masterUrl])
 
-  // Smooth auto-pan animation in Step 2 Parallax Preview
+  const applyParallaxCamera = useCallback((camX: number, syncSlider = true) => {
+    parallaxCameraXRef.current = camX
+    if (syncSlider && parallaxSliderRef.current) {
+      parallaxSliderRef.current.value = String(Math.round(camX))
+    }
+    const layers = sceneLayersRef.current
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i]
+      if (!layer.visible || !layer.imageUrl) continue
+      const el = parallaxLayerImgRefs.current[layer.id]
+      if (!el) continue
+      const shiftPx = (camX * 0.45 * layer.parallaxSpeed).toFixed(1)
+      el.style.transform = `translate3d(${shiftPx}px, 0, 0) scale(1.08)`
+    }
+  }, [])
+
+  // Keep layer transforms synced whenever layer speeds/visibility/solo state change
   useEffect(() => {
-    if (!autoPan || activeStep !== 'decompose') return
+    if (activeStep !== 'decompose' || soloLayerId) return
+    applyParallaxCamera(parallaxCameraXRef.current, true)
+  }, [activeStep, soloLayerId, scene.layers, applyParallaxCamera])
+
+  // Smooth zero-React-re-render auto-pan animation in Step 2 Parallax Preview
+  // Automatically pauses when off-screen or tab is backgrounded.
+  useEffect(() => {
+    if (!autoPan || activeStep !== 'decompose' || soloLayerId) return
     let raf = 0
-    const t0 = performance.now()
+    let inViewport = true
+    let pageVisible = typeof document === 'undefined' ? true : !document.hidden
+    let elapsedSec = 0
+    let lastTs = performance.now()
+
+    const stop = () => {
+      if (raf !== 0) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    }
+
     const tick = (now: number) => {
-      const elapsed = (now - t0) / 1000
-      setParallaxCameraX(Math.round(Math.sin(elapsed * 0.9) * 85))
+      raf = 0
+      if (!inViewport || !pageVisible) return
+      elapsedSec += Math.min(0.05, Math.max(0, (now - lastTs) / 1000))
+      lastTs = now
+      applyParallaxCamera(Math.sin(elapsedSec * 0.9) * 85, true)
       raf = requestAnimationFrame(tick)
     }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [autoPan, activeStep])
+
+    const start = () => {
+      if (raf !== 0 || !inViewport || !pageVisible) return
+      lastTs = performance.now()
+      raf = requestAnimationFrame(tick)
+    }
+
+    const onVisibilityChange = () => {
+      pageVisible = !document.hidden
+      if (!pageVisible) stop()
+      else start()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    let io: IntersectionObserver | null = null
+    const stageEl = parallaxStageRef.current
+    if (stageEl && typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.some((e) => e.isIntersecting)
+          inViewport = visible
+          if (!visible) stop()
+          else start()
+        },
+        { rootMargin: '120px' }
+      )
+      io.observe(stageEl)
+    }
+
+    start()
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      io?.disconnect()
+    }
+  }, [autoPan, activeStep, soloLayerId, applyParallaxCamera])
 
   const unitCost = estimateImageUnitUsd(imageSize)
   const unitCostLabel = formatUsdApprox(unitCost)
@@ -853,14 +928,15 @@ export function SceneWorkshopStage({
                     <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
                       <span>镜头平移</span>
                       <input
+                        ref={parallaxSliderRef}
                         type="range"
                         aria-label="视差镜头水平平移"
                         min={-100}
                         max={100}
-                        value={parallaxCameraX}
+                        defaultValue={0}
                         onChange={(e) => {
-                          setAutoPan(false)
-                          setParallaxCameraX(Number(e.target.value))
+                          if (autoPan) setAutoPan(false)
+                          applyParallaxCamera(Number(e.target.value), false)
                         }}
                         className="w-24"
                       />
@@ -870,7 +946,8 @@ export function SceneWorkshopStage({
               </div>
 
               <div
-                className={`relative overflow-hidden rounded-lg border border-slate-800 pixel-checker-sm ${
+                ref={parallaxStageRef}
+                className={`pf-contain-widget relative overflow-hidden rounded-lg border border-slate-800 pixel-checker-sm ${
                   scene.aspectRatio === '1:1' ? 'mx-auto aspect-square max-h-[430px]' : 'aspect-video'
                 }`}
               >
@@ -891,16 +968,21 @@ export function SceneWorkshopStage({
                   ) : (
                     scene.layers.map((layer) => {
                       if (!layer.visible || !layer.imageUrl) return null
-                      const shiftPx = Math.round(parallaxCameraX * 0.45 * layer.parallaxSpeed)
+                      const shiftPx = (parallaxCameraXRef.current * 0.45 * layer.parallaxSpeed).toFixed(1)
                       return (
                         <img
                           key={layer.id}
+                          ref={(node) => {
+                            if (node) parallaxLayerImgRefs.current[layer.id] = node
+                            else delete parallaxLayerImgRefs.current[layer.id]
+                          }}
                           src={layer.imageUrl}
                           alt={layer.label}
                           style={{
-                            transform: `translateX(${shiftPx}px) scale(1.08)`,
+                            transform: `translate3d(${shiftPx}px, 0, 0) scale(1.08)`,
+                            willChange: autoPan ? 'transform' : undefined,
                           }}
-                          className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-75 ${
+                          className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
                             isPixelStyle ? 'pixel-crisp' : ''
                           }`}
                         />

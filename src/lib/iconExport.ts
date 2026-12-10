@@ -126,6 +126,64 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
+interface CachedIconSource {
+  canvas: HTMLCanvasElement
+  bounds: AlphaBounds
+}
+
+const MAX_ICON_SOURCE_CACHE = 48
+const iconSourceCache = new Map<string, Promise<CachedIconSource>>()
+
+/**
+ * Decode & compute tight alpha bounds ONCE per `(imageUrl, maxScanDim)` and cache the cropped
+ * working canvas. Concurrent `Promise.all([128, 64, 32])` calls share a single decode + scan,
+ * and preview sizes (`<= 256px`) scan at `<= 256×256` (16× fewer pixels than 1024×1024).
+ */
+function getCachedIconSource(
+  imageUrl: string,
+  maxScanDim: number,
+  pixelCrisp: boolean
+): Promise<CachedIconSource> {
+  const key = `${imageUrl}|${maxScanDim}|${pixelCrisp ? 1 : 0}`
+  const existing = iconSourceCache.get(key)
+  if (existing) {
+    // Refresh LRU order
+    iconSourceCache.delete(key)
+    iconSourceCache.set(key, existing)
+    return existing
+  }
+
+  const task = loadHtmlImage(imageUrl)
+    .then((img) => {
+      const natW = img.naturalWidth || img.width
+      const natH = img.naturalHeight || img.height
+      const scale = maxScanDim > 0 && Math.max(natW, natH) > maxScanDim ? maxScanDim / Math.max(natW, natH) : 1
+      const w = Math.max(1, Math.round(natW * scale))
+      const h = Math.max(1, Math.round(natH * scale))
+      const srcCanvas = document.createElement('canvas')
+      srcCanvas.width = w
+      srcCanvas.height = h
+      const sCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!
+      sCtx.imageSmoothingEnabled = !pixelCrisp
+      if (!pixelCrisp) sCtx.imageSmoothingQuality = 'high'
+      sCtx.drawImage(img, 0, 0, w, h)
+      const imgData = sCtx.getImageData(0, 0, w, h)
+      const bounds = computeTightAlphaBounds(imgData.data, w, h)
+      return { canvas: srcCanvas, bounds }
+    })
+    .catch((err) => {
+      iconSourceCache.delete(key)
+      throw err
+    })
+
+  iconSourceCache.set(key, task)
+  if (iconSourceCache.size > MAX_ICON_SOURCE_CACHE) {
+    const oldestKey = iconSourceCache.keys().next().value
+    if (oldestKey !== undefined) iconSourceCache.delete(oldestKey)
+  }
+  return task
+}
+
 /**
  * Render an equipment image into a crisp square icon PNG data URL (`32/64/128/256/1024px`)
  * with tight alpha centering and optional RPG rarity frame.
@@ -145,14 +203,10 @@ export async function renderEquipmentIconDataUrl(params: {
     paddingRatio = 0.1,
   } = params
 
-  const img = await loadHtmlImage(imageUrl)
-  const srcCanvas = document.createElement('canvas')
-  srcCanvas.width = img.naturalWidth || img.width
-  srcCanvas.height = img.naturalHeight || img.height
-  const sCtx = srcCanvas.getContext('2d')!
-  sCtx.drawImage(img, 0, 0)
-  const imgData = sCtx.getImageData(0, 0, srcCanvas.width, srcCanvas.height)
-  const bounds = computeTightAlphaBounds(imgData.data, srcCanvas.width, srcCanvas.height)
+  // Preview sizes (`32/64/128/256`) share a single cached 256px scan (16× fewer pixels than 1024px);
+  // full 1024px download exports preserve full native resolution.
+  const scanMaxDim = size <= 256 ? 256 : 0
+  const { canvas: srcCanvas, bounds } = await getCachedIconSource(imageUrl, scanMaxDim, pixelCrisp)
 
   const out = document.createElement('canvas')
   out.width = size

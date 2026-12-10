@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
+import { memo, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import {
   Bell,
   Check,
@@ -127,7 +127,7 @@ export interface StudioSidebarProps {
  * Spacious, collapsible Left Studio Navigation Rail.
  * Replaces cramped multi-widget horizontal top bars and scales effortlessly across 4–8 studio modules.
  */
-export function StudioSidebar({
+export const StudioSidebar = memo(function StudioSidebar({
   collapsed,
   onToggleCollapse,
   activeModule,
@@ -460,7 +460,7 @@ export function StudioSidebar({
       </div>
     </aside>
   )
-}
+})
 
 export interface StudioTopBarProps {
   activeModule: StudioModule
@@ -507,7 +507,7 @@ export interface StudioTopBarProps {
  * Slim, uncluttered single-row Top Context Bar (`h-14`).
  * Left = Active asset switcher & context; Right = Active module's 3-step pipeline stepper.
  */
-export function StudioTopBar({
+export const StudioTopBar = memo(function StudioTopBar({
   activeModule,
   onModuleChange,
   activeStep,
@@ -910,4 +910,4 @@ export function StudioTopBar({
       </div>
     </header>
   )
-}
+})

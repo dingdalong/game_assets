@@ -42,13 +42,22 @@ export function pixelBufferToDataUrl(buf: PixelBuffer): string {
   return canvas.toDataURL('image/png')
 }
 
+// WeakMap cache avoids redundant ImageData copies & Canvas2D putImageData uploads
+// whenever the same immutable PixelBuffer is drawn across 64 matrix cells, previews, or exports.
+const pixelBufferCanvasCache = new WeakMap<PixelBuffer, HTMLCanvasElement>()
+
 export function pixelBufferToCanvas(buf: PixelBuffer): HTMLCanvasElement {
+  const cached = pixelBufferCanvasCache.get(buf)
+  if (cached && cached.width === buf.width && cached.height === buf.height) {
+    return cached
+  }
   const canvas = document.createElement('canvas')
   canvas.width = buf.width
   canvas.height = buf.height
   const ctx = canvas.getContext('2d')!
   const imgData = new ImageData(new Uint8ClampedArray(buf.data), buf.width, buf.height)
   ctx.putImageData(imgData, 0, 0)
+  pixelBufferCanvasCache.set(buf, canvas)
   return canvas
 }
 
@@ -84,6 +93,8 @@ export function buildProcessed8DirWalk(params: {
   actionPreserveVerticalArc?: boolean
   /** Static processed 8-direction anchors used to fill any ungenerated directions (prevents blank cells/preview) */
   fallbackAnchors?: Partial<Record<Direction8, PixelBuffer>>
+  /** Skip allocating the 8xN composed master sprite sheet when only per-frame preview buffers are needed */
+  skipMasterSheet?: boolean
   offsets?: Partial<Record<Direction8, FrameOffset[]>>
   manualOverrides?: Partial<Record<Direction8, Record<number, PixelBuffer>>>
 }): {
@@ -98,6 +109,7 @@ export function buildProcessed8DirWalk(params: {
     processConfig,
     actionPreserveVerticalArc = false,
     fallbackAnchors,
+    skipMasterSheet = false,
     offsets,
     manualOverrides,
   } = params
@@ -190,8 +202,9 @@ export function buildProcessed8DirWalk(params: {
     })
   }
 
-  const sheetRows = DIRECTIONS_8.map((d) => framesByDir[d])
-  const masterSheet = composeSpriteSheet(sheetRows)
+  const masterSheet = skipMasterSheet
+    ? emptyFrame
+    : composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
 
   return { framesByDir, masterSheet, palette }
 }

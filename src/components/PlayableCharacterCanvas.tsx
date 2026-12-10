@@ -40,24 +40,67 @@ interface PlayableCharacterCanvasProps {
 
 const STAGE_W = 960
 const STAGE_H = 540
+const TILE_LOGICAL_SIZE = 220
 
-function drawCoverImage(
-  ctx: CanvasRenderingContext2D,
+interface BakedCoverLayer {
+  canvas: HTMLCanvasElement
+  baseDx: number
+  baseDy: number
+}
+
+/**
+ * Pre-bake a cover-fitted backdrop image ONCE into an exact backing-pixel offscreen canvas.
+ * Inside the 60fps loop we blit it 1:1 with integer coordinates (`imageSmoothingEnabled = false`),
+ * eliminating 4× per-frame high-quality bicubic resampling of 1344×756 PNGs.
+ */
+function bakeCoverLayer(
   img: HTMLImageElement,
   targetW: number,
   targetH: number,
-  shiftX = 0,
-  bleedScale = 1
-) {
+  dpr: number,
+  bleedScale: number,
+  smooth: boolean
+): BakedCoverLayer | null {
   const iw = img.naturalWidth || img.width
   const ih = img.naturalHeight || img.height
-  if (!iw || !ih) return
+  if (!iw || !ih) return null
   const baseScale = Math.max(targetW / iw, targetH / ih) * bleedScale
-  const dw = iw * baseScale
-  const dh = ih * baseScale
-  const dx = (targetW - dw) / 2 + shiftX
-  const dy = (targetH - dh) / 2
-  ctx.drawImage(img, dx, dy, dw, dh)
+  const dw = Math.max(1, Math.round(iw * baseScale * dpr))
+  const dh = Math.max(1, Math.round(ih * baseScale * dpr))
+  const off = document.createElement('canvas')
+  off.width = dw
+  off.height = dh
+  const octx = off.getContext('2d')
+  if (!octx) return null
+  octx.imageSmoothingEnabled = smooth
+  if (smooth) octx.imageSmoothingQuality = 'high'
+  octx.drawImage(img, 0, 0, dw, dh)
+  return {
+    canvas: off,
+    baseDx: Math.round((targetW * dpr - dw) / 2),
+    baseDy: Math.round((targetH * dpr - dh) / 2),
+  }
+}
+
+function bakeScaledTile(
+  img: HTMLImageElement,
+  tileLogicalPx: number,
+  dpr: number,
+  smooth: boolean
+): HTMLCanvasElement | null {
+  const iw = img.naturalWidth || img.width
+  const ih = img.naturalHeight || img.height
+  if (!iw || !ih) return null
+  const px = Math.max(1, Math.round(tileLogicalPx * dpr))
+  const off = document.createElement('canvas')
+  off.width = px
+  off.height = px
+  const octx = off.getContext('2d')
+  if (!octx) return null
+  octx.imageSmoothingEnabled = smooth
+  if (smooth) octx.imageSmoothingQuality = 'high'
+  octx.drawImage(img, 0, 0, px, px)
+  return off
 }
 
 export function PlayableCharacterCanvas({
@@ -68,6 +111,7 @@ export function PlayableCharacterCanvas({
   showHitbox = false,
   active = true,
 }: PlayableCharacterCanvasProps) {
+  const stageBoxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const dpr = useMemo(() => Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1))), [])
 
@@ -131,17 +175,57 @@ export function PlayableCharacterCanvas({
     }
   }, [imageUrlsKey])
 
-  // Real-time 60fps controller refs
+  // Pre-bake backdrop layers / tile / master ONCE at exact physical canvas dimensions (0 per-frame resampling)
+  const bakedBackdrop = useMemo(() => {
+    const bgSmooth = !(backdrop.isPixelStyle ?? false)
+    if (backdrop.kind === 'tile') {
+      const img = loadedImages[backdrop.tileUrl]
+      return {
+        kind: 'tile' as const,
+        tileCanvas: img ? bakeScaledTile(img, TILE_LOGICAL_SIZE, dpr, bgSmooth) : null,
+      }
+    }
+    if (backdrop.kind === 'master_image') {
+      const img = loadedImages[backdrop.imageUrl]
+      return {
+        kind: 'master_image' as const,
+        master: img ? bakeCoverLayer(img, STAGE_W, STAGE_H, dpr, 1, bgSmooth) : null,
+      }
+    }
+    const backLayers: { baked: BakedCoverLayer; parallaxSpeed: number }[] = []
+    const frontLayers: { baked: BakedCoverLayer; parallaxSpeed: number }[] = []
+    for (const layer of backdrop.layers) {
+      if (!layer.visible || !layer.imageUrl) continue
+      const img = loadedImages[layer.imageUrl]
+      if (!img) continue
+      const baked = bakeCoverLayer(img, STAGE_W, STAGE_H, dpr, 1.09, bgSmooth)
+      if (!baked) continue
+      if (layer.inFrontOfCharacter) {
+        frontLayers.push({ baked, parallaxSpeed: layer.parallaxSpeed })
+      } else {
+        backLayers.push({ baked, parallaxSpeed: layer.parallaxSpeed })
+      }
+    }
+    return {
+      kind: 'scene_layers' as const,
+      backLayers,
+      frontLayers,
+    }
+  }, [backdrop, loadedImages, dpr])
+
+  // Real-time 60fps controller refs + on-demand wake trigger (0% CPU when static idle or off-screen)
   const keysRef = useRef<Set<string>>(new Set())
   const autoWalkRef = useRef(false)
   const attackPendingRef = useRef(false)
   const forceIdlePendingRef = useRef(false)
+  const wakeLoopRef = useRef<(() => void) | null>(null)
   const ctrlRef = useRef<PreviewControllerState>(createInitialPreviewState('S'))
   const posRef = useRef({ x: STAGE_W / 2, y: Math.round(STAGE_H * 0.78) })
   const tileScrollRef = useRef({ x: 0, y: 0 })
 
   useEffect(() => {
     autoWalkRef.current = autoWalk
+    if (autoWalk) wakeLoopRef.current?.()
   }, [autoWalk])
 
   // Keyboard listener (WASD / Arrows + J/Space Attack) — identical ergonomics to AnimationStudioStage
@@ -176,11 +260,13 @@ export function PlayableCharacterCanvas({
           autoWalkRef.current = false
           setAutoWalk(false)
         }
+        wakeLoopRef.current?.()
         return
       }
 
       if (key === 'j' && !e.repeat) {
         attackPendingRef.current = true
+        wakeLoopRef.current?.()
         return
       }
 
@@ -190,10 +276,17 @@ export function PlayableCharacterCanvas({
         }
         e.preventDefault()
         attackPendingRef.current = true
+        wakeLoopRef.current?.()
       }
     }
-    const onKeyUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase())
-    const onBlur = () => keysRef.current.clear()
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysRef.current.delete(e.key.toLowerCase())
+      wakeLoopRef.current?.()
+    }
+    const onBlur = () => {
+      keysRef.current.clear()
+      wakeLoopRef.current?.()
+    }
 
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
@@ -206,7 +299,10 @@ export function PlayableCharacterCanvas({
     }
   }, [active])
 
-  // Main 60fps animation & compositing loop
+  // Main animation & compositing loop:
+  // - Pre-baked 1:1 layer blits (0 per-frame resampling)
+  // - Dirty-frame skipping (0 redraws when frame & position are unchanged)
+  // - Sleeps at 0% CPU on static idle, off-screen (IntersectionObserver), or hidden tab
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -217,6 +313,9 @@ export function PlayableCharacterCanvas({
     let lastTs = performance.now()
     let lastMode: PreviewActionState = ctrlRef.current.mode
     let lastDir: Direction8 = ctrlRef.current.direction
+    let lastRenderSig = ''
+    let inViewport = true
+    let pageVisible = typeof document === 'undefined' ? true : !document.hidden
 
     const fpsByState: Record<PreviewActionState, number> = {
       idle: runtime.pools.idle.fps,
@@ -226,8 +325,24 @@ export function PlayableCharacterCanvas({
     const hasRealFrames = (state: PreviewActionState, dir: Direction8) =>
       previewAnimatedSets[state].has(dir)
 
+    const cancelPending = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const scheduleFrame = () => {
+      if (rafId !== 0 || !active || !inViewport || !pageVisible) return
+      lastTs = performance.now()
+      rafId = requestAnimationFrame(loop)
+    }
+
     const loop = (ts: number) => {
-      const dt = Math.min(0.05, (ts - lastTs) / 1000)
+      rafId = 0
+      if (!active || !inViewport || !pageVisible) return
+
+      const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000))
       lastTs = ts
 
       let dx = 0
@@ -267,10 +382,8 @@ export function PlayableCharacterCanvas({
       if (stepped.shouldTranslate) {
         const speed = 185 * dt
         if (backdrop.kind === 'tile') {
-          // Infinite smooth ground scrolling for seamless tiles!
           tileScrollRef.current.x -= stepped.moveVx * speed
           tileScrollRef.current.y -= stepped.moveVy * speed
-          // Subtle positional response within center zone
           posRef.current.x = Math.max(
             STAGE_W * 0.28,
             Math.min(STAGE_W * 0.72, posRef.current.x + stepped.moveVx * speed * 0.25)
@@ -284,7 +397,6 @@ export function PlayableCharacterCanvas({
           posRef.current.y += stepped.moveVy * speed
           const padX = Math.round(drawW * 0.45)
           if (autoWalkRef.current) {
-            // Bounce smoothly between left & right edges during auto-walk
             if (posRef.current.x >= STAGE_W - padX - 40 && stepped.moveVx > 0) {
               ctrlRef.current = { ...ctrlRef.current, direction: 'W' }
             } else if (posRef.current.x <= padX + 40 && stepped.moveVx < 0) {
@@ -310,103 +422,157 @@ export function PlayableCharacterCanvas({
 
       const dir = stepped.state.direction
       const mode = stepped.state.mode
-      const dirFrames = previewCanvasPools[mode][dir] || []
-      const sprite =
-        dirFrames[stepped.frameIndex] ??
-        dirFrames[0] ??
-        previewCanvasPools.idle[dir]?.[0] ??
-        previewCanvasPools.idle.S?.[0]
-      const liftNorm = stepped.isStaticFallback
-        ? 0
-        : (previewLiftPools[mode][dir]?.[stepped.frameIndex] ?? 0)
+      const pxX = Math.round(posRef.current.x * dpr)
+      const pxY = Math.round(posRef.current.y * dpr)
+      const tileX = Math.round(tileScrollRef.current.x * dpr)
+      const tileY = Math.round(tileScrollRef.current.y * dpr)
+      const renderSig = `${mode}|${dir}|${stepped.frameIndex}|${stepped.isStaticFallback ? 1 : 0}|${pxX},${pxY}|${tileX},${tileY}`
 
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      ctx.fillStyle = '#090C12'
-      ctx.fillRect(0, 0, STAGE_W, STAGE_H)
+      if (renderSig !== lastRenderSig) {
+        lastRenderSig = renderSig
+        const dirFrames = previewCanvasPools[mode][dir] || []
+        const sprite =
+          dirFrames[stepped.frameIndex] ??
+          dirFrames[0] ??
+          previewCanvasPools.idle[dir]?.[0] ??
+          previewCanvasPools.idle.S?.[0]
+        const liftNorm = stepped.isStaticFallback
+          ? 0
+          : (previewLiftPools[mode][dir]?.[stepped.frameIndex] ?? 0)
 
-      const camShiftNorm = (posRef.current.x - STAGE_W / 2) / (STAGE_W / 2)
-      const bgSmooth = !(backdrop.isPixelStyle ?? false)
+        const backingW = STAGE_W * dpr
+        const backingH = STAGE_H * dpr
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.fillStyle = '#090C12'
+        ctx.fillRect(0, 0, backingW, backingH)
 
-      // 1. Render Background Layers (behind character)
-      ctx.imageSmoothingEnabled = bgSmooth
-      if (bgSmooth) ctx.imageSmoothingQuality = 'high'
+        const camShiftNorm = (posRef.current.x - STAGE_W / 2) / (STAGE_W / 2)
 
-      if (backdrop.kind === 'tile') {
-        const tileImg = loadedImages[backdrop.tileUrl]
-        if (tileImg) {
-          const tileSz = 220
-          const ox = ((tileScrollRef.current.x % tileSz) + tileSz) % tileSz
-          const oy = ((tileScrollRef.current.y % tileSz) + tileSz) % tileSz
-          for (let ty = oy - tileSz; ty < STAGE_H + tileSz; ty += tileSz) {
-            for (let tx = ox - tileSz; tx < STAGE_W + tileSz; tx += tileSz) {
-              ctx.drawImage(tileImg, Math.round(tx), Math.round(ty), tileSz, tileSz)
+        // 1. Render Pre-Baked Background Layers (1:1 integer pixel copy, zero resampling!)
+        ctx.imageSmoothingEnabled = false
+        if (bakedBackdrop.kind === 'tile') {
+          const tileCanvas = bakedBackdrop.tileCanvas
+          if (tileCanvas) {
+            const tilePx = tileCanvas.width
+            const ox = ((tileX % tilePx) + tilePx) % tilePx
+            const oy = ((tileY % tilePx) + tilePx) % tilePx
+            for (let ty = oy - tilePx; ty < backingH + tilePx; ty += tilePx) {
+              for (let tx = ox - tilePx; tx < backingW + tilePx; tx += tilePx) {
+                ctx.drawImage(tileCanvas, tx, ty)
+              }
             }
           }
+        } else if (bakedBackdrop.kind === 'master_image') {
+          if (bakedBackdrop.master) {
+            ctx.drawImage(
+              bakedBackdrop.master.canvas,
+              bakedBackdrop.master.baseDx,
+              bakedBackdrop.master.baseDy
+            )
+          }
+        } else {
+          for (const item of bakedBackdrop.backLayers) {
+            const shiftPx = Math.round(-camShiftNorm * 34 * item.parallaxSpeed * dpr)
+            ctx.drawImage(item.baked.canvas, item.baked.baseDx + shiftPx, item.baked.baseDy)
+          }
         }
-      } else if (backdrop.kind === 'master_image') {
-        const img = loadedImages[backdrop.imageUrl]
-        if (img) drawCoverImage(ctx, img, STAGE_W, STAGE_H, 0, 1)
-      } else {
-        for (const layer of backdrop.layers) {
-          if (!layer.visible || layer.inFrontOfCharacter || !layer.imageUrl) continue
-          const img = loadedImages[layer.imageUrl]
-          if (!img) continue
-          const shiftX = Math.round(-camShiftNorm * 34 * layer.parallaxSpeed)
-          drawCoverImage(ctx, img, STAGE_W, STAGE_H, shiftX, 1.09)
+
+        // 2. Render Playable 8-Direction Animated Character (EXACT shared renderer!)
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        drawCharacterFrameOnCanvas(ctx, {
+          sprite,
+          x: posRef.current.x,
+          y: posRef.current.y,
+          drawW,
+          drawH,
+          frameSize: runtime.frameSize,
+          dpr,
+          isHdSmooth: runtime.isHdSmooth,
+          liftNorm,
+          showShadow,
+          showHitbox,
+        })
+
+        // 3. Render Pre-Baked Foreground Occlusion Layers (IN FRONT OF character!)
+        if (bakedBackdrop.kind === 'scene_layers' && bakedBackdrop.frontLayers.length > 0) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+          ctx.imageSmoothingEnabled = false
+          for (const item of bakedBackdrop.frontLayers) {
+            const shiftPx = Math.round(-camShiftNorm * 42 * item.parallaxSpeed * dpr)
+            ctx.drawImage(item.baked.canvas, item.baked.baseDx + shiftPx, item.baked.baseDy)
+          }
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
         }
+
+        // 4. Unified Studio HUD Readout (top-left)
+        const hudColor =
+          mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
+        const stateText = PREVIEW_STATE_LABELS_ZH[mode]
+        const hudLabel = stepped.isStaticFallback
+          ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
+          : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${runtime.frameCount}`
+
+        ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+        ctx.fillRect(12, 12, 248, 28)
+        ctx.fillStyle = hudColor
+        ctx.font = '600 12px "JetBrains Mono", monospace'
+        ctx.fillText(hudLabel, 20, 30)
       }
 
-      // 2. Render Playable 8-Direction Animated Character (EXACT shared renderer!)
-      drawCharacterFrameOnCanvas(ctx, {
-        sprite,
-        x: posRef.current.x,
-        y: posRef.current.y,
-        drawW,
-        drawH,
-        frameSize: runtime.frameSize,
-        dpr,
-        isHdSmooth: runtime.isHdSmooth,
-        liftNorm,
-        showShadow,
-        showHitbox,
-      })
+      // Sleep at 0% CPU when completely stationary on a static frame; any input wakes immediately!
+      const isStaticIdleSleep =
+        mode === 'idle' &&
+        stepped.isStaticFallback &&
+        !stepped.shouldTranslate &&
+        keysRef.current.size === 0 &&
+        !autoWalkRef.current &&
+        !attackPendingRef.current &&
+        !forceIdlePendingRef.current
 
-      // 3. Render Foreground Occlusion Layers (IN FRONT OF character!)
-      if (backdrop.kind === 'scene_layers') {
-        ctx.imageSmoothingEnabled = bgSmooth
-        if (bgSmooth) ctx.imageSmoothingQuality = 'high'
-        for (const layer of backdrop.layers) {
-          if (!layer.visible || !layer.inFrontOfCharacter || !layer.imageUrl) continue
-          const img = loadedImages[layer.imageUrl]
-          if (!img) continue
-          const shiftX = Math.round(-camShiftNorm * 42 * layer.parallaxSpeed)
-          drawCoverImage(ctx, img, STAGE_W, STAGE_H, shiftX, 1.09)
-        }
+      if (!isStaticIdleSleep) {
+        rafId = requestAnimationFrame(loop)
       }
-
-      // 4. Unified Studio HUD Readout (top-left)
-      const hudColor =
-        mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
-      const stateText = PREVIEW_STATE_LABELS_ZH[mode]
-      const hudLabel = stepped.isStaticFallback
-        ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
-        : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${runtime.frameCount}`
-
-      ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
-      ctx.fillRect(12, 12, 248, 28)
-      ctx.fillStyle = hudColor
-      ctx.font = '600 12px "JetBrains Mono", monospace'
-      ctx.fillText(hudLabel, 20, 30)
-
-      rafId = requestAnimationFrame(loop)
     }
 
-    rafId = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(rafId)
+    wakeLoopRef.current = () => {
+      lastRenderSig = ''
+      scheduleFrame()
+    }
+
+    const onVisibilityChange = () => {
+      pageVisible = !document.hidden
+      if (!pageVisible) cancelPending()
+      else scheduleFrame()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    let io: IntersectionObserver | null = null
+    const box = stageBoxRef.current
+    if (box && typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.some((e) => e.isIntersecting)
+          inViewport = visible
+          if (!visible) cancelPending()
+          else scheduleFrame()
+        },
+        { rootMargin: '150px' }
+      )
+      io.observe(box)
+    }
+
+    scheduleFrame()
+    return () => {
+      wakeLoopRef.current = null
+      cancelPending()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      io?.disconnect()
+    }
   }, [
+    active,
     runtime,
-    backdrop,
-    loadedImages,
+    backdrop.kind,
+    bakedBackdrop,
     previewCanvasPools,
     previewLiftPools,
     previewAnimatedSets,
@@ -421,6 +587,7 @@ export function PlayableCharacterCanvas({
     setAutoWalk(false)
     keysRef.current.clear()
     forceIdlePendingRef.current = true
+    wakeLoopRef.current?.()
   }
 
   const toggleWalk = () => {
@@ -437,12 +604,14 @@ export function PlayableCharacterCanvas({
       } else {
         forceIdlePendingRef.current = true
       }
+      wakeLoopRef.current?.()
       return next
     })
   }
 
   const triggerAttack = () => {
     attackPendingRef.current = true
+    wakeLoopRef.current?.()
   }
 
   const resetPosition = () => {
@@ -453,11 +622,13 @@ export function PlayableCharacterCanvas({
     setAutoWalk(false)
     setCurrentDir('S')
     setLiveState('idle')
+    wakeLoopRef.current?.()
   }
 
   const faceDirection = (dir: Direction8) => {
     ctrlRef.current = { ...ctrlRef.current, direction: dir }
     setCurrentDir(dir)
+    wakeLoopRef.current?.()
   }
 
   return (
@@ -576,7 +747,10 @@ export function PlayableCharacterCanvas({
       </div>
 
       {/* Unified 16:9 Playable Canvas */}
-      <div className="relative mx-auto aspect-video w-full max-w-[854px] overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]">
+      <div
+        ref={stageBoxRef}
+        className="pf-contain-widget relative mx-auto aspect-video w-full max-w-[854px] overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]"
+      >
         <canvas
           ref={canvasRef}
           width={STAGE_W * dpr}
