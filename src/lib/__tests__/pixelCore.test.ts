@@ -2357,4 +2357,120 @@ Frame Time: 0.1
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('builds Scene Workshop master/tile/layer-decomposition/prop prompts, extracts multi-image turns, and persists SceneStore safely', async () => {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const { PNG } = await import('pngjs')
+    const {
+      buildMasterScenePrompt,
+      buildSeamlessGroundTilePrompt,
+      buildLayerDecompositionPrompt,
+      buildExtractScenePropPrompt,
+    } = await import('../../../server/services/sceneDirector')
+    const { extractAllImagesFromInteraction } = await import('../../../server/services/geminiClient')
+    const { createSceneStore, sanitizeSceneId } = await import('../../../server/storage/sceneStore')
+
+    // 1. Prompt builders
+    const masterPrompt = buildMasterScenePrompt({
+      prompt: '晨雾古林遗迹广场',
+      aspectRatio: '16:9',
+    })
+    expect(masterPrompt).toContain('20–35%')
+    expect(masterPrompt).toContain('STRICTLY ZERO playable characters')
+
+    const tilePrompt = buildSeamlessGroundTilePrompt({
+      prompt: '青苔风化石板路',
+    })
+    expect(tilePrompt).toContain('seamlessly tileable')
+    expect(tilePrompt).toContain('ZERO visible seam lines')
+
+    const decompPrompt = buildLayerDecompositionPrompt({ layerCount: 4 })
+    expect(decompPrompt).toContain('exactly 4 pixel-registered full-canvas PNG layers')
+    expect(decompPrompt).toContain('DO NOT re-center, rescale, zoom, shift, or crop')
+    expect(decompPrompt).toContain('Layer 0 (OPAQUE BASE GROUND')
+
+    const propPrompt = buildExtractScenePropPrompt({ propName: '风化石碑拱门' })
+    expect(propPrompt).toContain('SCENE OBJECT CUTOUT EXTRACTION')
+    expect(propPrompt).toContain('风化石碑拱门')
+
+    // 2. Multi-image interaction extraction preserves order and preceding captions
+    const multi = extractAllImagesFromInteraction({
+      steps: [
+        {
+          type: 'model_output',
+          content: [
+            { type: 'text', text: '底层地面与远景' },
+            { type: 'image', data: 'AAA=', mime_type: 'image/png' },
+            { type: 'text', text: '前景树叶遮挡' },
+            { type: 'image', data: 'BBB=', mime_type: 'image/png' },
+          ],
+        },
+      ],
+    })
+    expect(multi).toHaveLength(2)
+    expect(multi[0].precedingText).toBe('底层地面与远景')
+    expect(multi[1].data).toBe('BBB=')
+
+    // 3. Isolated SceneStore CRUD, master/tile/layers/props persistence & path traversal safety
+    expect(sanitizeSceneId('  ../My Forest!! ')).toBe('my_forest')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-scene-test-'))
+    try {
+      const store = createSceneStore(tmpDir)
+      const tinyPng = new PNG({ width: 4, height: 4 })
+      tinyPng.data.fill(180)
+      const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
+
+      const created = store.createScene({ name: '古林遗迹', aspectRatio: '16:9', stylePackId: 'style_a' })
+      const withMaster = store.saveSceneMaster(created.id, tinyDataUrl, { masterPrompt: 'forest' })
+      expect(withMaster.masterUrl).toContain(`/api/scenes/${created.id}/asset/master.png`)
+
+      const withTile = store.saveSceneTile(created.id, tinyDataUrl, { tilePrompt: 'moss stone' })
+      expect(withTile.tileUrl).toContain(`/api/scenes/${created.id}/asset/tile.png`)
+
+      const withLayers = store.saveSceneLayers(created.id, [
+        {
+          label: '底层地面',
+          role: 'ground_base',
+          isOpaque: true,
+          transparentRatio: 0,
+          parallaxSpeed: 0.6,
+          inFrontOfCharacter: false,
+          imageDataUrl: tinyDataUrl,
+        },
+        {
+          label: '前景树叶',
+          role: 'foreground',
+          isOpaque: false,
+          transparentRatio: 0.85,
+          parallaxSpeed: 1.25,
+          inFrontOfCharacter: true,
+          imageDataUrl: tinyDataUrl,
+        },
+      ])
+      expect(withLayers.layers).toHaveLength(2)
+      expect(withLayers.layers[1].imageUrl).toContain('layers/layer_1.png')
+
+      const withProp = store.saveSceneProp(created.id, {
+        name: '古石柱',
+        prompt: 'weathered stone pillar',
+        imageDataUrl: tinyDataUrl,
+      })
+      expect(withProp.props).toHaveLength(1)
+      expect(store.listScenes()[0].layerCount).toBe(2)
+      expect(store.listScenes()[0].propCount).toBe(1)
+
+      // Path traversal blocked
+      expect(store.resolveSceneAssetPath(created.id, '../../etc/passwd')).toBeNull()
+
+      const afterPropDel = store.deleteSceneProp(created.id, withProp.props[0].id)
+      expect(afterPropDel.props).toHaveLength(0)
+
+      expect(store.deleteScene(created.id)).toBe(true)
+      expect(store.listScenes()).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

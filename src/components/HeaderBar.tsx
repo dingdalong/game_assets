@@ -8,11 +8,16 @@ import {
   FolderKanban,
   Gamepad2,
   History,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Lock,
+  Map as MapIcon,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   PersonStanding,
+  Play,
   Plus,
   Settings,
   Shirt,
@@ -20,55 +25,21 @@ import {
   User,
   Wand2,
 } from 'lucide-react'
-import type { CostMetrics, StudioStatusResponse, StylePackSummary } from '@shared/types'
+import type {
+  CostMetrics,
+  SceneProjectSummary,
+  StudioStatusResponse,
+  StylePackSummary,
+} from '@shared/types'
 
-export type StudioModule = 'style' | 'modular' | 'character'
+export type StudioModule = 'style' | 'modular' | 'character' | 'scene'
 export type StudioStep = 'concept' | 'turnaround' | 'studio'
 export type StyleLabStep = 'configure' | 'benchmark' | 'lock'
 export type ModularStep = 'bodies' | 'parts' | 'compose'
+export type SceneStep = 'concept' | 'decompose' | 'playtest'
 export type SaveIndicatorState = 'demo' | 'saving' | 'saved' | 'error'
 
-interface HeaderBarProps {
-  activeModule: StudioModule
-  onModuleChange: (mod: StudioModule) => void
-  activeStep: StudioStep
-  onStepChange: (step: StudioStep) => void
-  completedSteps: Record<StudioStep, boolean>
-  activeStyleStep: StyleLabStep
-  onStyleStepChange: (step: StyleLabStep) => void
-  completedStyleSteps: Record<StyleLabStep, boolean>
-  activeModularStep: ModularStep
-  onModularStepChange: (step: ModularStep) => void
-  completedModularSteps: Record<ModularStep, boolean>
-  modularBodyCount: number
-  modularPartCount: number
-  modularFilterStylePackId: string
-  onModularFilterStylePackChange: (stylePackId: string) => void
-  stylePacks: StylePackSummary[]
-  activeStylePackId: string | null
-  activeStylePackName: string | null
-  activeStylePackStatus: 'draft' | 'locked' | null
-  onSelectStylePack: (id: string) => void
-  onCreateNewStylePack: () => void
-  boundCharacterStylePack: StylePackSummary | null
-  demoMode: boolean
-  onToggleDemoMode: (demo: boolean) => void
-  status: StudioStatusResponse | null
-  cost: CostMetrics
-  onOpenSettings: () => void
-  activeProjectName: string
-  activeProjectPreviewUrl?: string | null
-  savedProjectCount: number
-  historyCount: number
-  saveState: SaveIndicatorState
-  lastSavedAt?: string | null
-  onOpenLibrary: (initialTab?: 'library' | 'history') => void
-  unreadNotificationCount?: number
-  unreadErrorCount?: number
-  isTaskRunning?: boolean
-  onOpenNotifications: () => void
-  notificationButtonRef?: RefObject<HTMLButtonElement | null>
-}
+const MODULE_ORDER: readonly StudioModule[] = ['style', 'modular', 'character', 'scene'] as const
 
 const CHARACTER_STEPS: {
   id: StudioStep
@@ -106,7 +77,17 @@ const MODULAR_STEPS: {
   { id: 'compose', num: 3, label: '二次组合试穿', shortLabel: '试穿', icon: Layers },
 ]
 
-const MODULE_ORDER: readonly StudioModule[] = ['style', 'modular', 'character'] as const
+const SCENE_STEPS: {
+  id: SceneStep
+  num: number
+  label: string
+  shortLabel: string
+  icon: typeof ImageIcon
+}[] = [
+  { id: 'concept', num: 1, label: '整图与地砖', shortLabel: '定调', icon: ImageIcon },
+  { id: 'decompose', num: 2, label: '多图层拆解', shortLabel: '拆图', icon: Layers },
+  { id: 'playtest', num: 3, label: '入景试跑与导出', shortLabel: '试跑', icon: Play },
+]
 
 function formatShortTime(iso?: string | null): string {
   if (!iso) return ''
@@ -121,53 +102,59 @@ function formatShortTime(iso?: string | null): string {
   }
 }
 
-export function HeaderBar({
+export interface StudioSidebarProps {
+  collapsed: boolean
+  onToggleCollapse: () => void
+  activeModule: StudioModule
+  onModuleChange: (mod: StudioModule) => void
+  stylePackCount: number
+  modularAssetCount: number
+  savedProjectCount: number
+  sceneCount: number
+  demoMode: boolean
+  onToggleDemoMode: (demo: boolean) => void
+  status: StudioStatusResponse | null
+  cost: CostMetrics
+  unreadNotificationCount?: number
+  unreadErrorCount?: number
+  isTaskRunning?: boolean
+  onOpenNotifications: () => void
+  onOpenSettings: () => void
+  notificationButtonRef?: RefObject<HTMLButtonElement | null>
+}
+
+/**
+ * Spacious, collapsible Left Studio Navigation Rail.
+ * Replaces cramped multi-widget horizontal top bars and scales effortlessly across 4–8 studio modules.
+ */
+export function StudioSidebar({
+  collapsed,
+  onToggleCollapse,
   activeModule,
   onModuleChange,
-  activeStep,
-  onStepChange,
-  completedSteps,
-  activeStyleStep,
-  onStyleStepChange,
-  completedStyleSteps,
-  activeModularStep,
-  onModularStepChange,
-  completedModularSteps,
-  modularBodyCount,
-  modularPartCount,
-  modularFilterStylePackId,
-  onModularFilterStylePackChange,
-  stylePacks,
-  activeStylePackId,
-  activeStylePackStatus,
-  onSelectStylePack,
-  onCreateNewStylePack,
-  boundCharacterStylePack,
+  stylePackCount,
+  modularAssetCount,
+  savedProjectCount,
+  sceneCount,
   demoMode,
   onToggleDemoMode,
   status,
   cost,
-  onOpenSettings,
-  activeProjectName,
-  activeProjectPreviewUrl,
-  savedProjectCount,
-  historyCount,
-  saveState,
-  lastSavedAt,
-  onOpenLibrary,
   unreadNotificationCount = 0,
   unreadErrorCount = 0,
   isTaskRunning = false,
   onOpenNotifications,
+  onOpenSettings,
   notificationButtonRef,
-}: HeaderBarProps) {
-  const moduleTablistRef = useRef<HTMLDivElement>(null)
+}: StudioSidebarProps) {
+  const tablistRef = useRef<HTMLDivElement>(null)
 
-  const handleModuleTabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const idx = MODULE_ORDER.indexOf(activeModule)
     let nextIdx = idx
-    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % MODULE_ORDER.length
-    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + MODULE_ORDER.length) % MODULE_ORDER.length
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % MODULE_ORDER.length
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft')
+      nextIdx = (idx - 1 + MODULE_ORDER.length) % MODULE_ORDER.length
     else if (e.key === 'Home') nextIdx = 0
     else if (e.key === 'End') nextIdx = MODULE_ORDER.length - 1
     else return
@@ -175,239 +162,208 @@ export function HeaderBar({
     e.preventDefault()
     const nextMod = MODULE_ORDER[nextIdx]
     onModuleChange(nextMod)
-    moduleTablistRef.current
+    tablistRef.current
       ?.querySelector<HTMLButtonElement>(`[role="tab"][data-tab-key="${nextMod}"]`)
       ?.focus()
   }
 
+  const navItems: {
+    id: StudioModule
+    label: string
+    subtitle: string
+    count: number
+    icon: typeof Palette
+    activeClass: string
+    indicatorClass: string
+    iconClass: string
+  }[] = [
+    {
+      id: 'style',
+      label: '风格实验室',
+      subtitle: '画风定调 · 防抄',
+      count: stylePackCount,
+      icon: Palette,
+      activeClass: 'aria-[selected=true]:bg-amber-500/14 aria-[selected=true]:text-amber-100',
+      indicatorClass: 'aria-[selected=true]:before:border-amber-400',
+      iconClass: 'text-amber-300',
+    },
+    {
+      id: 'modular',
+      label: '体模与装扮',
+      subtitle: '素体 · 装备图标',
+      count: modularAssetCount,
+      icon: Shirt,
+      activeClass: 'aria-[selected=true]:bg-violet-500/15 aria-[selected=true]:text-violet-100',
+      indicatorClass: 'aria-[selected=true]:before:border-violet-400',
+      iconClass: 'text-violet-300',
+    },
+    {
+      id: 'character',
+      label: '角色工坊',
+      subtitle: '定妆 · 8向 · 动画',
+      count: savedProjectCount,
+      icon: User,
+      activeClass: 'aria-[selected=true]:bg-cyan-500/14 aria-[selected=true]:text-cyan-100',
+      indicatorClass: 'aria-[selected=true]:before:border-cyan-400',
+      iconClass: 'text-cyan-300',
+    },
+    {
+      id: 'scene',
+      label: '场景工坊',
+      subtitle: '拆图层 · 无缝地砖',
+      count: sceneCount,
+      icon: MapIcon,
+      activeClass: 'aria-[selected=true]:bg-emerald-500/14 aria-[selected=true]:text-emerald-100',
+      indicatorClass: 'aria-[selected=true]:before:border-emerald-400',
+      iconClass: 'text-emerald-300',
+    },
+  ]
+
   return (
-    <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
-      {/* Tier 1: Brand + Active Workspace Module + Active Module 3-Step Stepper + Global Controls */}
-      <div className="mx-auto flex min-h-14 max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-2 md:h-14 md:flex-nowrap md:gap-3 md:py-0 lg:px-6">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/10"
-            aria-hidden="true"
-          >
-            <Sparkles className="h-4 w-4 text-cyan-300" />
+    <aside
+      aria-label="工坊主导航栏"
+      className={`sticky top-0 z-40 flex h-dvh shrink-0 flex-col justify-between border-r border-slate-800/90 bg-[#0A0E17] transition-[width] duration-150 ${
+        collapsed ? 'w-[64px]' : 'w-[208px]'
+      }`}
+    >
+      {/* Top Brand + Collapse Button */}
+      <div className="flex flex-col">
+        <div
+          className={`flex h-14 items-center border-b border-slate-800/80 ${
+            collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-500/35 bg-cyan-500/12"
+              aria-hidden="true"
+            >
+              <Sparkles className="h-4 w-4 text-cyan-300" />
+            </div>
+            {!collapsed && (
+              <div className="min-w-0">
+                <div className="font-pixel truncate text-[11px] tracking-wider text-white" translate="no">
+                  PIXELFORGE
+                </div>
+                <div className="truncate text-[10px] text-slate-500">2D 游戏美术工坊</div>
+              </div>
+            )}
           </div>
-          <div className="hidden shrink-0 xl:block">
-            <span className="font-pixel text-xs tracking-wider text-white" translate="no">
-              PIXELFORGE
-            </span>
-          </div>
-
-          <div className="hidden h-5 w-px shrink-0 bg-slate-800 xl:block" aria-hidden="true" />
-
-          {/* Clean Top-Level Workshop Module Switcher (only active modules, zero dead placeholders) */}
-          <div
-            ref={moduleTablistRef}
-            role="tablist"
-            aria-label="工坊模块切换"
-            onKeyDown={handleModuleTabKeyDown}
-            className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-xs"
-          >
+          {!collapsed && (
             <button
               type="button"
-              role="tab"
-              data-tab-key="style"
-              aria-selected={activeModule === 'style'}
-              tabIndex={activeModule === 'style' ? 0 : -1}
-              onClick={() => onModuleChange('style')}
-              className="relative inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 font-semibold text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-amber-500/15 aria-[selected=true]:text-amber-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-amber-400"
+              onClick={onToggleCollapse}
+              aria-label="收起左侧导航栏"
+              title="收起侧边栏以获得更宽画布"
+              className="cursor-pointer rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-800/80 hover:text-slate-100"
             >
-              <Palette className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>风格实验室</span>
-              {stylePacks.length > 0 && (
-                <span className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
-                  {stylePacks.length}
-                </span>
-              )}
+              <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
             </button>
-            <button
-              type="button"
-              role="tab"
-              data-tab-key="modular"
-              aria-selected={activeModule === 'modular'}
-              tabIndex={activeModule === 'modular' ? 0 : -1}
-              onClick={() => onModuleChange('modular')}
-              className="relative inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 font-semibold text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-violet-500/18 aria-[selected=true]:text-violet-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-violet-400"
-            >
-              <Shirt className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>体模与装扮</span>
-              {modularBodyCount + modularPartCount > 0 && (
-                <span className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
-                  {modularBodyCount + modularPartCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-tab-key="character"
-              aria-selected={activeModule === 'character'}
-              tabIndex={activeModule === 'character' ? 0 : -1}
-              onClick={() => onModuleChange('character')}
-              className="relative inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 font-semibold text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-cyan-500/15 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
-            >
-              <User className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>角色</span>
-              {savedProjectCount > 0 && (
-                <span className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
-                  {savedProjectCount}
-                </span>
-              )}
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Center: Contextual 3-Step Pipeline Stepper for Active Module */}
-        <nav
-          aria-label={
-            activeModule === 'style'
-              ? '风格实验室步骤'
-              : activeModule === 'modular'
-                ? '体模与装扮步骤'
-                : '角色制作流程步骤'
-          }
-          className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
-        >
-          {activeModule === 'style'
-            ? STYLE_STEPS.map((step, idx) => {
-                const Icon = step.icon
-                const isActive = activeStyleStep === step.id
-                const isDone = completedStyleSteps[step.id]
-                return (
-                  <div key={step.id} className="flex items-center">
-                    <button
-                      type="button"
-                      aria-current={isActive ? 'step' : undefined}
-                      onClick={() => onStyleStepChange(step.id)}
-                      className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 md:px-3 ${
-                        isActive
-                          ? 'bg-amber-500/15 text-amber-200 ring-1 ring-amber-400/40'
-                          : isDone
-                            ? 'text-slate-200 hover:bg-slate-800/70'
-                            : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
-                          isDone
-                            ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
-                            : isActive
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
-                      </span>
-                      <Icon className="hidden h-3.5 w-3.5 shrink-0 lg:block" aria-hidden="true" />
-                      <span className="hidden sm:inline">{step.label}</span>
-                      <span className="sm:hidden">{step.shortLabel}</span>
-                    </button>
-                    {idx < STYLE_STEPS.length - 1 && (
-                      <div className="mx-0.5 h-px w-2 bg-slate-800 md:mx-1 md:w-3" aria-hidden="true" />
-                    )}
-                  </div>
-                )
-              })
-            : activeModule === 'modular'
-              ? MODULAR_STEPS.map((step, idx) => {
-                  const Icon = step.icon
-                  const isActive = activeModularStep === step.id
-                  const isDone = completedModularSteps[step.id]
-                  return (
-                    <div key={step.id} className="flex items-center">
-                      <button
-                        type="button"
-                        aria-current={isActive ? 'step' : undefined}
-                        onClick={() => onModularStepChange(step.id)}
-                        className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 md:px-3 ${
-                          isActive
-                            ? 'bg-violet-500/18 text-violet-200 ring-1 ring-violet-400/45'
-                            : isDone
-                              ? 'text-slate-200 hover:bg-slate-800/70'
-                              : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
-                            isDone
-                              ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
-                              : isActive
-                                ? 'bg-violet-400 text-slate-950'
-                                : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
-                        </span>
-                        <Icon className="hidden h-3.5 w-3.5 shrink-0 lg:block" aria-hidden="true" />
-                        <span className="hidden sm:inline">{step.label}</span>
-                        <span className="sm:hidden">{step.shortLabel}</span>
-                      </button>
-                      {idx < MODULAR_STEPS.length - 1 && (
-                        <div className="mx-0.5 h-px w-2 bg-slate-800 md:mx-1 md:w-3" aria-hidden="true" />
-                      )}
-                    </div>
-                  )
-                })
-              : CHARACTER_STEPS.map((step, idx) => {
-                const Icon = step.icon
-                const isActive = activeStep === step.id
-                const isDone = completedSteps[step.id]
-                return (
-                  <div key={step.id} className="flex items-center">
-                    <button
-                      type="button"
-                      aria-current={isActive ? 'step' : undefined}
-                      onClick={() => onStepChange(step.id)}
-                      className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 md:px-3 ${
-                        isActive
-                          ? 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-400/40'
-                          : isDone
-                            ? 'text-slate-200 hover:bg-slate-800/70'
-                            : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
-                          isDone
-                            ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
-                            : isActive
-                              ? 'bg-cyan-400 text-slate-950'
-                              : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
-                      </span>
-                      <Icon className="hidden h-3.5 w-3.5 shrink-0 lg:block" aria-hidden="true" />
-                      <span className="hidden sm:inline">{step.label}</span>
-                      <span className="sm:hidden">{step.shortLabel}</span>
-                    </button>
-                    {idx < CHARACTER_STEPS.length - 1 && (
-                      <div className="mx-0.5 h-px w-2 bg-slate-800 md:mx-1 md:w-3" aria-hidden="true" />
-                    )}
-                  </div>
-                )
-              })}
-        </nav>
+        {collapsed && (
+          <div className="flex justify-center border-b border-slate-800/60 py-1.5">
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-label="展开左侧导航栏"
+              title="展开侧边导航栏"
+              className="cursor-pointer rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-800/80 hover:text-slate-100"
+            >
+              <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
-        {/* Right: Mode Toggle, Cost Counter, Notifications & Settings */}
-        <div className="flex shrink-0 items-center gap-2">
+        {/* Vertical Module Tablist (Roving tabindex + forced-colors-safe left border pseudo-element) */}
+        <div className={collapsed ? 'px-1.5 pt-3' : 'px-2.5 pt-3.5'}>
+          {!collapsed && (
+            <div className="mb-2 px-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+              创作模块
+            </div>
+          )}
+          <div
+            ref={tablistRef}
+            role="tablist"
+            aria-label="工坊模块切换"
+            aria-orientation="vertical"
+            onKeyDown={handleKeyDown}
+            className="flex flex-col gap-1"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon
+              const selected = activeModule === item.id
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  data-tab-key={item.id}
+                  aria-selected={selected}
+                  aria-label={collapsed ? `${item.label}（${item.count}）` : undefined}
+                  title={collapsed ? `${item.label} · ${item.subtitle}` : undefined}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => onModuleChange(item.id)}
+                  className={`relative flex cursor-pointer items-center rounded-lg text-left transition-colors duration-150 before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:border-l-2 before:border-transparent ${
+                    collapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-2.5 py-2'
+                  } text-slate-400 hover:bg-slate-800/50 hover:text-slate-100 ${item.activeClass} ${item.indicatorClass}`}
+                >
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${selected ? item.iconClass : 'text-slate-400'}`}
+                    aria-hidden="true"
+                  />
+                  {!collapsed && (
+                    <>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-semibold leading-tight">
+                          {item.label}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] text-slate-500">
+                          {item.subtitle}
+                        </div>
+                      </div>
+                      {item.count > 0 && (
+                        <span className="shrink-0 rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
+                          {item.count}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Docked Studio Utilities (Mode, Notifications, Settings & Session Cost) */}
+      <div className={`space-y-2 border-t border-slate-800/80 ${collapsed ? 'p-2' : 'p-3'}`}>
+        {collapsed ? (
+          <button
+            type="button"
+            onClick={() => onToggleDemoMode(!demoMode)}
+            aria-label={demoMode ? '当前演示模式，点击切换 AI 实时' : '当前 AI 实时，点击切换演示模式'}
+            title={demoMode ? '当前：演示模式（点此切 AI 实时）' : '当前：AI 实时（点此切演示）'}
+            className={`flex w-full cursor-pointer items-center justify-center rounded-lg border py-2 text-[10px] font-bold ${
+              demoMode
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+            }`}
+          >
+            {demoMode ? '演' : 'AI'}
+          </button>
+        ) : (
           <div
             role="group"
             aria-label="运行模式"
-            className="flex items-center rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]"
+            className="grid grid-cols-2 gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]"
           >
             <button
               type="button"
               aria-pressed={demoMode}
               onClick={() => onToggleDemoMode(true)}
-              className={`cursor-pointer whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
+              className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
                 demoMode
                   ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
                   : 'text-slate-400 hover:text-slate-200'
@@ -419,7 +375,7 @@ export function HeaderBar({
               type="button"
               aria-pressed={!demoMode}
               onClick={() => onToggleDemoMode(false)}
-              className={`cursor-pointer whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
+              className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
                 !demoMode
                   ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
                   : 'text-slate-400 hover:text-slate-200'
@@ -428,17 +384,9 @@ export function HeaderBar({
               AI 实时
             </button>
           </div>
+        )}
 
-          {cost.estimatedUsd > 0 && (
-            <div
-              className="hidden items-center gap-1 rounded-lg border border-slate-800 bg-[#111622] px-2 py-1.5 font-mono text-[11px] text-slate-300 tabular-nums xl:flex"
-              title="本次会话预估 API 费用"
-            >
-              <span className="text-slate-500">预估</span>
-              <span className="text-cyan-300">${cost.estimatedUsd.toFixed(3)}</span>
-            </div>
-          )}
-
+        <div className={collapsed ? 'flex flex-col gap-1.5' : 'grid grid-cols-2 gap-1.5'}>
           <button
             ref={notificationButtonRef}
             type="button"
@@ -450,13 +398,13 @@ export function HeaderBar({
                   ? `打开通知中心（${unreadNotificationCount} 条未读通知）`
                   : '打开通知中心'
             }
-            title="打开通知中心：查看最近操作记录、耗时、费用与报错详情"
-            className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-150 ${
+            title="打开通知中心：查看操作记录、耗时与报错"
+            className={`relative flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
               unreadErrorCount > 0
                 ? 'border-rose-500/50 bg-rose-500/12 text-rose-100 hover:bg-rose-500/20'
                 : unreadNotificationCount > 0
                   ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-100 hover:bg-cyan-500/20'
-                  : 'border-slate-700/80 bg-[#111622] text-slate-300 hover:border-slate-600 hover:bg-slate-900 hover:text-white'
+                  : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700 hover:text-white'
             }`}
           >
             {isTaskRunning ? (
@@ -464,10 +412,10 @@ export function HeaderBar({
             ) : (
               <Bell className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             )}
-            <span className="hidden lg:inline">通知</span>
+            {!collapsed && <span>通知</span>}
             {unreadNotificationCount > 0 && (
               <span
-                className={`rounded px-1 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums ${
+                className={`rounded px-1 py-0.5 font-mono text-[9px] leading-none font-bold tabular-nums ${
                   unreadErrorCount > 0
                     ? 'bg-rose-500 text-white'
                     : 'bg-cyan-400 text-slate-950'
@@ -482,10 +430,10 @@ export function HeaderBar({
             type="button"
             onClick={onOpenSettings}
             aria-label={status?.configured ? '设置（API 已连接）' : '配置 API Key'}
-            title={status?.configured ? '打开模型与工程目录设置' : '配置 Gemini API Key 以启用实时生成'}
-            className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 ${
+            title={status?.configured ? '打开模型与工程目录设置' : '配置 Gemini API Key'}
+            className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
               status?.configured
-                ? 'border-slate-700/80 bg-[#111622] text-slate-200 hover:border-slate-600 hover:bg-slate-900'
+                ? 'border-slate-800 bg-[#111622] text-slate-200 hover:border-slate-700 hover:text-white'
                 : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
             }`}
           >
@@ -496,180 +444,469 @@ export function HeaderBar({
               }`}
             />
             <Settings className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden md:inline">
-              {status?.configured ? '设置' : '配置 Key'}
-            </span>
+            {!collapsed && <span>{status?.configured ? '设置' : 'Key'}</span>}
           </button>
         </div>
-      </div>
 
-      {/* Tier 2: Compact Contextual Sub-Bar (Asset / Style Pack Context — keeps Tier 1 uncluttered!) */}
-      <div className="border-t border-slate-800/70 bg-[#0A0E17]/95">
-        <div className="mx-auto flex min-h-10 max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-1.5 lg:px-6">
-          {activeModule === 'style' ? (
+        {!collapsed && cost.estimatedUsd > 0 && (
+          <div
+            className="flex items-center justify-between rounded-md border border-slate-800/80 bg-[#090C12] px-2.5 py-1 font-mono text-[10px] text-slate-400 tabular-nums"
+            title="本次会话预估 Gemini API 费用"
+          >
+            <span>本次预估</span>
+            <span className="text-cyan-300">${cost.estimatedUsd.toFixed(3)}</span>
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+export interface StudioTopBarProps {
+  activeModule: StudioModule
+  onModuleChange: (mod: StudioModule) => void
+  // Character module
+  activeStep: StudioStep
+  onStepChange: (step: StudioStep) => void
+  completedSteps: Record<StudioStep, boolean>
+  activeProjectName: string
+  activeProjectPreviewUrl?: string | null
+  historyCount: number
+  saveState: SaveIndicatorState
+  lastSavedAt?: string | null
+  onOpenLibrary: (initialTab?: 'library' | 'history') => void
+  boundCharacterStylePack: StylePackSummary | null
+  // Style Lab module
+  activeStyleStep: StyleLabStep
+  onStyleStepChange: (step: StyleLabStep) => void
+  completedStyleSteps: Record<StyleLabStep, boolean>
+  stylePacks: StylePackSummary[]
+  activeStylePackId: string | null
+  activeStylePackStatus: 'draft' | 'locked' | null
+  onSelectStylePack: (id: string) => void
+  onCreateNewStylePack: () => void
+  // Modular module
+  activeModularStep: ModularStep
+  onModularStepChange: (step: ModularStep) => void
+  completedModularSteps: Record<ModularStep, boolean>
+  modularBodyCount: number
+  modularPartCount: number
+  modularFilterStylePackId: string
+  onModularFilterStylePackChange: (stylePackId: string) => void
+  // Scene module
+  activeSceneStep: SceneStep
+  onSceneStepChange: (step: SceneStep) => void
+  completedSceneSteps: Record<SceneStep, boolean>
+  scenes: SceneProjectSummary[]
+  activeSceneId: string | null
+  onSelectScene: (id: string) => void
+  onCreateNewScene: () => void
+}
+
+/**
+ * Slim, uncluttered single-row Top Context Bar (`h-14`).
+ * Left = Active asset switcher & context; Right = Active module's 3-step pipeline stepper.
+ */
+export function StudioTopBar({
+  activeModule,
+  onModuleChange,
+  activeStep,
+  onStepChange,
+  completedSteps,
+  activeProjectName,
+  activeProjectPreviewUrl,
+  historyCount,
+  saveState,
+  lastSavedAt,
+  onOpenLibrary,
+  boundCharacterStylePack,
+  activeStyleStep,
+  onStyleStepChange,
+  completedStyleSteps,
+  stylePacks,
+  activeStylePackId,
+  activeStylePackStatus,
+  onSelectStylePack,
+  onCreateNewStylePack,
+  activeModularStep,
+  onModularStepChange,
+  completedModularSteps,
+  modularBodyCount,
+  modularPartCount,
+  modularFilterStylePackId,
+  onModularFilterStylePackChange,
+  activeSceneStep,
+  onSceneStepChange,
+  completedSceneSteps,
+  scenes,
+  activeSceneId,
+  onSelectScene,
+  onCreateNewScene,
+}: StudioTopBarProps) {
+  return (
+    <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
+      <div className="mx-auto flex min-h-14 max-w-[1560px] flex-wrap items-center justify-between gap-3 px-4 py-2 lg:flex-nowrap lg:px-6 lg:py-0">
+        {/* Left: Active Module Asset Context Switcher */}
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {activeModule === 'style' && (
             <>
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <label htmlFor="header-style-pack-select" className="text-[11px] text-slate-400">
-                  当前风格包
-                </label>
-                <select
-                  id="header-style-pack-select"
-                  value={activeStylePackId || ''}
-                  onChange={(e) => {
-                    if (e.target.value) onSelectStylePack(e.target.value)
-                  }}
-                  className="max-w-[220px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-amber-400"
-                >
-                  {stylePacks.length === 0 ? (
-                    <option value="">（新建风格草稿）</option>
-                  ) : (
-                    stylePacks.map((sp) => (
-                      <option key={sp.id} value={sp.id}>
-                        {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
-                      </option>
-                    ))
-                  )}
-                </select>
-                {activeStylePackStatus && (
-                  <span
-                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold ${
-                      activeStylePackStatus === 'locked'
-                        ? 'border border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
-                        : 'border border-amber-500/35 bg-amber-500/12 text-amber-200'
-                    }`}
-                  >
-                    {activeStylePackStatus === 'locked' ? '已锁定 · 可用于量产' : '草稿 · 调优中'}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={onCreateNewStylePack}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-200"
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>新建风格包</span>
-                </button>
-              </div>
-              <p className="hidden text-[11px] text-slate-400 md:block">
-                锁「怎么画（画法/描边/打光/比例）」，放「画什么（各角色外貌与配色）」 · 本地编辑 $0
-              </p>
-            </>
-          ) : activeModule === 'modular' ? (
-            <>
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <label htmlFor="header-modular-style-filter" className="text-[11px] text-slate-400">
-                  绑定画风包
-                </label>
-                <select
-                  id="header-modular-style-filter"
-                  value={modularFilterStylePackId}
-                  onChange={(e) => onModularFilterStylePackChange(e.target.value)}
-                  className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-violet-400"
-                >
-                  <option value="">全部风格（含自由画风资产）</option>
-                  {stylePacks.map((sp) => (
+              <label htmlFor="header-style-pack-select" className="text-[11px] font-medium text-slate-400">
+                风格包
+              </label>
+              <select
+                id="header-style-pack-select"
+                value={activeStylePackId || ''}
+                onChange={(e) => {
+                  if (e.target.value) onSelectStylePack(e.target.value)
+                }}
+                className="max-w-[220px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-amber-400"
+              >
+                {stylePacks.length === 0 ? (
+                  <option value="">（新建风格草稿）</option>
+                ) : (
+                  stylePacks.map((sp) => (
                     <option key={sp.id} value={sp.id}>
                       {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
                     </option>
-                  ))}
-                </select>
-                <span className="inline-flex items-center gap-1.5 rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-200 tabular-nums">
-                  {modularBodyCount} 个体模 · {modularPartCount} 件装备
+                  ))
+                )}
+              </select>
+              {activeStylePackStatus && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold ${
+                    activeStylePackStatus === 'locked'
+                      ? 'border border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                      : 'border border-amber-500/35 bg-amber-500/12 text-amber-200'
+                  }`}
+                >
+                  {activeStylePackStatus === 'locked' ? '已锁定' : '草稿'}
                 </span>
-              </div>
-              <p className="hidden text-[11px] text-slate-400 md:block">
-                标准素体 + 独立透明服饰/武器（天然即背包图标）→ AI 二次融合穿戴送入 8 向与动画
-              </p>
+              )}
+              <button
+                type="button"
+                onClick={onCreateNewStylePack}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-amber-400/50 hover:text-amber-200"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>新建风格包</span>
+              </button>
             </>
-          ) : (
+          )}
+
+          {activeModule === 'modular' && (
             <>
-              <div className="flex min-w-0 items-center gap-2">
+              <label htmlFor="header-modular-style-filter" className="text-[11px] font-medium text-slate-400">
+                绑定画风包
+              </label>
+              <select
+                id="header-modular-style-filter"
+                value={modularFilterStylePackId}
+                onChange={(e) => onModularFilterStylePackChange(e.target.value)}
+                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-violet-400"
+              >
+                <option value="">全部风格（含自由画风资产）</option>
+                {stylePacks.map((sp) => (
+                  <option key={sp.id} value={sp.id}>
+                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
+                  </option>
+                ))}
+              </select>
+              <span className="inline-flex items-center rounded border border-violet-500/30 bg-violet-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-violet-200 tabular-nums">
+                {modularBodyCount} 个体模 · {modularPartCount} 件装备
+              </span>
+            </>
+          )}
+
+          {activeModule === 'character' && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenLibrary('library')}
+                title={`切换或管理角色资产：${activeProjectName}`}
+                className="flex min-w-0 max-w-[260px] cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1 text-left transition-colors hover:border-slate-700 hover:bg-slate-900"
+              >
+                {activeProjectPreviewUrl ? (
+                  <img
+                    src={activeProjectPreviewUrl}
+                    alt=""
+                    width={22}
+                    height={22}
+                    className="h-5.5 w-5.5 shrink-0 rounded border border-slate-700/80 object-contain pixel-crisp pixel-checker-sm"
+                  />
+                ) : (
+                  <FolderKanban className="h-3.5 w-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
+                )}
+                <span className="truncate text-xs font-semibold text-slate-100">
+                  {activeProjectName}
+                </span>
+                <span className="flex shrink-0 items-center text-[10px]">
+                  {saveState === 'saving' ? (
+                    <span className="text-cyan-300">保存中…</span>
+                  ) : saveState === 'saved' ? (
+                    <span className="text-emerald-300 tabular-nums">
+                      已保存{lastSavedAt ? ` ${formatShortTime(lastSavedAt)}` : ''}
+                    </span>
+                  ) : saveState === 'error' ? (
+                    <span className="text-rose-300">保存失败</span>
+                  ) : (
+                    <span className="text-amber-300">演示</span>
+                  )}
+                </span>
+                <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
+              </button>
+
+              {saveState !== 'demo' && (
                 <button
                   type="button"
-                  onClick={() => onOpenLibrary('library')}
-                  title={`切换或管理角色资产：${activeProjectName}`}
-                  className="flex min-w-0 max-w-[260px] cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-[#111622] px-2 py-1 text-left transition-colors duration-150 hover:border-slate-700 hover:bg-slate-900"
+                  onClick={() => onOpenLibrary('history')}
+                  aria-label={`查看版本留档（${historyCount} 条）`}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-700 hover:text-white"
                 >
-                  {activeProjectPreviewUrl ? (
-                    <img
-                      src={activeProjectPreviewUrl}
-                      alt=""
-                      width={20}
-                      height={20}
-                      className="h-5 w-5 shrink-0 rounded border border-slate-700/80 object-contain pixel-crisp pixel-checker-sm"
-                    />
-                  ) : (
-                    <FolderKanban className="h-3.5 w-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
+                  <History className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+                  <span>留档</span>
+                  {historyCount > 0 && (
+                    <span className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
+                      {historyCount}
+                    </span>
                   )}
-                  <span className="truncate text-xs font-semibold text-slate-100">
-                    {activeProjectName}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1 text-[10px]">
-                    {saveState === 'saving' ? (
-                      <span className="text-cyan-300">保存中…</span>
-                    ) : saveState === 'saved' ? (
-                      <span className="text-emerald-300 tabular-nums">
-                        已保存{lastSavedAt ? ` ${formatShortTime(lastSavedAt)}` : ''}
-                      </span>
-                    ) : saveState === 'error' ? (
-                      <span className="text-rose-300">保存失败</span>
-                    ) : (
-                      <span className="text-amber-300">演示</span>
-                    )}
-                  </span>
-                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
                 </button>
+              )}
 
-                {saveState !== 'demo' && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenLibrary('history')}
-                    aria-label={`查看版本留档（${historyCount} 条）`}
-                    title="查看当前角色的版本留档与一键回滚"
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-800 bg-[#111622] px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-slate-700 hover:text-white"
-                  >
-                    <History className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
-                    <span>留档</span>
-                    {historyCount > 0 && (
-                      <span className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
-                        {historyCount}
-                      </span>
-                    )}
-                  </button>
-                )}
-              </div>
+              {boundCharacterStylePack ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectStylePack(boundCharacterStylePack.id)
+                    onModuleChange('style')
+                  }}
+                  className="hidden cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/18 xl:inline-flex"
+                >
+                  <Palette className="h-3 w-3 text-amber-300" aria-hidden="true" />
+                  <span className="max-w-[140px] truncate">{boundCharacterStylePack.name}</span>
+                  {boundCharacterStylePack.status === 'locked' && (
+                    <Lock className="h-2.5 w-2.5 text-emerald-300" aria-hidden="true" />
+                  )}
+                </button>
+              ) : (
+                <span className="hidden rounded border border-slate-800 bg-[#111622] px-2 py-1 text-[10px] text-slate-400 xl:inline-block">
+                  自由风格模式
+                </span>
+              )}
+            </>
+          )}
 
-              <div className="flex shrink-0 items-center gap-2">
-                {boundCharacterStylePack ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectStylePack(boundCharacterStylePack.id)
-                      onModuleChange('style')
-                    }}
-                    title="点击跳转到风格实验室查看或编辑本角色挂载的游戏风格包"
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors duration-150 hover:bg-amber-500/18"
-                  >
-                    <Palette className="h-3 w-3 text-amber-300" aria-hidden="true" />
-                    <span>已挂载风格包：{boundCharacterStylePack.name}</span>
-                    {boundCharacterStylePack.status === 'locked' && (
-                      <Lock className="h-2.5 w-2.5 text-emerald-300" aria-hidden="true" />
-                    )}
-                  </button>
+          {activeModule === 'scene' && (
+            <>
+              <label htmlFor="header-scene-select" className="text-[11px] font-medium text-slate-400">
+                当前场景
+              </label>
+              <select
+                id="header-scene-select"
+                value={activeSceneId || ''}
+                onChange={(e) => {
+                  if (e.target.value) onSelectScene(e.target.value)
+                }}
+                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-emerald-400"
+              >
+                {scenes.length === 0 ? (
+                  <option value="">（新建场景草稿）</option>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onModuleChange('style')}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1 text-[11px] text-slate-400 transition-colors duration-150 hover:border-amber-400/40 hover:text-amber-200"
-                  >
-                    <Palette className="h-3 w-3" aria-hidden="true" />
-                    <span>自由风格模式 · 去风格实验室建项目画风 →</span>
-                  </button>
+                  scenes.map((sc) => (
+                    <option key={sc.id} value={sc.id}>
+                      {sc.name} {sc.layerCount > 0 ? `· ${sc.layerCount}层` : ''}
+                    </option>
+                  ))
                 )}
-              </div>
+              </select>
+              <button
+                type="button"
+                onClick={onCreateNewScene}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-emerald-400/50 hover:text-emerald-200"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>新建场景</span>
+              </button>
             </>
           )}
         </div>
+
+        {/* Right: Spacious Active-Module 3-Step Pipeline Stepper */}
+        <nav
+          aria-label={
+            activeModule === 'style'
+              ? '风格实验室步骤'
+              : activeModule === 'modular'
+                ? '体模与装扮步骤'
+                : activeModule === 'scene'
+                  ? '场景工坊步骤'
+                  : '角色制作流程步骤'
+          }
+          className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
+        >
+          {activeModule === 'style' &&
+            STYLE_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeStyleStep === step.id
+              const isDone = completedStyleSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onStyleStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-amber-500/15 text-amber-200 ring-1 ring-amber-400/40'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < STYLE_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+
+          {activeModule === 'modular' &&
+            MODULAR_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeModularStep === step.id
+              const isDone = completedModularSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onModularStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-violet-500/18 text-violet-200 ring-1 ring-violet-400/45'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-violet-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < MODULAR_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+
+          {activeModule === 'character' &&
+            CHARACTER_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeStep === step.id
+              const isDone = completedSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-400/40'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-cyan-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < CHARACTER_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+
+          {activeModule === 'scene' &&
+            SCENE_STEPS.map((step, idx) => {
+              const Icon = step.icon
+              const isActive = activeSceneStep === step.id
+              const isDone = completedSceneSteps[step.id]
+              return (
+                <div key={step.id} className="flex items-center">
+                  <button
+                    type="button"
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onSceneStepChange(step.id)}
+                    className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-400/40'
+                        : isDone
+                          ? 'text-slate-200 hover:bg-slate-800/70'
+                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                        isDone
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                          : isActive
+                            ? 'bg-emerald-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                    </span>
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </button>
+                  {idx < SCENE_STEPS.length - 1 && (
+                    <div className="mx-1 h-px w-3 bg-slate-800" aria-hidden="true" />
+                  )}
+                </div>
+              )
+            })}
+        </nav>
       </div>
     </header>
   )

@@ -22,6 +22,11 @@ import type {
   ProjectManifest,
   QAFrameReport,
   SavedProjectSummary,
+  SceneAspectRatio,
+  SceneLayerAsset,
+  SceneProject,
+  SceneProjectSummary,
+  SceneReadabilityAudit,
   StudioStatusResponse,
   StudioWorkspaceConfig,
   StyleArtRoute,
@@ -656,4 +661,131 @@ export async function apiComposeModularCharacter(params: {
   models?: Partial<ModelSettings>
 }): Promise<ModularComposeResult> {
   return postJson<ModularComposeResult>('/api/modular/compose', params)
+}
+
+// --- Phase 3: Scene Workshop APIs (Master Scene -> Native Layer Decomposition + Seamless Tiles + Props) ---
+
+export async function apiListScenes(): Promise<SceneProjectSummary[]> {
+  const data = await requestJson<{ scenes: SceneProjectSummary[] }>('/api/scenes', 'GET')
+  return data.scenes
+}
+
+export async function apiLoadScene(id: string): Promise<SceneProject> {
+  const data = await requestJson<{ scene: SceneProject }>(
+    `/api/scenes/${encodeURIComponent(id)}`,
+    'GET'
+  )
+  return data.scene
+}
+
+export async function apiCreateScene(params: {
+  id?: string
+  name: string
+  stylePackId?: string | null
+  perspective?: PerspectiveMode
+  aspectRatio?: SceneAspectRatio
+  masterPrompt?: string
+  tilePrompt?: string
+}): Promise<SceneProject> {
+  const data = await postJson<{ scene: SceneProject }>('/api/scenes', params)
+  return data.scene
+}
+
+export async function apiUpdateScene(
+  id: string,
+  patch: Partial<{
+    name: string
+    stylePackId: string | null
+    perspective: PerspectiveMode
+    aspectRatio: SceneAspectRatio
+    masterPrompt: string
+    tilePrompt: string
+    layers: SceneLayerAsset[]
+  }>
+): Promise<SceneProject> {
+  const data = await requestJson<{ scene: SceneProject }>(
+    `/api/scenes/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.scene
+}
+
+export async function apiDeleteScene(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/scenes/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiGenerateSceneMaster(
+  id: string,
+  params: {
+    prompt?: string
+    aspectRatio?: SceneAspectRatio
+    stylePackId?: string | null
+    fallbackStyle?: PixelArtStyle
+    imageSize?: GeminiImageSize
+  }
+): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
+  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
+    `/api/scenes/${encodeURIComponent(id)}/generate-master`,
+    params
+  )
+}
+
+export async function apiGenerateSceneTile(
+  id: string,
+  params: {
+    prompt?: string
+    stylePackId?: string | null
+    fallbackStyle?: PixelArtStyle
+    imageSize?: GeminiImageSize
+    matchMasterScene?: boolean
+  }
+): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
+  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
+    `/api/scenes/${encodeURIComponent(id)}/generate-tile`,
+    params
+  )
+}
+
+export async function apiDecomposeSceneLayers(
+  id: string,
+  params: {
+    layerCount?: number
+    imageSize?: GeminiImageSize
+    models?: Partial<ModelSettings>
+  }
+): Promise<{
+  scene: SceneProject
+  layerCount: number
+  audit: SceneReadabilityAudit | null
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    layerCount: number
+    audit: SceneReadabilityAudit | null
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/decompose`, params)
+}
+
+export async function apiExtractSceneProp(
+  id: string,
+  params: {
+    propName: string
+    propHint?: string
+    imageSize?: GeminiImageSize
+  }
+): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
+  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
+    `/api/scenes/${encodeURIComponent(id)}/extract-prop`,
+    params
+  )
+}
+
+export async function apiDeleteSceneProp(id: string, propId: string): Promise<SceneProject> {
+  const data = await requestJson<{ scene: SceneProject }>(
+    `/api/scenes/${encodeURIComponent(id)}/props/${encodeURIComponent(propId)}`,
+    'DELETE'
+  )
+  return data.scene
 }

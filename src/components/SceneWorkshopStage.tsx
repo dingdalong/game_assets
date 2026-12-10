@@ -1,0 +1,1406 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  FolderSync,
+  Grid,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Map as MapIcon,
+  Pause,
+  Play,
+  Scissors,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from 'lucide-react'
+import {
+  estimateImageUnitUsd,
+  formatUsdApprox,
+  SCENE_BIOME_PRESETS,
+  SCENE_LAYER_ROLE_LABELS_ZH,
+  type GeminiImageSize,
+  type SavedProjectSummary,
+  type SceneAspectRatio,
+  type SceneLayerAsset,
+  type SceneProject,
+  type StylePackSummary,
+  type SyncExportFilePayload,
+} from '@shared/types'
+import type { SceneStep } from './HeaderBar'
+import { downloadEquipmentIconPng } from '../lib/iconExport'
+
+interface SceneWorkshopStageProps {
+  scene: SceneProject
+  activeStep: SceneStep
+  onStepChange: (step: SceneStep) => void
+  onUpdateSceneLocal: (next: SceneProject) => void
+  onPersistScene: (scene: SceneProject) => Promise<SceneProject | null>
+  onDeleteScene: (id: string) => Promise<void>
+  onGenerateMaster: (params: {
+    prompt: string
+    aspectRatio: SceneAspectRatio
+    stylePackId: string | null
+    imageSize: GeminiImageSize
+  }) => Promise<void>
+  onGenerateTile: (params: {
+    prompt: string
+    stylePackId: string | null
+    imageSize: GeminiImageSize
+    matchMasterScene: boolean
+  }) => Promise<void>
+  onDecomposeLayers: (params: {
+    layerCount: number
+    imageSize: GeminiImageSize
+  }) => Promise<void>
+  onExtractProp: (params: {
+    propName: string
+    propHint?: string
+    imageSize: GeminiImageSize
+  }) => Promise<void>
+  onDeleteProp: (propId: string) => Promise<void>
+  onSyncExportScene?: (files: SyncExportFilePayload[], subfolderSlug: string) => Promise<void>
+  stylePacks: StylePackSummary[]
+  savedProjects: SavedProjectSummary[]
+  imageSize: GeminiImageSize
+  onImageSizeChange: (size: GeminiImageSize) => void
+  demoMode: boolean
+  busy: boolean
+  busyLabel: string
+}
+
+async function fetchImageBase64(url: string): Promise<string> {
+  const res = await fetch(url)
+  const blob = await res.blob()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const str = String(reader.result || '')
+      const comma = str.indexOf(',')
+      resolve(comma >= 0 ? str.slice(comma + 1) : str)
+    }
+    reader.onerror = () => reject(new Error('读取图片失败'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+function triggerUrlDownload(url: string, filename: string) {
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
+export function SceneWorkshopStage({
+  scene,
+  activeStep,
+  onStepChange,
+  onUpdateSceneLocal,
+  onPersistScene,
+  onDeleteScene,
+  onGenerateMaster,
+  onGenerateTile,
+  onDecomposeLayers,
+  onExtractProp,
+  onDeleteProp,
+  onSyncExportScene,
+  stylePacks,
+  savedProjects,
+  imageSize,
+  onImageSizeChange,
+  demoMode,
+  busy,
+  busyLabel,
+}: SceneWorkshopStageProps) {
+  // Step 1 UI state
+  const [step1PreviewTab, setStep1PreviewTab] = useState<'master' | 'tile'>('master')
+  const [showTileSeamGrid, setShowTileSeamGrid] = useState(true)
+  const [matchMasterForTile, setMatchMasterForTile] = useState(true)
+  const [confirmDeleteScene, setConfirmDeleteScene] = useState(false)
+
+  // Step 2 UI state
+  const [decomposeCount, setDecomposeCount] = useState<number>(4)
+  const [parallaxCameraX, setParallaxCameraX] = useState<number>(0)
+  const [autoPan, setAutoPan] = useState(false)
+  const [soloLayerId, setSoloLayerId] = useState<string | null>(null)
+  const [propName, setPropName] = useState('')
+  const [propHint, setPropHint] = useState('')
+  const [confirmDeletePropId, setConfirmDeletePropId] = useState<string | null>(null)
+
+  // Step 3 Playtest UI state
+  const [playtestBgMode, setPlaytestBgMode] = useState<'layers' | 'tile' | 'master'>('layers')
+  const [playtestCharId, setPlaytestCharId] = useState<string>('')
+  const [charPos, setCharPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [charFacingLeft, setCharFacingLeft] = useState(false)
+  const [charScale, setCharScale] = useState(1.0)
+  const [isMoving, setIsMoving] = useState(false)
+  const pressedKeysRef = useRef<Set<string>>(new Set())
+
+  const playableProjects = useMemo(
+    () => savedProjects.filter((p) => Boolean(p.masterUrl || p.previewUrl)),
+    [savedProjects]
+  )
+
+  useEffect(() => {
+    if (!playtestCharId && playableProjects.length > 0) {
+      setPlaytestCharId(playableProjects[0].id)
+    }
+  }, [playtestCharId, playableProjects])
+
+  // Auto-select the best available preview tab when assets arrive
+  useEffect(() => {
+    if (scene.tileUrl && !scene.masterUrl) setStep1PreviewTab('tile')
+  }, [scene.tileUrl, scene.masterUrl])
+
+  useEffect(() => {
+    if (scene.layers.length > 0) setPlaytestBgMode('layers')
+    else if (scene.tileUrl) setPlaytestBgMode('tile')
+    else if (scene.masterUrl) setPlaytestBgMode('master')
+  }, [scene.layers.length, scene.tileUrl, scene.masterUrl])
+
+  // Smooth auto-pan animation in Step 2 Parallax Preview
+  useEffect(() => {
+    if (!autoPan || activeStep !== 'decompose') return
+    let raf = 0
+    const t0 = performance.now()
+    const tick = (now: number) => {
+      const elapsed = (now - t0) / 1000
+      setParallaxCameraX(Math.round(Math.sin(elapsed * 0.9) * 85))
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [autoPan, activeStep])
+
+  // Live WASD / Arrow-Key walk loop in Step 3 In-Scene Playtest
+  useEffect(() => {
+    if (activeStep !== 'playtest') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      const key = e.key.toLowerCase()
+      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
+        e.preventDefault()
+        pressedKeysRef.current.add(key)
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      pressedKeysRef.current.delete(e.key.toLowerCase())
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+
+    let raf = 0
+    let last = performance.now()
+    const loop = (now: number) => {
+      const dt = Math.min(0.05, (now - last) / 1000)
+      last = now
+      const keys = pressedKeysRef.current
+      let dx = 0
+      let dy = 0
+      if (keys.has('a') || keys.has('arrowleft')) dx -= 1
+      if (keys.has('d') || keys.has('arrowright')) dx += 1
+      if (keys.has('w') || keys.has('arrowup')) dy -= 1
+      if (keys.has('s') || keys.has('arrowdown')) dy += 1
+
+      if (dx !== 0 || dy !== 0) {
+        const len = Math.hypot(dx, dy) || 1
+        const speed = 175
+        if (dx < 0) setCharFacingLeft(true)
+        else if (dx > 0) setCharFacingLeft(false)
+        setIsMoving(true)
+        setCharPos((prev) => ({
+          x: Math.max(-240, Math.min(240, prev.x + (dx / len) * speed * dt)),
+          y: Math.max(-65, Math.min(75, prev.y + (dy / len) * speed * dt)),
+        }))
+      } else {
+        setIsMoving(false)
+      }
+      raf = requestAnimationFrame(loop)
+    }
+    raf = requestAnimationFrame(loop)
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      cancelAnimationFrame(raf)
+      pressedKeysRef.current.clear()
+    }
+  }, [activeStep])
+
+  const unitCost = estimateImageUnitUsd(imageSize)
+  const unitCostLabel = formatUsdApprox(unitCost)
+  const decomposeCostLabel = formatUsdApprox(unitCost * decomposeCount + 0.001)
+
+  const selectedStyle = useMemo(
+    () => stylePacks.find((s) => s.id === scene.stylePackId) || null,
+    [stylePacks, scene.stylePackId]
+  )
+  const isPixelStyle = selectedStyle?.artRoute === 'pixel'
+
+  const playtestChar = useMemo(
+    () => playableProjects.find((p) => p.id === playtestCharId) || null,
+    [playableProjects, playtestCharId]
+  )
+
+  const updateLayer = (layerId: string, patch: Partial<SceneLayerAsset>) => {
+    const nextLayers = scene.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l))
+    const nextScene = { ...scene, layers: nextLayers }
+    onUpdateSceneLocal(nextScene)
+    if (scene.id) {
+      void onPersistScene(nextScene)
+    }
+  }
+
+  const handleDownloadSceneManifest = () => {
+    const manifest = {
+      id: scene.id,
+      name: scene.name,
+      stylePackId: scene.stylePackId,
+      aspectRatio: scene.aspectRatio,
+      masterFile: scene.masterFile || null,
+      tileFile: scene.tileFile || null,
+      layers: scene.layers.map((l) => ({
+        id: l.id,
+        index: l.index,
+        label: l.label,
+        role: l.role,
+        file: l.file,
+        isOpaque: l.isOpaque,
+        parallaxSpeed: l.parallaxSpeed,
+        inFrontOfCharacter: l.inFrontOfCharacter,
+      })),
+      props: scene.props.map((p) => ({ id: p.id, name: p.name, file: p.file })),
+    }
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    triggerUrlDownload(url, `${scene.id || 'scene'}_manifest.json`)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const handleSyncExportAll = async () => {
+    if (!onSyncExportScene) return
+    const files: SyncExportFilePayload[] = []
+    if (scene.masterUrl) {
+      files.push({
+        relativePath: 'master_scene.png',
+        encoding: 'base64',
+        content: await fetchImageBase64(scene.masterUrl),
+      })
+    }
+    if (scene.tileUrl) {
+      files.push({
+        relativePath: 'ground_tile.png',
+        encoding: 'base64',
+        content: await fetchImageBase64(scene.tileUrl),
+      })
+    }
+    for (const l of scene.layers) {
+      if (!l.imageUrl) continue
+      files.push({
+        relativePath: `layers/${l.id}.png`,
+        encoding: 'base64',
+        content: await fetchImageBase64(l.imageUrl),
+      })
+    }
+    for (const p of scene.props) {
+      if (!p.imageUrl) continue
+      files.push({
+        relativePath: `props/${p.id}.png`,
+        encoding: 'base64',
+        content: await fetchImageBase64(p.imageUrl),
+      })
+    }
+    files.push({
+      relativePath: 'scene_manifest.json',
+      encoding: 'utf8',
+      content: JSON.stringify(
+        {
+          id: scene.id,
+          name: scene.name,
+          aspectRatio: scene.aspectRatio,
+          layers: scene.layers.map(({ imageUrl: _u, ...rest }) => rest),
+          props: scene.props.map(({ imageUrl: _u, ...rest }) => rest),
+        },
+        null,
+        2
+      ),
+    })
+    await onSyncExportScene(files, `scene_${scene.id || 'custom'}`)
+  }
+
+  return (
+    <div className="space-y-5">
+      {demoMode && (
+        <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          当前为「演示模式」，可本地预览已有场景图层、3×3 地砖平铺与 WASD 角色入景试跑；若要调用 Gemini
+          AI 生成新场景或一键拆图，请切回左侧导航栏「AI 实时」。
+        </div>
+      )}
+
+      {/* ==================== STEP 1: MASTER SCENE & SEAMLESS GROUND TILE ==================== */}
+      {activeStep === 'concept' && (
+        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+          {/* Left Column: Controls */}
+          <section className="space-y-4 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MapIcon className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                <h1 className="text-sm font-semibold text-white">整图场景定调 & 无缝地砖</h1>
+              </div>
+              {scene.id &&
+                (confirmDeleteScene ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteScene(false)
+                      void onDeleteScene(scene.id)
+                    }}
+                    onBlur={() => setConfirmDeleteScene(false)}
+                    className="cursor-pointer rounded bg-rose-500 px-2 py-0.5 text-[11px] font-semibold text-white"
+                  >
+                    确认删除场景?
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label="删除当前场景"
+                    onClick={() => setConfirmDeleteScene(true)}
+                    className="cursor-pointer rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ))}
+            </div>
+
+            {/* Name + StylePack Binding */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label htmlFor="scene-name-input" className="text-[11px] font-medium text-slate-300">
+                  场景名称
+                </label>
+                <input
+                  id="scene-name-input"
+                  type="text"
+                  value={scene.name}
+                  onChange={(e) => onUpdateSceneLocal({ ...scene, name: e.target.value })}
+                  onBlur={() => {
+                    if (scene.id) void onPersistScene(scene)
+                  }}
+                  placeholder="例：晨雾翡翠古林"
+                  className="w-full rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-emerald-400"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="scene-style-pack" className="text-[11px] font-medium text-slate-300">
+                  继承游戏风格包
+                </label>
+                <select
+                  id="scene-style-pack"
+                  value={scene.stylePackId || ''}
+                  onChange={(e) => {
+                    const next = { ...scene, stylePackId: e.target.value || null }
+                    onUpdateSceneLocal(next)
+                    if (scene.id) void onPersistScene(next)
+                  }}
+                  className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-emerald-400"
+                >
+                  <option value="">自由风格模式</option>
+                  {stylePacks.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.name} ({sp.status === 'locked' ? '已锁定' : '草稿'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Quick Biome Presets */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-400">快捷主题模板（一键填入）</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {SCENE_BIOME_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateSceneLocal({
+                        ...scene,
+                        name: scene.id ? scene.name : preset.label,
+                        masterPrompt: preset.masterPrompt,
+                        tilePrompt: preset.tilePrompt,
+                      })
+                    }
+                    className="cursor-pointer rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-left transition-colors hover:border-emerald-500/50 hover:bg-emerald-500/8"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-200">{preset.label}</div>
+                    <div className="truncate text-[10px] text-slate-500">{preset.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Part A: Master Scene Generator */}
+            <div className="space-y-2.5 rounded-lg border border-emerald-500/25 bg-[#0D111A] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-emerald-200">
+                  ① 整张场景定调图（供第 2 步一键拆图层）
+                </span>
+                <div className="flex items-center gap-1 text-[10px]">
+                  {(['16:9', '1:1'] as SceneAspectRatio[]).map((ar) => (
+                    <button
+                      key={ar}
+                      type="button"
+                      aria-pressed={scene.aspectRatio === ar}
+                      onClick={() => onUpdateSceneLocal({ ...scene, aspectRatio: ar })}
+                      className={`cursor-pointer rounded border px-2 py-0.5 font-mono ${
+                        scene.aspectRatio === ar
+                          ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-400'
+                      }`}
+                    >
+                      {ar}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                aria-label="整张场景画面描述"
+                rows={3}
+                value={scene.masterPrompt}
+                onChange={(e) => onUpdateSceneLocal({ ...scene, masterPrompt: e.target.value })}
+                placeholder="描述场景的前景可通行地面、中景柱子/古树/建筑、远景层次（系统已自动套用「背景降饱和退让 25%、不含角色」商业规则）"
+                className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 outline-none focus-visible:border-emerald-400"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1">
+                  {(['1K', '2K', '4K'] as GeminiImageSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      aria-pressed={imageSize === sz}
+                      onClick={() => onImageSizeChange(sz)}
+                      className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] ${
+                        imageSize === sz
+                          ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-400'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={busy || demoMode || !scene.masterPrompt.trim()}
+                  onClick={() =>
+                    void onGenerateMaster({
+                      prompt: scene.masterPrompt,
+                      aspectRatio: scene.aspectRatio,
+                      stylePackId: scene.stylePackId,
+                      imageSize,
+                    })
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {busy ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      <span>{busyLabel || '生成中…'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>生成整张场景定调图 ({unitCostLabel})</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Part B: Seamless Ground Tile Generator */}
+            <div className="space-y-2.5 rounded-lg border border-cyan-500/25 bg-[#0D111A] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-cyan-200">
+                  ② 无缝拼接地砖（1:1 四边无缝 · 可直接当试玩地面）
+                </span>
+              </div>
+              <textarea
+                aria-label="无缝地面材质描述"
+                rows={2}
+                value={scene.tilePrompt}
+                onChange={(e) => onUpdateSceneLocal({ ...scene, tilePrompt: e.target.value })}
+                placeholder="例：风化青灰色古石板地面，石缝间点缀克制青苔与细土，低对比退让"
+                className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 outline-none focus-visible:border-cyan-400"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={matchMasterForTile}
+                    onChange={(e) => setMatchMasterForTile(e.target.checked)}
+                    className="cursor-pointer accent-cyan-400"
+                  />
+                  <span>自动对齐上方场景主色调</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={busy || demoMode || !scene.tilePrompt.trim()}
+                  onClick={() =>
+                    void onGenerateTile({
+                      prompt: scene.tilePrompt,
+                      stylePackId: scene.stylePackId,
+                      imageSize,
+                      matchMasterScene: matchMasterForTile,
+                    }).then(() => setStep1PreviewTab('tile'))
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Grid className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>生成无缝地砖 ({unitCostLabel})</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Right Column: Master Scene Preview & 3x3 Seamless Tile Seam Checker */}
+          <section className="space-y-4 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs">
+                <button
+                  type="button"
+                  aria-pressed={step1PreviewTab === 'master'}
+                  onClick={() => setStep1PreviewTab('master')}
+                  className={`cursor-pointer rounded-md px-3 py-1 font-medium transition-colors ${
+                    step1PreviewTab === 'master'
+                      ? 'bg-emerald-500/20 text-emerald-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  整张场景定调图 {scene.masterUrl ? '✓' : ''}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={step1PreviewTab === 'tile'}
+                  onClick={() => setStep1PreviewTab('tile')}
+                  className={`cursor-pointer rounded-md px-3 py-1 font-medium transition-colors ${
+                    step1PreviewTab === 'tile'
+                      ? 'bg-cyan-500/20 text-cyan-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  无缝地砖 3×3 拼接验收 ($0) {scene.tileUrl ? '✓' : ''}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {step1PreviewTab === 'tile' && scene.tileUrl && (
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={showTileSeamGrid}
+                      onChange={(e) => setShowTileSeamGrid(e.target.checked)}
+                      className="cursor-pointer accent-cyan-400"
+                    />
+                    <span>显示拼缝参考线</span>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  disabled={!scene.masterUrl}
+                  onClick={() => onStepChange('decompose')}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span>下一步：一键多图层拆解</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {step1PreviewTab === 'master' ? (
+              scene.masterUrl ? (
+                <div className="space-y-3">
+                  <div className="overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]">
+                    <img
+                      src={scene.masterUrl}
+                      alt={scene.name}
+                      className={`mx-auto max-h-[430px] w-full object-contain ${
+                        isPixelStyle ? 'pixel-crisp' : ''
+                      }`}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                    <span>
+                      提示：先确认整体光影、构图和前景地面够不够宽敞，满意后去第 2 步「一键拆出透明多层」。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => triggerUrlDownload(scene.masterUrl!, `${scene.id}_master.png`)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-400/50"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      <span>下载定调原图</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex min-h-[380px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-6 text-center">
+                  <ImageIcon className="h-10 w-10 text-slate-600" aria-hidden="true" />
+                  <p className="mt-2 text-xs font-medium text-slate-200">
+                    先在左侧选一个主题模板或输入场景描述，生成「整张场景定调图」
+                  </p>
+                  <p className="mt-1 max-w-md text-[11px] text-slate-500">
+                    一图定全关光影与透视，下一步可直接用 Nano Banana 3 原生多图层拆解出透明前景/建筑与干净底层。
+                  </p>
+                </div>
+              )
+            ) : scene.tileUrl ? (
+              <div className="space-y-3">
+                <div className="relative mx-auto aspect-square max-h-[430px] w-full max-w-[430px] overflow-hidden rounded-lg border border-slate-800">
+                  <div
+                    className={`grid h-full w-full grid-cols-3 grid-rows-3 ${
+                      isPixelStyle ? 'pixel-crisp' : ''
+                    }`}
+                  >
+                    {Array.from({ length: 9 }).map((_, idx) => (
+                      <div
+                        key={idx}
+                        className={`relative h-full w-full overflow-hidden ${
+                          showTileSeamGrid ? 'border border-cyan-400/35' : ''
+                        }`}
+                      >
+                        <img
+                          src={scene.tileUrl}
+                          alt={`无缝地砖预览 ${idx + 1}`}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>3×3 真实平铺验收：关闭拼缝参考线后应看不到明显格子接缝。</span>
+                  <button
+                    type="button"
+                    onClick={() => triggerUrlDownload(scene.tileUrl!, `${scene.id}_ground_tile.png`)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-400/50"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    <span>下载无缝地砖 PNG</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex min-h-[380px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-6 text-center">
+                <Grid className="h-10 w-10 text-slate-600" aria-hidden="true" />
+                <p className="mt-2 text-xs font-medium text-slate-200">尚未生成无缝地砖</p>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  点击左侧「生成无缝地砖」后，这里会自动展示 3×3 无缝拼接效果并直接接入角色试玩预览。
+                </p>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ==================== STEP 2: NATIVE MULTI-LAYER DECOMPOSITION & PROP EXTRACTION ==================== */}
+      {activeStep === 'decompose' && (
+        <div className="space-y-4">
+          {/* Top Decomposition Command Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Layers className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                <h1 className="text-sm font-semibold text-white">
+                  Nano Banana 3 原生多图层拆解（Layer Decomposition）
+                </h1>
+              </div>
+              <p className="text-xs text-slate-400">
+                单次调用把整张场景图拆为「不透明干净底层 + 多张像素对齐的透明前景/建筑图层」，不偏移不裁剪，天然支持 2.5D 视差滚动。
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs">
+                {[3, 4, 5].map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    aria-pressed={decomposeCount === cnt}
+                    onClick={() => setDecomposeCount(cnt)}
+                    className={`cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium ${
+                      decomposeCount === cnt
+                        ? 'bg-emerald-500/20 text-emerald-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    拆 {cnt} 层
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={busy || demoMode || !scene.masterUrl}
+                onClick={() =>
+                  void onDecomposeLayers({ layerCount: decomposeCount, imageSize })
+                }
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busy ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>{busyLabel || '正在多图层拆解…'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>一键多图层拆解 ({decomposeCostLabel})</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={!scene.masterUrl && !scene.tileUrl}
+                onClick={() => onStepChange('playtest')}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-45"
+              >
+                <span>下一步：角色入景试跑</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {/* Vision Audit Banner */}
+          {scene.lastAudit && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-xs ${
+                scene.lastAudit.passed
+                  ? 'border-emerald-500/35 bg-emerald-500/8'
+                  : 'border-amber-500/35 bg-amber-500/8'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-slate-100">
+                {scene.lastAudit.passed ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                ) : (
+                  <ShieldCheck className="h-4 w-4 text-amber-300" aria-hidden="true" />
+                )}
+                <span className="font-semibold">AI 场景可读性与拆层体检：</span>
+                <span className="text-slate-200">{scene.lastAudit.summary}</span>
+              </div>
+              <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-emerald-200">
+                  画风一致 {scene.lastAudit.styleCohesionScore}
+                </span>
+                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-cyan-200">
+                  角色退让 {scene.lastAudit.figureGroundScore}
+                </span>
+                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-violet-200">
+                  拆层纯净 {scene.lastAudit.layerCleanlinessScore}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Main Split: Parallax Composite Stage (Left) + Layer Stack & Prop Extractor (Right) */}
+          <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+            {/* Left: Interactive Parallax Composite Preview */}
+            <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-7">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-white">
+                    {soloLayerId
+                      ? `单层透明体检：${scene.layers.find((l) => l.id === soloLayerId)?.label || soloLayerId}`
+                      : '实时 2.5D 视差叠层预览（本地 $0）'}
+                  </span>
+                  {soloLayerId && (
+                    <button
+                      type="button"
+                      onClick={() => setSoloLayerId(null)}
+                      className="cursor-pointer rounded bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-200"
+                    >
+                      返回全层合成
+                    </button>
+                  )}
+                </div>
+
+                {scene.layers.length > 0 && !soloLayerId && (
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <button
+                      type="button"
+                      aria-pressed={autoPan}
+                      onClick={() => setAutoPan((v) => !v)}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
+                        autoPan
+                          ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                          : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {autoPan ? (
+                        <Pause className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <Play className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{autoPan ? '暂停巡航' : '视差巡航'}</span>
+                    </button>
+                    <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <span>镜头平移</span>
+                      <input
+                        type="range"
+                        aria-label="视差镜头水平平移"
+                        min={-100}
+                        max={100}
+                        value={parallaxCameraX}
+                        onChange={(e) => {
+                          setAutoPan(false)
+                          setParallaxCameraX(Number(e.target.value))
+                        }}
+                        className="w-24"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div
+                className={`relative overflow-hidden rounded-lg border border-slate-800 pixel-checker-sm ${
+                  scene.aspectRatio === '1:1' ? 'mx-auto aspect-square max-h-[430px]' : 'aspect-video'
+                }`}
+              >
+                {scene.layers.length > 0 ? (
+                  soloLayerId ? (
+                    (() => {
+                      const target = scene.layers.find((l) => l.id === soloLayerId)
+                      return target?.imageUrl ? (
+                        <img
+                          src={target.imageUrl}
+                          alt={target.label}
+                          className={`h-full w-full object-contain ${
+                            isPixelStyle ? 'pixel-crisp' : ''
+                          }`}
+                        />
+                      ) : null
+                    })()
+                  ) : (
+                    scene.layers.map((layer) => {
+                      if (!layer.visible || !layer.imageUrl) return null
+                      const shiftPx = Math.round(parallaxCameraX * 0.45 * layer.parallaxSpeed)
+                      return (
+                        <img
+                          key={layer.id}
+                          src={layer.imageUrl}
+                          alt={layer.label}
+                          style={{
+                            transform: `translateX(${shiftPx}px) scale(1.08)`,
+                          }}
+                          className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-75 ${
+                            isPixelStyle ? 'pixel-crisp' : ''
+                          }`}
+                        />
+                      )
+                    })
+                  )
+                ) : scene.masterUrl ? (
+                  <div className="relative h-full w-full">
+                    <img
+                      src={scene.masterUrl}
+                      alt={scene.name}
+                      className="h-full w-full object-cover opacity-55"
+                    />
+                    <div className="absolute inset-0 flex items-center justify-center bg-slate-950/45 p-4 text-center">
+                      <span className="rounded-lg border border-emerald-500/40 bg-slate-950/90 px-4 py-2 text-xs text-emerald-100">
+                        点击上方「一键多图层拆解」即可把这张定调图拆成可独立显隐与视差滑动的透明多层
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex h-full items-center justify-center p-6 text-xs text-slate-400">
+                    请先在第 1 步生成「整张场景定调图」。
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Right: Layer Stack Inspector + Targeted Single-Object Extraction */}
+            <section className="space-y-4 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-5">
+              <div className="space-y-2">
+                <h2 className="text-xs font-semibold text-white">
+                  拆解图层栈（{scene.layers.length} 层 · 点击缩略图单层查看）
+                </h2>
+                {scene.layers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-4 text-center text-xs text-slate-500">
+                    尚未拆解图层
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {scene.layers.map((layer) => {
+                      const isSolo = soloLayerId === layer.id
+                      return (
+                        <div
+                          key={layer.id}
+                          className={`flex items-center gap-2.5 rounded-lg border p-2 transition-colors ${
+                            isSolo
+                              ? 'border-cyan-400/70 bg-cyan-500/10'
+                              : 'border-slate-800 bg-[#0D111A]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            aria-label={`单层查看 ${layer.label}`}
+                            onClick={() => setSoloLayerId(isSolo ? null : layer.id)}
+                            className="h-12 w-16 shrink-0 cursor-pointer overflow-hidden rounded border border-slate-700 pixel-checker-sm"
+                          >
+                            {layer.imageUrl && (
+                              <img
+                                src={layer.imageUrl}
+                                alt={layer.label}
+                                className="h-full w-full object-cover"
+                              />
+                            )}
+                          </button>
+
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                L{layer.index}
+                              </span>
+                              <span className="truncate text-xs font-semibold text-slate-100">
+                                {layer.label}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                              <span>{SCENE_LAYER_ROLE_LABELS_ZH[layer.role]}</span>
+                              <span>
+                                {layer.isOpaque
+                                  ? '不透明底图'
+                                  : `透明 ${Math.round(layer.transparentRatio * 100)}%`}
+                              </span>
+                              <label className="flex items-center gap-1">
+                                <span>视差</span>
+                                <input
+                                  type="range"
+                                  aria-label={`${layer.label} 视差速度`}
+                                  min={0.2}
+                                  max={1.6}
+                                  step={0.05}
+                                  value={layer.parallaxSpeed}
+                                  onChange={(e) =>
+                                    updateLayer(layer.id, { parallaxSpeed: Number(e.target.value) })
+                                  }
+                                  className="w-14"
+                                />
+                                <span className="font-mono text-emerald-300 tabular-nums">
+                                  {layer.parallaxSpeed.toFixed(2)}x
+                                </span>
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {!layer.isOpaque && (
+                              <button
+                                type="button"
+                                aria-pressed={layer.inFrontOfCharacter}
+                                title="开启后在角色入景试跑时盖在角色身前（形成遮挡纵深感）"
+                                onClick={() =>
+                                  updateLayer(layer.id, {
+                                    inFrontOfCharacter: !layer.inFrontOfCharacter,
+                                  })
+                                }
+                                className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] ${
+                                  layer.inFrontOfCharacter
+                                    ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
+                                    : 'border-slate-700 bg-[#111622] text-slate-400'
+                                }`}
+                              >
+                                前景遮挡
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={layer.visible ? `隐藏 ${layer.label}` : `显示 ${layer.label}`}
+                              onClick={() => updateLayer(layer.id, { visible: !layer.visible })}
+                              className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800"
+                            >
+                              {layer.visible ? (
+                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <EyeOff className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                              )}
+                            </button>
+                            {layer.imageUrl && (
+                              <button
+                                type="button"
+                                aria-label={`下载 ${layer.label}`}
+                                onClick={() =>
+                                  triggerUrlDownload(layer.imageUrl!, `${scene.id}_${layer.id}.png`)
+                                }
+                                className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
+                              >
+                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Targeted Single Scene Prop Cutout Extractor */}
+              <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
+                  <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>定向提取单个透明场景物件（独立入库复用）</span>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    aria-label="要提取的场景物件名称"
+                    value={propName}
+                    onChange={(e) => setPropName(e.target.value)}
+                    placeholder="例：右侧古树 / 风化石柱"
+                    className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
+                  />
+                  <input
+                    type="text"
+                    aria-label="提取细节说明"
+                    value={propHint}
+                    onChange={(e) => setPropHint(e.target.value)}
+                    placeholder="选填说明（例：补全树根边缘）"
+                    className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busy || demoMode || !scene.masterUrl || !propName.trim()}
+                  onClick={() =>
+                    void onExtractProp({ propName, propHint, imageSize }).then(() => {
+                      setPropName('')
+                      setPropHint('')
+                    })
+                  }
+                  className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>从场景定调图提取透明物件 ({unitCostLabel})</span>
+                </button>
+
+                {scene.props.length > 0 && (
+                  <div className="grid grid-cols-3 gap-2 pt-1">
+                    {scene.props.map((prop) => (
+                      <div
+                        key={prop.id}
+                        className="flex flex-col rounded-md border border-slate-800 bg-[#0D111A] p-1.5"
+                      >
+                        <div className="aspect-square w-full overflow-hidden rounded pixel-checker-sm">
+                          {prop.imageUrl && (
+                            <img
+                              src={prop.imageUrl}
+                              alt={prop.name}
+                              className="h-full w-full object-contain p-1"
+                            />
+                          )}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-1">
+                          <span className="truncate text-[10px] font-medium text-slate-200">
+                            {prop.name}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {prop.imageUrl && (
+                              <button
+                                type="button"
+                                aria-label={`下载物件 ${prop.name}`}
+                                onClick={() =>
+                                  void downloadEquipmentIconPng({
+                                    imageUrl: prop.imageUrl!,
+                                    filename: `${prop.id}.png`,
+                                    size: 256,
+                                    rarity: 'none',
+                                    pixelCrisp: isPixelStyle,
+                                  })
+                                }
+                                className="cursor-pointer rounded p-0.5 text-slate-400 hover:text-cyan-200"
+                              >
+                                <Download className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                            {confirmDeletePropId === prop.id ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeletePropId(null)
+                                  void onDeleteProp(prop.id)
+                                }}
+                                onBlur={() => setConfirmDeletePropId(null)}
+                                className="cursor-pointer rounded bg-rose-500 px-1 text-[9px] text-white"
+                              >
+                                删?
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`删除物件 ${prop.name}`}
+                                onClick={() => setConfirmDeletePropId(prop.id)}
+                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:text-rose-300"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== STEP 3: IN-SCENE CHARACTER PLAYTEST & EXPORT ==================== */}
+      {activeStep === 'playtest' && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-800/90 bg-[#111622] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-sm font-semibold text-white">
+                  角色入景实景试跑（WASD / 方向键自由走动 · 本地 $0）
+                </h1>
+                <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={scene.layers.length === 0}
+                    aria-pressed={playtestBgMode === 'layers'}
+                    onClick={() => setPlaytestBgMode('layers')}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-medium disabled:opacity-40 ${
+                      playtestBgMode === 'layers'
+                        ? 'bg-emerald-500/20 text-emerald-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    多图层视差 ({scene.layers.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!scene.tileUrl}
+                    aria-pressed={playtestBgMode === 'tile'}
+                    onClick={() => setPlaytestBgMode('tile')}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-medium disabled:opacity-40 ${
+                      playtestBgMode === 'tile'
+                        ? 'bg-cyan-500/20 text-cyan-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    无缝地砖无限平铺
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!scene.masterUrl}
+                    aria-pressed={playtestBgMode === 'master'}
+                    onClick={() => setPlaytestBgMode('master')}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-medium disabled:opacity-40 ${
+                      playtestBgMode === 'master'
+                        ? 'bg-violet-500/20 text-violet-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    整张定调图
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                  <span>试跑角色</span>
+                  <select
+                    value={playtestCharId}
+                    onChange={(e) => setPlaytestCharId(e.target.value)}
+                    className="cursor-pointer rounded border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-100"
+                  >
+                    {playableProjects.length === 0 ? (
+                      <option value="">（暂无角色）</option>
+                    ) : (
+                      playableProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>角色比例</span>
+                  <input
+                    type="range"
+                    aria-label="角色比例缩放"
+                    min={0.6}
+                    max={1.6}
+                    step={0.1}
+                    value={charScale}
+                    onChange={(e) => setCharScale(Number(e.target.value))}
+                    className="w-20"
+                  />
+                  <span className="font-mono text-cyan-300 tabular-nums">
+                    {charScale.toFixed(1)}x
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Interactive Walkable Stage */}
+            <div className="relative mx-auto aspect-video max-h-[460px] w-full overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]">
+              {/* Background Layers (behind character) */}
+              {playtestBgMode === 'tile' && scene.tileUrl && (
+                <div
+                  className={`absolute inset-0 ${isPixelStyle ? 'pixel-crisp' : ''}`}
+                  style={{
+                    backgroundImage: `url(${scene.tileUrl})`,
+                    backgroundSize: '256px 256px',
+                    backgroundRepeat: 'repeat',
+                    backgroundPosition: `${-Math.round(charPos.x * 0.9)}px ${-Math.round(charPos.y * 0.9)}px`,
+                  }}
+                />
+              )}
+              {playtestBgMode === 'master' && scene.masterUrl && (
+                <img
+                  src={scene.masterUrl}
+                  alt={scene.name}
+                  className="absolute inset-0 h-full w-full object-cover"
+                />
+              )}
+              {playtestBgMode === 'layers' &&
+                scene.layers
+                  .filter((l) => l.visible && !l.inFrontOfCharacter && l.imageUrl)
+                  .map((layer) => (
+                    <img
+                      key={layer.id}
+                      src={layer.imageUrl}
+                      alt={layer.label}
+                      style={{
+                        transform: `translateX(${Math.round(-charPos.x * 0.22 * layer.parallaxSpeed)}px) scale(1.1)`,
+                      }}
+                      className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                        isPixelStyle ? 'pixel-crisp' : ''
+                      }`}
+                    />
+                  ))}
+
+              {/* Walkable Character */}
+              {playtestChar && (playtestChar.masterUrl || playtestChar.previewUrl) && (
+                <div
+                  style={{
+                    transform: `translate(${Math.round(charPos.x)}px, ${Math.round(charPos.y)}px)`,
+                  }}
+                  className="pointer-events-none absolute inset-0 flex items-end justify-center pb-14"
+                >
+                  <div className="relative flex flex-col items-center">
+                    <div
+                      aria-hidden="true"
+                      className="absolute -bottom-1 h-4 w-16 rounded-full bg-slate-950/55 blur-[3px]"
+                    />
+                    <img
+                      src={playtestChar.masterUrl || playtestChar.previewUrl}
+                      alt={playtestChar.name}
+                      style={{
+                        height: Math.round(168 * charScale),
+                        transform: `${charFacingLeft ? 'scaleX(-1)' : ''} ${isMoving ? 'translateY(-3px)' : ''}`,
+                      }}
+                      className={`object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] transition-transform duration-75 ${
+                        isPixelStyle ? 'pixel-crisp' : ''
+                      }`}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Foreground Occlusion Layers (rendered IN FRONT of character!) */}
+              {playtestBgMode === 'layers' &&
+                scene.layers
+                  .filter((l) => l.visible && l.inFrontOfCharacter && l.imageUrl)
+                  .map((layer) => (
+                    <img
+                      key={layer.id}
+                      src={layer.imageUrl}
+                      alt={layer.label}
+                      style={{
+                        transform: `translateX(${Math.round(-charPos.x * 0.28 * layer.parallaxSpeed)}px) scale(1.1)`,
+                      }}
+                      className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                        isPixelStyle ? 'pixel-crisp' : ''
+                      }`}
+                    />
+                  ))}
+
+              {/* On-Screen Hint Pill */}
+              <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-md border border-slate-700/80 bg-slate-950/85 px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur-xs">
+                <span>按 WASD / 方向键走动检验前景遮挡与角色醒目度</span>
+                <button
+                  type="button"
+                  onClick={() => setCharPos({ x: 0, y: 0 })}
+                  className="cursor-pointer text-cyan-300 hover:underline"
+                >
+                  回中
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Export Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
+            <div>
+              <h2 className="text-xs font-semibold text-white">导出场景资产包（本地 $0）</h2>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                包含整张定调图、无缝地砖、像素对齐多层 PNG、透明物件及 Godot/Unity 视差配置{' '}
+                <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-200">
+                  scene_manifest.json
+                </code>
+                ；生成的无缝地砖也已自动接入「角色工坊 → 动画试玩预览」地面列表。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadSceneManifest}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-400/50"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>下载视差清单 JSON</span>
+              </button>
+              {scene.tileUrl && (
+                <button
+                  type="button"
+                  onClick={() => triggerUrlDownload(scene.tileUrl!, `${scene.id}_ground_tile.png`)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-400/50"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>下载无缝地砖</span>
+                </button>
+              )}
+              {onSyncExportScene && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSyncExportAll()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <FolderSync className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>一键同步场景包到游戏工程</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -6,6 +6,7 @@ export interface GeminiClientOptions {
   proxyUrl?: string
   maxRetries?: number
   connectTimeoutMs?: number
+  timeoutMs?: number
 }
 
 export function createGeminiClient(
@@ -28,6 +29,7 @@ export function createGeminiClient(
     apiVersion: 'v1beta',
     httpOptions: {
       fetch: customFetch,
+      ...(options?.timeoutMs ? { timeout: options.timeoutMs } : {}),
     },
   })
 
@@ -119,6 +121,44 @@ export function extractImageFromInteraction(
     }
   }
   return found
+}
+
+/**
+ * Safely extract ALL generated images in order from an Interaction response
+ * (essential for Nano Banana 3 registered Layer Decomposition returning 3–6 PNG layers in one turn).
+ */
+export function extractAllImagesFromInteraction(
+  interaction: unknown
+): Array<{ data: string; mimeType: string; precedingText?: string }> {
+  const anyInt = interaction as Record<string, unknown>
+  const steps = Array.isArray(anyInt?.steps) ? anyInt.steps : []
+  const images: Array<{ data: string; mimeType: string; precedingText?: string }> = []
+  let lastText = ''
+
+  for (const step of steps) {
+    const s = step as Record<string, unknown>
+    if (s.type === 'model_output' && Array.isArray(s.content)) {
+      for (const block of s.content) {
+        const b = block as Record<string, unknown>
+        if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+          lastText = b.text.trim()
+        } else if (b.type === 'image' && typeof b.data === 'string' && b.data.length > 0) {
+          images.push({
+            data: b.data,
+            mimeType: typeof b.mime_type === 'string' ? b.mime_type : 'image/png',
+            precedingText: lastText || undefined,
+          })
+          lastText = ''
+        }
+      }
+    }
+  }
+
+  if (images.length === 0) {
+    const single = extractImageFromInteraction(interaction)
+    if (single) images.push(single)
+  }
+  return images
 }
 
 /**

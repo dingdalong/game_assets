@@ -37,6 +37,9 @@ import {
   type ProjectManifest,
   type QAFrameReport,
   type SavedProjectSummary,
+  type SceneAspectRatio,
+  type SceneProject,
+  type SceneProjectSummary,
   type StudioStatusResponse,
   type StyleArtRoute,
   type StyleBenchmarkMode,
@@ -44,34 +47,44 @@ import {
   type StylePack,
   type StylePackSummary,
   type SyncExportConfig,
+  type SyncExportFilePayload,
   type SyncExportResult,
 } from '@shared/types'
 import {
   apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
+  apiCreateScene,
   apiCreateStylePack,
+  apiDecomposeSceneLayers,
   apiDeleteModularBody,
   apiDeleteModularPart,
   apiDeleteProject,
   apiDeleteProjectHistory,
+  apiDeleteScene,
+  apiDeleteSceneProp,
   apiDeleteStylePack,
   apiDuplicateProject,
   apiEditMaster,
   apiEditSingleAnchor,
   apiEvaluateQA,
   apiExtractModularPart,
+  apiExtractSceneProp,
   apiExtractStyle,
   apiGenerateMaster,
   apiGenerateModularBody,
   apiGenerateModularPart,
+  apiGenerateSceneMaster,
+  apiGenerateSceneTile,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
   apiListModularBodies,
   apiListModularParts,
+  apiListScenes,
   apiListStylePacks,
   apiLoadProject,
+  apiLoadScene,
   apiLoadStylePack,
   apiPromoteStyleAnchorToBody,
   apiRefineStylePack,
@@ -85,6 +98,7 @@ import {
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
   apiUpdateProjectMeta,
+  apiUpdateScene,
   apiUpdateStylePack,
   fetchMotionLibrary,
   fetchSavedProjects,
@@ -125,9 +139,11 @@ import {
   type ToastItem,
 } from '@/lib/notifications'
 import {
-  HeaderBar,
+  StudioSidebar,
+  StudioTopBar,
   type ModularStep,
   type SaveIndicatorState,
+  type SceneStep,
   type StudioModule,
   type StudioStep,
   type StyleLabStep,
@@ -137,6 +153,7 @@ import {
   ModularWorkshopStage,
   type ModularComposeSeed,
 } from '@/components/ModularWorkshopStage'
+import { SceneWorkshopStage } from '@/components/SceneWorkshopStage'
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
@@ -214,11 +231,38 @@ function createDraftStylePack(name = '新建游戏风格包'): StylePack {
   }
 }
 
+function createDraftScene(name = '新建场景包', stylePackId: string | null = null): SceneProject {
+  const now = new Date().toISOString()
+  return {
+    version: 1,
+    id: '',
+    name,
+    stylePackId,
+    perspective: 'topdown_34',
+    aspectRatio: '16:9',
+    masterPrompt: '',
+    tilePrompt: '',
+    layers: [],
+    props: [],
+    lastAudit: null,
+    createdAt: now,
+    updatedAt: now,
+  }
+}
+
 export default function App() {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('pixelforge_sidebar_collapsed') === '1'
+    } catch {
+      return false
+    }
+  })
   const [activeModule, setActiveModule] = useState<StudioModule>('character')
   const [activeStep, setActiveStep] = useState<StudioStep>('concept')
   const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>('configure')
   const [activeModularStep, setActiveModularStep] = useState<ModularStep>('bodies')
+  const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>('concept')
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
@@ -226,6 +270,8 @@ export default function App() {
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
   const [modularFilterStylePackId, setModularFilterStylePackId] = useState<string>('')
   const [modularComposeSeed, setModularComposeSeed] = useState<ModularComposeSeed | null>(null)
+  const [scenes, setScenes] = useState<SceneProjectSummary[]>([])
+  const [activeScene, setActiveScene] = useState<SceneProject>(() => createDraftScene())
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
@@ -579,25 +625,40 @@ export default function App() {
 
     void (async () => {
       try {
-        const [wsCfg, projects, packs, bodies, parts] = await Promise.all([
+        const [wsCfg, projects, packs, bodies, parts, sceneList] = await Promise.all([
           fetchStudioWorkspaceConfig(),
           refreshSavedProjects(),
           apiListStylePacks().catch(() => [] as StylePackSummary[]),
           apiListModularBodies().catch(() => [] as ModularBaseBody[]),
           apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
+          apiListScenes().catch(() => [] as SceneProjectSummary[]),
         ])
         setStylePacks(packs)
         setModularBodies(bodies)
         setModularParts(parts)
+        setScenes(sceneList)
+        let defaultStyleId: string | null = null
         if (packs.length > 0) {
           const targetStyleId =
             wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
               ? wsCfg.lastOpenedStylePackId
               : packs[0].id
+          defaultStyleId = targetStyleId
           setModularFilterStylePackId(targetStyleId)
           apiLoadStylePack(targetStyleId)
             .then((loadedPack) => setActiveStylePack(loadedPack))
             .catch(() => {})
+        }
+        if (sceneList.length > 0) {
+          const targetSceneId =
+            wsCfg.lastOpenedSceneId && sceneList.some((sc) => sc.id === wsCfg.lastOpenedSceneId)
+              ? wsCfg.lastOpenedSceneId
+              : sceneList[0].id
+          apiLoadScene(targetSceneId)
+            .then((loadedScene) => setActiveScene(loadedScene))
+            .catch(() => {})
+        } else if (defaultStyleId) {
+          setActiveScene(createDraftScene('新建场景包', defaultStyleId))
         }
         setSyncExportConfig(wsCfg.defaultSyncExport)
         if (
@@ -3371,6 +3432,307 @@ export default function App() {
     compose: savedProjects.some((p) => p.hasModularRecipe),
   }
 
+  // --- Phase 3: Scene Workshop Handlers ---
+  const refreshScenes = async () => {
+    try {
+      const list = await apiListScenes()
+      setScenes(list)
+      return list
+    } catch {
+      return [] as SceneProjectSummary[]
+    }
+  }
+
+  const handleSelectScene = async (id: string) => {
+    try {
+      const loaded = await apiLoadScene(id)
+      setActiveScene(loaded)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleCreateNewScene = () => {
+    setActiveScene(createDraftScene(`关卡场景 ${scenes.length + 1}`, activeStylePack.id || null))
+    setActiveSceneStep('concept')
+    setActiveModule('scene')
+  }
+
+  const ensurePersistedScene = async (draft: SceneProject): Promise<SceneProject> => {
+    if (draft.id) {
+      const saved = await apiUpdateScene(draft.id, {
+        name: draft.name,
+        stylePackId: draft.stylePackId,
+        perspective: draft.perspective,
+        aspectRatio: draft.aspectRatio,
+        masterPrompt: draft.masterPrompt,
+        tilePrompt: draft.tilePrompt,
+        layers: draft.layers,
+      })
+      setActiveScene(saved)
+      void refreshScenes()
+      return saved
+    }
+    const created = await apiCreateScene({
+      name: draft.name.trim() || `关卡场景 ${scenes.length + 1}`,
+      stylePackId: draft.stylePackId,
+      perspective: draft.perspective,
+      aspectRatio: draft.aspectRatio,
+      masterPrompt: draft.masterPrompt,
+      tilePrompt: draft.tilePrompt,
+    })
+    setActiveScene(created)
+    void refreshScenes()
+    return created
+  }
+
+  const handlePersistScene = async (sceneToSave: SceneProject): Promise<SceneProject | null> => {
+    try {
+      return await ensurePersistedScene(sceneToSave)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      return null
+    }
+  }
+
+  const handleDeleteScene = async (id: string) => {
+    try {
+      await apiDeleteScene(id)
+      const list = await refreshScenes()
+      if (list.length > 0) {
+        const next = await apiLoadScene(list[0].id)
+        setActiveScene(next)
+      } else {
+        setActiveScene(createDraftScene('新建场景包', activeStylePack.id || null))
+      }
+      notify({ level: 'info', title: '已删除场景包' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleGenerateSceneMaster = async (params: {
+    prompt: string
+    aspectRatio: SceneAspectRatio
+    stylePackId: string | null
+    imageSize: GeminiImageSize
+  }) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Nano Banana 3 正在生成同画风场景定调图…')
+    const started = Date.now()
+    try {
+      const persisted = await ensurePersistedScene({
+        ...activeScene,
+        masterPrompt: params.prompt,
+        aspectRatio: params.aspectRatio,
+        stylePackId: params.stylePackId,
+      })
+      const res = await apiGenerateSceneMaster(persisted.id, {
+        ...params,
+        fallbackStyle: config.style,
+      })
+      setActiveScene(res.scene)
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      void refreshScenes()
+      notify({
+        level: 'success',
+        title: `已生成场景定调图「${res.scene.name}」`,
+        detail: '满意后点击「下一步：一键多图层拆解」即可拆成多层透明视差图。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成场景定调图失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleGenerateSceneTile = async (params: {
+    prompt: string
+    stylePackId: string | null
+    imageSize: GeminiImageSize
+    matchMasterScene: boolean
+  }) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Nano Banana 3 正在生成无缝拼接地砖…')
+    const started = Date.now()
+    try {
+      const persisted = await ensurePersistedScene({
+        ...activeScene,
+        tilePrompt: params.prompt,
+        stylePackId: params.stylePackId,
+      })
+      const res = await apiGenerateSceneTile(persisted.id, {
+        ...params,
+        fallbackStyle: config.style,
+      })
+      setActiveScene(res.scene)
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      void refreshScenes()
+      notify({
+        level: 'success',
+        title: `已生成无缝地砖「${res.scene.name}」`,
+        detail: '已同步接入「角色 → 动画试玩预览」自定义实景地面，可在右侧 3×3 验收拼缝。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成无缝地砖失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleDecomposeSceneLayers = async (params: {
+    layerCount: number
+    imageSize: GeminiImageSize
+  }) => {
+    if (!activeScene.id) return
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(`Nano Banana 3 正在一键拆解为 ${params.layerCount} 张对齐图层（约 40–90 秒）…`)
+    const started = Date.now()
+    try {
+      const res = await apiDecomposeSceneLayers(activeScene.id, {
+        layerCount: params.layerCount,
+        imageSize: params.imageSize,
+        models,
+      })
+      setActiveScene(res.scene)
+      addCost({ imageCalls: res.layerCount, textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      void refreshScenes()
+      notify({
+        level: res.audit && !res.audit.passed ? 'warning' : 'success',
+        title: `一键拆图完成（共产出 ${res.layerCount} 层）`,
+        detail: res.audit?.summary || '可拖动视差镜头检验多层纵深，或进入第 3 步角色入景试跑。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '多图层拆解失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleExtractSceneProp = async (params: {
+    propName: string
+    propHint?: string
+    imageSize: GeminiImageSize
+  }) => {
+    if (!activeScene.id) return
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(`Nano Banana 3 正在提取透明物件「${params.propName}」…`)
+    const started = Date.now()
+    try {
+      const res = await apiExtractSceneProp(activeScene.id, params)
+      setActiveScene(res.scene)
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      void refreshScenes()
+      notify({
+        level: 'success',
+        title: `已提取透明物件「${params.propName}」`,
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '提取场景物件失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleDeleteSceneProp = async (propId: string) => {
+    if (!activeScene.id) return
+    try {
+      const updated = await apiDeleteSceneProp(activeScene.id, propId)
+      setActiveScene(updated)
+      void refreshScenes()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleSyncExportScene = async (files: SyncExportFilePayload[], subfolderSlug: string) => {
+    if (!syncExportConfig.targetDir.trim()) {
+      setSettingsOpen(true)
+      notify({
+        level: 'warning',
+        title: '请先配置本地游戏工程导出目录',
+        detail: '在设置弹窗中填入本地游戏工程绝对路径后，即可一键同步场景资源包。',
+      })
+      return
+    }
+    setBusy(true)
+    setBusyLabel('正在同步场景资源包到本地游戏工程…')
+    try {
+      const res = await apiSyncExportToDisk({
+        targetDir: syncExportConfig.targetDir,
+        createSubfolder: syncExportConfig.createSubfolder,
+        subfolderSlug,
+        files,
+      })
+      notify({
+        level: 'success',
+        title: `已同步 ${res.writtenFiles.length} 个场景文件到工程目录`,
+        detail: res.outputDir,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '同步导出场景失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const completedSceneSteps: Record<SceneStep, boolean> = {
+    concept: Boolean(activeScene.masterUrl || activeScene.tileUrl),
+    decompose: activeScene.layers.length > 0 || activeScene.props.length > 0,
+    playtest: Boolean(activeScene.layers.length > 0 || activeScene.tileUrl),
+  }
+
+  const customSceneTiles = useMemo(
+    () =>
+      scenes
+        .filter((s) => Boolean(s.tileUrl))
+        .map((s) => ({ id: s.id, name: s.name, tileUrl: s.tileUrl! })),
+    [scenes]
+  )
+
+  const handleToggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem('pixelforge_sidebar_collapsed', next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
+
   const completedSteps: Record<StudioStep, boolean> = {
     concept: Boolean(rawMasterBuf && bible),
     turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
@@ -3391,7 +3753,7 @@ export default function App() {
   )
 
   return (
-    <div className="min-h-dvh bg-[#0B0E14] text-slate-100">
+    <div className="flex min-h-dvh bg-[#0B0E14] text-slate-100">
       <a
         href="#studio-main"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-cyan-400 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-slate-950"
@@ -3399,38 +3761,16 @@ export default function App() {
         跳到主工作区
       </a>
 
-      <HeaderBar
+      {/* Left Collapsible Studio Sidebar Rail (Spacious multi-module navigation + docked utilities) */}
+      <StudioSidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebar}
         activeModule={activeModule}
         onModuleChange={setActiveModule}
-        activeStep={activeStep}
-        onStepChange={(s) => {
-          setActiveModule('character')
-          setActiveStep(s)
-        }}
-        completedSteps={completedSteps}
-        activeStyleStep={activeStyleStep}
-        onStyleStepChange={(s) => {
-          setActiveModule('style')
-          setActiveStyleStep(s)
-        }}
-        completedStyleSteps={completedStyleSteps}
-        activeModularStep={activeModularStep}
-        onModularStepChange={(s) => {
-          setActiveModule('modular')
-          setActiveModularStep(s)
-        }}
-        completedModularSteps={completedModularSteps}
-        modularBodyCount={modularBodies.length}
-        modularPartCount={modularParts.length}
-        modularFilterStylePackId={modularFilterStylePackId}
-        onModularFilterStylePackChange={setModularFilterStylePackId}
-        stylePacks={stylePacks}
-        activeStylePackId={activeStylePack.id || null}
-        activeStylePackName={activeStylePack.name || null}
-        activeStylePackStatus={activeStylePack.id ? activeStylePack.status : null}
-        onSelectStylePack={(id) => void handleSelectStylePack(id)}
-        onCreateNewStylePack={handleCreateNewStylePack}
-        boundCharacterStylePack={boundCharacterStyleSummary}
+        stylePackCount={stylePacks.length}
+        modularAssetCount={modularBodies.length + modularParts.length}
+        savedProjectCount={savedProjects.length}
+        sceneCount={scenes.length}
         demoMode={demoMode}
         onToggleDemoMode={(isDemo) => {
           setDemoMode(isDemo)
@@ -3440,99 +3780,167 @@ export default function App() {
         }}
         status={status}
         cost={cost}
-        onOpenSettings={() => setSettingsOpen(true)}
-        activeProjectName={activeProjectName || bible?.name || '未命名角色'}
-        activeProjectPreviewUrl={
-          activeProjectId
-            ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl || rawMasterDataUrl
-            : rawMasterDataUrl
-        }
-        savedProjectCount={savedProjects.length}
-        historyCount={activeHistory.length}
-        saveState={saveState}
-        lastSavedAt={lastSavedAt}
-        onOpenLibrary={(tab = 'library') => {
-          setLibraryInitialTab(tab)
-          setLibraryOpen(true)
-        }}
         unreadNotificationCount={unreadCounts.total}
         unreadErrorCount={unreadCounts.errors}
         isTaskRunning={Boolean(activeTaskLabel)}
         onOpenNotifications={handleOpenNotifications}
+        onOpenSettings={() => setSettingsOpen(true)}
         notificationButtonRef={notificationBellRef}
       />
 
-      {/* Global Error Alert */}
-      {errorBanner && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          className="mx-auto max-w-[1600px] px-4 pt-3 lg:px-6"
-        >
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/45 px-4 py-3 text-xs text-rose-100">
-            <div className="flex min-w-0 items-start gap-2.5">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
-              <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]">{errorBanner}</span>
+      {/* Right Main Workspace Column: Slim Context Top Bar + Active Stage */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <StudioTopBar
+          activeModule={activeModule}
+          onModuleChange={setActiveModule}
+          activeStep={activeStep}
+          onStepChange={(s) => {
+            setActiveModule('character')
+            setActiveStep(s)
+          }}
+          completedSteps={completedSteps}
+          activeProjectName={activeProjectName || bible?.name || '未命名角色'}
+          activeProjectPreviewUrl={
+            activeProjectId
+              ? savedProjects.find((p) => p.id === activeProjectId)?.previewUrl || rawMasterDataUrl
+              : rawMasterDataUrl
+          }
+          historyCount={activeHistory.length}
+          saveState={saveState}
+          lastSavedAt={lastSavedAt}
+          onOpenLibrary={(tab = 'library') => {
+            setLibraryInitialTab(tab)
+            setLibraryOpen(true)
+          }}
+          boundCharacterStylePack={boundCharacterStyleSummary}
+          activeStyleStep={activeStyleStep}
+          onStyleStepChange={(s) => {
+            setActiveModule('style')
+            setActiveStyleStep(s)
+          }}
+          completedStyleSteps={completedStyleSteps}
+          stylePacks={stylePacks}
+          activeStylePackId={activeStylePack.id || null}
+          activeStylePackStatus={activeStylePack.id ? activeStylePack.status : null}
+          onSelectStylePack={(id) => void handleSelectStylePack(id)}
+          onCreateNewStylePack={handleCreateNewStylePack}
+          activeModularStep={activeModularStep}
+          onModularStepChange={(s) => {
+            setActiveModule('modular')
+            setActiveModularStep(s)
+          }}
+          completedModularSteps={completedModularSteps}
+          modularBodyCount={modularBodies.length}
+          modularPartCount={modularParts.length}
+          modularFilterStylePackId={modularFilterStylePackId}
+          onModularFilterStylePackChange={setModularFilterStylePackId}
+          activeSceneStep={activeSceneStep}
+          onSceneStepChange={(s) => {
+            setActiveModule('scene')
+            setActiveSceneStep(s)
+          }}
+          completedSceneSteps={completedSceneSteps}
+          scenes={scenes}
+          activeSceneId={activeScene.id || null}
+          onSelectScene={(id) => void handleSelectScene(id)}
+          onCreateNewScene={handleCreateNewScene}
+        />
+
+        {/* Global Error Alert */}
+        {errorBanner && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="mx-auto w-full max-w-[1560px] px-4 pt-3 lg:px-6"
+          >
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/45 px-4 py-3 text-xs text-rose-100">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+                <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]">{errorBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                aria-label="关闭错误提示"
+                className="shrink-0 cursor-pointer rounded-md p-1 text-rose-300 transition-colors duration-150 hover:bg-rose-900/60 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              aria-label="关闭错误提示"
-              className="shrink-0 cursor-pointer rounded-md p-1 text-rose-300 transition-colors duration-150 hover:bg-rose-900/60 hover:text-white"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
           </div>
-        </div>
-      )}
-
-      {/* Main Studio Stage (Module A: Style Lab | Module B: Modular Workshop | Module C: Character 3-Step Pipeline) */}
-      <main id="studio-main" className="mx-auto max-w-[1600px] px-4 py-5 lg:px-6">
-        {activeModule === 'style' && (
-          <StyleLabStage
-            pack={activeStylePack}
-            activeStep={activeStyleStep}
-            onStepChange={setActiveStyleStep}
-            onUpdatePackLocal={setActiveStylePack}
-            onPersistPack={handlePersistStylePack}
-            onDeletePack={handleDeleteStylePack}
-            onExtractStyle={handleExtractStyle}
-            onRefineStyle={handleRefineStyle}
-            onRunBenchmark={handleRunStyleBenchmark}
-            onCreateCharacterWithPack={(p) => void handleCreateCharacterWithStylePack(p)}
-            savedProjects={savedProjects}
-            demoMode={demoMode}
-            busy={busy}
-            busyLabel={busyLabel}
-          />
         )}
 
-        {activeModule === 'modular' && (
-          <ModularWorkshopStage
-            activeStep={activeModularStep}
-            onStepChange={setActiveModularStep}
-            stylePacks={stylePacks}
-            filterStylePackId={modularFilterStylePackId}
-            bodies={modularBodies}
-            parts={modularParts}
-            savedProjects={savedProjects}
-            imageSize={models.imageSize}
-            onImageSizeChange={handleImageSizeChange}
-            demoMode={demoMode}
-            isBusy={busy}
-            busyLabel={busyLabel}
-            composeSeed={modularComposeSeed}
-            onConsumeComposeSeed={() => setModularComposeSeed(null)}
-            onGenerateBody={handleGenerateModularBody}
-            onPromoteStyleAnchorToBody={handlePromoteStyleAnchorToBody}
-            onDeleteBody={handleDeleteModularBody}
-            onGeneratePart={handleGenerateModularPart}
-            onExtractPart={handleExtractModularPart}
-            onDeletePart={handleDeleteModularPart}
-            onCompose={handleComposeModular}
-            onSendComposedToCharacter={handleSendComposedToCharacter}
-          />
-        )}
+        {/* Main Studio Stage */}
+        <main id="studio-main" className="mx-auto w-full max-w-[1560px] flex-1 px-4 py-5 lg:px-6">
+          {activeModule === 'style' && (
+            <StyleLabStage
+              pack={activeStylePack}
+              activeStep={activeStyleStep}
+              onStepChange={setActiveStyleStep}
+              onUpdatePackLocal={setActiveStylePack}
+              onPersistPack={handlePersistStylePack}
+              onDeletePack={handleDeleteStylePack}
+              onExtractStyle={handleExtractStyle}
+              onRefineStyle={handleRefineStyle}
+              onRunBenchmark={handleRunStyleBenchmark}
+              onCreateCharacterWithPack={(p) => void handleCreateCharacterWithStylePack(p)}
+              savedProjects={savedProjects}
+              demoMode={demoMode}
+              busy={busy}
+              busyLabel={busyLabel}
+            />
+          )}
+
+          {activeModule === 'modular' && (
+            <ModularWorkshopStage
+              activeStep={activeModularStep}
+              onStepChange={setActiveModularStep}
+              stylePacks={stylePacks}
+              filterStylePackId={modularFilterStylePackId}
+              bodies={modularBodies}
+              parts={modularParts}
+              savedProjects={savedProjects}
+              imageSize={models.imageSize}
+              onImageSizeChange={handleImageSizeChange}
+              demoMode={demoMode}
+              isBusy={busy}
+              busyLabel={busyLabel}
+              composeSeed={modularComposeSeed}
+              onConsumeComposeSeed={() => setModularComposeSeed(null)}
+              onGenerateBody={handleGenerateModularBody}
+              onPromoteStyleAnchorToBody={handlePromoteStyleAnchorToBody}
+              onDeleteBody={handleDeleteModularBody}
+              onGeneratePart={handleGenerateModularPart}
+              onExtractPart={handleExtractModularPart}
+              onDeletePart={handleDeleteModularPart}
+              onCompose={handleComposeModular}
+              onSendComposedToCharacter={handleSendComposedToCharacter}
+            />
+          )}
+
+          {activeModule === 'scene' && (
+            <SceneWorkshopStage
+              scene={activeScene}
+              activeStep={activeSceneStep}
+              onStepChange={setActiveSceneStep}
+              onUpdateSceneLocal={setActiveScene}
+              onPersistScene={handlePersistScene}
+              onDeleteScene={handleDeleteScene}
+              onGenerateMaster={handleGenerateSceneMaster}
+              onGenerateTile={handleGenerateSceneTile}
+              onDecomposeLayers={handleDecomposeSceneLayers}
+              onExtractProp={handleExtractSceneProp}
+              onDeleteProp={handleDeleteSceneProp}
+              onSyncExportScene={handleSyncExportScene}
+              stylePacks={stylePacks}
+              savedProjects={savedProjects}
+              imageSize={models.imageSize}
+              onImageSizeChange={handleImageSizeChange}
+              demoMode={demoMode}
+              busy={busy}
+              busyLabel={busyLabel}
+            />
+          )}
 
         {activeModule === 'character' && activeStep === 'concept' && (
           <ConceptStage
@@ -3668,9 +4076,11 @@ export default function App() {
             onSaveSyncExportConfig={handleSaveSyncExportConfig}
             onSyncExportToDisk={handleSyncExportToDisk}
             lastSyncResult={lastSyncResult}
+            customSceneTiles={customSceneTiles}
           />
         )}
       </main>
+      </div>
 
       {/* Scheme A Slide-Over Character Asset Library & Version History Drawer */}
       <CharacterLibraryDrawer

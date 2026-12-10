@@ -553,6 +553,7 @@ export interface StudioWorkspaceConfig {
   defaultSyncExport: SyncExportConfig
   lastOpenedProjectId?: string | null
   lastOpenedStylePackId?: string | null
+  lastOpenedSceneId?: string | null
 }
 
 export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
@@ -1308,4 +1309,135 @@ export interface ModularComposeResult {
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
   estimatedCostUsd: number
+}
+
+// --- Phase 3: Scene Workshop (Master Scene -> Nano Banana 3 Layer Decomposition + Seamless Tiles + In-Scene Playtest) ---
+
+export type SceneAspectRatio = '16:9' | '1:1'
+
+export type SceneLayerRole = 'ground_base' | 'background' | 'midground' | 'foreground' | 'prop'
+
+export const SCENE_LAYER_ROLE_LABELS_ZH: Record<SceneLayerRole, string> = {
+  ground_base: '底层地形',
+  background: '远景背景',
+  midground: '中景建筑/地形',
+  foreground: '前景遮挡',
+  prop: '独立物件',
+}
+
+export interface SceneBiomePreset {
+  id: string
+  label: string
+  desc: string
+  masterPrompt: string
+  tilePrompt: string
+}
+
+export const SCENE_BIOME_PRESETS: readonly SceneBiomePreset[] = [
+  {
+    id: 'forest_ruins',
+    label: '晨雾古林遗迹',
+    desc: '青苔石阶、古树与远景拱门',
+    masterPrompt:
+      '晨雾缭绕的奇幻古林石阶遗迹：前景为宽阔平整可通行青苔石板广场，中景左右两侧分布风化石柱、古树树干与矮石栏，远景隐约可见藤蔓缠绕的神殿石拱门，柔和散射天光，层次分明',
+    tilePrompt:
+      '风化青灰色古石板地面，石缝间点缀克制的青苔与细碎干土，色彩柔和不抢前景角色',
+  },
+  {
+    id: 'xianxia_courtyard',
+    label: '仙侠青石庭院',
+    desc: '云纹石阶、松柏与飞檐亭台',
+    masterPrompt:
+      '云雾山巅的东方仙侠青石庭院：前景为宽阔平缓的云纹青石地坪，中景两侧立有古松、青铜香炉与石灯笼，远景为飞檐木构楼阁与远山云海，青绿淡雅克制色阶',
+    tilePrompt:
+      '淡雅青灰云纹雕花石砖地面，接缝均匀平整，微带润泽青苔与零星松针，低对比退让',
+  },
+  {
+    id: 'dungeon_sanctum',
+    label: '暗黑古墓石厅',
+    desc: '裂纹地砖、残柱与壁炉火盆',
+    masterPrompt:
+      '沉静肃穆的地下圣殿石厅：前景为宽阔磨损深灰方砖地面，中景分布古老雕花石柱、微光壁灯火盆与散落石阶，远景为深邃拱形回廊，冷灰暗调配合克制暖火光',
+    tilePrompt:
+      '古老磨损深灰石室方砖地面，缝隙有细微裂纹与尘土，柔和暗调无强高光干扰角色',
+  },
+  {
+    id: 'cyber_alley',
+    label: '雨夜赛博街区',
+    desc: '湿润沥青、金属栈桥与霓虹招牌',
+    masterPrompt:
+      '细雨过后的近未来赛博街区：前景为宽阔平整微湿深灰金属拼接路面，中景两侧为工业金属管道、机能配电箱与克制发光的霓虹灯柱，远景为朦胧高楼剪影，冷蓝暗调低噪点',
+    tilePrompt:
+      '微湿深炭灰工业金属防滑地砖与沥青拼接地面，接缝规整，低对比度微弱冷蓝环境反光',
+  },
+] as const
+
+export interface SceneLayerAsset {
+  id: string
+  index: number
+  label: string
+  role: SceneLayerRole
+  file: string
+  imageUrl?: string
+  /** True for opaque Layer 0 ground/background base; false for native transparent foreground layers */
+  isOpaque: boolean
+  transparentRatio: number
+  /** Suggested parallax depth speed (0.3 = distant bg, 1.0 = ground/midground, 1.25 = foreground) */
+  parallaxSpeed: number
+  visible: boolean
+  /** Render in front of the playable character during in-scene walk test */
+  inFrontOfCharacter: boolean
+  updatedAt: string
+}
+
+export interface ScenePropCutout {
+  id: string
+  name: string
+  prompt: string
+  file: string
+  imageUrl?: string
+  createdAt: string
+}
+
+export interface SceneReadabilityAudit {
+  styleCohesionScore: number
+  figureGroundScore: number
+  layerCleanlinessScore: number
+  passed: boolean
+  summary: string
+  suggestions: string[]
+}
+
+export interface SceneProject {
+  version: 1
+  id: string
+  name: string
+  stylePackId: string | null
+  perspective: PerspectiveMode
+  aspectRatio: SceneAspectRatio
+  masterPrompt: string
+  tilePrompt: string
+  masterFile?: string
+  masterUrl?: string
+  tileFile?: string
+  tileUrl?: string
+  layers: SceneLayerAsset[]
+  props: ScenePropCutout[]
+  lastAudit?: SceneReadabilityAudit | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SceneProjectSummary {
+  id: string
+  name: string
+  stylePackId: string | null
+  aspectRatio: SceneAspectRatio
+  hasMaster: boolean
+  hasTile: boolean
+  layerCount: number
+  propCount: number
+  masterUrl?: string
+  tileUrl?: string
+  updatedAt: string
 }

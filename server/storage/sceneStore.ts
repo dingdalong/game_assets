@@ -1,0 +1,415 @@
+/**
+ * Folder-based local Scene Workshop asset store (`scenes/<id>/`).
+ * Stores structured metadata (`scene.json`) alongside:
+ * - `master.png` (cohesive full-scene concept)
+ * - `tile.png` (seamless edge-to-edge ground tile)
+ * - `layers/layer_<idx>.png` (pixel-registered Nano Banana 3 decomposed layers)
+ * - `props/<propId>.png` (standalone transparent extracted scene objects)
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import type {
+  PerspectiveMode,
+  SceneAspectRatio,
+  SceneLayerAsset,
+  SceneLayerRole,
+  SceneProject,
+  SceneProjectSummary,
+  ScenePropCutout,
+  SceneReadabilityAudit,
+} from '../../shared/types.js'
+
+const DEFAULT_SCENES_DIR = path.join(process.cwd(), 'scenes')
+
+export function sanitizeSceneId(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48)
+  return cleaned || `scene_${Date.now().toString(36)}`
+}
+
+function atomicWriteFile(filePath: string, data: Buffer | string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmpPath, data)
+  fs.renameSync(tmpPath, filePath)
+}
+
+function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
+  const commaIdx = dataUrlOrB64.indexOf(',')
+  const payload =
+    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
+      ? dataUrlOrB64.slice(commaIdx + 1)
+      : dataUrlOrB64
+  return Buffer.from(payload, 'base64')
+}
+
+export interface CreateSceneInput {
+  id?: string
+  name: string
+  stylePackId?: string | null
+  perspective?: PerspectiveMode
+  aspectRatio?: SceneAspectRatio
+  masterPrompt?: string
+  tilePrompt?: string
+}
+
+export interface UpdateScenePatch {
+  name?: string
+  stylePackId?: string | null
+  perspective?: PerspectiveMode
+  aspectRatio?: SceneAspectRatio
+  masterPrompt?: string
+  tilePrompt?: string
+  lastAudit?: SceneReadabilityAudit | null
+  layers?: SceneLayerAsset[]
+}
+
+export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
+  const ensureRoot = () => {
+    fs.mkdirSync(rootDir, { recursive: true })
+  }
+
+  const getSceneDir = (rawId: string) => {
+    const safeId = sanitizeSceneId(rawId)
+    const dir = path.resolve(rootDir, safeId)
+    const resolvedRoot = path.resolve(rootDir)
+    if (!dir.startsWith(`${resolvedRoot}${path.sep}`)) {
+      throw new Error('非法场景目录路径')
+    }
+    return { safeId, dir }
+  }
+
+  const manifestPath = (dir: string) => path.join(dir, 'scene.json')
+
+  const hydrateUrls = (scene: SceneProject): SceneProject => {
+    const ver = encodeURIComponent(scene.updatedAt)
+    const base = `/api/scenes/${encodeURIComponent(scene.id)}/asset`
+    return {
+      ...scene,
+      masterUrl: scene.masterFile ? `${base}/${scene.masterFile}?v=${ver}` : undefined,
+      tileUrl: scene.tileFile ? `${base}/${scene.tileFile}?v=${ver}` : undefined,
+      layers: (scene.layers || []).map((l) => ({
+        ...l,
+        imageUrl: `${base}/${l.file}?v=${ver}`,
+      })),
+      props: (scene.props || []).map((p) => ({
+        ...p,
+        imageUrl: `${base}/${p.file}?v=${ver}`,
+      })),
+    }
+  }
+
+  const stripTransientUrls = (scene: SceneProject): SceneProject => {
+    const { masterUrl: _m, tileUrl: _t, ...rest } = scene
+    return {
+      ...rest,
+      layers: (rest.layers || []).map(({ imageUrl: _iu, ...l }) => l),
+      props: (rest.props || []).map(({ imageUrl: _iu, ...p }) => p),
+    }
+  }
+
+  const readSceneFromDir = (dir: string): SceneProject | null => {
+    const mPath = manifestPath(dir)
+    if (!fs.existsSync(mPath)) return null
+    try {
+      const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<SceneProject>
+      if (!parsed || typeof parsed !== 'object') return null
+      const id = sanitizeSceneId(String(parsed.id || path.basename(dir)))
+      const scene: SceneProject = {
+        version: 1,
+        id,
+        name: String(parsed.name || '未命名场景'),
+        stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
+        perspective: (parsed.perspective as PerspectiveMode) || 'topdown_34',
+        aspectRatio: parsed.aspectRatio === '1:1' ? '1:1' : '16:9',
+        masterPrompt: String(parsed.masterPrompt || ''),
+        tilePrompt: String(parsed.tilePrompt || ''),
+        masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
+        tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
+        layers: Array.isArray(parsed.layers) ? parsed.layers : [],
+        props: Array.isArray(parsed.props) ? parsed.props : [],
+        lastAudit: parsed.lastAudit ?? null,
+        createdAt: String(parsed.createdAt || new Date().toISOString()),
+        updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+      }
+      return hydrateUrls(scene)
+    } catch {
+      return null
+    }
+  }
+
+  const writeScene = (dir: string, scene: SceneProject): SceneProject => {
+    const updated: SceneProject = {
+      ...stripTransientUrls(scene),
+      updatedAt: new Date().toISOString(),
+    }
+    atomicWriteFile(manifestPath(dir), `${JSON.stringify(updated, null, 2)}\n`)
+    return hydrateUrls(updated)
+  }
+
+  const toSummary = (s: SceneProject): SceneProjectSummary => ({
+    id: s.id,
+    name: s.name,
+    stylePackId: s.stylePackId,
+    aspectRatio: s.aspectRatio,
+    hasMaster: Boolean(s.masterFile),
+    hasTile: Boolean(s.tileFile),
+    layerCount: s.layers.length,
+    propCount: s.props.length,
+    masterUrl: s.masterUrl,
+    tileUrl: s.tileUrl,
+    updatedAt: s.updatedAt,
+  })
+
+  const listScenes = (): SceneProjectSummary[] => {
+    ensureRoot()
+    const entries = fs.readdirSync(rootDir, { withFileTypes: true })
+    const out: SceneProjectSummary[] = []
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue
+      const loaded = readSceneFromDir(path.join(rootDir, ent.name))
+      if (loaded) out.push(toSummary(loaded))
+    }
+    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+
+  const loadScene = (id: string): SceneProject | null => {
+    try {
+      const { dir } = getSceneDir(id)
+      return readSceneFromDir(dir)
+    } catch {
+      return null
+    }
+  }
+
+  const createScene = (input: CreateSceneInput): SceneProject => {
+    ensureRoot()
+    const baseId = sanitizeSceneId(input.id || input.name || `scene_${Date.now().toString(36)}`)
+    let safeId = baseId
+    let suffix = 2
+    while (fs.existsSync(path.join(rootDir, safeId))) {
+      safeId = `${baseId}_${suffix++}`
+    }
+    const { dir } = getSceneDir(safeId)
+    const now = new Date().toISOString()
+    const raw: SceneProject = {
+      version: 1,
+      id: safeId,
+      name: input.name.trim() || '新建场景包',
+      stylePackId: input.stylePackId ?? null,
+      perspective: input.perspective || 'topdown_34',
+      aspectRatio: input.aspectRatio === '1:1' ? '1:1' : '16:9',
+      masterPrompt: input.masterPrompt || '',
+      tilePrompt: input.tilePrompt || '',
+      layers: [],
+      props: [],
+      lastAudit: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    return writeScene(dir, raw)
+  }
+
+  const updateScene = (id: string, patch: UpdateScenePatch): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const next: SceneProject = {
+      ...existing,
+      name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+      stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : existing.stylePackId,
+      perspective: patch.perspective ?? existing.perspective,
+      aspectRatio: patch.aspectRatio ?? existing.aspectRatio,
+      masterPrompt: patch.masterPrompt ?? existing.masterPrompt,
+      tilePrompt: patch.tilePrompt ?? existing.tilePrompt,
+      lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,
+      layers: patch.layers ?? existing.layers,
+    }
+    return writeScene(dir, next)
+  }
+
+  const deleteScene = (id: string): boolean => {
+    try {
+      const { dir } = getSceneDir(id)
+      if (!fs.existsSync(dir)) return false
+      fs.rmSync(dir, { recursive: true, force: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const saveSceneMaster = (
+    id: string,
+    imageDataUrl: string,
+    meta?: { masterPrompt?: string; aspectRatio?: SceneAspectRatio }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const rel = 'master.png'
+    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
+    return writeScene(dir, {
+      ...existing,
+      masterFile: rel,
+      masterPrompt: meta?.masterPrompt ?? existing.masterPrompt,
+      aspectRatio: meta?.aspectRatio ?? existing.aspectRatio,
+    })
+  }
+
+  const saveSceneTile = (
+    id: string,
+    imageDataUrl: string,
+    meta?: { tilePrompt?: string }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const rel = 'tile.png'
+    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
+    return writeScene(dir, {
+      ...existing,
+      tileFile: rel,
+      tilePrompt: meta?.tilePrompt ?? existing.tilePrompt,
+    })
+  }
+
+  const saveSceneLayers = (
+    id: string,
+    layersInput: Array<{
+      label: string
+      role: SceneLayerRole
+      isOpaque: boolean
+      transparentRatio: number
+      parallaxSpeed: number
+      inFrontOfCharacter: boolean
+      imageDataUrl: string
+    }>
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const layersDir = path.join(dir, 'layers')
+    if (fs.existsSync(layersDir)) {
+      fs.rmSync(layersDir, { recursive: true, force: true })
+    }
+    fs.mkdirSync(layersDir, { recursive: true })
+    const now = new Date().toISOString()
+    const savedLayers: SceneLayerAsset[] = layersInput.map((item, idx) => {
+      const layerId = `layer_${idx}`
+      const rel = `layers/${layerId}.png`
+      atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(item.imageDataUrl))
+      return {
+        id: layerId,
+        index: idx,
+        label: item.label,
+        role: item.role,
+        file: rel,
+        isOpaque: item.isOpaque,
+        transparentRatio: item.transparentRatio,
+        parallaxSpeed: item.parallaxSpeed,
+        visible: true,
+        inFrontOfCharacter: item.inFrontOfCharacter,
+        updatedAt: now,
+      }
+    })
+    return writeScene(dir, {
+      ...existing,
+      layers: savedLayers,
+    })
+  }
+
+  const saveSceneProp = (
+    id: string,
+    input: { name: string; prompt: string; imageDataUrl: string }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const propId = `prop_${Date.now().toString(36)}`
+    const rel = `props/${propId}.png`
+    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(input.imageDataUrl))
+    const prop: ScenePropCutout = {
+      id: propId,
+      name: input.name.trim() || '场景物件',
+      prompt: input.prompt.trim(),
+      file: rel,
+      createdAt: new Date().toISOString(),
+    }
+    return writeScene(dir, {
+      ...existing,
+      props: [prop, ...existing.props],
+    })
+  }
+
+  const deleteSceneProp = (id: string, propId: string): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const target = existing.props.find((p) => p.id === propId)
+    if (target) {
+      const targetPath = resolveSceneAssetPath(existing.id, target.file)
+      if (targetPath && fs.existsSync(targetPath)) {
+        fs.rmSync(targetPath, { force: true })
+      }
+    }
+    return writeScene(dir, {
+      ...existing,
+      props: existing.props.filter((p) => p.id !== propId),
+    })
+  }
+
+  const resolveSceneAssetPath = (id: string, relPath: string): string | null => {
+    try {
+      const { dir } = getSceneDir(id)
+      const cleaned = relPath.replace(/^\/+/, '')
+      if (!cleaned || cleaned.includes('..') || cleaned.includes('\\')) return null
+      const target = path.resolve(dir, cleaned)
+      if (!target.startsWith(`${dir}${path.sep}`)) return null
+      return target
+    } catch {
+      return null
+    }
+  }
+
+  const readSceneAssetDataUrl = (id: string, relPath: string): string | null => {
+    const filePath = resolveSceneAssetPath(id, relPath)
+    if (!filePath || !fs.existsSync(filePath)) return null
+    return `data:image/png;base64,${fs.readFileSync(filePath).toString('base64')}`
+  }
+
+  return {
+    listScenes,
+    loadScene,
+    createScene,
+    updateScene,
+    deleteScene,
+    saveSceneMaster,
+    saveSceneTile,
+    saveSceneLayers,
+    saveSceneProp,
+    deleteSceneProp,
+    resolveSceneAssetPath,
+    readSceneAssetDataUrl,
+  }
+}
+
+const defaultStore = createSceneStore()
+
+export const listScenes = defaultStore.listScenes
+export const loadScene = defaultStore.loadScene
+export const createScene = defaultStore.createScene
+export const updateScene = defaultStore.updateScene
+export const deleteScene = defaultStore.deleteScene
+export const saveSceneMaster = defaultStore.saveSceneMaster
+export const saveSceneTile = defaultStore.saveSceneTile
+export const saveSceneLayers = defaultStore.saveSceneLayers
+export const saveSceneProp = defaultStore.saveSceneProp
+export const deleteSceneProp = defaultStore.deleteSceneProp
+export const resolveSceneAssetPath = defaultStore.resolveSceneAssetPath
+export const readSceneAssetDataUrl = defaultStore.readSceneAssetDataUrl

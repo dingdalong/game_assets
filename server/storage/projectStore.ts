@@ -335,12 +335,14 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         },
         lastOpenedProjectId: parsed.lastOpenedProjectId ?? null,
         lastOpenedStylePackId: parsed.lastOpenedStylePackId ?? null,
+        lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
       }
     } catch {
       return {
         defaultSyncExport: { ...DEFAULT_SYNC_EXPORT_CONFIG },
         lastOpenedProjectId: null,
         lastOpenedStylePackId: null,
+        lastOpenedSceneId: null,
       }
     }
   }
@@ -364,6 +366,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         patch.lastOpenedStylePackId !== undefined
           ? patch.lastOpenedStylePackId
           : current.lastOpenedStylePackId,
+      lastOpenedSceneId:
+        patch.lastOpenedSceneId !== undefined
+          ? patch.lastOpenedSceneId
+          : current.lastOpenedSceneId,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
     return next

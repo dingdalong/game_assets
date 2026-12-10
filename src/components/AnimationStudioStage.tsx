@@ -123,6 +123,7 @@ interface AnimationStudioStageProps {
   /** Directions with real animation (including mirror_5 mirrors) for `activeAction` */
   activeAnimatedDirs: Direction8[]
   extraExportActions?: ExportActionPayload[]
+  customSceneTiles?: { id: string; name: string; tileUrl: string }[]
   characterName: string
   bible: CharacterBible | null
   chromaHex: ChromaKeyColor
@@ -425,6 +426,7 @@ export function AnimationStudioStage({
   previewPools,
   activeAnimatedDirs,
   extraExportActions = [],
+  customSceneTiles = [],
   characterName,
   bible,
   chromaHex,
@@ -541,6 +543,8 @@ export function AnimationStudioStage({
     return Math.max(1, Math.round(logicalMult * arenaDpr))
   }
   const [theme, setTheme] = useState<ArenaTheme>('meadow')
+  const [customTileUrl, setCustomTileUrl] = useState<string | null>(null)
+  const [loadedCustomTileImg, setLoadedCustomTileImg] = useState<HTMLImageElement | null>(null)
   const [scale, setScale] = useState<number>(() => defaultArenaScale(frameSize, isHdSmooth))
   const [showShadow, setShowShadow] = useState(true)
   const [showHitbox, setShowHitbox] = useState(false)
@@ -566,6 +570,26 @@ export function AnimationStudioStage({
     setScale(defaultArenaScale(frameSize, isHdSmooth))
   }, [frameSize, isHdSmooth])
 
+  useEffect(() => {
+    if (!customTileUrl) {
+      setLoadedCustomTileImg(null)
+      return
+    }
+    let cancelled = false
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      if (!cancelled) setLoadedCustomTileImg(img)
+    }
+    img.onerror = () => {
+      if (!cancelled) setLoadedCustomTileImg(null)
+    }
+    img.src = customTileUrl
+    return () => {
+      cancelled = true
+    }
+  }, [customTileUrl])
+
   // Pre-render static sandbox arena background once per theme
   const arenaBgCanvas = useMemo(() => {
     const w = 640
@@ -574,6 +598,16 @@ export function AnimationStudioStage({
     bg.width = w
     bg.height = h
     const ctx = bg.getContext('2d')!
+    if (customTileUrl && loadedCustomTileImg) {
+      const tileSize = 128
+      ctx.imageSmoothingEnabled = isHdSmooth
+      for (let y = 0; y < h; y += tileSize) {
+        for (let x = 0; x < w; x += tileSize) {
+          ctx.drawImage(loadedCustomTileImg, x, y, tileSize, tileSize)
+        }
+      }
+      return bg
+    }
     if (theme === 'meadow') {
       ctx.fillStyle = '#2d4c2b'
       ctx.fillRect(0, 0, w, h)
@@ -639,7 +673,7 @@ export function AnimationStudioStage({
       }
     }
     return bg
-  }, [theme])
+  }, [theme, customTileUrl, loadedCustomTileImg, isHdSmooth])
 
   // Pre-convert active action frames and 3-state preview pools to offscreen canvases
   // (deduplicates repeated static 8-dir fallback buffers via Map so idle/missing pools stay < 1ms)
@@ -2591,15 +2625,34 @@ export function AnimationStudioStage({
                         <button
                           key={t.id}
                           type="button"
-                          aria-pressed={theme === t.id}
-                          onClick={() => setTheme(t.id)}
+                          aria-pressed={!customTileUrl && theme === t.id}
+                          onClick={() => {
+                            setCustomTileUrl(null)
+                            setTheme(t.id)
+                          }}
                           className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition-colors duration-150 ${
-                            theme === t.id
+                            !customTileUrl && theme === t.id
                               ? 'border-cyan-400/60 bg-cyan-500/18 text-cyan-200'
                               : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
                           }`}
                         >
                           {t.label}
+                        </button>
+                      ))}
+                      {customSceneTiles.map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          aria-pressed={customTileUrl === st.tileUrl}
+                          onClick={() => setCustomTileUrl(st.tileUrl)}
+                          title={`使用场景工坊生成的无缝地砖：${st.name}`}
+                          className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition-colors duration-150 ${
+                            customTileUrl === st.tileUrl
+                              ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-100'
+                              : 'border-emerald-800/50 bg-[#111622] text-emerald-300/80 hover:border-emerald-500/60 hover:text-emerald-200'
+                          }`}
+                        >
+                          实景·{st.name.slice(0, 6)}
                         </button>
                       ))}
                     </div>

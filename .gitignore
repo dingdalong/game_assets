@@ -6,6 +6,7 @@ dist/
 projects/
 styles/
 modular/
+scenes/
 library/
 .cache/
 .agents/experience/
