@@ -705,48 +705,15 @@ export function ConceptStage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div
-                role="tablist"
-                aria-label="预览模式"
-                className="flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'pixel'}
-                  onClick={() => setViewMode('pixel')}
-                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    viewMode === 'pixel'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {smooth ? '高清 2D 成品' : '像素成品'}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'raw'}
-                  onClick={() => setViewMode('raw')}
-                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    viewMode === 'raw'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  AI 原图
-                </button>
-              </div>
-
               {onOpenBibleModal && (
                 <button
                   type="button"
                   onClick={onOpenBibleModal}
-                  title="查看、手改或让 AI 看图重写角色设定稿（用于锁定第 2、3 步的服装/装备/配色一致性）"
+                  title="查看、手改或让 AI 看图重写角色一致性描述（用于锁定第 2、3 步的服装/装备/左右手与配色一致性）"
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
                 >
                   <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                  <span>AI 设定稿</span>
+                  <span>一致性描述</span>
                   {bible && bible.colorPalette.length > 0 && (
                     <span className="hidden items-center gap-0.5 sm:inline-flex" aria-hidden="true">
                       {bible.colorPalette.slice(0, 3).map((hex, idx) => (
@@ -783,72 +750,117 @@ export function ConceptStage({
           {/* Canvas Preview Stage */}
           <div className="relative flex min-h-[320px] items-center justify-center rounded-lg border border-slate-800 pixel-checker p-6">
             {hasMaster ? (
-              viewMode === 'pixel' && processedMaster ? (
-                <div className="flex flex-col items-center gap-3">
-                  <PixelCanvas
-                    buffer={processedMaster}
-                    displaySize={previewDisplaySize}
-                    showGrid={!smooth && processedMaster.width <= 48}
-                    showBaseline
-                    footMarginPx={smooth && processedMaster.width >= 256 ? 4 : 2}
-                    smooth={smooth}
-                    className="rounded-lg border border-white/10 shadow-xl"
-                  />
-                  <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
-                    <span>
-                      后期输出 {processedMaster.width}×{processedMaster.height}px RGBA
-                    </span>
-                    {smooth && previewScaleRatio > 1.15 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className="rounded bg-amber-500/12 px-1.5 py-0.5 font-sans text-[10px] text-amber-200"
-                          title={`当前预览框在你的屏幕上占 ${previewPhysicalPx}×${previewPhysicalPx} 物理像素（把 ${processedMaster.width}px 图放大了 ${previewScaleRatio.toFixed(1)}×）；点下方「1:1 实寸」可按 1 图片像素 = 1 屏幕物理像素查看`}
-                        >
-                          物理放大 {previewScaleRatio.toFixed(1)}×
-                        </span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1.5">
-                      {rawMasterHasAlpha ? (
-                        <span className="text-emerald-300">
-                          AI 原图 {rawMasterSizeText || ''} 原生透明底
-                        </span>
-                      ) : (
+              <div className="flex flex-col items-center gap-3">
+                {viewMode === 'pixel' && processedMaster ? (
+                  <>
+                    <PixelCanvas
+                      buffer={processedMaster}
+                      displaySize={previewDisplaySize}
+                      showGrid={!smooth && processedMaster.width <= 48}
+                      showBaseline
+                      footMarginPx={smooth && processedMaster.width >= 256 ? 4 : 2}
+                      smooth={smooth}
+                      className="rounded-lg border border-white/10 shadow-xl"
+                    />
+                    <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                      <span>
+                        后期输出 {processedMaster.width}×{processedMaster.height}px RGBA
+                      </span>
+                      {smooth && previewScaleRatio > 1.15 && (
                         <>
-                          AI 原图 {rawMasterSizeText || ''} 纯色幕
+                          <span aria-hidden="true">·</span>
                           <span
-                            className="inline-block h-2.5 w-2.5 rounded-xs border border-white/25"
-                            style={{ backgroundColor: chromaHex }}
-                            aria-hidden="true"
-                          />
-                          {chromaHex}
+                            className="rounded bg-amber-500/12 px-1.5 py-0.5 font-sans text-[10px] text-amber-200"
+                            title={`当前预览框在你的屏幕上占 ${previewPhysicalPx}×${previewPhysicalPx} 物理像素（把 ${processedMaster.width}px 图放大了 ${previewScaleRatio.toFixed(1)}×）；点下方「1:1 实寸」可按 1 图片像素 = 1 屏幕物理像素查看`}
+                          >
+                            物理放大 {previewScaleRatio.toFixed(1)}×
+                          </span>
                         </>
                       )}
-                    </span>
-                    {demoMode && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[11px] text-emerald-300">
-                          实图范例预览
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        {rawMasterHasAlpha ? (
+                          <span className="text-emerald-300">
+                            AI 原图 {rawMasterSizeText || ''} 原生透明底
+                          </span>
+                        ) : (
+                          <>
+                            AI 原图 {rawMasterSizeText || ''} 纯色幕
+                            <span
+                              className="inline-block h-2.5 w-2.5 rounded-xs border border-white/25"
+                              style={{ backgroundColor: chromaHex }}
+                              aria-hidden="true"
+                            />
+                            {chromaHex}
+                          </>
+                        )}
+                      </span>
+                      {demoMode && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[11px] text-emerald-300">
+                            实图范例预览
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  rawMasterDataUrl && (
+                    <>
+                      <img
+                        src={rawMasterDataUrl}
+                        alt="AI 原始定妆图"
+                        width={288}
+                        height={288}
+                        className={`max-h-[288px] w-auto rounded-lg border border-white/10 object-contain shadow-xl ${smooth ? '' : 'pixel-crisp'}`}
+                      />
+                      <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-300 tabular-nums">
+                        <span className="text-cyan-300">
+                          AI 原图分辨率 {rawMasterSizeText || '未知'}
                         </span>
-                      </>
-                    )}
-                  </div>
+                        <span aria-hidden="true" className="text-slate-600">
+                          ·
+                        </span>
+                        <span>PNG</span>
+                        {rawMasterBytes !== null && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-600">
+                              ·
+                            </span>
+                            <span>约 {formatBytesApprox(rawMasterBytes)}</span>
+                          </>
+                        )}
+                        <span aria-hidden="true" className="text-slate-600">
+                          ·
+                        </span>
+                        {rawMasterHasAlpha ? (
+                          <span className="text-emerald-300">Nano Banana 3 原生透明底 (RGBA)</span>
+                        ) : (
+                          <span className="text-slate-400">
+                            旧纯色幕 ({chromaHex})，点重新生成可出透明底
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )
+                )}
 
-                  {/* Decoupled Post-Processing Output Size Bar (Strictly local $0, never touches AI generation config!) */}
-                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-800/90 bg-[#0D111A]/90 px-3 py-1.5">
-                    <span className="text-[11px] text-slate-400">
-                      后期输出尺寸 <span className="text-slate-500">(本地实时·$0)</span>
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {postSizeOptions.map((sz) => (
+                {/* Unified Post-Processing Output Size & Raw Master Preview Bar (Strictly local $0) */}
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-800/90 bg-[#0D111A]/90 px-3 py-1.5">
+                  <span className="text-[11px] text-slate-400">
+                    后期输出尺寸 <span className="text-slate-500">(本地实时·$0)</span>
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {postSizeOptions.map((sz) => {
+                      const active = viewMode === 'pixel' && processConfig.targetSize === sz
+                      return (
                         <button
                           key={sz}
                           type="button"
-                          aria-pressed={processConfig.targetSize === sz}
-                          onClick={() =>
+                          aria-pressed={active}
+                          onClick={() => {
+                            setViewMode('pixel')
                             onProcessConfigChange({
                               ...processConfig,
                               targetSize: sz,
@@ -858,9 +870,9 @@ export function ConceptStage({
                                   ? Math.max(processConfig.maxColors, 40)
                                   : Math.min(processConfig.maxColors, 24),
                             })
-                          }
+                          }}
                           className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors duration-150 ${
-                            processConfig.targetSize === sz
+                            active
                               ? postIsHdSmooth
                                 ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-200'
                                 : 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
@@ -869,8 +881,25 @@ export function ConceptStage({
                         >
                           {sz}px
                         </button>
-                      ))}
-                    </div>
+                      )
+                    })}
+                    {rawMasterDataUrl && (
+                      <button
+                        type="button"
+                        aria-pressed={viewMode === 'raw'}
+                        onClick={() => setViewMode('raw')}
+                        title={`查看未缩放的 AI 原始定妆底片${rawMasterSizeText ? `（${rawMasterSizeText}）` : ''}，不修改后期输出尺寸设置`}
+                        className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ${
+                          viewMode === 'raw'
+                            ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
+                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        原图
+                      </button>
+                    )}
+                  </div>
+                  {viewMode === 'pixel' && (
                     <div
                       role="group"
                       aria-label="预览比例"
@@ -911,48 +940,9 @@ export function ConceptStage({
                         {smooth ? '适应框' : '整数放大'}
                       </button>
                     </div>
-                  </div>
+                  )}
                 </div>
-              ) : (
-                rawMasterDataUrl && (
-                  <div className="flex flex-col items-center gap-3">
-                    <img
-                      src={rawMasterDataUrl}
-                      alt="AI 原始定妆图"
-                      width={288}
-                      height={288}
-                      className={`max-h-[288px] w-auto rounded-lg border border-white/10 object-contain shadow-xl ${smooth ? '' : 'pixel-crisp'}`}
-                    />
-                    <div className="flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-800/90 bg-[#0D111A]/90 px-3 py-1.5 font-mono text-[11px] text-slate-300 tabular-nums">
-                      <span className="text-cyan-300">
-                        AI 原图分辨率 {rawMasterSizeText || '未知'}
-                      </span>
-                      <span aria-hidden="true" className="text-slate-600">
-                        ·
-                      </span>
-                      <span>PNG</span>
-                      {rawMasterBytes !== null && (
-                        <>
-                          <span aria-hidden="true" className="text-slate-600">
-                            ·
-                          </span>
-                          <span>约 {formatBytesApprox(rawMasterBytes)}</span>
-                        </>
-                      )}
-                      <span aria-hidden="true" className="text-slate-600">
-                        ·
-                      </span>
-                      {rawMasterHasAlpha ? (
-                        <span className="text-emerald-300">Nano Banana 3 原生透明底 (RGBA)</span>
-                      ) : (
-                        <span className="text-slate-400">
-                          旧纯色幕 ({chromaHex})，点重新生成可出透明底
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )
-              )
+              </div>
             ) : (
               <div className="flex flex-col items-center gap-2.5 text-center">
                 <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-800 bg-[#0D111A]">

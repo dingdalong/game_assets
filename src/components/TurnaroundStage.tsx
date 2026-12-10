@@ -244,11 +244,11 @@ export function TurnaroundStage({
               <button
                 type="button"
                 onClick={onOpenBibleModal}
-                title="查看、手改或让 AI 看图重写角色设定稿（控制 8 方位外观一致性）"
+                title="查看、手改或让 AI 看图重写角色一致性描述（控制 8 方位外观与左右手一致性）"
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
               >
                 <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                <span>AI 设定稿</span>
+                <span>一致性描述</span>
               </button>
             )}
 

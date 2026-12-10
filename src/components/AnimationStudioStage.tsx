@@ -1563,11 +1563,11 @@ export function AnimationStudioStage({
                   <button
                     type="button"
                     onClick={onOpenBibleModal}
-                    title="查看、手改或让 AI 看图重写角色设定稿（控制动作与服装一致性）"
+                    title="查看、手改或让 AI 看图重写角色一致性描述（控制动作与服装左右手一致性）"
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-800 bg-[#0D111A] px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors duration-150 hover:border-amber-400/50 hover:text-amber-100"
                   >
                     <Palette className="h-3 w-3 text-amber-400" aria-hidden="true" />
-                    <span>AI 设定稿</span>
+                    <span>一致性描述</span>
                   </button>
                 )}
               </div>

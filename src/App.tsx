@@ -1296,7 +1296,7 @@ export default function App() {
     }
 
     setBusy(true)
-    setBusyLabel('Gemini 4 编排设定卡 → Nano Banana 3 生成原生透明底定妆...')
+    setBusyLabel('Gemini 4 编排一致性描述 → Nano Banana 3 生成 0° 标准透明底定妆 → 看图锁定左右侧...')
     try {
       const res = await apiGenerateMaster({ config, models })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)

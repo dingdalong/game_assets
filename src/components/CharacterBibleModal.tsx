@@ -99,10 +99,10 @@ export function CharacterBibleModal({
             </div>
             <div className="min-w-0">
               <h2 id="bible-modal-title" className="text-sm font-semibold text-white">
-                AI 一致性设定稿（后续防走样提示词）
+                一致性描述（防后续走样与左右拿反）
               </h2>
               <p className="mt-0.5 text-[11px] text-slate-400">
-                第 2 步转 8 方位、第 3 步生动作都会读这份设定稿来锁定正/侧/背细节与配色
+                第 2 步转 8 方位、第 3 步生动作都会读这份一致性描述来锁定正/侧/背细节、左右手与配色
               </p>
             </div>
           </div>
@@ -114,10 +114,10 @@ export function CharacterBibleModal({
               onClick={() => void onRegenerateBible()}
               title={
                 demoMode
-                  ? '切到顶部「AI 实时」模式后可让 AI 重写设定稿'
+                  ? '切到顶部「AI 实时」模式后可让 AI 重写一致性描述'
                   : hasMasterImage
-                    ? '调用 Gemini 4 观察当前正面定妆图，重新提炼正/侧/背一致性设定稿（预估 <$0.01）'
-                    : '调用 Gemini 4 按角色描述重新生成设定稿（预估 <$0.01）'
+                    ? '调用 Gemini 4 观察当前正面定妆图，重新提炼正/侧/背与左右侧一致性描述（预估 <$0.01）'
+                    : '调用 Gemini 4 按角色描述重新生成一致性描述（预估 <$0.01）'
               }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -135,8 +135,8 @@ export function CharacterBibleModal({
                         ? 'AI 看图重写'
                         : 'AI 看图重写 (<$0.01)'
                       : demoMode
-                        ? 'AI 重写设定稿'
-                        : 'AI 重写设定稿 (<$0.01)'}
+                        ? 'AI 生成描述'
+                        : 'AI 生成描述 (<$0.01)'}
                   </span>
                 </>
               )}
@@ -145,7 +145,7 @@ export function CharacterBibleModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭设定稿窗口"
+              aria-label="关闭一致性描述窗口"
               className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition-colors duration-150 hover:bg-slate-800 hover:text-white"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -157,19 +157,19 @@ export function CharacterBibleModal({
         <div className="studio-scroll flex-1 space-y-4 overflow-y-auto p-5">
           {/* Plain-Language Scope Banner */}
           <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-slate-300">
-            <span className="font-semibold text-cyan-200">什么时候生效？</span>
-            修改这里的条目不会重画现有定妆图，而是立即用于下一步「8 向锚点」「动画生成」以及下次重新生成。如果你刚对正面图做过「局部微调」（例如改了披风颜色），点右上角
+            <span className="font-semibold text-cyan-200">什么时候更新与生效？</span>
+            每次点「生成/重新生成正面定妆」或「局部微调」后，系统都会自动看图同步这份一致性描述；手动修改条目不会重画现有定妆图，而是立即用于下一步「8 向锚点」与「动画生成」。历史老角色可点右上角
             <span className="mx-1 font-semibold text-cyan-200">AI 看图重写</span>
-            就能让设定稿同步最新画面。
+            一键补齐。
           </div>
 
           {!bible ? (
             <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-800 bg-[#0D111A] p-8 text-center">
               <Sparkles className="h-6 w-6 text-slate-500" aria-hidden="true" />
               <div className="space-y-1">
-                <p className="text-xs font-medium text-slate-200">当前角色还没有 AI 设定稿</p>
+                <p className="text-xs font-medium text-slate-200">当前角色还没有一致性描述</p>
                 <p className="text-[11px] text-slate-400">
-                  生成正面定妆图时会自动生成一份，或者点右上角「AI 重写设定稿」立刻生成。
+                  生成正面定妆图时会自动同步生成，或者点右上角「AI 生成描述」立刻生成。
                 </p>
               </div>
             </div>
