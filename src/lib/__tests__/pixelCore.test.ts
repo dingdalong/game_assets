@@ -2601,4 +2601,126 @@ Frame Time: 0.1
     expect(getOpaqueBBox(hdRes.frames[0])).not.toBeNull()
     expect(Array.from(src.data)).toEqual(Array.from(snapshot))
   })
+
+  it('builds Prop & Icon Workshop prompts (world/inventory/skill/variant), packs icon atlases, and persists PropStore safely', async () => {
+    const {
+      buildWorldPropPrompt,
+      buildInventoryIconPrompt,
+      buildSkillIconPrompt,
+      buildPropStateVariantPrompt,
+    } = await import('../../../server/services/propDirector')
+    const { createPropStore, sanitizePropId } = await import('../../../server/storage/propStore')
+    const { computeIconAtlasLayout } = await import('../iconExport')
+
+    const stylePack = {
+      version: 1 as const,
+      id: 'style_prop_test',
+      name: '青翠手绘奇幻',
+      status: 'locked' as const,
+      fusion: { ...DEFAULT_STYLE_FUSION, artRoute: 'hd_2d' as const },
+      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, perspective: 'topdown_34' as const },
+      bible: {
+        ...buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
+        excludedContentTags: ['blonde valkyrie hair', 'crimson knight cape'],
+      },
+      benchmarks: {},
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+
+    // 1. Category-differentiated prompts + anti-copy firewall
+    const worldPrompt = buildWorldPropPrompt({
+      prompt: '符文秘银宝箱（关闭状态）',
+      paletteNote: '深胡桃木与冷银',
+      stylePack,
+    })
+    expect(worldPrompt).toContain('WORLD PICKUP / INTERACTABLE MAP PROP')
+    expect(worldPrompt).toContain('ZERO cast ground shadow')
+    expect(worldPrompt).toContain('blonde valkyrie hair')
+
+    const invPrompt = buildInventoryIconPrompt({
+      prompt: '绯红生命药剂瓶',
+      stylePack,
+    })
+    expect(invPrompt).toContain('ONE-FEATURE RULE')
+    expect(invPrompt).toContain('32×32px')
+    expect(invPrompt).toContain('MODULAR FRAME SEPARATION')
+
+    const skillFullPrompt = buildSkillIconPrompt({
+      prompt: '炽焰弧光斩',
+      framing: 'full_bleed',
+      stylePack,
+    })
+    expect(skillFullPrompt).toContain('FULL-BLEED SQUARE SKILL TILE')
+
+    const skillEmblemPrompt = buildSkillIconPrompt({
+      prompt: '圣光庇护盾',
+      framing: 'transparent_emblem',
+      stylePack,
+    })
+    expect(skillEmblemPrompt).toContain('TRANSPARENT SKILL / BUFF EMBLEM')
+
+    const variantPrompt = buildPropStateVariantPrompt({
+      category: 'world_prop',
+      framing: 'transparent_emblem',
+      variantPrompt: '宝箱盖子完全打开并溢出温暖金光',
+      stylePack,
+    })
+    expect(variantPrompt).toContain('PIXEL-ALIGNED PROP / ICON STATE VARIANT')
+    expect(variantPrompt).toContain('ZERO jumping or size drift')
+
+    // 2. Deterministic icon atlas layout packing (non-overlapping cells + 2px padding)
+    const layout = computeIconAtlasLayout(['potion', 'chest', 'key', 'shield', 'scroll'], 64, 2)
+    expect(layout.cols).toBe(3)
+    expect(layout.rows).toBe(2)
+    expect(layout.sheetWidth).toBe(3 * 66 + 2)
+    expect(layout.sheetHeight).toBe(2 * 66 + 2)
+    expect(layout.frames.potion.frame).toEqual({ x: 2, y: 2, w: 64, h: 64 })
+    expect(layout.frames.shield.frame).toEqual({ x: 2, y: 68, w: 64, h: 64 })
+    expect(layout.frames.scroll.frame).toEqual({ x: 68, y: 68, w: 64, h: 64 })
+
+    // 3. Local folder PropStore CRUD, variants, and path traversal guard
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-props-'))
+    try {
+      const store = createPropStore(tmpDir)
+      const png = new PNG({ width: 16, height: 16 })
+      png.data.fill(255)
+      const dummyUrl = `data:image/png;base64,${PNG.sync.write(png).toString('base64')}`
+
+      expect(sanitizePropId('../evil/Chest!!')).toBe('evil_chest')
+
+      const created = store.createProp({
+        name: '符文秘银宝箱',
+        category: 'world_prop',
+        rarityHint: 'epic',
+        prompt: '奇幻银边宝箱',
+        stylePackId: stylePack.id,
+        imageDataUrl: dummyUrl,
+      })
+      expect(created.imageUrl).toContain(`/api/props/${created.id}/asset/base.png`)
+      expect(store.listProps()).toHaveLength(1)
+      expect(store.resolveAssetPath(created.id, '../secret.json')).toBeNull()
+      expect(store.resolveAssetPath(created.id, 'base.png')).not.toBeNull()
+
+      const withVar = store.addVariant(created.id, {
+        label: '打开态',
+        prompt: '盖子打开散发金光',
+        imageDataUrl: dummyUrl,
+      })
+      expect(withVar.variants).toHaveLength(1)
+      expect(withVar.variants[0].imageUrl).toContain('/variants/')
+
+      const renamed = store.updateProp(created.id, { name: '秘银宝藏箱', rarityHint: 'legendary' })
+      expect(renamed.name).toBe('秘银宝藏箱')
+      expect(renamed.rarityHint).toBe('legendary')
+
+      const afterDelVar = store.deleteVariant(created.id, withVar.variants[0].id)
+      expect(afterDelVar.variants).toHaveLength(0)
+
+      store.deleteProp(created.id)
+      expect(store.listProps()).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

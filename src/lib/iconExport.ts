@@ -1,9 +1,11 @@
 /**
- * Zero-cost local RPG Equipment Icon renderer & exporter (`$0`).
- * Tightly crops transparent margins of any standalone modular equipment PNG,
- * centers it with clean breathing padding inside a square icon canvas (`32/64/128/256/1024px`),
- * optionally composites an RPG rarity slot frame, and exports crisp lossless PNGs.
+ * Zero-cost local RPG Prop, Equipment & Skill Icon renderer & atlas exporter (`$0`).
+ * Shared across Phase 2 (`体模与装扮`) and Phase 4 (`道具与图标工坊`) so every item icon
+ * follows identical tight-alpha centering, rarity framing, silhouette QA, and atlas packing rules.
  */
+
+import JSZip from 'jszip'
+import type { SyncExportFilePayload } from '@shared/types'
 
 export type IconRarityFrame = 'none' | 'common' | 'rare' | 'epic' | 'legendary'
 export type IconExportSize = 32 | 64 | 128 | 256 | 1024
@@ -184,23 +186,161 @@ function getCachedIconSource(
   return task
 }
 
+export interface IconAtlasFrameRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface IconAtlasLayout {
+  cols: number
+  rows: number
+  cellSize: number
+  paddingPx: number
+  sheetWidth: number
+  sheetHeight: number
+  frames: Record<
+    string,
+    {
+      frame: IconAtlasFrameRect
+      sourceSize: { w: number; h: number }
+      trimmed: false
+      rotated: false
+    }
+  >
+}
+
 /**
- * Render an equipment image into a crisp square icon PNG data URL (`32/64/128/256/1024px`)
- * with tight alpha centering and optional RPG rarity frame.
+ * Pure deterministic grid atlas packer for RPG icon sheets (TexturePacker / Godot / Unity compatible).
  */
-export async function renderEquipmentIconDataUrl(params: {
+export function computeIconAtlasLayout(
+  ids: readonly string[],
+  cellSize: number,
+  paddingPx = 2
+): IconAtlasLayout {
+  const count = Math.max(1, ids.length)
+  const cols = Math.max(1, Math.ceil(Math.sqrt(count)))
+  const rows = Math.max(1, Math.ceil(count / cols))
+  const pad = Math.max(0, Math.round(paddingPx))
+  const stride = cellSize + pad
+  const sheetWidth = cols * stride + pad
+  const sheetHeight = rows * stride + pad
+
+  const frames: IconAtlasLayout['frames'] = {}
+  ids.forEach((id, idx) => {
+    const col = idx % cols
+    const row = Math.floor(idx / cols)
+    frames[id] = {
+      frame: {
+        x: pad + col * stride,
+        y: pad + row * stride,
+        w: cellSize,
+        h: cellSize,
+      },
+      sourceSize: { w: cellSize, h: cellSize },
+      trimmed: false,
+      rotated: false,
+    }
+  })
+
+  return { cols, rows, cellSize, paddingPx: pad, sheetWidth, sheetHeight, frames }
+}
+
+export interface RenderIconParams {
   imageUrl: string
   size: IconExportSize
   rarity?: IconRarityFrame
   pixelCrisp?: boolean
   paddingRatio?: number
-}): Promise<string> {
+  /** Full-bleed opaque skill icon: clips cleanly inside the rounded slot instead of shrinking */
+  fullBleed?: boolean
+  /** AAA Black-Fill Silhouette Blind Test: fills opaque silhouette solid black over light paper */
+  silhouetteMode?: boolean
+}
+
+function drawRarityFrameBackground(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  frameMeta: (typeof ICON_RARITY_FRAMES)[number]
+) {
+  const radius = Math.max(2, Math.round(size * 0.12))
+  const grad = ctx.createLinearGradient(0, 0, 0, size)
+  grad.addColorStop(0, frameMeta.bgStart)
+  grad.addColorStop(1, frameMeta.bgEnd)
+  ctx.fillStyle = grad
+  ctx.beginPath()
+  ctx.roundRect(1, 1, size - 2, size - 2, radius)
+  ctx.fill()
+
+  const radial = ctx.createRadialGradient(
+    size * 0.5,
+    size * 0.45,
+    size * 0.05,
+    size * 0.5,
+    size * 0.5,
+    size * 0.52
+  )
+  radial.addColorStop(0, frameMeta.glow)
+  radial.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = radial
+  ctx.fillRect(1, 1, size - 2, size - 2)
+}
+
+function drawRarityFrameBorder(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  frameMeta: (typeof ICON_RARITY_FRAMES)[number]
+) {
+  const radius = Math.max(2, Math.round(size * 0.12))
+  const lw = Math.max(1, Math.round(size / 32))
+  ctx.strokeStyle = frameMeta.border
+  ctx.lineWidth = lw
+  ctx.beginPath()
+  ctx.roundRect(lw / 2, lw / 2, size - lw, size - lw, radius)
+  ctx.stroke()
+
+  // Colorblind-safe geometric corner accents for Epic & Legendary tiers
+  if (size >= 48 && (frameMeta.id === 'epic' || frameMeta.id === 'legendary')) {
+    const pip = Math.max(2, Math.round(size * 0.06))
+    const inset = lw + Math.max(2, Math.round(size * 0.04))
+    ctx.fillStyle = frameMeta.border
+    const corners = [
+      [inset, inset],
+      [size - inset - pip, inset],
+      [inset, size - inset - pip],
+      [size - inset - pip, size - inset - pip],
+    ]
+    for (const [cx, cy] of corners) {
+      if (frameMeta.id === 'legendary') {
+        const half = pip / 2
+        ctx.beginPath()
+        ctx.moveTo(cx + half, cy - 1)
+        ctx.lineTo(cx + pip + 1, cy + half)
+        ctx.lineTo(cx + half, cy + pip + 1)
+        ctx.lineTo(cx - 1, cy + half)
+        ctx.closePath()
+        ctx.fill()
+      } else {
+        ctx.fillRect(cx, cy, pip, pip)
+      }
+    }
+  }
+}
+
+/**
+ * Render an equipment/prop/skill image into a crisp square `<canvas>` (`32/64/128/256/1024px`)
+ * with tight alpha centering, optional RPG rarity frame, full-bleed skill clipping, or AAA silhouette test.
+ */
+export async function renderEquipmentIconCanvas(params: RenderIconParams): Promise<HTMLCanvasElement> {
   const {
     imageUrl,
     size,
     rarity = 'none',
     pixelCrisp = false,
     paddingRatio = 0.1,
+    fullBleed = false,
+    silhouetteMode = false,
   } = params
 
   // Preview sizes (`32/64/128/256`) share a single cached 256px scan (16× fewer pixels than 1024px);
@@ -214,70 +354,252 @@ export async function renderEquipmentIconDataUrl(params: {
   const ctx = out.getContext('2d')!
 
   const frameMeta = ICON_RARITY_FRAMES.find((f) => f.id === rarity)
-  if (frameMeta && frameMeta.id !== 'none') {
-    const radius = Math.max(2, Math.round(size * 0.12))
-    const grad = ctx.createLinearGradient(0, 0, 0, size)
-    grad.addColorStop(0, frameMeta.bgStart)
-    grad.addColorStop(1, frameMeta.bgEnd)
-    ctx.fillStyle = grad
+  const radius = Math.max(2, Math.round(size * 0.12))
+
+  if (silhouetteMode) {
+    // High-contrast light neutral test paper so solid black silhouette jumps immediately at 32px
+    ctx.fillStyle = '#E2E8F0'
     ctx.beginPath()
-    ctx.roundRect(1, 1, size - 2, size - 2, radius)
+    ctx.roundRect(0, 0, size, size, radius)
     ctx.fill()
 
-    // Subtle centered radial glow behind item silhouette
-    const radial = ctx.createRadialGradient(
-      size * 0.5,
-      size * 0.45,
-      size * 0.05,
-      size * 0.5,
-      size * 0.5,
-      size * 0.52
-    )
-    radial.addColorStop(0, frameMeta.glow)
-    radial.addColorStop(1, 'rgba(0,0,0,0)')
-    ctx.fillStyle = radial
-    ctx.fillRect(1, 1, size - 2, size - 2)
+    const sil = document.createElement('canvas')
+    sil.width = size
+    sil.height = size
+    const sctx = sil.getContext('2d')!
+    sctx.imageSmoothingEnabled = !pixelCrisp
+    if (!pixelCrisp) sctx.imageSmoothingQuality = 'high'
 
-    ctx.strokeStyle = frameMeta.border
-    ctx.lineWidth = Math.max(1, Math.round(size / 32))
-    ctx.beginPath()
-    ctx.roundRect(
-      ctx.lineWidth / 2,
-      ctx.lineWidth / 2,
-      size - ctx.lineWidth,
-      size - ctx.lineWidth,
-      radius
-    )
-    ctx.stroke()
+    if (fullBleed) {
+      // For opaque full-bleed skill icons, threshold luminance to inspect dominant bright focal shape
+      sctx.drawImage(srcCanvas, 0, 0, size, size)
+      const data = sctx.getImageData(0, 0, size, size)
+      const px = data.data
+      for (let i = 0; i < px.length; i += 4) {
+        const lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]
+        const on = px[i + 3] >= 32 && lum >= 105
+        px[i] = on ? 11 : 226
+        px[i + 1] = on ? 14 : 232
+        px[i + 2] = on ? 20 : 240
+        px[i + 3] = 255
+      }
+      sctx.putImageData(data, 0, 0)
+      ctx.save()
+      ctx.beginPath()
+      ctx.roundRect(0, 0, size, size, radius)
+      ctx.clip()
+      ctx.drawImage(sil, 0, 0)
+      ctx.restore()
+    } else {
+      const rect = computeCenteredSquareIconRect(bounds, size, paddingRatio)
+      sctx.drawImage(
+        srcCanvas,
+        bounds.minX,
+        bounds.minY,
+        bounds.width,
+        bounds.height,
+        rect.dx,
+        rect.dy,
+        rect.dw,
+        rect.dh
+      )
+      sctx.globalCompositeOperation = 'source-in'
+      sctx.fillStyle = '#0B0E14'
+      sctx.fillRect(0, 0, size, size)
+      ctx.drawImage(sil, 0, 0)
+    }
+    return out
   }
 
-  const rect = computeCenteredSquareIconRect(bounds, size, paddingRatio)
+  if (frameMeta && frameMeta.id !== 'none' && !fullBleed) {
+    drawRarityFrameBackground(ctx, size, frameMeta)
+  }
+
   ctx.imageSmoothingEnabled = !pixelCrisp
   if (!pixelCrisp) {
     ctx.imageSmoothingQuality = 'high'
   }
-  ctx.drawImage(
-    srcCanvas,
-    bounds.minX,
-    bounds.minY,
-    bounds.width,
-    bounds.height,
-    rect.dx,
-    rect.dy,
-    rect.dw,
-    rect.dh
-  )
 
-  return out.toDataURL('image/png')
+  if (fullBleed) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect(1, 1, size - 2, size - 2, radius)
+    ctx.clip()
+    const iw = srcCanvas.width
+    const ih = srcCanvas.height
+    const scale = Math.max(size / Math.max(1, iw), size / Math.max(1, ih))
+    const dw = Math.round(iw * scale)
+    const dh = Math.round(ih * scale)
+    ctx.drawImage(srcCanvas, Math.round((size - dw) / 2), Math.round((size - dh) / 2), dw, dh)
+    ctx.restore()
+  } else {
+    const rect = computeCenteredSquareIconRect(bounds, size, paddingRatio)
+    ctx.drawImage(
+      srcCanvas,
+      bounds.minX,
+      bounds.minY,
+      bounds.width,
+      bounds.height,
+      rect.dx,
+      rect.dy,
+      rect.dw,
+      rect.dh
+    )
+  }
+
+  if (frameMeta && frameMeta.id !== 'none') {
+    drawRarityFrameBorder(ctx, size, frameMeta)
+  }
+
+  return out
 }
 
-/** Trigger a browser download of a rendered equipment icon PNG */
+/**
+ * Render an equipment/prop/skill image into a crisp square icon PNG data URL (`32/64/128/256/1024px`)
+ * with tight alpha centering and optional RPG rarity frame.
+ */
+export async function renderEquipmentIconDataUrl(params: RenderIconParams): Promise<string> {
+  const canvas = await renderEquipmentIconCanvas(params)
+  return canvas.toDataURL('image/png')
+}
+
+export interface IconPackExportItem {
+  id: string
+  name: string
+  category: string
+  imageUrl: string
+  rarity?: IconRarityFrame
+  fullBleed?: boolean
+  pixelCrisp?: boolean
+}
+
+function stripDataUrlPrefix(dataUrl: string): string {
+  const idx = dataUrl.indexOf(',')
+  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl
+}
+
+/**
+ * Build a multi-size RPG icon bundle (individual PNGs per size + packed sprite atlas PNG +
+ * TexturePacker/Godot/Unity JSON atlas + manifest.json) ready for ZIP download OR local disk sync.
+ */
+export async function buildIconPackExportFiles(params: {
+  items: IconPackExportItem[]
+  sizes: IconExportSize[]
+  overrideRarity?: IconRarityFrame | 'per_item'
+  includeAtlas?: boolean
+}): Promise<SyncExportFilePayload[]> {
+  const { items, sizes, overrideRarity = 'per_item', includeAtlas = true } = params
+  const files: SyncExportFilePayload[] = []
+  const uniqueSizes = Array.from(new Set(sizes)).sort((a, b) => a - b)
+
+  for (const sz of uniqueSizes) {
+    const renderedCanvases: { item: IconPackExportItem; canvas: HTMLCanvasElement }[] = []
+    for (const item of items) {
+      const rarity: IconRarityFrame =
+        overrideRarity === 'per_item' ? item.rarity || 'none' : overrideRarity
+      const canvas = await renderEquipmentIconCanvas({
+        imageUrl: item.imageUrl,
+        size: sz,
+        rarity: sz === 1024 ? 'none' : rarity,
+        pixelCrisp: item.pixelCrisp,
+        fullBleed: item.fullBleed,
+      })
+      renderedCanvases.push({ item, canvas })
+      files.push({
+        relativePath: `icons_${sz}px/${item.id}.png`,
+        encoding: 'base64',
+        content: stripDataUrlPrefix(canvas.toDataURL('image/png')),
+      })
+    }
+
+    if (includeAtlas && renderedCanvases.length > 0 && sz <= 256) {
+      const layout = computeIconAtlasLayout(
+        renderedCanvases.map((r) => r.item.id),
+        sz,
+        2
+      )
+      const atlasCanvas = document.createElement('canvas')
+      atlasCanvas.width = layout.sheetWidth
+      atlasCanvas.height = layout.sheetHeight
+      const actx = atlasCanvas.getContext('2d')!
+      actx.imageSmoothingEnabled = false
+      for (const { item, canvas } of renderedCanvases) {
+        const rect = layout.frames[item.id].frame
+        actx.drawImage(canvas, rect.x, rect.y, rect.w, rect.h)
+      }
+      const atlasPngName = `icons_atlas_${sz}px.png`
+      files.push({
+        relativePath: atlasPngName,
+        encoding: 'base64',
+        content: stripDataUrlPrefix(atlasCanvas.toDataURL('image/png')),
+      })
+      const atlasJson = {
+        frames: layout.frames,
+        meta: {
+          app: 'PixelForge Studio',
+          image: atlasPngName,
+          format: 'RGBA8888',
+          size: { w: layout.sheetWidth, h: layout.sheetHeight },
+          scale: '1',
+        },
+      }
+      files.push({
+        relativePath: `icons_atlas_${sz}px.json`,
+        encoding: 'utf8',
+        content: `${JSON.stringify(atlasJson, null, 2)}\n`,
+      })
+    }
+  }
+
+  const manifest = {
+    generator: 'PixelForge Studio · Prop & Icon Workshop',
+    generatedAt: new Date().toISOString(),
+    sizes: uniqueSizes,
+    itemCount: items.length,
+    items: items.map((i) => ({
+      id: i.id,
+      name: i.name,
+      category: i.category,
+      rarity: overrideRarity === 'per_item' ? i.rarity || 'none' : overrideRarity,
+      fullBleed: Boolean(i.fullBleed),
+    })),
+  }
+  files.push({
+    relativePath: 'icon_pack_manifest.json',
+    encoding: 'utf8',
+    content: `${JSON.stringify(manifest, null, 2)}\n`,
+  })
+
+  return files
+}
+
+/** Package multi-size icons + atlas PNG/JSON into a downloadable `.ZIP` Blob. */
+export async function exportIconPackZipBlob(params: {
+  items: IconPackExportItem[]
+  sizes: IconExportSize[]
+  overrideRarity?: IconRarityFrame | 'per_item'
+  includeAtlas?: boolean
+}): Promise<Blob> {
+  const files = await buildIconPackExportFiles(params)
+  const zip = new JSZip()
+  for (const f of files) {
+    if (f.encoding === 'base64') {
+      zip.file(f.relativePath, f.content, { base64: true })
+    } else {
+      zip.file(f.relativePath, f.content)
+    }
+  }
+  return zip.generateAsync({ type: 'blob' })
+}
+
+/** Trigger a browser download of a rendered equipment/prop/skill icon PNG */
 export async function downloadEquipmentIconPng(params: {
   imageUrl: string
   filename: string
   size: IconExportSize
   rarity?: IconRarityFrame
   pixelCrisp?: boolean
+  fullBleed?: boolean
 }): Promise<void> {
   const dataUrl = await renderEquipmentIconDataUrl(params)
   const a = document.createElement('a')

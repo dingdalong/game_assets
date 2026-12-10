@@ -20,6 +20,10 @@ import type {
   PixelArtStyle,
   PixelProcessConfig,
   ProjectManifest,
+  PropIconAsset,
+  PropIconCategory,
+  PropIconReadabilityAudit,
+  PropRarityTier,
   QAFrameReport,
   SavedProjectSummary,
   SceneAspectRatio,
@@ -27,6 +31,7 @@ import type {
   SceneProject,
   SceneProjectSummary,
   SceneReadabilityAudit,
+  SkillIconFraming,
   StudioStatusResponse,
   StudioWorkspaceConfig,
   StyleArtRoute,
@@ -788,4 +793,79 @@ export async function apiDeleteSceneProp(id: string, propId: string): Promise<Sc
     'DELETE'
   )
   return data.scene
+}
+
+// --- Phase 4: Prop & Icon Workshop APIs (World Pickups / Inventory Icons / Skill Icons) ---
+
+export async function apiListProps(filter?: {
+  stylePackId?: string
+  category?: PropIconCategory
+}): Promise<PropIconAsset[]> {
+  const sp = new URLSearchParams()
+  if (filter?.stylePackId) sp.set('stylePackId', filter.stylePackId)
+  if (filter?.category) sp.set('category', filter.category)
+  const qs = sp.toString() ? `?${sp.toString()}` : ''
+  const data = await requestJson<{ props: PropIconAsset[] }>(`/api/props${qs}`, 'GET')
+  return data.props
+}
+
+export async function apiGeneratePropIcon(params: {
+  name?: string
+  category: PropIconCategory
+  framing?: SkillIconFraming
+  rarityHint?: PropRarityTier
+  prompt: string
+  paletteNote?: string
+  stylePackId?: string | null
+  seriesRefPropId?: string | null
+  seriesRefPartId?: string | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  imageSize?: GeminiImageSize
+}): Promise<{ prop: PropIconAsset; estimatedCostUsd: number }> {
+  return postJson<{ prop: PropIconAsset; estimatedCostUsd: number }>('/api/props/generate', params)
+}
+
+export async function apiGeneratePropVariant(
+  id: string,
+  params: { label?: string; variantPrompt: string; imageSize?: GeminiImageSize }
+): Promise<{ prop: PropIconAsset; estimatedCostUsd: number }> {
+  return postJson<{ prop: PropIconAsset; estimatedCostUsd: number }>(
+    `/api/props/${encodeURIComponent(id)}/variant`,
+    params
+  )
+}
+
+export async function apiAuditPropIcon(
+  id: string,
+  params?: { models?: Partial<ModelSettings> }
+): Promise<{ prop: PropIconAsset; audit: PropIconReadabilityAudit; estimatedCostUsd: number }> {
+  return postJson<{ prop: PropIconAsset; audit: PropIconReadabilityAudit; estimatedCostUsd: number }>(
+    `/api/props/${encodeURIComponent(id)}/audit`,
+    params || {}
+  )
+}
+
+export async function apiUpdatePropIcon(
+  id: string,
+  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint'>>
+): Promise<PropIconAsset> {
+  const data = await requestJson<{ prop: PropIconAsset }>(
+    `/api/props/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.prop
+}
+
+export async function apiDeletePropIcon(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/props/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiDeletePropVariant(id: string, variantId: string): Promise<PropIconAsset> {
+  const data = await requestJson<{ prop: PropIconAsset }>(
+    `/api/props/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}`,
+    'DELETE'
+  )
+  return data.prop
 }

@@ -1441,3 +1441,226 @@ export interface SceneProjectSummary {
   tileUrl?: string
   updatedAt: string
 }
+
+// ============================================================================
+// Phase 4: Prop & Icon Workshop (World Pickups / Inventory Icons / Skill Icons)
+// ============================================================================
+
+export type PropIconCategory = 'world_prop' | 'inventory_icon' | 'skill_icon'
+
+export type SkillIconFraming = 'full_bleed' | 'transparent_emblem'
+
+export type PropRarityTier = 'none' | 'common' | 'rare' | 'epic' | 'legendary'
+
+export const PROP_ICON_CATEGORY_META: Record<
+  PropIconCategory,
+  {
+    id: PropIconCategory
+    label: string
+    shortLabel: string
+    desc: string
+    defaultVariantHint: string
+    variantExamples: readonly string[]
+  }
+> = {
+  world_prop: {
+    id: 'world_prop',
+    label: '地图掉落物与交互物件',
+    shortLabel: '地图物件',
+    desc: '继承游戏同视角（3/4俯视/等距），透明底无烘焙阴影，可放在场景中与角色同屏交互',
+    defaultVariantHint: '宝箱盖子完全打开，内部散发出柔和温暖的金色宝藏光芒与金币',
+    variantExamples: [
+      '宝箱打开状态，盖子掀开，内部溢出温暖金光与财宝',
+      '机关/灯笼激活点亮状态，符文散发青蓝色能量微光',
+      '资源点已采集枯竭状态，主体保留但水晶/草药已被采空',
+    ],
+  },
+  inventory_icon: {
+    id: 'inventory_icon',
+    label: '背包物品图标',
+    shortLabel: '背包图标',
+    desc: '正视微斜大剪影（单焦点原则 + 左上主光），32px/64px 清晰可读，本地动态套用 5 档稀有度框',
+    defaultVariantHint: '强化升级高阶形态：增加精致符文金边与克制灵光特效，剪影保持清晰可辨',
+    variantExamples: [
+      '强化高阶形态：器身浮现柔和符文微光与精致金饰升级感',
+      '空瓶/消耗完状态：造型与角度不变，内部液体已喝空',
+      '破损/陈旧变体：材质增加轻微裂纹与古旧战损质感',
+    ],
+  },
+  skill_icon: {
+    id: 'skill_icon',
+    label: '技能与 Buff 图标',
+    shortLabel: '技能图标',
+    desc: '高对比动态能量与核心符号，支持「方框满绘技能图」或「透明纹章徽记」，冷却栏一眼辨识',
+    defaultVariantHint: '技能觉醒/二阶形态：能量烈度提升，外环浮现金色觉醒符文与更强高光对比',
+    variantExamples: [
+      '技能觉醒二阶形态：核心符文升级并增加更耀眼的爆发光效',
+      '冷却/蓄力前兆形态：同构图但收敛为沉稳微光蓄势状态',
+      '被动印记强化版：增加外圈菱形魔法结界纹饰',
+    ],
+  },
+} as const
+
+export interface PropIconPreset {
+  id: string
+  category: PropIconCategory
+  label: string
+  desc: string
+  prompt: string
+  paletteNote: string
+  rarityHint: PropRarityTier
+  framing?: SkillIconFraming
+  suggestedVariant?: string
+}
+
+export const PROP_ICON_PRESETS: readonly PropIconPreset[] = [
+  // World Pickups & Interactables
+  {
+    id: 'ancient_chest',
+    category: 'world_prop',
+    label: '符文秘银宝箱',
+    desc: '经典关底交互宝箱，支持一键生成打开态',
+    prompt:
+      '一座包覆雕花银边与深蓝宝石锁扣的坚固木铁奇幻宝箱（关闭状态），造型圆润结实、轮廓清晰',
+    paletteNote: '深胡桃木主色、冷银包边辅色、青蓝符文宝石点缀',
+    rarityHint: 'epic',
+    suggestedVariant: '宝箱盖子完全打开，内部盛满闪亮金币与温暖圣光溢出，宝箱机身位置与视角保持完全一致',
+  },
+  {
+    id: 'rune_shrine_crystal',
+    category: 'world_prop',
+    label: '遗迹传送水晶柱',
+    desc: '可交互场景节点，熄灭态 → 激活发光态',
+    prompt:
+      '矗立在青苔石座上的古遗迹魔法水晶柱，顶部悬浮半透明棱晶（未激活沉睡状态），轮廓简洁大方',
+    paletteNote: '风化青灰石座、暗青晶石主体、克制青苔点缀',
+    rarityHint: 'rare',
+    suggestedVariant: '水晶柱完全激活点亮，顶部棱晶悬浮微抬并散发清澈青蓝圣光，石座符文同步亮起，底座位置完全不变',
+  },
+  {
+    id: 'loot_coin_pouch',
+    category: 'world_prop',
+    label: '鼓囊金币袋与散币',
+    desc: '地面战利品掉落物，32-64px 一眼可见',
+    prompt:
+      '系着红绳的鼓囊厚帆布金币袋，袋口微微敞开露出几枚厚实大金币，整体重心扎实、剪影鲜明',
+    paletteNote: '暖棕帆布、亮金硬币、绯红系绳点缀',
+    rarityHint: 'common',
+    suggestedVariant: '金币袋散发淡淡金色拾取光晕与几颗细小星芒，主体造型位置保持不变',
+  },
+  // Inventory Icons
+  {
+    id: 'crimson_hp_potion',
+    category: 'inventory_icon',
+    label: '绯红生命药剂',
+    desc: '经典大肚药瓶 + 细瓶口高辨识剪影',
+    prompt:
+      '一只晶莹剔透的圆腹玻璃生命药水瓶，细长瓶颈塞着软木塞与金色颈环，内部盛满约八分满鲜亮红宝石色药液并带一颗气泡高光',
+    paletteNote: '鲜亮红宝石药液主色、通透白玻高光、暖金颈环点缀',
+    rarityHint: 'common',
+    suggestedVariant: '高阶大回复药剂形态：瓶颈增加小翼金饰，瓶内红宝石药液透出柔和金色灵光',
+  },
+  {
+    id: 'ancient_boss_key',
+    category: 'inventory_icon',
+    label: '圣殿秘银钥匙',
+    desc: '45° 斜放，钥匙环与齿形轮廓极清晰',
+    prompt:
+      '一把精雕细琢的奇幻圣殿秘银大钥匙，45 度斜角展示，顶部为醒目的镂空十字星纹环柄并镶嵌青蓝宝石，钥匙齿廓粗壮鲜明',
+    paletteNote: '亮银主体、深钢蓝阴影、青蓝宝石高光',
+    rarityHint: 'rare',
+  },
+  {
+    id: 'arcane_scroll',
+    category: 'inventory_icon',
+    label: '古代传送卷轴',
+    desc: '羊皮卷轴 + 蓝紫火漆封印',
+    prompt:
+      '一卷斜放的古朴羊皮魔法卷轴，两端为精致暗金木轴，中部系着青蓝色绸带与醒目发光符文火漆印章，卷边轮廓利落干净',
+    paletteNote: '暖羊皮纸主色、深金木轴辅色、亮青符文印章点缀',
+    rarityHint: 'rare',
+  },
+  {
+    id: 'dragon_heart_gem',
+    category: 'inventory_icon',
+    label: '龙心烈焰魔晶',
+    desc: '粗切面宝石核心，高阶强化材料图标',
+    prompt:
+      '一颗多切面棱形烈焰魔晶宝石，外部由三片简洁暗金爪托环抱，中心透出炽热琥珀橙红核心光芒，切面干净利落无杂乱碎纹',
+    paletteNote: '炽热橙红宝石主色、暗金爪托辅色、暖白核心高光',
+    rarityHint: 'legendary',
+  },
+  // Skill & Buff Icons
+  {
+    id: 'skill_flame_slash',
+    category: 'skill_icon',
+    label: '炽焰弧光斩',
+    desc: '高对比火焰剑气弧线，主动攻击技能',
+    prompt:
+      '一道极具冲击力的半月形炽焰剑气弧光斜劈过深暗火烬背景，核心为灼热金白亮刃、外沿翻涌橙红烈焰轨迹，构图饱满一眼识别为火系斩击技能',
+    paletteNote: '深炭暗底、炽橙烈焰中调、耀眼金白刃光焦点',
+    rarityHint: 'epic',
+    framing: 'full_bleed',
+    suggestedVariant: '觉醒二阶形态：双道交错炽焰斩击弧光，中心爆发金色十字星芒与更强能量烈度',
+  },
+  {
+    id: 'skill_holy_aegis',
+    category: 'skill_icon',
+    label: '圣光庇护盾',
+    desc: '透明纹章防御/护盾 Buff 图标',
+    prompt:
+      '一枚醒目对称的圣光鸢形守护盾牌纹章，盾面浮现简洁金色圣光十字与外环清澈护盾光弧，造型凝练有力，适合 32-64px 技能栏与 Buff 图标',
+    paletteNote: '圣洁亮金与象牙白主色、天青能量光弧辅色',
+    rarityHint: 'rare',
+    framing: 'transparent_emblem',
+  },
+  {
+    id: 'skill_frost_nova',
+    category: 'skill_icon',
+    label: '极寒冰环爆发',
+    desc: '冰蓝六角雪晶冲击波，控制类技能',
+    prompt:
+      '一颗锐利清晰的冰晶六芒星核向外迸发霜蓝冲击光环与几枚醒目冰棱碎片，背景为深邃寒夜蓝，强冷暖明暗对比，无细碎杂点',
+    paletteNote: '深寒夜蓝底、清冽冰蓝中调、纯白晶核高光',
+    rarityHint: 'rare',
+    framing: 'full_bleed',
+  },
+] as const
+
+export interface PropIconReadabilityAudit {
+  silhouetteScore: number
+  smallSizeReadabilityScore: number
+  styleCohesionScore: number
+  passed: boolean
+  summary: string
+  suggestions: string[]
+}
+
+export interface PropIconVariant {
+  id: string
+  label: string
+  prompt: string
+  file: string
+  imageUrl?: string
+  createdAt: string
+}
+
+export interface PropIconAsset {
+  version: 1
+  id: string
+  name: string
+  category: PropIconCategory
+  framing: SkillIconFraming
+  rarityHint: PropRarityTier
+  prompt: string
+  paletteNote?: string
+  stylePackId: string | null
+  perspective: PerspectiveMode
+  isPixelStyle: boolean
+  file: string
+  imageUrl?: string
+  variants: PropIconVariant[]
+  lastAudit?: PropIconReadabilityAudit | null
+  createdAt: string
+  updatedAt: string
+}
