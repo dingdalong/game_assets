@@ -20,6 +20,8 @@ import {
   apiListUiAssets,
   apiLoadScene,
   apiPromoteScenePropToProp,
+  apiRecomputeSceneAudit,
+  apiRegenerateSceneLayer,
   apiSyncExportToDisk,
   apiUpdatePropIcon,
   apiUpdateScene,
@@ -353,11 +355,12 @@ export function useScenePropUiWorkshops({
   )
 
   const handleDecomposeSceneLayers = useCallback(
-    async (params: { layerCount: number; imageSize: GeminiImageSize }) => {
+    async (params: { layerCount: number | 'auto'; imageSize: GeminiImageSize }) => {
       if (!activeScene.id) return
       setErrorBanner(null)
       setBusy(true)
-      setBusyLabel(`Nano Banana 3 正在一键拆解为 ${params.layerCount} 张对齐图层（约 40–90 秒）…`)
+      const countText = params.layerCount === 'auto' ? '智能 3–5' : `${params.layerCount}`
+      setBusyLabel(`先做互斥景深规划，再分批（≤3路）专抽 ${countText} 层原生透明 PNG…`)
       const started = Date.now()
       try {
         const res = await apiDecomposeSceneLayers(activeScene.id, {
@@ -366,15 +369,36 @@ export function useScenePropUiWorkshops({
           models,
         })
         setActiveScene(res.scene)
-        addCost({ imageCalls: res.layerCount, textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        void refreshScenes()
-        notify({
-          level: res.audit && !res.audit.passed ? 'warning' : 'success',
-          title: `一键拆图完成（共产出 ${res.layerCount} 层）`,
-          detail: res.audit?.summary || '可拖动视差镜头检验多层纵深，或进入第 3 步角色入景试跑。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
+        addCost({
+          imageCalls: res.layerCount,
+          textCalls: res.abortedByQuota ? 1 : 2,
+          estimatedUsd: res.estimatedCostUsd,
         })
+        void refreshScenes()
+        const missingCount = (res.failedLayers?.length || 0) + (res.skippedLayers?.length || 0)
+        if (res.abortedByQuota || missingCount > 0) {
+          const missedNames = [
+            ...(res.failedLayers || []).map((f) => f.label),
+            ...(res.skippedLayers || []).map((s) => s.label),
+          ].join('、')
+          notify({
+            level: 'warning',
+            title: `已保本保存 ${res.layerCount}/${res.plannedLayerCount} 层（${res.abortedByQuota ? '触发配额熔断已停发' : '部分层失败'}）`,
+            detail: `${missedNames ? `待补齐：${missedNames}。` : ''}可在右侧图层栈直接点「补抽/单层重拆」，无需重画已成功图层。`,
+            durationMs: Date.now() - started,
+            costUsd: res.estimatedCostUsd,
+          })
+        } else {
+          notify({
+            level: res.audit && !res.audit.passed ? 'warning' : 'success',
+            title: `互斥多图层拆解完成（共 ${res.layerCount} 层）`,
+            detail:
+              res.audit?.summary ||
+              '可切换「原图 / 0偏移回叠 / 2.5D视差」验重影，有问题可单层重拆。',
+            durationMs: Date.now() - started,
+            costUsd: res.estimatedCostUsd,
+          })
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
@@ -386,6 +410,70 @@ export function useScenePropUiWorkshops({
     },
     [activeScene.id, models, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
   )
+
+  const handleRegenerateSceneLayer = useCallback(
+    async (params: { layerId: string; userInstruction?: string; imageSize: GeminiImageSize }) => {
+      if (!activeScene.id) return
+      setErrorBanner(null)
+      setBusy(true)
+      const label =
+        activeScene.layers.find((l) => l.id === params.layerId)?.label ||
+        activeScene.decompositionPlan?.layers.find((l) => l.id === params.layerId)?.label ||
+        params.layerId
+      setBusyLabel(`Nano Banana 3 正在单层重拆「${label}」并刷新像素重叠体检…`)
+      const started = Date.now()
+      try {
+        const res = await apiRegenerateSceneLayer(activeScene.id, params.layerId, {
+          userInstruction: params.userInstruction,
+          imageSize: params.imageSize,
+        })
+        setActiveScene(res.scene)
+        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        void refreshScenes()
+        notify({
+          level: res.audit && !res.audit.passed ? 'warning' : 'success',
+          title: `单层重拆完成「${label}」`,
+          detail: res.audit?.summary || '旧版已自动留档，并已重新计算像素重叠与 0 偏移回叠图。',
+          durationMs: Date.now() - started,
+          costUsd: res.estimatedCostUsd,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: `单层重拆「${label}」失败`, detail: msg })
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [
+      activeScene.id,
+      activeScene.layers,
+      activeScene.decompositionPlan,
+      addCost,
+      refreshScenes,
+      notify,
+      setErrorBanner,
+      setBusy,
+      setBusyLabel,
+    ]
+  )
+
+  const handleRecomputeSceneAudit = useCallback(async () => {
+    if (!activeScene.id) return
+    try {
+      const res = await apiRecomputeSceneAudit(activeScene.id)
+      setActiveScene(res.scene)
+      notify({
+        level: res.audit && !res.audit.passed ? 'warning' : 'success',
+        title: '本地像素重叠体检与回叠图已刷新 ($0)',
+        detail: res.audit?.summary,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }, [activeScene.id, notify, setErrorBanner])
 
   const handleExtractSceneProp = useCallback(
     async (params: { propName: string; propHint?: string; imageSize: GeminiImageSize }) => {
@@ -849,6 +937,8 @@ export function useScenePropUiWorkshops({
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
     handleDecomposeSceneLayers,
+    handleRegenerateSceneLayer,
+    handleRecomputeSceneAudit,
     handleExtractSceneProp,
     handleDeleteSceneProp,
     handlePromoteSceneProp,

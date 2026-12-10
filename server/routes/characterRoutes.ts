@@ -224,7 +224,7 @@ export function createCharacterRouter(): Router {
       logApiDone(
         'POST /api/generate/turnaround',
         startedAt,
-        `generated=${result.generatedDirections?.join('/') || result.columns}, cost=$${result.estimatedCostUsd}`
+        `generated=${result.generatedDirections?.join('/') || result.columns}, failed=${result.failedDirections?.length || 0}, aborted=${Boolean(result.abortedByQuota)}, cost=$${result.estimatedCostUsd}`
       )
       res.json(result)
     } catch (err) {
@@ -539,7 +539,7 @@ export function createCharacterRouter(): Router {
       logApiDone(
         'POST /api/generate/walk-batch',
         startedAt,
-        `ok=${result.results.length}, err=${result.errors.length}`
+        `ok=${result.results.length}, err=${result.errors.length}, aborted=${Boolean(result.abortedByQuota)}`
       )
       res.json(result)
     } catch (err) {

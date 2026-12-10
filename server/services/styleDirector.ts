@@ -43,7 +43,9 @@ import {
   createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
+  runGeminiBatch,
   toDataUrl,
   toUserInput,
   withGeminiRetry,
@@ -727,6 +729,15 @@ export async function generateStyleBenchmarkBoard(params: {
   settings: ModelSettings
 }): Promise<{
   images: { slot: StyleBenchmarkSlot; labelZh: string; prompt: string; imageDataUrl: string }[]
+  failedSlots: {
+    slot: StyleBenchmarkSlot
+    labelZh: string
+    message: string
+    isQuotaError?: boolean
+  }[]
+  skippedSlots: StyleBenchmarkSlot[]
+  abortedByQuota: boolean
+  quotaWarning?: string
   audit: StyleBenchmarkQA | null
   estimatedCostUsd: number
 }> {
@@ -770,10 +781,11 @@ export async function generateStyleBenchmarkBoard(params: {
     results.push({ ...neutralMeta, imageDataUrl: neutralRes.imageDataUrl })
   }
 
-  // Wave 2: Generate remaining benchmark slots referencing ONLY neutral_char (zero source bleed!)
+  // Wave 2: Generate remaining benchmark slots via capped 3-way batch with 429/503 fail-fast preservation
   const wave2Slots = slots.filter((s) => s !== 'neutral_char')
-  const wave2Results = await Promise.all(
-    wave2Slots.map(async (slot) => {
+  const batch = await runGeminiBatch(
+    wave2Slots,
+    async (slot) => {
       const meta = resolveSlotMeta(slot)
       const res = await generateSingleBenchmarkImage({
         pack,
@@ -783,41 +795,61 @@ export async function generateStyleBenchmarkBoard(params: {
         styleAnchorDataUrl: neutralAnchorUrl,
       })
       return { ...meta, imageDataUrl: res.imageDataUrl, costUsd: res.costUsd }
-    })
+    },
+    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
   )
-  for (const r of wave2Results) {
-    totalCost += r.costUsd
+
+  for (const ok of batch.succeeded) {
+    totalCost += ok.value.costUsd
     results.push({
-      slot: r.slot,
-      labelZh: r.labelZh,
-      prompt: r.prompt,
-      imageDataUrl: r.imageDataUrl,
+      slot: ok.value.slot,
+      labelZh: ok.value.labelZh,
+      prompt: ok.value.prompt,
+      imageDataUrl: ok.value.imageDataUrl,
     })
   }
 
-  // Wave 3: Non-fatal Gemini 4 Vision style & anti-bleed audit
+  const failedSlots = batch.failed.map((f) => ({
+    slot: f.item,
+    labelZh: DEFAULT_BENCHMARK_PROMPTS[f.item].labelZh,
+    message: f.message,
+    isQuotaError: f.isQuotaError,
+  }))
+  const skippedSlots = batch.skipped.map((s) => s.item)
+
+  if (results.length === 0 && failedSlots.length > 0) {
+    throw new Error(failedSlots[0].message)
+  }
+
+  // Wave 3: Non-fatal Gemini 4 Vision style & anti-bleed audit (skip if aborted by quota)
   let audit: StyleBenchmarkQA | null = null
   const auditSamples = existingNeutralAnchorDataUrl
     ? [{ slot: 'neutral_char' as StyleBenchmarkSlot, labelZh: neutralMeta.labelZh, imageDataUrl: existingNeutralAnchorDataUrl }, ...results]
     : results
-  try {
-    const auditRes = await auditStyleBenchmarks({
-      pack,
-      samples: auditSamples.map((r) => ({
-        slot: r.slot,
-        labelZh: r.labelZh,
-        imageDataUrl: r.imageDataUrl,
-      })),
-      settings,
-    })
-    audit = auditRes.audit
-    totalCost += auditRes.estimatedCostUsd
-  } catch (err) {
-    console.warn('[styleDirector] auditStyleBenchmarks skipped (non-fatal):', err)
+  if (!batch.abortedByQuota && auditSamples.length >= 2) {
+    try {
+      const auditRes = await auditStyleBenchmarks({
+        pack,
+        samples: auditSamples.map((r) => ({
+          slot: r.slot,
+          labelZh: r.labelZh,
+          imageDataUrl: r.imageDataUrl,
+        })),
+        settings,
+      })
+      audit = auditRes.audit
+      totalCost += auditRes.estimatedCostUsd
+    } catch (err) {
+      console.warn('[styleDirector] auditStyleBenchmarks skipped (non-fatal):', err)
+    }
   }
 
   return {
     images: results,
+    failedSlots,
+    skippedSlots,
+    abortedByQuota: batch.abortedByQuota,
+    quotaWarning: batch.abortedByQuota ? batch.abortReason : undefined,
     audit,
     estimatedCostUsd: Number(totalCost.toFixed(4)),
   }

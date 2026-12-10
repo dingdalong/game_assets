@@ -681,6 +681,46 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
   }
 }
 
+/**
+ * Measure the character's anatomical spine-to-feet horizontal center X (in source pixels),
+ * averaging opaque pixels in the head crown band and planted foot band so trailing capes,
+ * backpacks, or extended side spears never drag the sprite's horizontal pivot off-center.
+ */
+export function measureCoreAnchorX(
+  buf: PixelBuffer,
+  span: CoreBodySpan,
+  alphaThreshold = 128
+): number {
+  const { width: w, height: h, data } = buf
+  const b = span.totalBBox
+  const bh = Math.max(1, span.bodyHeight)
+
+  const avgBandX = (y0: number, y1: number): number | null => {
+    let sumX = 0
+    let cnt = 0
+    const cy0 = Math.max(0, Math.min(h - 1, y0))
+    const cy1 = Math.max(cy0, Math.min(h - 1, y1))
+    for (let y = cy0; y <= cy1; y++) {
+      const rowOff = y * w
+      for (let x = b.minX; x <= b.maxX; x++) {
+        if (data[(rowOff + x) * 4 + 3] >= alphaThreshold) {
+          sumX += x
+          cnt++
+        }
+      }
+    }
+    return cnt > 0 ? sumX / cnt : null
+  }
+
+  const headX = avgBandX(span.coreMinY, span.coreMinY + Math.max(3, Math.round(bh * 0.22)))
+  const footX = avgBandX(span.coreMaxY - Math.max(3, Math.round(bh * 0.14)), span.coreMaxY)
+
+  if (headX !== null && footX !== null) return headX * 0.55 + footX * 0.45
+  if (footX !== null) return footX
+  if (headX !== null) return headX
+  return (b.minX + b.maxX) / 2
+}
+
 /** Slice a raw sprite sheet buffer into cols * rows equal tiles (left-to-right, top-to-bottom) */
 export function sliceGridBuffer(buf: PixelBuffer, cols: number, rows: number): PixelBuffer[] {
   const tiles: PixelBuffer[] = []
@@ -731,6 +771,10 @@ export function quantizeAndAlignFrame(
     coreSpan?: CoreBodySpan | null
     /** Upward airborne lift above group ground baseline in source pixels (0 = planted on ground) */
     verticalLiftSrcPx?: number
+    /** Locked camera-space horizontal pivot X in source pixels mapped to canvas center (eliminates cape/weapon counter-slide) */
+    anchorSrcX?: number
+    /** Locked camera-space ground baseline Y in source pixels mapped to bottom foot line (eliminates vertical shimmer) */
+    anchorSrcY?: number
   }
 ): PixelBuffer {
   const {
@@ -742,6 +786,8 @@ export function quantizeAndAlignFrame(
     explicitScale,
     coreSpan,
     verticalLiftSrcPx = 0,
+    anchorSrcX,
+    anchorSrcY,
   } = opts
   const out = createPixelBuffer(targetSize, targetSize)
   const span = coreSpan === undefined ? measureCoreBodySpan(src) : coreSpan
@@ -760,6 +806,56 @@ export function quantizeAndAlignFrame(
   } else {
     const refH = sharedContentHeight && sharedContentHeight > 0 ? sharedContentHeight : bbox.height
     scale = Math.min(availH / refH, availW / Math.max(bbox.width, 1))
+  }
+
+  // Exact continuous camera-locked transform when anchorSrcX is provided:
+  // maps source (anchorSrcX, anchorSrcY) directly to (targetCenterX, targetFootY) with zero per-frame bbox drift!
+  if (anchorSrcX !== undefined) {
+    const targetCenterX = targetSize / 2
+    const targetFootY = alignFeetBaseline ? targetSize - bottomMargin : targetSize / 2
+    const refY =
+      anchorSrcY !== undefined
+        ? anchorSrcY
+        : alignFeetBaseline
+          ? span.coreMaxY + 1 + verticalLiftSrcPx
+          : (bbox.minY + bbox.maxY + 1) / 2
+    const invScale = 1 / Math.max(1e-5, scale)
+
+    const outMinX = Math.max(0, Math.floor(targetCenterX + (bbox.minX - anchorSrcX) * scale) - 1)
+    const outMaxX = Math.min(
+      targetSize - 1,
+      Math.ceil(targetCenterX + (bbox.maxX + 1 - anchorSrcX) * scale)
+    )
+    const outMinY = Math.max(0, Math.floor(targetFootY + (bbox.minY - refY) * scale) - 1)
+    const outMaxY = Math.min(
+      targetSize - 1,
+      Math.ceil(targetFootY + (bbox.maxY + 1 - refY) * scale)
+    )
+
+    for (let ty = outMinY; ty <= outMaxY; ty++) {
+      const sy0 = Math.max(0, Math.floor(refY + (ty - targetFootY) * invScale))
+      const sy1 = Math.min(src.height, Math.max(sy0 + 1, Math.ceil(refY + (ty + 1 - targetFootY) * invScale)))
+      if (sy0 >= src.height || sy1 <= 0) continue
+
+      for (let tx = outMinX; tx <= outMaxX; tx++) {
+        const sx0 = Math.max(0, Math.floor(anchorSrcX + (tx - targetCenterX) * invScale))
+        const sx1 = Math.min(
+          src.width,
+          Math.max(sx0 + 1, Math.ceil(anchorSrcX + (tx + 1 - targetCenterX) * invScale))
+        )
+        if (sx0 >= src.width || sx1 <= 0) continue
+
+        const sampled = sampleSourceCell(src, sx0, sy0, sx1, sy1, sampleMethod)
+        if (sampled) {
+          const dp = (ty * targetSize + tx) * 4
+          out.data[dp] = sampled.r
+          out.data[dp + 1] = sampled.g
+          out.data[dp + 2] = sampled.b
+          out.data[dp + 3] = 255
+        }
+      }
+    }
+    return out
   }
 
   const dstW = Math.max(1, Math.round(bbox.width * scale))
@@ -831,6 +927,10 @@ export function resizeAndAlignSmoothFrame(
     explicitScale?: number
     coreSpan?: CoreBodySpan | null
     verticalLiftSrcPx?: number
+    /** Locked camera-space horizontal pivot X in source pixels mapped to canvas center */
+    anchorSrcX?: number
+    /** Locked camera-space ground baseline Y in source pixels mapped to bottom foot line */
+    anchorSrcY?: number
   }
 ): PixelBuffer {
   const {
@@ -841,6 +941,8 @@ export function resizeAndAlignSmoothFrame(
     explicitScale,
     coreSpan,
     verticalLiftSrcPx = 0,
+    anchorSrcX,
+    anchorSrcY,
   } = opts
   const out = createPixelBuffer(targetSize, targetSize)
   const span = coreSpan === undefined ? measureCoreBodySpan(src) : coreSpan
@@ -864,6 +966,225 @@ export function resizeAndAlignSmoothFrame(
     scale = Math.min(availH / refH, availW / Math.max(bbox.width, 1))
   }
 
+  const invScale = 1 / Math.max(1e-5, scale)
+  const sw = src.width
+  const sh = src.height
+  const sdata = src.data
+
+  // Continuous camera-locked subpixel resampling:
+  // maps source (anchorSrcX, anchorSrcY) -> (targetCenterX, targetFootY) using exact uniform `scale`
+  // with ZERO dependence on per-frame bbox width/height rounding -> bit-exact stability on stationary pixels!
+  if (anchorSrcX !== undefined) {
+    const targetCenterX = targetSize / 2
+    const targetFootY = alignFeetBaseline ? targetSize - bottomMargin : targetSize / 2
+    const refY =
+      anchorSrcY !== undefined
+        ? anchorSrcY
+        : alignFeetBaseline
+          ? span.coreMaxY + 1 + verticalLiftSrcPx
+          : (bbox.minY + bbox.maxY + 1) / 2
+
+    if (scale < 1) {
+      const radius = 3 * invScale
+      const outMinX = Math.max(
+        0,
+        Math.floor(targetCenterX + (bbox.minX - anchorSrcX) * scale) - 2
+      )
+      const outMaxX = Math.min(
+        targetSize - 1,
+        Math.ceil(targetCenterX + (bbox.maxX + 1 - anchorSrcX) * scale) + 1
+      )
+      const outMinY = Math.max(0, Math.floor(targetFootY + (bbox.minY - refY) * scale) - 2)
+      const outMaxY = Math.min(
+        targetSize - 1,
+        Math.ceil(targetFootY + (bbox.maxY + 1 - refY) * scale) + 1
+      )
+      const dstW = Math.max(0, outMaxX - outMinX + 1)
+      const dstH = Math.max(0, outMaxY - outMinY + 1)
+      if (dstW === 0 || dstH === 0) return out
+
+      const srcYStart = Math.max(0, Math.floor(bbox.minY - radius - 1))
+      const srcYEnd = Math.min(sh - 1, Math.ceil(bbox.maxY + radius + 1))
+      const bandH = srcYEnd - srcYStart + 1
+
+      // Precompute exact horizontal 1D Lanczos3 kernel taps in continuous camera space
+      const xStarts = new Int32Array(dstW)
+      const xLens = new Int32Array(dstW)
+      const xWeights: Float32Array[] = new Array(dstW)
+      for (let i = 0; i < dstW; i++) {
+        const tx = outMinX + i
+        const cx = anchorSrcX + (tx + 0.5 - targetCenterX) * invScale - 0.5
+        const ix0 = Math.max(0, Math.floor(cx - radius))
+        const ix1 = Math.min(sw - 1, Math.ceil(cx + radius))
+        const len = Math.max(0, ix1 - ix0 + 1)
+        const wArr = new Float32Array(len)
+        let wSum = 0
+        for (let k = 0; k < len; k++) {
+          const w = lanczos3Weight((ix0 + k - cx) * scale)
+          wArr[k] = w
+          wSum += w
+        }
+        if (Math.abs(wSum) > 1e-6) {
+          const invW = 1 / wSum
+          for (let k = 0; k < len; k++) wArr[k] *= invW
+        }
+        xStarts[i] = ix0
+        xLens[i] = len
+        xWeights[i] = wArr
+      }
+
+      // Pass 1: horizontal resample over active vertical source band
+      const tmp = new Float32Array(dstW * bandH * 4)
+      for (let by = 0; by < bandH; by++) {
+        const sy = srcYStart + by
+        const srcRowOff = sy * sw
+        const tmpRowOff = by * dstW * 4
+        for (let i = 0; i < dstW; i++) {
+          const ix0 = xStarts[i]
+          const len = xLens[i]
+          const wArr = xWeights[i]
+          let pr = 0
+          let pg = 0
+          let pb = 0
+          let aSum = 0
+          for (let k = 0; k < len; k++) {
+            const w = wArr[k]
+            if (w === 0) continue
+            const sp = (srcRowOff + ix0 + k) * 4
+            const a = sdata[sp + 3] / 255
+            if (a === 0) continue
+            const wa = w * a
+            aSum += wa
+            pr += wa * sdata[sp]
+            pg += wa * sdata[sp + 1]
+            pb += wa * sdata[sp + 2]
+          }
+          const tp = tmpRowOff + i * 4
+          tmp[tp] = pr
+          tmp[tp + 1] = pg
+          tmp[tp + 2] = pb
+          tmp[tp + 3] = aSum
+        }
+      }
+
+      // Pass 2: vertical resample in continuous camera space and unpremultiply safely
+      for (let j = 0; j < dstH; j++) {
+        const ty = outMinY + j
+        const cy = refY + (ty + 0.5 - targetFootY) * invScale - 0.5
+        const iy0 = Math.max(srcYStart, Math.floor(cy - radius))
+        const iy1 = Math.min(srcYEnd, Math.ceil(cy + radius))
+        const len = Math.max(0, iy1 - iy0 + 1)
+        if (len === 0) continue
+        const wArr = new Float32Array(len)
+        let wSum = 0
+        for (let k = 0; k < len; k++) {
+          const w = lanczos3Weight((iy0 + k - cy) * scale)
+          wArr[k] = w
+          wSum += w
+        }
+        if (Math.abs(wSum) > 1e-6) {
+          const invW = 1 / wSum
+          for (let k = 0; k < len; k++) wArr[k] *= invW
+        }
+
+        const dstRowOff = ty * targetSize
+        for (let i = 0; i < dstW; i++) {
+          let pr = 0
+          let pg = 0
+          let pb = 0
+          let aSum = 0
+          for (let k = 0; k < len; k++) {
+            const w = wArr[k]
+            if (w === 0) continue
+            const tp = ((iy0 + k - srcYStart) * dstW + i) * 4
+            pr += w * tmp[tp]
+            pg += w * tmp[tp + 1]
+            pb += w * tmp[tp + 2]
+            aSum += w * tmp[tp + 3]
+          }
+          const clampedA = Math.max(0, Math.min(1, aSum))
+          if (clampedA >= 1 / 510) {
+            const invA = 1 / clampedA
+            const dp = (dstRowOff + outMinX + i) * 4
+            out.data[dp] = Math.max(0, Math.min(255, Math.round(pr * invA)))
+            out.data[dp + 1] = Math.max(0, Math.min(255, Math.round(pg * invA)))
+            out.data[dp + 2] = Math.max(0, Math.min(255, Math.round(pb * invA)))
+            out.data[dp + 3] = Math.max(0, Math.min(255, Math.round(clampedA * 255)))
+          }
+        }
+      }
+      return out
+    }
+
+    // Smooth premultiplied-alpha bilinear filtering when upscaling in continuous camera space
+    const outMinX = Math.max(0, Math.floor(targetCenterX + (bbox.minX - anchorSrcX) * scale) - 1)
+    const outMaxX = Math.min(
+      targetSize - 1,
+      Math.ceil(targetCenterX + (bbox.maxX + 1 - anchorSrcX) * scale) + 1
+    )
+    const outMinY = Math.max(0, Math.floor(targetFootY + (bbox.minY - refY) * scale) - 1)
+    const outMaxY = Math.min(
+      targetSize - 1,
+      Math.ceil(targetFootY + (bbox.maxY + 1 - refY) * scale) + 1
+    )
+    for (let ty = outMinY; ty <= outMaxY; ty++) {
+      const syf = refY + (ty + 0.5 - targetFootY) * invScale - 0.5
+      if (syf < -1 || syf > sh) continue
+      const y0 = Math.max(0, Math.min(sh - 1, Math.floor(syf)))
+      const y1 = Math.min(sh - 1, y0 + 1)
+      const fy = Math.max(0, Math.min(1, syf - y0))
+
+      for (let tx = outMinX; tx <= outMaxX; tx++) {
+        const sxf = anchorSrcX + (tx + 0.5 - targetCenterX) * invScale - 0.5
+        if (sxf < -1 || sxf > sw) continue
+        const x0 = Math.max(0, Math.min(sw - 1, Math.floor(sxf)))
+        const x1 = Math.min(sw - 1, x0 + 1)
+        const fx = Math.max(0, Math.min(1, sxf - x0))
+
+        const w00 = (1 - fx) * (1 - fy)
+        const w10 = fx * (1 - fy)
+        const w01 = (1 - fx) * fy
+        const w11 = fx * fy
+
+        const p00 = (y0 * sw + x0) * 4
+        const p10 = (y0 * sw + x1) * 4
+        const p01 = (y1 * sw + x0) * 4
+        const p11 = (y1 * sw + x1) * 4
+
+        const a00 = sdata[p00 + 3] / 255
+        const a10 = sdata[p10 + 3] / 255
+        const a01 = sdata[p01 + 3] / 255
+        const a11 = sdata[p11 + 3] / 255
+
+        const aSum = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11
+        if (aSum <= 1e-4) continue
+
+        const pr =
+          w00 * sdata[p00] * a00 +
+          w10 * sdata[p10] * a10 +
+          w01 * sdata[p01] * a01 +
+          w11 * sdata[p11] * a11
+        const pg =
+          w00 * sdata[p00 + 1] * a00 +
+          w10 * sdata[p10 + 1] * a10 +
+          w01 * sdata[p01 + 1] * a01 +
+          w11 * sdata[p11 + 1] * a11
+        const pb =
+          w00 * sdata[p00 + 2] * a00 +
+          w10 * sdata[p10 + 2] * a10 +
+          w01 * sdata[p01 + 2] * a01 +
+          w11 * sdata[p11 + 2] * a11
+
+        const dp = (ty * targetSize + tx) * 4
+        out.data[dp] = Math.min(255, Math.round(pr / aSum))
+        out.data[dp + 1] = Math.min(255, Math.round(pg / aSum))
+        out.data[dp + 2] = Math.min(255, Math.round(pb / aSum))
+        out.data[dp + 3] = Math.min(255, Math.round(aSum * 255))
+      }
+    }
+    return out
+  }
+
   const dstW = Math.max(1, Math.round(bbox.width * scale))
   const dstH = Math.max(1, Math.round(bbox.height * scale))
   const dstStartX = Math.round((targetSize - dstW) / 2)
@@ -879,11 +1200,6 @@ export function resizeAndAlignSmoothFrame(
   } else {
     dstStartY = Math.round((targetSize - dstH) / 2)
   }
-
-  const invScale = 1 / Math.max(1e-5, scale)
-  const sw = src.width
-  const sh = src.height
-  const sdata = src.data
 
   if (scale < 1) {
     // 2-pass separable Lanczos3 premultiplied-alpha downscaling (crisp edges, zero black halo!)
@@ -1492,51 +1808,154 @@ export function processSpriteBatch(
     ? Math.min(usableH, Math.max(8, opts!.fixedTargetBodyPx!))
     : dynamicTargetBodyPx
 
-  // Compute per-direction median bodyHeight & (for preserve_arc) full vertical jump envelope [minTopY .. maxGroundY]
-  const groupBodyHeights = new Map<string, number[]>()
-  const groupGroundMaxY = new Map<string, number>()
-  const groupTopMinY = new Map<string, number>()
+  // Compute per-direction camera registration & union bounds so locked-off AI videos
+  // preserve exact pixel stability on stationary feet/body instead of counter-sliding when capes or weapons move!
+  const frameAnchorXs = matted.map((frame, i) => {
+    const sp = spans[i]
+    return sp ? measureCoreAnchorX(frame, sp) : frame.width / 2
+  })
+
+  interface GroupStats {
+    bodyHeights: number[]
+    anchorXs: number[]
+    coreMaxYs: number[]
+    minX: number
+    maxX: number
+    minY: number
+    maxY: number
+    srcW: number
+    srcH: number
+    sameDims: boolean
+  }
+  const groupStatsMap = new Map<string, GroupStats>()
   spans.forEach((sp, i) => {
     if (!sp) return
     const gid = groupIds?.[i] ?? '__all__'
-    const arr = groupBodyHeights.get(gid)
-    if (arr) arr.push(sp.bodyHeight)
-    else groupBodyHeights.set(gid, [sp.bodyHeight])
-
-    const prevG = groupGroundMaxY.get(gid)
-    if (prevG === undefined || sp.coreMaxY > prevG) groupGroundMaxY.set(gid, sp.coreMaxY)
-    const prevT = groupTopMinY.get(gid)
-    if (prevT === undefined || sp.totalBBox.minY < prevT) groupTopMinY.set(gid, sp.totalBBox.minY)
+    const f = matted[i]
+    const b = sp.totalBBox
+    const ax = frameAnchorXs[i]
+    const existing = groupStatsMap.get(gid)
+    if (!existing) {
+      groupStatsMap.set(gid, {
+        bodyHeights: [sp.bodyHeight],
+        anchorXs: [ax],
+        coreMaxYs: [sp.coreMaxY],
+        minX: b.minX,
+        maxX: b.maxX,
+        minY: b.minY,
+        maxY: b.maxY,
+        srcW: f.width,
+        srcH: f.height,
+        sameDims: true,
+      })
+    } else {
+      existing.bodyHeights.push(sp.bodyHeight)
+      existing.anchorXs.push(ax)
+      existing.coreMaxYs.push(sp.coreMaxY)
+      if (b.minX < existing.minX) existing.minX = b.minX
+      if (b.maxX > existing.maxX) existing.maxX = b.maxX
+      if (b.minY < existing.minY) existing.minY = b.minY
+      if (b.maxY > existing.maxY) existing.maxY = b.maxY
+      if (f.width !== existing.srcW || f.height !== existing.srcH) existing.sameDims = false
+    }
   })
 
   // For preserve_arc, compute tightest body scale so even the highest jump apex fits cleanly inside usableH!
   let sharedArcScaleCap = Infinity
   if (preserveVerticalArc) {
-    for (const [gid, groundY] of groupGroundMaxY.entries()) {
-      const topY = groupTopMinY.get(gid) ?? groundY
-      const envH = Math.max(1, groundY - topY + 1)
+    for (const st of groupStatsMap.values()) {
+      const groundY = Math.max(...st.coreMaxYs)
+      const envH = Math.max(1, groundY - st.minY + 1)
       const cap = usableH / envH
       if (cap < sharedArcScaleCap) sharedArcScaleCap = cap
     }
   }
 
   let scaleClamped = false
-  const groupScaleMap = new Map<string, number>()
-  for (const [gid, arr] of groupBodyHeights.entries()) {
-    arr.sort((a, b) => a - b)
-    const medianBodyH = arr[Math.floor(arr.length / 2)] || 1
+  const safeBound = config.targetSize - (isHdSmooth ? 4 : 2)
+  const edgePad = isHdSmooth ? 2 : 1
+  const bottomMarginEff = Math.max(0, Math.min(Math.floor(config.targetSize / 4), config.footMarginPx))
+  const targetFootY = config.targetSize - bottomMarginEff
+
+  interface GroupTransform {
+    scale: number
+    useSharedX: boolean
+    sharedAnchorX: number
+    useSharedY: boolean
+    sharedAnchorY: number
+    groundMaxY: number
+  }
+  const groupTransformMap = new Map<string, GroupTransform>()
+
+  for (const [gid, st] of groupStatsMap.entries()) {
+    const sortedH = [...st.bodyHeights].sort((a, b) => a - b)
+    const medianBodyH = sortedH[Math.floor(sortedH.length / 2)] || 1
     let scale = targetBodyPx / medianBodyH
     if (preserveVerticalArc && Number.isFinite(sharedArcScaleCap) && sharedArcScaleCap < scale) {
       scale = sharedArcScaleCap
       scaleClamped = true
     }
-    groupScaleMap.set(gid, scale)
+
+    const sortedX = [...st.anchorXs].sort((a, b) => a - b)
+    const medianAnchorX = sortedX[Math.floor(sortedX.length / 2)] || st.srcW / 2
+    const spreadX = sortedX[sortedX.length - 1] - sortedX[0]
+    const useSharedX = st.sameDims && st.anchorXs.length >= 2 && spreadX <= st.srcW * 0.12
+
+    const groundMaxY = Math.max(...st.coreMaxYs)
+    const minCoreMaxY = Math.min(...st.coreMaxYs)
+    const spreadY = groundMaxY - minCoreMaxY
+    // Lock camera vertical ground plane across locked-off video strips (idle / walk / attack / jump)
+    // unless user explicitly selected per-frame `lock_feet` or video exhibits heavy vertical drift (>12% bodyH)
+    const useSharedY =
+      config.alignFeetBaseline &&
+      modeSetting !== 'lock_feet' &&
+      (preserveVerticalArc || (useSharedX && spreadY <= medianBodyH * 0.12))
+
+    // Cap scale once at group level when camera-locked so every frame shares identical scale (zero 1-frame size pops!)
+    if (useSharedX) {
+      const unionW = Math.max(1, st.maxX - st.minX + 1)
+      const unionH = Math.max(1, st.maxY - st.minY + 1)
+      const maxUnionScale = Math.min(safeBound / unionW, safeBound / unionH)
+      if (scale > maxUnionScale * 1.001) {
+        scale = maxUnionScale
+        scaleClamped = true
+      }
+    }
+
+    // Clamp shared horizontal pivot once so the entire group's union fits cleanly inside [edgePad .. targetSize - edgePad]
+    const halfSafe = config.targetSize / 2 - edgePad
+    const minValidAnchorX = st.maxX + 1 - halfSafe / Math.max(1e-5, scale)
+    const maxValidAnchorX = st.minX + halfSafe / Math.max(1e-5, scale)
+    const sharedAnchorX =
+      minValidAnchorX <= maxValidAnchorX
+        ? Math.max(minValidAnchorX, Math.min(maxValidAnchorX, medianAnchorX))
+        : (st.minX + st.maxX + 1) / 2
+
+    // Clamp shared vertical baseline once so neither tall spears at top nor hanging boots at bottom clip
+    let sharedAnchorY = groundMaxY + 1
+    if (useSharedY) {
+      const minValidRefY = st.maxY + 1 - (config.targetSize - targetFootY) / Math.max(1e-5, scale)
+      const maxValidRefY = st.minY + targetFootY / Math.max(1e-5, scale)
+      if (minValidRefY <= maxValidRefY) {
+        sharedAnchorY = Math.max(minValidRefY, Math.min(maxValidRefY, sharedAnchorY))
+      } else {
+        sharedAnchorY = (st.minY + st.maxY + 1) / 2 + (targetFootY - config.targetSize / 2) / Math.max(1e-5, scale)
+      }
+    }
+
+    groupTransformMap.set(gid, {
+      scale,
+      useSharedX,
+      sharedAnchorX,
+      useSharedY,
+      sharedAnchorY,
+      groundMaxY,
+    })
   }
 
   // 3. Resize & align:
-  // - Non-pixel HD 2D mode (`hd_smooth`): smooth premultiplied-alpha resampling keeping continuous RGBA edges.
-  // - Pixel art mode (`pixel`): crisp logical grid quantization.
-  const safeBound = config.targetSize - (isHdSmooth ? 4 : 2)
+  // - Non-pixel HD 2D mode (`hd_smooth`): smooth premultiplied-alpha Lanczos3 resampling in continuous camera space.
+  // - Pixel art mode (`pixel`): crisp logical grid quantization in continuous camera space.
   let quantized = matted.map((frame, i) => {
     if (
       !isHdSmooth &&
@@ -1547,8 +1966,10 @@ export function processSpriteBatch(
       return frame === rawFrames[i] ? clonePixelBuffer(frame) : frame
     }
     const gid = groupIds?.[i] ?? '__all__'
-    const explicitScale = groupScaleMap.get(gid)
+    const gt = groupTransformMap.get(gid)
+    const explicitScale = gt?.scale
     const sp = spans[i]
+    let effectiveScale = explicitScale
     if (explicitScale && sp) {
       const maxFrameSafeScale = Math.min(
         safeBound / Math.max(sp.totalBBox.width, 1),
@@ -1556,21 +1977,55 @@ export function processSpriteBatch(
       )
       if (explicitScale > maxFrameSafeScale * 1.01) {
         scaleClamped = true
+        effectiveScale = maxFrameSafeScale
       }
     }
-    const groupGround = groupGroundMaxY.get(gid)
+
+    // Resolve horizontal & vertical camera anchor for this frame
+    let anchorSrcX: number | undefined
+    let anchorSrcY: number | undefined
+    if (sp && gt && effectiveScale) {
+      if (gt.useSharedX) {
+        anchorSrcX = gt.sharedAnchorX
+      } else {
+        // Single-frame or unaligned batch: anchor to core body X clamped safely within canvas bounds
+        const halfSafe = config.targetSize / 2 - edgePad
+        const minAx = sp.totalBBox.maxX + 1 - halfSafe / Math.max(1e-5, effectiveScale)
+        const maxAx = sp.totalBBox.minX + halfSafe / Math.max(1e-5, effectiveScale)
+        anchorSrcX =
+          minAx <= maxAx
+            ? Math.max(minAx, Math.min(maxAx, frameAnchorXs[i]))
+            : (sp.totalBBox.minX + sp.totalBBox.maxX + 1) / 2
+      }
+
+      if (config.alignFeetBaseline) {
+        if (gt.useSharedY) {
+          anchorSrcY = gt.sharedAnchorY
+        } else {
+          const lift = preserveVerticalArc ? Math.max(0, gt.groundMaxY - sp.coreMaxY) : 0
+          let refY = sp.coreMaxY + 1 + lift
+          const minRefY = sp.totalBBox.maxY + 1 - (config.targetSize - targetFootY) / Math.max(1e-5, effectiveScale)
+          const maxRefY = sp.totalBBox.minY + targetFootY / Math.max(1e-5, effectiveScale)
+          if (minRefY <= maxRefY) {
+            refY = Math.max(minRefY, Math.min(maxRefY, refY))
+          }
+          anchorSrcY = refY
+        }
+      }
+    }
+
     const verticalLiftSrcPx =
-      preserveVerticalArc && sp && groupGround !== undefined
-        ? Math.max(0, groupGround - sp.coreMaxY)
-        : 0
+      preserveVerticalArc && sp && gt ? Math.max(0, gt.groundMaxY - sp.coreMaxY) : 0
     if (isHdSmooth) {
       return resizeAndAlignSmoothFrame(frame, {
         targetSize: config.targetSize,
         alignFeetBaseline: config.alignFeetBaseline,
         footMarginPx: config.footMarginPx,
-        explicitScale,
+        explicitScale: effectiveScale,
         coreSpan: sp,
         verticalLiftSrcPx,
+        anchorSrcX,
+        anchorSrcY,
       })
     }
     return quantizeAndAlignFrame(frame, {
@@ -1578,9 +2033,11 @@ export function processSpriteBatch(
       sampleMethod: config.sampleMethod,
       alignFeetBaseline: config.alignFeetBaseline,
       footMarginPx: config.footMarginPx,
-      explicitScale,
+      explicitScale: effectiveScale,
       coreSpan: sp,
       verticalLiftSrcPx,
+      anchorSrcX,
+      anchorSrcY,
     })
   })
 

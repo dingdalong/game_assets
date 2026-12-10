@@ -444,6 +444,8 @@ export default function App() {
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
     handleDecomposeSceneLayers,
+    handleRegenerateSceneLayer,
+    handleRecomputeSceneAudit,
     handleExtractSceneProp,
     handleDeleteSceneProp,
     handlePromoteSceneProp,
@@ -2347,18 +2349,38 @@ export default function App() {
         savingBinaryRef.current = false
       }
 
-      notify({
-        level: 'success',
-        title: opts?.modeLabel
-          ? `${opts.modeLabel}已生成`
-          : `两波生成完成（共 ${freshDirs.length} 向）`,
-        detail: includesBack
-          ? `已先锁定正背 N 外观，再以正面 S + 背面 N 双图生成 ${freshDirs.join('/')}；旧锚点已自动留档。`
-          : `已复用当前正面 S 与背面 N 双图更新 ${freshDirs.join('/')}；旧锚点已自动留档。`,
-        durationMs: Date.now() - startedAt,
-        costUsd: res.estimatedCostUsd,
-        shortcut: 'open_history',
-      })
+      const partialFailedDirs = res.failedDirections || []
+      const partialSkippedDirs = res.skippedDirections || []
+      const hasPartialMiss =
+        Boolean(res.abortedByQuota) || partialFailedDirs.length > 0 || partialSkippedDirs.length > 0
+
+      if (hasPartialMiss) {
+        const missingList = [
+          ...partialFailedDirs.map((f) => f.direction),
+          ...partialSkippedDirs,
+        ].join('/')
+        notify({
+          level: 'warning',
+          title: `已保本保存 ${freshDirs.length} 向锚点（${res.abortedByQuota ? '触发配额熔断已停发' : '部分方向失败'}）`,
+          detail: `${missingList ? `未完成方向：${missingList}。` : ''}已完成方向均已自动落盘，稍后点击缺失方向单向重刷即可补齐。`,
+          durationMs: Date.now() - startedAt,
+          costUsd: res.estimatedCostUsd,
+          shortcut: 'open_history',
+        })
+      } else {
+        notify({
+          level: 'success',
+          title: opts?.modeLabel
+            ? `${opts.modeLabel}已生成`
+            : `两波生成完成（共 ${freshDirs.length} 向）`,
+          detail: includesBack
+            ? `已先锁定正背 N 外观，再以正面 S + 背面 N 双图生成 ${freshDirs.join('/')}；旧锚点已自动留档。`
+            : `已复用当前正面 S 与背面 N 双图更新 ${freshDirs.join('/')}；旧锚点已自动留档。`,
+          durationMs: Date.now() - startedAt,
+          costUsd: res.estimatedCostUsd,
+          shortcut: 'open_history',
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -3225,15 +3247,33 @@ export default function App() {
         textCalls: res.audit ? 1 : 0,
         estimatedUsd: res.estimatedCostUsd,
       })
-      notify({
-        level: res.audit && !res.audit.passed ? 'warning' : 'success',
-        title: `试样体检完成（生成 ${res.generatedSlots.length} 张样本）`,
-        detail: res.audit
-          ? `画风统一 ${res.audit.styleConsistencyScore}/100 · 防抄纯净 ${res.audit.antiBleedScore}/100 — ${res.audit.summary}`
-          : '已生成中立标杆锚点与验证样本，满意后可进入第 3 步锁定风格包。',
-        durationMs: Date.now() - startedAt,
-        costUsd: res.estimatedCostUsd,
-      })
+      const failedSlots = res.failedSlots || []
+      const skippedSlots = res.skippedSlots || []
+      const hasPartialBenchmark =
+        Boolean(res.abortedByQuota) || failedSlots.length > 0 || skippedSlots.length > 0
+      if (hasPartialBenchmark) {
+        const missed = [
+          ...failedSlots.map((f) => f.labelZh),
+          ...skippedSlots,
+        ].join('、')
+        notify({
+          level: 'warning',
+          title: `已保本保存 ${res.generatedSlots.length} 张风格试样（${res.abortedByQuota ? '触发配额熔断已停发' : '部分槽位失败'}）`,
+          detail: `${missed ? `待补齐：${missed}。` : ''}已生成的试样均已落盘保存，稍后重试不会重复浪费额度。`,
+          durationMs: Date.now() - startedAt,
+          costUsd: res.estimatedCostUsd,
+        })
+      } else {
+        notify({
+          level: res.audit && !res.audit.passed ? 'warning' : 'success',
+          title: `试样体检完成（生成 ${res.generatedSlots.length} 张样本）`,
+          detail: res.audit
+            ? `画风统一 ${res.audit.styleConsistencyScore}/100 · 防抄纯净 ${res.audit.antiBleedScore}/100 — ${res.audit.summary}`
+            : '已生成中立标杆锚点与验证样本，满意后可进入第 3 步锁定风格包。',
+          durationMs: Date.now() - startedAt,
+          costUsd: res.estimatedCostUsd,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -4185,6 +4225,8 @@ export default function App() {
               onGenerateMaster={handleGenerateSceneMaster}
               onGenerateTile={handleGenerateSceneTile}
               onDecomposeLayers={handleDecomposeSceneLayers}
+              onRegenerateLayer={handleRegenerateSceneLayer}
+              onRecomputeAudit={handleRecomputeSceneAudit}
               onExtractProp={handleExtractSceneProp}
               onDeleteProp={handleDeleteSceneProp}
               onPromotePropToLibrary={handlePromoteSceneProp}

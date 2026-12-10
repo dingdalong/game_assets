@@ -12,6 +12,7 @@ import path from 'node:path'
 import type {
   PerspectiveMode,
   SceneAspectRatio,
+  SceneDecompositionPlan,
   SceneLayerAsset,
   SceneLayerRole,
   SceneProject,
@@ -74,6 +75,7 @@ export interface UpdateScenePatch {
   tileSpanUnits?: number
   masterPrompt?: string
   tilePrompt?: string
+  decompositionPlan?: SceneDecompositionPlan | null
   lastAudit?: SceneReadabilityAudit | null
   layers?: SceneLayerAsset[]
 }
@@ -102,6 +104,9 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       ...scene,
       masterUrl: scene.masterFile ? `${base}/${scene.masterFile}?v=${ver}` : undefined,
       tileUrl: scene.tileFile ? `${base}/${scene.tileFile}?v=${ver}` : undefined,
+      recompositedUrl: scene.recompositedFile
+        ? `${base}/${scene.recompositedFile}?v=${ver}`
+        : undefined,
       layers: (scene.layers || []).map((l) => ({
         ...l,
         imageUrl: `${base}/${l.file}?v=${ver}`,
@@ -114,7 +119,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   }
 
   const stripTransientUrls = (scene: SceneProject): SceneProject => {
-    const { masterUrl: _m, tileUrl: _t, ...rest } = scene
+    const { masterUrl: _m, tileUrl: _t, recompositedUrl: _r, ...rest } = scene
     return {
       ...rest,
       layers: (rest.layers || []).map(({ imageUrl: _iu, ...l }) => l),
@@ -148,6 +153,8 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         tilePrompt: String(parsed.tilePrompt || ''),
         masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
         tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
+        recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
+        decompositionPlan: parsed.decompositionPlan ?? null,
         layers: Array.isArray(parsed.layers) ? parsed.layers : [],
         props: Array.isArray(parsed.props) ? parsed.props : [],
         lastAudit: parsed.lastAudit ?? null,
@@ -254,6 +261,10 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
           : existing.tileSpanUnits,
       masterPrompt: patch.masterPrompt ?? existing.masterPrompt,
       tilePrompt: patch.tilePrompt ?? existing.tilePrompt,
+      decompositionPlan:
+        patch.decompositionPlan !== undefined
+          ? patch.decompositionPlan
+          : existing.decompositionPlan,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,
       layers: patch.layers ?? existing.layers,
     }
@@ -311,14 +322,23 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   const saveSceneLayers = (
     id: string,
     layersInput: Array<{
+      id?: string
+      index?: number
       label: string
       role: SceneLayerRole
       isOpaque: boolean
       transparentRatio: number
       parallaxSpeed: number
       inFrontOfCharacter: boolean
+      keepObjects?: string[]
+      removeObjects?: string[]
+      inpaintHint?: string
       imageDataUrl: string
-    }>
+    }>,
+    options?: {
+      decompositionPlan?: SceneDecompositionPlan | null
+      recompositedPngBuffer?: Buffer | null
+    }
   ): SceneProject => {
     const existing = loadScene(id)
     if (!existing) throw new Error('场景不存在')
@@ -330,12 +350,12 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     fs.mkdirSync(layersDir, { recursive: true })
     const now = new Date().toISOString()
     const savedLayers: SceneLayerAsset[] = layersInput.map((item, idx) => {
-      const layerId = `layer_${idx}`
+      const layerId = sanitizeSceneId(item.id || `layer_${item.index ?? idx}`)
       const rel = `layers/${layerId}.png`
       atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(item.imageDataUrl))
       return {
         id: layerId,
-        index: idx,
+        index: item.index ?? idx,
         label: item.label,
         role: item.role,
         file: rel,
@@ -344,12 +364,109 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         parallaxSpeed: item.parallaxSpeed,
         visible: true,
         inFrontOfCharacter: item.inFrontOfCharacter,
+        keepObjects: item.keepObjects,
+        removeObjects: item.removeObjects,
+        inpaintHint: item.inpaintHint,
         updatedAt: now,
       }
     })
+    let recompositedFile = existing.recompositedFile
+    if (options?.recompositedPngBuffer) {
+      recompositedFile = 'recomposited.png'
+      atomicWriteFile(path.join(dir, recompositedFile), options.recompositedPngBuffer)
+    } else if (options && 'recompositedPngBuffer' in options && !options.recompositedPngBuffer) {
+      recompositedFile = undefined
+    }
     return writeScene(dir, {
       ...existing,
+      decompositionPlan:
+        options?.decompositionPlan !== undefined
+          ? options.decompositionPlan
+          : existing.decompositionPlan,
+      recompositedFile,
       layers: savedLayers,
+    })
+  }
+
+  const saveSingleSceneLayer = (
+    id: string,
+    layerInput: {
+      id: string
+      index: number
+      label: string
+      role: SceneLayerRole
+      isOpaque: boolean
+      transparentRatio: number
+      parallaxSpeed: number
+      inFrontOfCharacter: boolean
+      keepObjects?: string[]
+      removeObjects?: string[]
+      inpaintHint?: string
+      imageDataUrl: string
+    },
+    options?: { recompositedPngBuffer?: Buffer | null }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const layerId = sanitizeSceneId(layerInput.id || `layer_${layerInput.index}`)
+    const rel = `layers/${layerId}.png`
+    const fullPath = path.join(dir, rel)
+    if (fs.existsSync(fullPath)) {
+      recordAssetFileSnapshot(dir, rel, `单层重拆「${layerInput.label}」前自动留档`)
+    }
+    atomicWriteFile(fullPath, decodeDataUrlOrBase64(layerInput.imageDataUrl))
+    const now = new Date().toISOString()
+
+    const prev = existing.layers.find((l) => l.id === layerId)
+    const nextLayer: SceneLayerAsset = {
+      id: layerId,
+      index: prev ? prev.index : layerInput.index,
+      label: layerInput.label || prev?.label || layerId,
+      role: layerInput.role || prev?.role || 'midground',
+      file: rel,
+      isOpaque: layerInput.isOpaque,
+      transparentRatio: layerInput.transparentRatio,
+      parallaxSpeed: prev ? prev.parallaxSpeed : layerInput.parallaxSpeed,
+      visible: prev ? prev.visible : true,
+      inFrontOfCharacter: prev ? prev.inFrontOfCharacter : layerInput.inFrontOfCharacter,
+      keepObjects: layerInput.keepObjects ?? prev?.keepObjects,
+      removeObjects: layerInput.removeObjects ?? prev?.removeObjects,
+      inpaintHint: layerInput.inpaintHint ?? prev?.inpaintHint,
+      updatedAt: now,
+    }
+
+    const nextLayers = prev
+      ? existing.layers.map((l) => (l.id === layerId ? nextLayer : l))
+      : [...existing.layers, nextLayer].sort((a, b) => a.index - b.index)
+
+    let recompositedFile = existing.recompositedFile
+    if (options?.recompositedPngBuffer) {
+      recompositedFile = 'recomposited.png'
+      atomicWriteFile(path.join(dir, recompositedFile), options.recompositedPngBuffer)
+    }
+
+    return writeScene(dir, {
+      ...existing,
+      recompositedFile,
+      layers: nextLayers,
+    })
+  }
+
+  const saveSceneRecomposited = (
+    id: string,
+    recompositedPngBuffer: Buffer,
+    audit?: SceneReadabilityAudit | null
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const rel = 'recomposited.png'
+    atomicWriteFile(path.join(dir, rel), recompositedPngBuffer)
+    return writeScene(dir, {
+      ...existing,
+      recompositedFile: rel,
+      lastAudit: audit !== undefined ? audit : existing.lastAudit,
     })
   }
 
@@ -475,6 +592,8 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     saveSceneMaster,
     saveSceneTile,
     saveSceneLayers,
+    saveSingleSceneLayer,
+    saveSceneRecomposited,
     saveSceneProp,
     deleteSceneProp,
     renameSceneProp,
@@ -496,6 +615,8 @@ export const deleteScene = defaultStore.deleteScene
 export const saveSceneMaster = defaultStore.saveSceneMaster
 export const saveSceneTile = defaultStore.saveSceneTile
 export const saveSceneLayers = defaultStore.saveSceneLayers
+export const saveSingleSceneLayer = defaultStore.saveSingleSceneLayer
+export const saveSceneRecomposited = defaultStore.saveSceneRecomposited
 export const saveSceneProp = defaultStore.saveSceneProp
 export const deleteSceneProp = defaultStore.deleteSceneProp
 export const renameSceneProp = defaultStore.renameSceneProp

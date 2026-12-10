@@ -513,6 +513,12 @@ export interface TurnaroundResult {
   anchorsByDir?: Partial<Record<Direction8, string>>
   /** Subset of directions freshly generated in this call (excludes reused S / existing anchors) */
   generatedDirections?: Direction8[]
+  /** Directions that failed during batch execution (preserved alongside succeeded directions) */
+  failedDirections?: { direction: Direction8; message: string; isQuotaError?: boolean }[]
+  /** Queued directions skipped early after a 429/503 quota circuit-breaker trip */
+  skippedDirections?: Direction8[]
+  abortedByQuota?: boolean
+  quotaWarning?: string
   /** Updated CharacterBible when pure back view (N) was generated and vision-locked */
   bible?: CharacterBible
   chromaHex: ChromaKeyColor
@@ -1274,6 +1280,15 @@ export interface StyleExtractResult {
 export interface StyleBenchmarkResult {
   pack: StylePack
   generatedSlots: StyleBenchmarkSlot[]
+  failedSlots?: {
+    slot: StyleBenchmarkSlot
+    labelZh: string
+    message: string
+    isQuotaError?: boolean
+  }[]
+  skippedSlots?: StyleBenchmarkSlot[]
+  abortedByQuota?: boolean
+  quotaWarning?: string
   audit: StyleBenchmarkQA | null
   estimatedCostUsd: number
 }
@@ -1576,6 +1591,52 @@ export const SCENE_BIOME_PRESETS: readonly SceneBiomePreset[] = [
   },
 ] as const
 
+export interface SceneLayerPlanItem {
+  id: string
+  index: number
+  label: string
+  role: SceneLayerRole
+  isOpaque: boolean
+  parallaxSpeed: number
+  inFrontOfCharacter: boolean
+  /** Mutually exclusive list of scene objects assigned ONLY to this layer */
+  keepObjects: string[]
+  /** Foreground/occluding objects that MUST be removed cleanly from this layer */
+  removeObjects: string[]
+  /** Continuous background/terrain surface to seamlessly inpaint behind removed objects */
+  inpaintHint: string
+}
+
+export interface SceneDecompositionPlan {
+  layerCount: number
+  rationale: string
+  layers: SceneLayerPlanItem[]
+  createdAt: string
+}
+
+export interface SceneLayerOverlapPair {
+  layerAId: string
+  layerALabel: string
+  layerBId: string
+  layerBLabel: string
+  overlapPixels: number
+  /** Overlap pixels divided by the smaller layer's opaque pixel count (0..1) */
+  overlapRatio: number
+}
+
+export interface SceneLayerPixelMetrics {
+  /** Max pairwise opaque-pixel overlap ratio across transparent layers (0..1) */
+  maxPairOverlapRatio: number
+  /** Layer pairs exceeding warning threshold */
+  overlapPairs: SceneLayerOverlapPair[]
+  /** Transparent-expected layer IDs that failed native alpha transparency check */
+  nonTransparentLayerIds: string[]
+  /** Mean absolute pixel diff (0..1, lower is closer) between 0-offset recomposite and master */
+  recompositeDiffRatio: number | null
+  /** Deterministic 0..100 cleanliness score derived from alpha hygiene, overlap, and recomposite diff */
+  objectiveCleanlinessScore: number
+}
+
 export interface SceneLayerAsset {
   id: string
   index: number
@@ -1583,14 +1644,18 @@ export interface SceneLayerAsset {
   role: SceneLayerRole
   file: string
   imageUrl?: string
-  /** True for opaque Layer 0 ground/background base; false for native transparent foreground layers */
+  /** True for opaque base plate (Layer 0); false for native transparent RGBA layers */
   isOpaque: boolean
   transparentRatio: number
-  /** Suggested parallax depth speed (0.3 = distant bg, 1.0 = ground/midground, 1.25 = foreground) */
+  /** Suggested parallax depth speed (0.45 = distant bg, 1.0 = walkable ground, 1.2 = near foreground) */
   parallaxSpeed: number
   visible: boolean
   /** Render in front of the playable character during in-scene walk test */
   inFrontOfCharacter: boolean
+  /** Mutually exclusive extraction recipe retained for targeted single-layer regeneration */
+  keepObjects?: string[]
+  removeObjects?: string[]
+  inpaintHint?: string
   updatedAt: string
 }
 
@@ -1610,6 +1675,20 @@ export interface SceneReadabilityAudit {
   passed: boolean
   summary: string
   suggestions: string[]
+  /** Deterministic pixel-level overlap & alpha metrics computed locally via pngjs ($0) */
+  pixelMetrics?: SceneLayerPixelMetrics | null
+}
+
+export interface SceneDecomposeResult {
+  scene: SceneProject
+  layerCount: number
+  plannedLayerCount: number
+  audit: SceneReadabilityAudit | null
+  estimatedCostUsd: number
+  failedLayers?: { layerId: string; label: string; message: string; isQuotaError?: boolean }[]
+  skippedLayers?: { layerId: string; label: string }[]
+  abortedByQuota?: boolean
+  quotaWarning?: string
 }
 
 export interface SceneProject {
@@ -1629,6 +1708,11 @@ export interface SceneProject {
   masterUrl?: string
   tileFile?: string
   tileUrl?: string
+  /** Saved 0-offset recomposited PNG of current layers for instant Master vs Re-Composite visual QA */
+  recompositedFile?: string
+  recompositedUrl?: string
+  /** Saved mutually-exclusive depth plan produced before per-layer extraction */
+  decompositionPlan?: SceneDecompositionPlan | null
   layers: SceneLayerAsset[]
   props: ScenePropCutout[]
   lastAudit?: SceneReadabilityAudit | null

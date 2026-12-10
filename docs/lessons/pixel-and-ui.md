@@ -61,3 +61,11 @@ Verified · Seen: 1× (2026-12-08)
 [PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [ModularWorkshopStage.tsx](../../src/components/ModularWorkshopStage.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
 
 Verified · Seen: 2× (2026-12-10)
+
+<a id="l-016"></a>
+
+### L-016 同组固定机位视频序列严禁逐帧按各自 `totalBBox` 居中对齐，须锁定组级连续相机坐标 `(anchorSrcX, anchorSrcY, scale)`
+
+即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线 `groupGroundMaxY`（仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 1× (2026-12-10)

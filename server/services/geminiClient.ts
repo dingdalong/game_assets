@@ -243,10 +243,126 @@ export function formatGeminiError(err: unknown, overrideProxyUrl?: string): stri
   return msg
 }
 
+export function isGeminiQuotaOrCapacityError(err: unknown): boolean {
+  const msg = unwrapErrorChain(err).toLowerCase()
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('too many requests') ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('service unavailable')
+  )
+}
+
+export const GEMINI_BATCH_MAX_CONCURRENCY = 3
+
+export interface GeminiBatchSucceededItem<T, R> {
+  item: T
+  index: number
+  value: R
+}
+
+export interface GeminiBatchFailedItem<T> {
+  item: T
+  index: number
+  error: unknown
+  message: string
+  isQuotaError: boolean
+}
+
+export interface GeminiBatchSkippedItem<T> {
+  item: T
+  index: number
+}
+
+export interface GeminiBatchResult<T, R> {
+  succeeded: GeminiBatchSucceededItem<T, R>[]
+  failed: GeminiBatchFailedItem<T>[]
+  skipped: GeminiBatchSkippedItem<T>[]
+  abortedByQuota: boolean
+  abortReason?: string
+}
+
+/**
+ * Unified rate-limit-safe Gemini batch runner (strict max 3 concurrent requests).
+ * - Never exceeds `GEMINI_BATCH_MAX_CONCURRENCY` (3) in-flight calls to avoid API rate-limit bursts.
+ * - On any 429/503 quota or capacity error, immediately trips a circuit breaker so zero queued
+ *   items are dispatched, while preserving every already-completed paid result in `succeeded`.
+ */
+export async function runGeminiBatch<T, R>(
+  items: readonly T[],
+  worker: (item: T, index: number) => Promise<R>,
+  options?: { maxConcurrency?: number; abortOnQuota?: boolean }
+): Promise<GeminiBatchResult<T, R>> {
+  const maxConcurrency = Math.max(
+    1,
+    Math.min(GEMINI_BATCH_MAX_CONCURRENCY, options?.maxConcurrency ?? GEMINI_BATCH_MAX_CONCURRENCY)
+  )
+  const abortOnQuota = options?.abortOnQuota ?? true
+
+  const succeeded: GeminiBatchSucceededItem<T, R>[] = []
+  const failed: GeminiBatchFailedItem<T>[] = []
+  const skipped: GeminiBatchSkippedItem<T>[] = []
+
+  if (items.length === 0) {
+    return { succeeded, failed, skipped, abortedByQuota: false }
+  }
+
+  let nextCursor = 0
+  let abortedByQuota = false
+  let abortReason: string | undefined
+
+  const runner = async () => {
+    while (true) {
+      if (abortedByQuota) break
+      const index = nextCursor++
+      if (index >= items.length) break
+      const item = items[index]
+      try {
+        const value = await worker(item, index)
+        succeeded.push({ item, index, value })
+      } catch (err) {
+        const isQuotaError = isGeminiQuotaOrCapacityError(err)
+        const message = formatGeminiError(err)
+        failed.push({ item, index, error: err, message, isQuotaError })
+        if (abortOnQuota && isQuotaError && !abortedByQuota) {
+          abortedByQuota = true
+          abortReason = message
+        }
+      }
+    }
+  }
+
+  const workerCount = Math.min(maxConcurrency, items.length)
+  await Promise.all(Array.from({ length: workerCount }, () => runner()))
+
+  if (nextCursor < items.length) {
+    for (let i = nextCursor; i < items.length; i++) {
+      skipped.push({ item: items[i], index: i })
+    }
+  }
+
+  succeeded.sort((a, b) => a.index - b.index)
+  failed.sort((a, b) => a.index - b.index)
+  skipped.sort((a, b) => a.index - b.index)
+
+  return {
+    succeeded,
+    failed,
+    skipped,
+    abortedByQuota,
+    abortReason,
+  }
+}
+
 /**
  * Retry wrapper for transient server/socket errors when calling Gemini API.
  * Skips redundant retries on deterministic local connect failures (ECONNREFUSED / CONNECT_TIMEOUT)
- * so unreachable networks report quickly instead of hanging for a minute.
+ * and 429 quota exhaustion so unreachable/throttled calls fail fast instead of burning retries.
  */
 export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastErr: unknown
@@ -262,7 +378,9 @@ export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): 
         msg.includes('PROXY_CONNECT_FAILED') ||
         msg.includes('PROXY_CONNECTION_ERROR') ||
         msg.includes('CONNECT_TIMEOUT') ||
-        msg.includes('ENOTFOUND')
+        msg.includes('ENOTFOUND') ||
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED')
       const transient =
         !nonRetryableLocalNet &&
         (msg.includes('ECONNRESET') ||

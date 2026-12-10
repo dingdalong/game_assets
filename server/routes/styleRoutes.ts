@@ -215,16 +215,22 @@ export function createStyleRouter(): Router {
           prompt: item.prompt,
         })
       }
-      latest = updateStylePack(pack.id, { lastAudit: board.audit })
+      if (board.audit !== null) {
+        latest = updateStylePack(pack.id, { lastAudit: board.audit })
+      }
 
       logApiDone(
         'POST /api/style-packs/:id/benchmark',
         startedAt,
-        `slots=${board.images.map((i) => i.slot).join('/')}, cost=$${board.estimatedCostUsd}`
+        `slots=${board.images.map((i) => i.slot).join('/')}, failed=${board.failedSlots.length}, skipped=${board.skippedSlots.length}, aborted=${board.abortedByQuota}, cost=$${board.estimatedCostUsd}`
       )
       res.json({
         pack: latest,
         generatedSlots: board.images.map((i) => i.slot),
+        failedSlots: board.failedSlots,
+        skippedSlots: board.skippedSlots,
+        abortedByQuota: board.abortedByQuota,
+        quotaWarning: board.quotaWarning,
         audit: board.audit,
         estimatedCostUsd: board.estimatedCostUsd,
       })

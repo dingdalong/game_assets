@@ -50,6 +50,8 @@ interface PlayableCharacterCanvasProps {
 
 const STAGE_W = 960
 const STAGE_H = 540
+/** Unified horizontal parallax travel (logical px per 1.0x speed) shared across back & front layers */
+const PLAYTEST_PARALLAX_PX = 28
 
 interface BakedCoverLayer {
   canvas: HTMLCanvasElement
@@ -222,11 +224,21 @@ export function PlayableCharacterCanvas({
     }
     const backLayers: { baked: BakedCoverLayer; parallaxSpeed: number }[] = []
     const frontLayers: { baked: BakedCoverLayer; parallaxSpeed: number }[] = []
+    let maxParallaxSpeed = 1.0
+    for (const layer of backdrop.layers) {
+      if (layer.visible && layer.parallaxSpeed > maxParallaxSpeed) {
+        maxParallaxSpeed = layer.parallaxSpeed
+      }
+    }
+    // Dynamic bleedScale guarantees zero exposed black edges at maximum camera travel
+    const maxShiftPx = Math.ceil(PLAYTEST_PARALLAX_PX * maxParallaxSpeed)
+    const safeBleedScale = Math.max(1.12, (STAGE_W + maxShiftPx * 2 + 12) / STAGE_W)
+
     for (const layer of backdrop.layers) {
       if (!layer.visible || !layer.imageUrl) continue
       const img = loadedImages[layer.imageUrl]
       if (!img) continue
-      const baked = bakeCoverLayer(img, STAGE_W, STAGE_H, dpr, 1.09, bgSmooth)
+      const baked = bakeCoverLayer(img, STAGE_W, STAGE_H, dpr, safeBleedScale, bgSmooth)
       if (!baked) continue
       if (layer.inFrontOfCharacter) {
         frontLayers.push({ baked, parallaxSpeed: layer.parallaxSpeed })
@@ -500,7 +512,9 @@ export function PlayableCharacterCanvas({
           }
         } else {
           for (const item of bakedBackdrop.backLayers) {
-            const shiftPx = Math.round(-camShiftNorm * 34 * item.parallaxSpeed * dpr)
+            const shiftPx = Math.round(
+              -camShiftNorm * PLAYTEST_PARALLAX_PX * item.parallaxSpeed * dpr
+            )
             ctx.drawImage(item.baked.canvas, item.baked.baseDx + shiftPx, item.baked.baseDy)
           }
         }
@@ -526,7 +540,9 @@ export function PlayableCharacterCanvas({
           ctx.setTransform(1, 0, 0, 1, 0, 0)
           ctx.imageSmoothingEnabled = false
           for (const item of bakedBackdrop.frontLayers) {
-            const shiftPx = Math.round(-camShiftNorm * 42 * item.parallaxSpeed * dpr)
+            const shiftPx = Math.round(
+              -camShiftNorm * PLAYTEST_PARALLAX_PX * item.parallaxSpeed * dpr
+            )
             ctx.drawImage(item.baked.canvas, item.baked.baseDx + shiftPx, item.baked.baseDy)
           }
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0)

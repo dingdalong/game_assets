@@ -2378,7 +2378,8 @@ Frame Time: 0.1
     const {
       buildMasterScenePrompt,
       buildSeamlessGroundTilePrompt,
-      buildLayerDecompositionPrompt,
+      buildFallbackScenePlan,
+      buildSingleLayerExtractionPrompt,
       buildExtractScenePropPrompt,
     } = await import('../../../server/services/sceneDirector')
     const { extractAllImagesFromInteraction } = await import('../../../server/services/geminiClient')
@@ -2398,10 +2399,22 @@ Frame Time: 0.1
     expect(tilePrompt).toContain('seamlessly tileable')
     expect(tilePrompt).toContain('ZERO visible seam lines')
 
-    const decompPrompt = buildLayerDecompositionPrompt({ layerCount: 4 })
-    expect(decompPrompt).toContain('exactly 4 pixel-registered full-canvas PNG layers')
-    expect(decompPrompt).toContain('DO NOT re-center, rescale, zoom, shift, or crop')
-    expect(decompPrompt).toContain('Layer 0 (OPAQUE BASE GROUND')
+    const fallbackPlan = buildFallbackScenePlan(4)
+    expect(fallbackPlan.layers).toHaveLength(4)
+    const opaquePrompt = buildSingleLayerExtractionPrompt({
+      layer: fallbackPlan.layers[0],
+      allLayers: fallbackPlan.layers,
+      aspectRatio: '16:9',
+    })
+    expect(opaquePrompt).toContain('100% OPAQUE')
+    expect(opaquePrompt).toContain('DO NOT crop, zoom, pan, re-center, rescale, shift')
+    const transpPrompt = buildSingleLayerExtractionPrompt({
+      layer: fallbackPlan.layers[2],
+      allLayers: fallbackPlan.layers,
+      aspectRatio: '16:9',
+    })
+    expect(transpPrompt).toContain('100% pure native transparent alpha')
+    expect(transpPrompt).not.toContain('#00FF00')
 
     const propPrompt = buildExtractScenePropPrompt({ propName: '风化石碑拱门' })
     expect(propPrompt).toContain('SCENE OBJECT CUTOUT EXTRACTION')
@@ -3645,5 +3658,98 @@ Frame Time: 0.1
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
+  })
+
+  it('locks camera-space horizontal pivot and ground baseline across video frames so swaying capes or weapons never float stationary feet', () => {
+    // Reproduce the exact real-world bug: stationary body & boots at x=[240..300], y=[120..420],
+    // while a trailing cape on the left sways 40px inward/outward AND an attack blade swings right!
+    const capeOffsets = [0, 8, 22, 36, 28, 14, 4, 0]
+    const makeVideoFrame = (capeLeftDelta: number) => {
+      const b = createPixelBuffer(512, 512)
+      fillRect(b, 0, 0, 512, 512, '#00FF00')
+      // Stationary head & torso & boots (ZERO motion in source camera space!)
+      fillRect(b, 240, 120, 60, 300, '#E2E8F0')
+      // Distinct crimson boot bar at very bottom [248..292, y=406..420]
+      fillRect(b, 248, 406, 44, 14, '#DC2626')
+      // Trailing blue cape extending left from x=240 down to x=(160 + capeLeftDelta)
+      const capeLeft = 160 + capeLeftDelta
+      fillRect(b, capeLeft, 180, 240 - capeLeft, 200, '#2563EB')
+      return b
+    }
+
+    const rawSeq = capeOffsets.map(makeVideoFrame)
+
+    const measureRedBootCenter = (buf: ReturnType<typeof createPixelBuffer>) => {
+      let minX = 999
+      let maxX = -1
+      let maxY = -1
+      for (let y = 0; y < buf.height; y++) {
+        for (let x = 0; x < buf.width; x++) {
+          const p = (y * buf.width + x) * 4
+          if (buf.data[p + 3] >= 128 && buf.data[p] > 180 && buf.data[p + 1] < 80 && buf.data[p + 2] < 80) {
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+          }
+        }
+      }
+      return { minX, maxX, cx: (minX + maxX) / 2, maxY }
+    }
+
+    // 1. HD 2D smooth (Lanczos3) mode
+    const hdOut = processSpriteBatch(
+      rawSeq,
+      {
+        outputMode: 'hd_smooth',
+        removeBackground: true,
+        chromaHex: '#00FF00',
+        chromaTolerance: 70,
+        despillStrength: 60,
+        quantizeToGrid: false,
+        targetSize: 256,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 32,
+        alignFeetBaseline: true,
+        footMarginPx: 4,
+        addOutline: false,
+        outlineColor: '#1E1C2A',
+      },
+      Array(8).fill('E'),
+      { fixedTargetBodyPx: 160 }
+    )
+    const hdBoots = hdOut.frames.map(measureRedBootCenter)
+    const hdCxSpread = Math.max(...hdBoots.map((b) => b.cx)) - Math.min(...hdBoots.map((b) => b.cx))
+    const hdYSpread = Math.max(...hdBoots.map((b) => b.maxY)) - Math.min(...hdBoots.map((b) => b.maxY))
+    expect(hdCxSpread).toBe(0)
+    expect(hdYSpread).toBe(0)
+
+    // 2. Pixel Art quantized mode
+    const pxOut = processSpriteBatch(
+      rawSeq,
+      {
+        outputMode: 'pixel',
+        removeBackground: true,
+        chromaHex: '#00FF00',
+        chromaTolerance: 70,
+        despillStrength: 60,
+        quantizeToGrid: true,
+        targetSize: 96,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 32,
+        alignFeetBaseline: true,
+        footMarginPx: 2,
+        addOutline: false,
+        outlineColor: '#1E1C2A',
+      },
+      Array(8).fill('E'),
+      { fixedTargetBodyPx: 64 }
+    )
+    const pxBoots = pxOut.frames.map(measureRedBootCenter)
+    const pxCxSpread = Math.max(...pxBoots.map((b) => b.cx)) - Math.min(...pxBoots.map((b) => b.cx))
+    const pxYSpread = Math.max(...pxBoots.map((b) => b.maxY)) - Math.min(...pxBoots.map((b) => b.maxY))
+    expect(pxCxSpread).toBe(0)
+    expect(pxYSpread).toBe(0)
   })
 })

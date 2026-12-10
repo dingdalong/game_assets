@@ -65,3 +65,11 @@ Verified · Seen: 1× (2026-12-10)
 `gemini-nano-banana-3` 的 `generation_config.image_config.task = 'svg_layering'` 不支持 `response_format.background = 'transparent'`，其返回的扁平 PNG 预览图以及 `vector.svg` 内嵌的 `<image href="data:image/png;base64,...">` 都会带一层不透明纯白底（`#FFFFFF`），直接叠到深色游戏 HUD 上会出现明显白框。服务端必须在落盘前对 `svg_layering` 产物同步执行 `peelOpaqueOuterBackdropPng`（四角已透明时零改动直通；四角为均一纯色不透明底时执行四邻域边缘 BFS 泛洪剥离 + 2 轮边缘抗锯齿去白边，避免击穿框内高光）与 `peelSvgEmbeddedBackdropPngs`，改动后需用单测及实景深色 HUD 叠加验证。 [uiDirector.ts](../../server/services/uiDirector.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-017"></a>
+
+### L-017 Nano Banana 3 场景拆层须先做互斥清单再逐层专抽，且重叠体检须排除 `ground_base` 地板并按同色像素判重
+
+单轮 `background: 'auto'` 让 `gemini-nano-banana-3` 一次连续吐出 4 张场景图时，模型容易把台阶、栏杆与碎石重复画进相邻层，并把同一棵树的树干与树冠拆散（实测重叠率高达 27–29%）；而若直接按纯 Alpha 交集判重，又会把「已干净补全在前景物件下方的 `ground_base` 可通行地面」误判为重影。场景拆层必须拆成两阶段：先由 Gemini 4 视觉输出互斥归属清单（整棵树锁同层、远景背景与基准地面解绑），再经 `runGeminiBatch`（≤3 路并发 + 429/503 熔断保本，内层 `maxRetries: 0` 防重试叠乘）分别按 `opaque` / `transparent` 逐层专抽；像素重叠体检须跳过 `ground_base` 连续地面层，仅对立面透明层按同色 RGB 相似度（`meanRgbDiff <= 28`）统计真实重影，改动后需用真实场景拆层与单层重拆核验重叠率与 0 偏移回叠图。 [sceneDirector.ts](../../server/services/sceneDirector.ts) · [sceneLayerMetrics.ts](../../server/services/sceneLayerMetrics.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
+
+Verified · Seen: 1× (2026-12-10)

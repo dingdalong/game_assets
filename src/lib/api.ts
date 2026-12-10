@@ -35,6 +35,7 @@ import type {
   QAFrameReport,
   SavedProjectSummary,
   SceneAspectRatio,
+  SceneDecomposeResult,
   SceneLayerAsset,
   SceneProject,
   SceneProjectSummary,
@@ -219,7 +220,13 @@ export async function apiGenerateWalkBatch(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
-}): Promise<{ results: WalkStripResult[]; errors: { direction: Direction8; message: string }[] }> {
+}): Promise<{
+  results: WalkStripResult[]
+  errors: { direction: Direction8; message: string; isQuotaError?: boolean }[]
+  skippedDirections?: Direction8[]
+  abortedByQuota?: boolean
+  quotaWarning?: string
+}> {
   return postJson('/api/generate/walk-batch', params)
 }
 
@@ -803,22 +810,40 @@ export async function apiGenerateSceneTile(
 export async function apiDecomposeSceneLayers(
   id: string,
   params: {
-    layerCount?: number
+    layerCount?: number | 'auto'
     imageSize?: GeminiImageSize
     models?: Partial<ModelSettings>
   }
+): Promise<SceneDecomposeResult> {
+  return postJson<SceneDecomposeResult>(
+    `/api/scenes/${encodeURIComponent(id)}/decompose`,
+    params
+  )
+}
+
+export async function apiRegenerateSceneLayer(
+  id: string,
+  layerId: string,
+  params: {
+    userInstruction?: string
+    imageSize?: GeminiImageSize
+  }
 ): Promise<{
   scene: SceneProject
-  layerCount: number
+  layerId: string
   audit: SceneReadabilityAudit | null
   estimatedCostUsd: number
 }> {
-  return postJson<{
-    scene: SceneProject
-    layerCount: number
-    audit: SceneReadabilityAudit | null
-    estimatedCostUsd: number
-  }>(`/api/scenes/${encodeURIComponent(id)}/decompose`, params)
+  return postJson(
+    `/api/scenes/${encodeURIComponent(id)}/layers/${encodeURIComponent(layerId)}/regenerate`,
+    params
+  )
+}
+
+export async function apiRecomputeSceneAudit(
+  id: string
+): Promise<{ scene: SceneProject; audit: SceneReadabilityAudit | null }> {
+  return postJson(`/api/scenes/${encodeURIComponent(id)}/recompute-audit`, {})
 }
 
 export async function apiExtractSceneProp(

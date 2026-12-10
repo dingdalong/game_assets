@@ -26,7 +26,9 @@ import {
 import {
   createGeminiClient,
   extractImageFromInteraction,
+  GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
+  runGeminiBatch,
   toDataUrl,
   toUserInput,
   withGeminiRetry,
@@ -430,16 +432,12 @@ export async function generateTurnaroundSheet(params: {
     }
   }
 
-  // Wave 2: Remaining directions in parallel with BOTH Front (S) and Back (N) visual references!
+  // Wave 2: Remaining directions via unified 3-way batch with 429/503 fail-fast preservation
   const backAnchorDataUrl = tileByDir.N || null
-  const concurrency = Math.min(4, Math.max(1, wave2.length))
-  const queue = [...wave2]
-
-  const workers = Array.from({ length: concurrency }, async () => {
-    while (queue.length > 0) {
-      const dir = queue.shift()
-      if (!dir) break
-      const res = await generateSingleDirectionAnchor({
+  const wave2Batch = await runGeminiBatch(
+    wave2,
+    async (dir) =>
+      generateSingleDirectionAnchor({
         masterDataUrl,
         backAnchorDataUrl,
         direction: dir,
@@ -448,16 +446,30 @@ export async function generateTurnaroundSheet(params: {
         chromaHex,
         settings,
         stylePack,
-      })
-      tileByDir[dir] = res.imageDataUrl
-      anchorsByDir[dir] = res.imageDataUrl
-      generatedDirections.push(dir)
-      totalCostUsd += res.estimatedCostUsd
-      if (res.interactionId) lastInteractionId = res.interactionId
-    }
-  })
+      }),
+    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
+  )
 
-  await Promise.all(workers)
+  for (const ok of wave2Batch.succeeded) {
+    const dir = ok.item
+    const res = ok.value
+    tileByDir[dir] = res.imageDataUrl
+    anchorsByDir[dir] = res.imageDataUrl
+    generatedDirections.push(dir)
+    totalCostUsd += res.estimatedCostUsd
+    if (res.interactionId) lastInteractionId = res.interactionId
+  }
+
+  const failedDirections = wave2Batch.failed.map((f) => ({
+    direction: f.item,
+    message: f.message,
+    isQuotaError: f.isQuotaError,
+  }))
+  const skippedDirections = wave2Batch.skipped.map((s) => s.item)
+
+  if (generatedDirections.length === 0 && failedDirections.length > 0) {
+    throw new Error(failedDirections[0].message)
+  }
 
   const orderedTiles = sheetDirections.map((d) => tileByDir[d] || masterDataUrl)
   const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
@@ -470,6 +482,10 @@ export async function generateTurnaroundSheet(params: {
     sheetDirections,
     anchorsByDir,
     generatedDirections,
+    failedDirections: failedDirections.length > 0 ? failedDirections : undefined,
+    skippedDirections: skippedDirections.length > 0 ? skippedDirections : undefined,
+    abortedByQuota: wave2Batch.abortedByQuota || undefined,
+    quotaWarning: wave2Batch.abortedByQuota ? wave2Batch.abortReason : undefined,
     bible: workingBible,
     chromaHex,
     estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
@@ -1138,7 +1154,13 @@ export async function generateWalkBatch(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
   concurrency?: number
-}): Promise<{ results: WalkStripResult[]; errors: { direction: Direction8; message: string }[] }> {
+}): Promise<{
+  results: WalkStripResult[]
+  errors: { direction: Direction8; message: string; isQuotaError?: boolean }[]
+  skippedDirections?: Direction8[]
+  abortedByQuota?: boolean
+  quotaWarning?: string
+}> {
   const {
     masterDataUrl,
     anchors,
@@ -1148,40 +1170,37 @@ export async function generateWalkBatch(params: {
     bible,
     chromaHex,
     settings,
-    concurrency = 3,
+    concurrency = GEMINI_BATCH_MAX_CONCURRENCY,
   } = params
 
-  const results: WalkStripResult[] = []
-  const errors: { direction: Direction8; message: string }[] = []
-
-  const queue = [...directions]
-  const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-    while (queue.length > 0) {
-      const dir = queue.shift()
-      if (!dir) break
+  const batch = await runGeminiBatch(
+    directions,
+    async (dir) => {
       const anchorDataUrl = anchors[dir] || masterDataUrl
-      try {
-        const res = await generateWalkStrip({
-          masterDataUrl,
-          anchorDataUrl,
-          referenceAnchors: anchors,
-          direction: dir,
-          actionType,
-          config,
-          bible,
-          chromaHex,
-          settings,
-        })
-        results.push(res)
-      } catch (err) {
-        errors.push({
-          direction: dir,
-          message: err instanceof Error ? err.message : String(err),
-        })
-      }
-    }
-  })
+      return generateWalkStrip({
+        masterDataUrl,
+        anchorDataUrl,
+        referenceAnchors: anchors,
+        direction: dir,
+        actionType,
+        config,
+        bible,
+        chromaHex,
+        settings,
+      })
+    },
+    { maxConcurrency: Math.min(GEMINI_BATCH_MAX_CONCURRENCY, concurrency) }
+  )
 
-  await Promise.all(workers)
-  return { results, errors }
+  return {
+    results: batch.succeeded.map((ok) => ok.value),
+    errors: batch.failed.map((f) => ({
+      direction: f.item,
+      message: f.message,
+      isQuotaError: f.isQuotaError,
+    })),
+    skippedDirections: batch.skipped.length > 0 ? batch.skipped.map((s) => s.item) : undefined,
+    abortedByQuota: batch.abortedByQuota || undefined,
+    quotaWarning: batch.abortedByQuota ? batch.abortReason : undefined,
+  }
 }

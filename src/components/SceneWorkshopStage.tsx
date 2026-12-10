@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Download,
   Eye,
@@ -14,6 +17,7 @@ import {
   PackagePlus,
   Pause,
   Play,
+  RefreshCw,
   Ruler,
   Scissors,
   ShieldCheck,
@@ -65,9 +69,15 @@ interface SceneWorkshopStageProps {
     matchMasterScene: boolean
   }) => Promise<void>
   onDecomposeLayers: (params: {
-    layerCount: number
+    layerCount: number | 'auto'
     imageSize: GeminiImageSize
   }) => Promise<void>
+  onRegenerateLayer?: (params: {
+    layerId: string
+    userInstruction?: string
+    imageSize: GeminiImageSize
+  }) => Promise<void>
+  onRecomputeAudit?: () => Promise<void>
   onExtractProp: (params: {
     propName: string
     propHint?: string
@@ -121,6 +131,8 @@ export function SceneWorkshopStage({
   onGenerateMaster,
   onGenerateTile,
   onDecomposeLayers,
+  onRegenerateLayer,
+  onRecomputeAudit,
   onExtractProp,
   onDeleteProp,
   onPromotePropToLibrary,
@@ -142,7 +154,8 @@ export function SceneWorkshopStage({
   const [confirmDeleteScene, setConfirmDeleteScene] = useState(false)
 
   // Step 2 UI state (camera pan driven directly via DOM refs — 0 React re-renders/sec during 60fps autoPan!)
-  const [decomposeCount, setDecomposeCount] = useState<number>(4)
+  const [decomposeCount, setDecomposeCount] = useState<number | 'auto'>('auto')
+  const [stageViewMode, setStageViewMode] = useState<'parallax' | 'recomposite' | 'master'>('parallax')
   const parallaxCameraXRef = useRef<number>(0)
   const parallaxSliderRef = useRef<HTMLInputElement>(null)
   const parallaxStageRef = useRef<HTMLDivElement>(null)
@@ -151,6 +164,8 @@ export function SceneWorkshopStage({
   sceneLayersRef.current = scene.layers
   const [autoPan, setAutoPan] = useState(false)
   const [soloLayerId, setSoloLayerId] = useState<string | null>(null)
+  const [regenLayerId, setRegenLayerId] = useState<string | null>(null)
+  const [regenInstruction, setRegenInstruction] = useState('')
   const [propName, setPropName] = useState('')
   const [propHint, setPropHint] = useState('')
   const [confirmDeletePropId, setConfirmDeletePropId] = useState<string | null>(null)
@@ -216,32 +231,61 @@ export function SceneWorkshopStage({
     else if (scene.masterUrl) setPlaytestBgMode('master')
   }, [scene.layers.length, scene.tileUrl, scene.masterUrl])
 
-  const applyParallaxCamera = useCallback((camX: number, syncSlider = true) => {
-    parallaxCameraXRef.current = camX
-    if (syncSlider && parallaxSliderRef.current) {
-      parallaxSliderRef.current.value = String(Math.round(camX))
-    }
-    const layers = sceneLayersRef.current
-    for (let i = 0; i < layers.length; i++) {
-      const layer = layers[i]
-      if (!layer.visible || !layer.imageUrl) continue
-      const el = parallaxLayerImgRefs.current[layer.id]
-      if (!el) continue
-      const shiftPx = (camX * 0.45 * layer.parallaxSpeed).toFixed(1)
-      el.style.transform = `translate3d(${shiftPx}px, 0, 0) scale(1.08)`
-    }
-  }, [])
+  const computeLayerTransform = useCallback(
+    (
+      layer: SceneLayerAsset,
+      camX: number,
+      allLayers: SceneLayerAsset[],
+      dollyNorm = 0,
+      camYPx = 0
+    ): string => {
+      const stageW = parallaxStageRef.current?.clientWidth || 640
+      let maxSpeed = 1.2
+      for (const l of allLayers) {
+        if (l.visible && l.parallaxSpeed > maxSpeed) maxSpeed = l.parallaxSpeed
+      }
+      const normX = Math.max(-1, Math.min(1, camX / 100))
+      // Restrained horizontal amplitude (~3.8% of width per 1.0x speed) + dynamic safe bleed scale (zero exposed borders!)
+      const ampFrac = 0.038
+      const baseScale = Math.max(1.12, 1 + 2 * ampFrac * maxSpeed + 0.03)
+      const shiftX = (normX * stageW * ampFrac * layer.parallaxSpeed).toFixed(1)
+      const shiftY = (camYPx * layer.parallaxSpeed).toFixed(1)
+      const layerScale = (baseScale + dollyNorm * 0.022 * layer.parallaxSpeed).toFixed(4)
+      return `translate3d(${shiftX}px, ${shiftY}px, 0) scale(${layerScale})`
+    },
+    []
+  )
 
-  // Keep layer transforms synced whenever layer speeds/visibility/solo state change
+  const applyParallaxCamera = useCallback(
+    (camX: number, syncSlider = true, dollyNorm = 0, camYPx = 0) => {
+      parallaxCameraXRef.current = camX
+      if (syncSlider && parallaxSliderRef.current) {
+        parallaxSliderRef.current.value = String(Math.round(camX))
+      }
+      const layers = sceneLayersRef.current
+      for (let i = 0; i < layers.length; i++) {
+        const layer = layers[i]
+        if (!layer.visible || !layer.imageUrl) continue
+        const el = parallaxLayerImgRefs.current[layer.id]
+        if (!el) continue
+        el.style.transform = computeLayerTransform(layer, camX, layers, dollyNorm, camYPx)
+      }
+    },
+    [computeLayerTransform]
+  )
+
+  // Keep layer transforms synced whenever layer speeds/visibility/solo/mode state change
   useEffect(() => {
-    if (activeStep !== 'decompose' || soloLayerId) return
+    if (activeStep !== 'decompose' || soloLayerId || stageViewMode !== 'parallax') return
     applyParallaxCamera(parallaxCameraXRef.current, true)
-  }, [activeStep, soloLayerId, scene.layers, applyParallaxCamera])
+  }, [activeStep, soloLayerId, stageViewMode, scene.layers, applyParallaxCamera])
 
-  // Smooth zero-React-re-render auto-pan animation in Step 2 Parallax Preview
+  // Smooth zero-React-re-render 2.5D cruise (gentle horizontal sway + subtle dolly depth + vertical breath)
   // Automatically pauses when off-screen or tab is backgrounded.
   useEffect(() => {
-    if (!autoPan || activeStep !== 'decompose' || soloLayerId) return
+    if (!autoPan || activeStep !== 'decompose' || soloLayerId || stageViewMode !== 'parallax') {
+      return
+    }
     let raf = 0
     let inViewport = true
     let pageVisible = typeof document === 'undefined' ? true : !document.hidden
@@ -260,7 +304,11 @@ export function SceneWorkshopStage({
       if (!inViewport || !pageVisible) return
       elapsedSec += Math.min(0.05, Math.max(0, (now - lastTs) / 1000))
       lastTs = now
-      applyParallaxCamera(Math.sin(elapsedSec * 0.9) * 85, true)
+      const theta = elapsedSec * 0.8
+      const camX = Math.sin(theta) * 78
+      const dollyNorm = 0.5 * (1 - Math.cos(theta))
+      const camYPx = Math.sin(theta * 2) * 3.5
+      applyParallaxCamera(camX, true, dollyNorm, camYPx)
       raf = requestAnimationFrame(tick)
     }
 
@@ -298,11 +346,44 @@ export function SceneWorkshopStage({
       document.removeEventListener('visibilitychange', onVisibilityChange)
       io?.disconnect()
     }
-  }, [autoPan, activeStep, soloLayerId, applyParallaxCamera])
+  }, [autoPan, activeStep, soloLayerId, stageViewMode, applyParallaxCamera])
 
   const unitCost = estimateImageUnitUsd(imageSize)
   const unitCostLabel = formatUsdApprox(unitCost)
-  const decomposeCostLabel = formatUsdApprox(unitCost * decomposeCount + 0.001)
+  const estimatedLayerCount = decomposeCount === 'auto' ? 4 : decomposeCount
+  const decomposeCostLabel = `${decomposeCount === 'auto' ? '约 ' : ''}${formatUsdApprox(
+    unitCost * estimatedLayerCount + 0.002
+  )}`
+
+  // Map each layer ID to its worst overlap warning & alpha issue from deterministic pixelMetrics
+  const layerOverlapWarningMap = useMemo(() => {
+    const map: Record<string, { ratio: number; peerLabel: string }> = {}
+    const pairs = scene.lastAudit?.pixelMetrics?.overlapPairs || []
+    for (const p of pairs) {
+      const prevA = map[p.layerAId]
+      if (!prevA || p.overlapRatio > prevA.ratio) {
+        map[p.layerAId] = { ratio: p.overlapRatio, peerLabel: p.layerBLabel }
+      }
+      const prevB = map[p.layerBId]
+      if (!prevB || p.overlapRatio > prevB.ratio) {
+        map[p.layerBId] = { ratio: p.overlapRatio, peerLabel: p.layerALabel }
+      }
+    }
+    return map
+  }, [scene.lastAudit?.pixelMetrics?.overlapPairs])
+
+  const nonTransparentSet = useMemo(
+    () => new Set(scene.lastAudit?.pixelMetrics?.nonTransparentLayerIds || []),
+    [scene.lastAudit?.pixelMetrics?.nonTransparentLayerIds]
+  )
+
+  // Planned layers that were skipped/failed during a 429/503 quota abort and can be resumed individually
+  const missingPlannedLayers = useMemo(() => {
+    const planned = scene.decompositionPlan?.layers || []
+    if (planned.length === 0) return []
+    const existingIds = new Set(scene.layers.map((l) => l.id))
+    return planned.filter((p) => !existingIds.has(p.id))
+  }, [scene.decompositionPlan, scene.layers])
 
   const selectedStyle = useMemo(
     () => stylePacks.find((s) => s.id === scene.stylePackId) || null,
@@ -336,6 +417,24 @@ export function SceneWorkshopStage({
   const updateLayer = (layerId: string, patch: Partial<SceneLayerAsset>) => {
     const nextLayers = scene.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l))
     const nextScene = { ...scene, layers: nextLayers }
+    onUpdateSceneLocal(nextScene)
+    if (scene.id) {
+      void onPersistScene(nextScene)
+    }
+  }
+
+  const moveLayerOrder = (layerId: string, delta: -1 | 1) => {
+    const idx = scene.layers.findIndex((l) => l.id === layerId)
+    if (idx < 0) return
+    const targetIdx = idx + delta
+    if (targetIdx < 0 || targetIdx >= scene.layers.length) return
+    // Keep opaque Layer 0 pinned at the back so transparent layers never drop behind the opaque plate
+    if (scene.layers[idx].isOpaque || scene.layers[targetIdx].isOpaque) return
+    const next = [...scene.layers]
+    const [moved] = next.splice(idx, 1)
+    next.splice(targetIdx, 0, moved)
+    const reindexed = next.map((l, i) => ({ ...l, index: i }))
+    const nextScene = { ...scene, layers: reindexed }
     onUpdateSceneLocal(nextScene)
     if (scene.id) {
       void onPersistScene(nextScene)
@@ -802,19 +901,19 @@ export function SceneWorkshopStage({
               <div className="flex items-center gap-2">
                 <Layers className="h-4 w-4 text-emerald-300" aria-hidden="true" />
                 <h1 className="text-sm font-semibold text-white">
-                  Nano Banana 3 原生多图层拆解（Layer Decomposition）
+                  2.5D 互斥多图层拆解（先分清单 · 再逐层专抽）
                 </h1>
               </div>
               <p className="text-xs text-slate-400">
-                单次调用把整张场景图拆为「不透明干净底层 + 多张像素对齐的透明前景/建筑图层」，不偏移不裁剪，天然支持 2.5D 视差滚动。
+                先由 Gemini 4 视觉规划互斥归属（整棵树不腰斩、远景与可走地面解绑），再分批（≤3路并发 + 限流保本）逐层专抽原生真透明 PNG，支持 0 偏移回叠验重影与单层重拆。
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs">
-                {[3, 4, 5].map((cnt) => (
+                {(['auto', 3, 4, 5] as Array<number | 'auto'>).map((cnt) => (
                   <button
-                    key={cnt}
+                    key={String(cnt)}
                     type="button"
                     aria-pressed={decomposeCount === cnt}
                     onClick={() => setDecomposeCount(cnt)}
@@ -824,7 +923,7 @@ export function SceneWorkshopStage({
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    拆 {cnt} 层
+                    {cnt === 'auto' ? '智能 (3–5层)' : `拆 ${cnt} 层`}
                   </button>
                 ))}
               </div>
@@ -844,7 +943,7 @@ export function SceneWorkshopStage({
                 ) : (
                   <>
                     <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>一键多图层拆解 ({decomposeCostLabel})</span>
+                    <span>一键互斥拆图层 ({decomposeCostLabel})</span>
                   </>
                 )}
               </button>
@@ -860,50 +959,104 @@ export function SceneWorkshopStage({
             </div>
           </div>
 
-          {/* Vision Audit Banner */}
-          {scene.lastAudit && (
+          {/* Vision + Deterministic Pixel Audit Banner */}
+          {(scene.lastAudit || scene.layers.length > 0) && (
             <div
-              className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-xs ${
-                scene.lastAudit.passed
-                  ? 'border-emerald-500/35 bg-emerald-500/8'
-                  : 'border-amber-500/35 bg-amber-500/8'
+              className={`space-y-2 rounded-lg border p-3 text-xs ${
+                !scene.lastAudit
+                  ? 'border-slate-800 bg-[#111622]'
+                  : scene.lastAudit.passed
+                    ? 'border-emerald-500/35 bg-emerald-500/8'
+                    : 'border-amber-500/45 bg-amber-500/10'
               }`}
             >
-              <div className="flex items-center gap-2 text-slate-100">
-                {scene.lastAudit.passed ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
-                ) : (
-                  <ShieldCheck className="h-4 w-4 text-amber-300" aria-hidden="true" />
-                )}
-                <span className="font-semibold">AI 场景可读性与拆层体检：</span>
-                <span className="text-slate-200">{scene.lastAudit.summary}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-slate-100">
+                  {scene.lastAudit?.passed ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" aria-hidden="true" />
+                  ) : scene.lastAudit ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                  )}
+                  <span className="font-semibold">场景像素重叠与可读性体检：</span>
+                  <span className="text-slate-200">
+                    {scene.lastAudit?.summary || '点击右侧按钮可免费计算层间像素重叠率与 0 偏移回叠图。'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                  {scene.lastAudit && (
+                    <>
+                      <span className="rounded bg-slate-950/75 px-2 py-0.5 text-emerald-200">
+                        画风一致 {scene.lastAudit.styleCohesionScore}
+                      </span>
+                      <span className="rounded bg-slate-950/75 px-2 py-0.5 text-cyan-200">
+                        角色退让 {scene.lastAudit.figureGroundScore}
+                      </span>
+                      <span className="rounded bg-slate-950/75 px-2 py-0.5 text-violet-200">
+                        拆层纯净 {scene.lastAudit.layerCleanlinessScore}
+                      </span>
+                      {scene.lastAudit.pixelMetrics && (
+                        <>
+                          <span
+                            className={`rounded bg-slate-950/75 px-2 py-0.5 ${
+                              scene.lastAudit.pixelMetrics.maxPairOverlapRatio > 0.14
+                                ? 'text-rose-300'
+                                : scene.lastAudit.pixelMetrics.maxPairOverlapRatio > 0.1
+                                  ? 'text-amber-300'
+                                  : 'text-emerald-300'
+                            }`}
+                          >
+                            最高重叠 {Math.round(scene.lastAudit.pixelMetrics.maxPairOverlapRatio * 100)}%
+                          </span>
+                          {scene.lastAudit.pixelMetrics.recompositeDiffRatio !== null && (
+                            <span className="rounded bg-slate-950/75 px-2 py-0.5 text-slate-300">
+                              回叠偏差 {Math.round(scene.lastAudit.pixelMetrics.recompositeDiffRatio * 100)}%
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
+                  {onRecomputeAudit && scene.layers.length > 0 && scene.id && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onRecomputeAudit()}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2 py-0.5 font-sans text-[10px] text-slate-200 hover:border-cyan-400/60 hover:text-cyan-200 disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      <span>像素体检 ($0)</span>
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-emerald-200">
-                  画风一致 {scene.lastAudit.styleCohesionScore}
-                </span>
-                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-cyan-200">
-                  角色退让 {scene.lastAudit.figureGroundScore}
-                </span>
-                <span className="rounded bg-slate-950/75 px-2 py-0.5 text-violet-200">
-                  拆层纯净 {scene.lastAudit.layerCleanlinessScore}
-                </span>
-              </div>
+              {scene.lastAudit && scene.lastAudit.suggestions.length > 0 && (
+                <ul className="space-y-0.5 pl-6 text-[11px] text-slate-300 list-disc">
+                  {scene.lastAudit.suggestions.slice(0, 4).map((tip, i) => (
+                    <li key={i}>{tip}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 
           {/* Main Split: Parallax Composite Stage (Left) + Layer Stack & Prop Extractor (Right) */}
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-            {/* Left: Interactive Parallax Composite Preview */}
+            {/* Left: Interactive Parallax / 0-Offset Re-Composite / Master Stage */}
             <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-7">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-semibold text-white">
                     {soloLayerId
                       ? `单层透明体检：${scene.layers.find((l) => l.id === soloLayerId)?.label || soloLayerId}`
-                      : '实时 2.5D 视差叠层预览（本地 $0）'}
+                      : stageViewMode === 'recomposite'
+                        ? '0 偏移原位回叠体检（检错位与漏拆）'
+                        : stageViewMode === 'master'
+                          ? '定调原图参照（快速 A/B 对比）'
+                          : '实时 2.5D 视差叠层预览（防露边 · $0）'}
                   </span>
-                  {soloLayerId && (
+                  {soloLayerId ? (
                     <button
                       type="button"
                       onClick={() => setSoloLayerId(null)}
@@ -911,10 +1064,40 @@ export function SceneWorkshopStage({
                     >
                       返回全层合成
                     </button>
+                  ) : (
+                    scene.layers.length > 0 && (
+                      <div className="inline-flex items-center gap-0.5 rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[10px]">
+                        {(
+                          [
+                            ['parallax', '2.5D 视差'],
+                            ['recomposite', '0偏移回叠'],
+                            ['master', '定调原图'],
+                          ] as const
+                        ).map(([modeId, modeLabel]) => (
+                          <button
+                            key={modeId}
+                            type="button"
+                            disabled={modeId === 'master' && !scene.masterUrl}
+                            aria-pressed={stageViewMode === modeId}
+                            onClick={() => {
+                              if (modeId !== 'parallax' && autoPan) setAutoPan(false)
+                              setStageViewMode(modeId)
+                            }}
+                            className={`cursor-pointer rounded px-2 py-0.5 font-medium disabled:opacity-40 ${
+                              stageViewMode === modeId
+                                ? 'bg-emerald-500/20 text-emerald-100'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {modeLabel}
+                          </button>
+                        ))}
+                      </div>
+                    )
                   )}
                 </div>
 
-                {scene.layers.length > 0 && !soloLayerId && (
+                {scene.layers.length > 0 && !soloLayerId && stageViewMode === 'parallax' && (
                   <div className="flex items-center gap-2.5 text-xs">
                     <button
                       type="button"
@@ -931,7 +1114,7 @@ export function SceneWorkshopStage({
                       ) : (
                         <Play className="h-3 w-3" aria-hidden="true" />
                       )}
-                      <span>{autoPan ? '暂停巡航' : '视差巡航'}</span>
+                      <span>{autoPan ? '暂停巡航' : '2.5D 微动巡航'}</span>
                     </button>
                     <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
                       <span>镜头平移</span>
@@ -973,10 +1156,36 @@ export function SceneWorkshopStage({
                         />
                       ) : null
                     })()
+                  ) : stageViewMode === 'master' && scene.masterUrl ? (
+                    <img
+                      src={scene.masterUrl}
+                      alt={scene.name}
+                      className={`h-full w-full object-cover ${
+                        isPixelStyle ? 'pixel-crisp' : ''
+                      }`}
+                    />
+                  ) : stageViewMode === 'recomposite' ? (
+                    scene.layers.map((layer) => {
+                      if (!layer.visible || !layer.imageUrl) return null
+                      return (
+                        <img
+                          key={layer.id}
+                          src={layer.imageUrl}
+                          alt={layer.label}
+                          className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                            isPixelStyle ? 'pixel-crisp' : ''
+                          }`}
+                        />
+                      )
+                    })
                   ) : (
                     scene.layers.map((layer) => {
                       if (!layer.visible || !layer.imageUrl) return null
-                      const shiftPx = (parallaxCameraXRef.current * 0.45 * layer.parallaxSpeed).toFixed(1)
+                      const initialTransform = computeLayerTransform(
+                        layer,
+                        parallaxCameraXRef.current,
+                        scene.layers
+                      )
                       return (
                         <img
                           key={layer.id}
@@ -987,7 +1196,7 @@ export function SceneWorkshopStage({
                           src={layer.imageUrl}
                           alt={layer.label}
                           style={{
-                            transform: `translate3d(${shiftPx}px, 0, 0) scale(1.08)`,
+                            transform: initialTransform,
                             willChange: autoPan ? 'transform' : undefined,
                           }}
                           className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
@@ -1006,7 +1215,7 @@ export function SceneWorkshopStage({
                     />
                     <div className="absolute inset-0 flex items-center justify-center bg-slate-950/45 p-4 text-center">
                       <span className="rounded-lg border border-emerald-500/40 bg-slate-950/90 px-4 py-2 text-xs text-emerald-100">
-                        点击上方「一键多图层拆解」即可把这张定调图拆成可独立显隐与视差滑动的透明多层
+                        点击上方「一键互斥拆图层」先做景深规划，再分批拆出像素对齐的透明多层
                       </span>
                     </div>
                   </div>
@@ -1021,126 +1230,284 @@ export function SceneWorkshopStage({
             {/* Right: Layer Stack Inspector + Targeted Single-Object Extraction */}
             <section className="space-y-4 rounded-xl border border-slate-800/90 bg-[#111622] p-4 xl:col-span-5">
               <div className="space-y-2">
-                <h2 className="text-xs font-semibold text-white">
-                  拆解图层栈（{scene.layers.length} 层 · 点击缩略图单层查看）
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold text-white">
+                    拆解图层栈（{scene.layers.length} 层 · 点击缩略图单层查看）
+                  </h2>
+                  {scene.recompositedUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        triggerUrlDownload(scene.recompositedUrl!, `${scene.id}_recomposited.png`)
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      <span>回叠图</span>
+                    </button>
+                  )}
+                </div>
+                {scene.decompositionPlan?.rationale && (
+                  <p className="rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-400">
+                    <span className="font-medium text-emerald-300">分层策略：</span>
+                    {scene.decompositionPlan.rationale}
+                  </p>
+                )}
                 {scene.layers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-4 text-center text-xs text-slate-500">
                     尚未拆解图层
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {scene.layers.map((layer) => {
+                    {scene.layers.map((layer, layerPos) => {
                       const isSolo = soloLayerId === layer.id
+                      const overlapWarn = layerOverlapWarningMap[layer.id]
+                      const isBadAlpha = nonTransparentSet.has(layer.id)
+                      const isRegenOpen = regenLayerId === layer.id
+                      const canMoveUp = !layer.isOpaque && layerPos > 1
+                      const canMoveDown = !layer.isOpaque && layerPos < scene.layers.length - 1
                       return (
                         <div
                           key={layer.id}
-                          className={`flex items-center gap-2.5 rounded-lg border p-2 transition-colors ${
+                          className={`space-y-2 rounded-lg border p-2 transition-colors ${
                             isSolo
                               ? 'border-cyan-400/70 bg-cyan-500/10'
-                              : 'border-slate-800 bg-[#0D111A]'
+                              : isBadAlpha || (overlapWarn && overlapWarn.ratio > 0.14)
+                                ? 'border-amber-500/50 bg-amber-500/6'
+                                : 'border-slate-800 bg-[#0D111A]'
                           }`}
                         >
-                          <button
-                            type="button"
-                            aria-label={`单层查看 ${layer.label}`}
-                            onClick={() => setSoloLayerId(isSolo ? null : layer.id)}
-                            className="h-12 w-16 shrink-0 cursor-pointer overflow-hidden rounded border border-slate-700 pixel-checker-sm"
-                          >
-                            {layer.imageUrl && (
-                              <img
-                                src={layer.imageUrl}
-                                alt={layer.label}
-                                className="h-full w-full object-cover"
-                              />
-                            )}
-                          </button>
-
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                                L{layer.index}
-                              </span>
-                              <span className="truncate text-xs font-semibold text-slate-100">
-                                {layer.label}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
-                              <span>{SCENE_LAYER_ROLE_LABELS_ZH[layer.role]}</span>
-                              <span>
-                                {layer.isOpaque
-                                  ? '不透明底图'
-                                  : `透明 ${Math.round(layer.transparentRatio * 100)}%`}
-                              </span>
-                              <label className="flex items-center gap-1">
-                                <span>视差</span>
-                                <input
-                                  type="range"
-                                  aria-label={`${layer.label} 视差速度`}
-                                  min={0.2}
-                                  max={1.6}
-                                  step={0.05}
-                                  value={layer.parallaxSpeed}
-                                  onChange={(e) =>
-                                    updateLayer(layer.id, { parallaxSpeed: Number(e.target.value) })
-                                  }
-                                  className="w-14"
-                                />
-                                <span className="font-mono text-emerald-300 tabular-nums">
-                                  {layer.parallaxSpeed.toFixed(2)}x
-                                </span>
-                              </label>
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            {!layer.isOpaque && (
-                              <button
-                                type="button"
-                                aria-pressed={layer.inFrontOfCharacter}
-                                title="开启后在角色入景试跑时盖在角色身前（形成遮挡纵深感）"
-                                onClick={() =>
-                                  updateLayer(layer.id, {
-                                    inFrontOfCharacter: !layer.inFrontOfCharacter,
-                                  })
-                                }
-                                className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] ${
-                                  layer.inFrontOfCharacter
-                                    ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
-                                    : 'border-slate-700 bg-[#111622] text-slate-400'
-                                }`}
-                              >
-                                前景遮挡
-                              </button>
-                            )}
+                          <div className="flex items-center gap-2.5">
                             <button
                               type="button"
-                              aria-label={layer.visible ? `隐藏 ${layer.label}` : `显示 ${layer.label}`}
-                              onClick={() => updateLayer(layer.id, { visible: !layer.visible })}
-                              className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800"
+                              aria-label={`单层查看 ${layer.label}`}
+                              onClick={() => setSoloLayerId(isSolo ? null : layer.id)}
+                              className="h-12 w-16 shrink-0 cursor-pointer overflow-hidden rounded border border-slate-700 pixel-checker-sm"
                             >
-                              {layer.visible ? (
-                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                              ) : (
-                                <EyeOff className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                              {layer.imageUrl && (
+                                <img
+                                  src={layer.imageUrl}
+                                  alt={layer.label}
+                                  className="h-full w-full object-cover"
+                                />
                               )}
                             </button>
-                            {layer.imageUrl && (
+
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                  L{layer.index}
+                                </span>
+                                <span className="truncate text-xs font-semibold text-slate-100">
+                                  {layer.label}
+                                </span>
+                                {isBadAlpha && (
+                                  <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-rose-200">
+                                    非透明异常
+                                  </span>
+                                )}
+                                {overlapWarn && (
+                                  <span
+                                    title={`与「${overlapWarn.peerLabel}」存在 ${Math.round(overlapWarn.ratio * 100)}% 非透明像素重叠`}
+                                    className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                                      overlapWarn.ratio > 0.14
+                                        ? 'bg-rose-500/20 text-rose-200'
+                                        : 'bg-amber-500/20 text-amber-200'
+                                    }`}
+                                  >
+                                    重叠 {Math.round(overlapWarn.ratio * 100)}%
+                                  </span>
+                                )}
+                              </div>
+                              {layer.keepObjects && layer.keepObjects.length > 0 && (
+                                <div
+                                  title={layer.keepObjects.join(' · ')}
+                                  className="truncate text-[10px] text-slate-500"
+                                >
+                                  归属：{layer.keepObjects.join('、')}
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                                <span>{SCENE_LAYER_ROLE_LABELS_ZH[layer.role]}</span>
+                                <span>
+                                  {layer.isOpaque
+                                    ? '不透明底图'
+                                    : `透明 ${Math.round(layer.transparentRatio * 100)}%`}
+                                </span>
+                                <label className="flex items-center gap-1">
+                                  <span>视差</span>
+                                  <input
+                                    type="range"
+                                    aria-label={`${layer.label} 视差速度`}
+                                    min={0.2}
+                                    max={1.6}
+                                    step={0.05}
+                                    value={layer.parallaxSpeed}
+                                    onChange={(e) =>
+                                      updateLayer(layer.id, { parallaxSpeed: Number(e.target.value) })
+                                    }
+                                    className="w-14"
+                                  />
+                                  <span className="font-mono text-emerald-300 tabular-nums">
+                                    {layer.parallaxSpeed.toFixed(2)}x
+                                  </span>
+                                </label>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {!layer.isOpaque && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={!canMoveUp}
+                                    aria-label={`将 ${layer.label} 向后移一层`}
+                                    title="向后一层（放更后面，解决前景缺口遮挡）"
+                                    onClick={() => moveLayerOrder(layer.id, -1)}
+                                    className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-25"
+                                  >
+                                    <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!canMoveDown}
+                                    aria-label={`将 ${layer.label} 向前移一层`}
+                                    title="向前一层（放更前面）"
+                                    onClick={() => moveLayerOrder(layer.id, 1)}
+                                    className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-25"
+                                  >
+                                    <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-pressed={layer.inFrontOfCharacter}
+                                    title="开启后在角色入景试跑时盖在角色身前（形成遮挡纵深感）"
+                                    onClick={() =>
+                                      updateLayer(layer.id, {
+                                        inFrontOfCharacter: !layer.inFrontOfCharacter,
+                                      })
+                                    }
+                                    className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] ${
+                                      layer.inFrontOfCharacter
+                                        ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
+                                        : 'border-slate-700 bg-[#111622] text-slate-400'
+                                    }`}
+                                  >
+                                    前景遮挡
+                                  </button>
+                                </>
+                              )}
+                              {onRegenerateLayer && !demoMode && scene.masterUrl && (
+                                <button
+                                  type="button"
+                                  aria-label={`单层重拆 ${layer.label}`}
+                                  title="只重拆这一层（可附微调说明，旧图自动留档）"
+                                  onClick={() => {
+                                    setRegenLayerId(isRegenOpen ? null : layer.id)
+                                    setRegenInstruction('')
+                                  }}
+                                  className={`cursor-pointer rounded p-1 ${
+                                    isRegenOpen
+                                      ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'text-slate-300 hover:bg-slate-800 hover:text-emerald-200'
+                                  }`}
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                aria-label={`下载 ${layer.label}`}
-                                onClick={() =>
-                                  triggerUrlDownload(layer.imageUrl!, `${scene.id}_${layer.id}.png`)
-                                }
-                                className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
+                                aria-label={layer.visible ? `隐藏 ${layer.label}` : `显示 ${layer.label}`}
+                                onClick={() => updateLayer(layer.id, { visible: !layer.visible })}
+                                className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800"
                               >
-                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                {layer.visible ? (
+                                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                ) : (
+                                  <EyeOff className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                                )}
                               </button>
-                            )}
+                              {layer.imageUrl && (
+                                <button
+                                  type="button"
+                                  aria-label={`下载 ${layer.label}`}
+                                  onClick={() =>
+                                    triggerUrlDownload(layer.imageUrl!, `${scene.id}_${layer.id}.png`)
+                                  }
+                                  className="cursor-pointer rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
+                                >
+                                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
                           </div>
+
+                          {isRegenOpen && onRegenerateLayer && (
+                            <div className="flex items-center gap-1.5 border-t border-slate-800/80 pt-2">
+                              <input
+                                type="text"
+                                aria-label={`单层重拆 ${layer.label} 额外说明`}
+                                value={regenInstruction}
+                                onChange={(e) => setRegenInstruction(e.target.value)}
+                                placeholder="选填微调（例：删掉重复台阶，只保留完整大树和石柱）"
+                                className="min-w-0 flex-1 rounded border border-slate-700 bg-[#111622] px-2 py-1 text-[11px] text-white outline-none focus-visible:border-emerald-400"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy || demoMode}
+                                onClick={() => {
+                                  const instruction = regenInstruction.trim() || undefined
+                                  setRegenLayerId(null)
+                                  setRegenInstruction('')
+                                  void onRegenerateLayer({
+                                    layerId: layer.id,
+                                    userInstruction: instruction,
+                                    imageSize,
+                                  })
+                                }}
+                                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                              >
+                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                <span>重拆 ({unitCostLabel})</span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )
                     })}
+
+                    {/* Missing planned layers (e.g. skipped after a 429/503 quota abort) */}
+                    {missingPlannedLayers.length > 0 && onRegenerateLayer && (
+                      <div className="space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/8 p-2.5">
+                        <div className="text-[11px] font-semibold text-amber-200">
+                          待补齐的规划图层（已保本保留上方成功层，可逐张补抽）：
+                        </div>
+                        {missingPlannedLayers.map((mp) => (
+                          <div
+                            key={mp.id}
+                            className="flex items-center justify-between gap-2 rounded border border-amber-500/25 bg-[#0D111A] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <span className="mr-1.5 font-mono text-[10px] text-amber-300">
+                                L{mp.index}
+                              </span>
+                              <span className="font-medium text-slate-100">{mp.label}</span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy || demoMode}
+                              onClick={() =>
+                                void onRegenerateLayer({ layerId: mp.id, imageSize })
+                              }
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                              <span>补抽 ({unitCostLabel})</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
