@@ -163,7 +163,38 @@ export interface MotionClipMeta {
   assetUrl: string
 }
 
-export const DEFAULT_STUDIO_ACTIONS: readonly BuiltinActionType[] = ['walk', 'run'] as const
+export const CORE_STUDIO_ACTIONS = ['walk', 'idle', 'attack'] as const
+export type CoreStudioAction = (typeof CORE_STUDIO_ACTIONS)[number]
+
+export const DEFAULT_STUDIO_ACTIONS: readonly CoreStudioAction[] = CORE_STUDIO_ACTIONS
+
+export const CORE_STUDIO_ACTION_FPS: Record<CoreStudioAction, number> = {
+  walk: 10,
+  idle: 8,
+  attack: 12,
+}
+
+export function isCoreStudioAction(action: ActionType): action is CoreStudioAction {
+  return (CORE_STUDIO_ACTIONS as readonly string[]).includes(action)
+}
+
+/**
+ * Ensure the 3 core studio actions (`walk`, `idle`, `attack`) are always permanently pinned
+ * in fixed order at the front, followed by any extra user-pinned or generated actions.
+ */
+export function normalizePinnedActions(
+  pinned?: readonly ActionType[],
+  actionsWithFrames?: readonly ActionType[]
+): ActionType[] {
+  const out: ActionType[] = [...CORE_STUDIO_ACTIONS]
+  const seen = new Set<string>(out)
+  for (const act of [...(pinned || []), ...(actionsWithFrames || [])]) {
+    if (!act || seen.has(act)) continue
+    seen.add(act)
+    out.push(act)
+  }
+  return out
+}
 
 export const BUILTIN_ACTION_TYPES: readonly BuiltinActionType[] = [
   'idle',
@@ -176,7 +207,7 @@ export const BUILTIN_ACTION_TYPES: readonly BuiltinActionType[] = [
   'death',
 ] as const
 
-export const ACTION_TYPES: readonly BuiltinActionType[] = DEFAULT_STUDIO_ACTIONS
+export const ACTION_TYPES: readonly CoreStudioAction[] = DEFAULT_STUDIO_ACTIONS
 
 export const ACTION_LABELS_ZH: Record<string, string> = {
   idle: '待机 (Idle)',
@@ -192,7 +223,7 @@ export const ACTION_LABELS_ZH: Record<string, string> = {
   roll: '翻滚闪避 (Roll)',
   swim: '游泳 (Swim)',
   sword_idle: '持剑戒备 (Sword Idle)',
-  attack: '近战挥砍 (Attack)',
+  attack: '攻击 (Attack)',
   punch_jab: '直拳出击 (Jab)',
   punch_cross: '重拳勾击 (Cross)',
   cast: '施法释放 (Cast)',
@@ -311,14 +342,7 @@ export function pickHydratedProjectView(manifest: ProjectManifest): HydratedProj
     .filter(([, dirMap]) => Object.keys(dirMap || {}).length > 0)
     .map(([act]) => act)
 
-  const basePinned =
-    manifest.pinnedActions && manifest.pinnedActions.length > 0
-      ? [...manifest.pinnedActions]
-      : [...DEFAULT_STUDIO_ACTIONS]
-  const pinnedActions = [...basePinned]
-  for (const act of actionsWithFrames) {
-    if (!pinnedActions.includes(act)) pinnedActions.push(act)
-  }
+  const pinnedActions = normalizePinnedActions(manifest.pinnedActions, actionsWithFrames)
 
   const firstPopulatedPinned = pinnedActions.find((act) => actionsWithFrames.includes(act))
   const action = firstPopulatedPinned || actionsWithFrames[0] || pinnedActions[0] || 'walk'

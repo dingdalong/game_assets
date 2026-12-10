@@ -82,6 +82,8 @@ export function buildProcessed8DirWalk(params: {
   frameCount: number
   processConfig: PixelProcessConfig
   actionPreserveVerticalArc?: boolean
+  /** Static processed 8-direction anchors used to fill any ungenerated directions (prevents blank cells/preview) */
+  fallbackAnchors?: Partial<Record<Direction8, PixelBuffer>>
   offsets?: Partial<Record<Direction8, FrameOffset[]>>
   manualOverrides?: Partial<Record<Direction8, Record<number, PixelBuffer>>>
 }): {
@@ -95,6 +97,7 @@ export function buildProcessed8DirWalk(params: {
     frameCount,
     processConfig,
     actionPreserveVerticalArc = false,
+    fallbackAnchors,
     offsets,
     manualOverrides,
   } = params
@@ -106,10 +109,12 @@ export function buildProcessed8DirWalk(params: {
   const flatRaw: PixelBuffer[] = []
   const groupIds: string[] = []
   const indexMap: { dir: Direction8; frameIdx: number }[] = []
+  const hasRawDir = new Set<Direction8>()
 
   for (const dir of canonicalDirs) {
     const frames = rawFramesByDir[dir]
     if (!frames || frames.length === 0) continue
+    hasRawDir.add(dir)
     for (let i = 0; i < frameCount; i++) {
       // Subsample evenly across the full cycle when displaying fewer frames (e.g. 8 -> 4 picks 0,2,4,6)
       const srcIdx =
@@ -122,29 +127,51 @@ export function buildProcessed8DirWalk(params: {
     }
   }
 
-  const { frames: processedFlat, palette } = processSpriteBatch(flatRaw, processConfig, groupIds, {
-    actionPreserveVerticalArc,
-  })
+  const { frames: processedFlat, palette } =
+    flatRaw.length > 0
+      ? processSpriteBatch(flatRaw, processConfig, groupIds, {
+          actionPreserveVerticalArc,
+        })
+      : { frames: [] as PixelBuffer[], palette: [] as string[] }
 
   const framesByDir = {} as Record<Direction8, PixelBuffer[]>
   const emptyFrame = createPixelBuffer(processConfig.targetSize, processConfig.targetSize)
+  const resolveStaticFallback = (dir: Direction8): PixelBuffer => {
+    const candidate = fallbackAnchors?.[dir] || fallbackAnchors?.S
+    if (
+      candidate &&
+      candidate.width === processConfig.targetSize &&
+      candidate.height === processConfig.targetSize
+    ) {
+      return candidate
+    }
+    return emptyFrame
+  }
 
   for (const dir of DIRECTIONS_8) {
-    framesByDir[dir] = Array.from({ length: frameCount }, () => emptyFrame)
+    const fallback = resolveStaticFallback(dir)
+    framesByDir[dir] = Array.from({ length: frameCount }, () => fallback)
   }
 
   indexMap.forEach(({ dir, frameIdx }, flatIdx) => {
     framesByDir[dir][frameIdx] = processedFlat[flatIdx]
   })
 
-  // Fill mirrored directions in 5+Mirror mode AND as a live fallback in full_8 mode
-  // whenever SW/W/NW haven't been independently generated yet (prevents blank rows on mode switch!).
+  // Mirror SW/W/NW from SE/E/NE when their canonical source has real action frames:
+  // - Always in `mirror_5` mode
+  // - In `full_8` mode only when neither independent raw frames nor a static 8-dir fallback anchor exist for `targetDir`
   for (const [targetDir, sourceDir] of Object.entries(MIRROR_SOURCE) as [
     Direction8,
     Direction8,
   ][]) {
-    const hasIndependentRaw = Boolean(rawFramesByDir[targetDir] && rawFramesByDir[targetDir]!.length > 0)
-    if ((directionMode === 'mirror_5' || !hasIndependentRaw) && framesByDir[sourceDir]) {
+    if (!hasRawDir.has(sourceDir) || !framesByDir[sourceDir]) continue
+    const hasIndependentRaw = hasRawDir.has(targetDir)
+    const hasStaticTargetAnchor = Boolean(
+      fallbackAnchors?.[targetDir] &&
+        fallbackAnchors[targetDir]!.width === processConfig.targetSize &&
+        fallbackAnchors[targetDir]!.height === processConfig.targetSize
+    )
+    if (directionMode === 'mirror_5' || (!hasIndependentRaw && !hasStaticTargetAnchor)) {
       framesByDir[targetDir] = framesByDir[sourceDir].map((f) => mirrorHorizontal(f))
     }
   }

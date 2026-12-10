@@ -8,8 +8,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  DEFAULT_STUDIO_ACTIONS,
+  CORE_STUDIO_ACTION_FPS,
   DIRECTIONS_8,
+  normalizePinnedActions,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -197,11 +198,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         chromaHex: (parsed.chromaHex as ChromaKeyColor) || '#FF00FF',
         masterInteractionId: parsed.masterInteractionId,
         processConfig: parsed.processConfig as PixelProcessConfig,
-        pinnedActions:
-          Array.isArray(parsed.pinnedActions) && parsed.pinnedActions.length > 0
-            ? parsed.pinnedActions
-            : [...DEFAULT_STUDIO_ACTIONS],
-        actionFps: parsed.actionFps || { walk: 10, run: 14 },
+        pinnedActions: normalizePinnedActions(parsed.pinnedActions),
+        actionFps: { ...CORE_STUDIO_ACTION_FPS, ...(parsed.actionFps || {}) },
         actionOffsets: parsed.actionOffsets || {},
         assets: parsed.assets || emptyAssetIndex(),
         history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -406,11 +404,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       chromaHex: params.chromaHex || '#FF00FF',
       masterInteractionId: params.masterInteractionId,
       processConfig: params.processConfig,
-      pinnedActions:
-        params.pinnedActions && params.pinnedActions.length > 0
-          ? params.pinnedActions
-          : [...DEFAULT_STUDIO_ACTIONS],
-      actionFps: params.actionFps || { walk: 10, run: 14 },
+      pinnedActions: normalizePinnedActions(params.pinnedActions),
+      actionFps: { ...CORE_STUDIO_ACTION_FPS, ...(params.actionFps || {}) },
       actionOffsets: params.actionOffsets || {},
       assets: emptyAssetIndex(),
       history: [],
@@ -439,7 +434,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       manifest.masterInteractionId = patch.masterInteractionId
     }
     if (patch.processConfig !== undefined) manifest.processConfig = patch.processConfig
-    if (patch.pinnedActions !== undefined) manifest.pinnedActions = patch.pinnedActions
+    if (patch.pinnedActions !== undefined) {
+      manifest.pinnedActions = normalizePinnedActions(patch.pinnedActions)
+    }
     if (patch.actionFps !== undefined) manifest.actionFps = patch.actionFps
     if (patch.actionOffsets !== undefined) manifest.actionOffsets = patch.actionOffsets
 

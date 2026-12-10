@@ -82,6 +82,8 @@ import {
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
 import {
+  CORE_STUDIO_ACTIONS,
+  DIRECTIONS_8,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
@@ -89,12 +91,19 @@ import {
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
   normalizeHexColor,
+  normalizePinnedActions,
   pickHydratedProjectView,
   type CharacterBible,
   type Direction8,
   type PixelProcessConfig,
   type ProjectManifest,
 } from '@shared/types'
+import {
+  createInitialPreviewState,
+  resolveAnimatedDirections,
+  STATIC_ATTACK_HOLD_SEC,
+  stepPreviewController,
+} from '../previewState'
 
 function fillRect(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -1420,7 +1429,7 @@ Frame Time: 0.1
     })
     expect(turnaroundOnly.step).toBe('turnaround')
 
-    // 3. Action project with only custom jump_start routes to Step 3, selects jump_start, and pins it
+    // 3. Action project with only custom jump_start routes to Step 3, selects jump_start, keeps fixed 3 core actions first and appends jump_start
     const jumpOnly = pickHydratedProjectView({
       ...baseManifest,
       assets: {
@@ -1437,6 +1446,7 @@ Frame Time: 0.1
     })
     expect(jumpOnly.step).toBe('studio')
     expect(jumpOnly.action).toBe('jump_start')
+    expect(jumpOnly.pinnedActions.slice(0, 3)).toEqual(['walk', 'idle', 'attack'])
     expect(jumpOnly.pinnedActions).toContain('jump_start')
 
     // 4. Media size & data-URL byte estimation formatters
@@ -1860,5 +1870,252 @@ Frame Time: 0.1
     const shiftedChirality = buildAnatomicalSideProjectionRule('NW', backpackRunnerBible, 'Image 3')
     expect(shiftedChirality).toContain('Image 3')
     expect(shiftedChirality).not.toContain('Image 2')
+  })
+
+  it('pins fixed walk/idle/attack actions, switches 3-state preview cleanly, and falls back to static 8-dir anchors', () => {
+    // 1. Core 3 fixed studio actions always stay first in exact order
+    expect([...CORE_STUDIO_ACTIONS]).toEqual(['walk', 'idle', 'attack'])
+    expect(normalizePinnedActions([])).toEqual(['walk', 'idle', 'attack'])
+    expect(normalizePinnedActions(['attack', 'jump'], ['walk', 'roll'])).toEqual([
+      'walk',
+      'idle',
+      'attack',
+      'jump',
+      'roll',
+    ])
+
+    // 2. Animated direction detection respects mirror_5 vs full_8 without fabricating ungenerated dirs
+    const partialWalk = { E: ['f0', 'f1', 'f2', 'f3'] }
+    expect(resolveAnimatedDirections(partialWalk, 'full_8')).toEqual(['E'])
+    expect(resolveAnimatedDirections(partialWalk, 'mirror_5')).toEqual(['W', 'E'])
+    expect(resolveAnimatedDirections({}, 'full_8')).toEqual([])
+
+    // 3. 3-state preview controller: idle -> walk -> idle -> attack -> idle, and walk -> attack -> walk
+    const fpsByState = { idle: 8, walk: 10, attack: 12 }
+    const allReady = () => true
+    let st = createInitialPreviewState('S')
+
+    // Resting idle loops frames cleanly without moving
+    let out = stepPreviewController(st, {
+      dt: 0.25,
+      dx: 0,
+      dy: 0,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('idle')
+    expect(out.shouldTranslate).toBe(false)
+    expect(out.isStaticFallback).toBe(false)
+    expect(out.frameIndex).toBe(2)
+    st = out.state
+
+    // Start moving NE -> enters walk at frame 0 with normalized diagonal velocity
+    out = stepPreviewController(st, {
+      dt: 0.1,
+      dx: 1,
+      dy: -1,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('walk')
+    expect(out.state.direction).toBe('NE')
+    expect(out.frameIndex).toBe(0)
+    expect(out.shouldTranslate).toBe(true)
+    expect(Math.hypot(out.moveVx, out.moveVy)).toBeCloseTo(1, 5)
+    st = out.state
+
+    // Stop moving -> returns immediately to idle preserving NE facing
+    out = stepPreviewController(st, {
+      dt: 0.1,
+      dx: 0,
+      dy: 0,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('idle')
+    expect(out.state.direction).toBe('NE')
+    expect(out.shouldTranslate).toBe(false)
+    st = out.state
+
+    // Trigger attack while moving E -> pauses translation, plays full 8-frame oneshot, then returns to walk
+    out = stepPreviewController(st, {
+      dt: 0.05,
+      dx: 1,
+      dy: 0,
+      attackTriggered: true,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('attack')
+    expect(out.state.direction).toBe('E')
+    expect(out.shouldTranslate).toBe(false)
+    expect(out.frameIndex).toBe(0)
+    st = out.state
+
+    out = stepPreviewController(st, {
+      dt: 0.5, // 6 frames at 12fps -> still mid-swing
+      dx: 1,
+      dy: 0,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('attack')
+    expect(out.frameIndex).toBe(6)
+    st = out.state
+
+    out = stepPreviewController(st, {
+      dt: 0.25, // +3 frames -> >= 8 -> attack finishes and resumes walk because dx=1 is still held
+      dx: 1,
+      dy: 0,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: allReady,
+    })
+    expect(out.state.mode).toBe('walk')
+    expect(out.state.direction).toBe('E')
+    expect(out.shouldTranslate).toBe(true)
+    st = out.state
+
+    // 4. Missing action / partial direction fallback: only walk-E is animated; idle, attack & walk-N use static 8-dir fallback
+    const onlyWalkEast = (mode: 'idle' | 'walk' | 'attack', dir: Direction8) =>
+      mode === 'walk' && dir === 'E'
+
+    // Moving North -> still walks/translates, uses static fallback frame 0 (never blank!)
+    out = stepPreviewController(st, {
+      dt: 0.1,
+      dx: 0,
+      dy: -1,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: onlyWalkEast,
+    })
+    expect(out.state.mode).toBe('walk')
+    expect(out.state.direction).toBe('N')
+    expect(out.shouldTranslate).toBe(true)
+    expect(out.isStaticFallback).toBe(true)
+    expect(out.frameIndex).toBe(0)
+    st = out.state
+
+    // Trigger missing attack -> enters attack with static fallback hold, then auto-returns to idle
+    out = stepPreviewController(st, {
+      dt: 0.05,
+      dx: 0,
+      dy: 0,
+      attackTriggered: true,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: onlyWalkEast,
+    })
+    expect(out.state.mode).toBe('attack')
+    expect(out.isStaticFallback).toBe(true)
+    expect(out.frameIndex).toBe(0)
+    expect(out.state.staticAttackRemainingSec).toBeCloseTo(STATIC_ATTACK_HOLD_SEC, 4)
+    st = out.state
+
+    out = stepPreviewController(st, {
+      dt: STATIC_ATTACK_HOLD_SEC + 0.05,
+      dx: 0,
+      dy: 0,
+      attackTriggered: false,
+      fpsByState,
+      frameCount: 8,
+      hasRealFrames: onlyWalkEast,
+    })
+    expect(out.state.mode).toBe('idle')
+    expect(out.isStaticFallback).toBe(true)
+    expect(out.frameIndex).toBe(0)
+
+    // 5. buildProcessed8DirWalk fills every ungenerated direction with its static 8-dir anchor (zero blank frames)
+    const dirColors: Record<Direction8, string> = {
+      S: '#FF3333',
+      SW: '#FF8833',
+      W: '#FFEE33',
+      NW: '#66DD33',
+      N: '#33CCAA',
+      NE: '#3399FF',
+      E: '#7755FF',
+      SE: '#DD44CC',
+    }
+    const staticAnchors: Partial<Record<Direction8, ReturnType<typeof createPixelBuffer>>> = {}
+    for (const dir of DIRECTIONS_8) {
+      const a = createPixelBuffer(32, 32)
+      fillRect(a, 10, 6, 12, 22, dirColors[dir])
+      staticAnchors[dir] = a
+    }
+    const rawEastFrames = Array.from({ length: 4 }, (_, idx) => {
+      const f = createPixelBuffer(32, 32)
+      fillRect(f, 8 + idx, 6, 12, 22, '#00EEFF')
+      return f
+    })
+    const cfg: PixelProcessConfig = {
+      outputMode: 'pixel',
+      removeBackground: false,
+      chromaHex: '#00FF00',
+      chromaTolerance: 50,
+      despillStrength: 0,
+      quantizeToGrid: false,
+      targetSize: 32,
+      sampleMethod: 'majority',
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: false,
+      footMarginPx: 2,
+      addOutline: false,
+      outlineColor: '#111111',
+    }
+
+    // full_8 with ONLY E generated: E uses raw walk frames, W keeps static W anchor (not mirrored E), all 8 non-blank!
+    const full8Partial = buildProcessed8DirWalk({
+      rawFramesByDir: { E: rawEastFrames },
+      directionMode: 'full_8',
+      frameCount: 4,
+      processConfig: cfg,
+      fallbackAnchors: staticAnchors,
+    })
+    for (const dir of DIRECTIONS_8) {
+      expect(full8Partial.framesByDir[dir]).toHaveLength(4)
+      expect(getOpaqueBBox(full8Partial.framesByDir[dir][0])).not.toBeNull()
+    }
+    expect(full8Partial.framesByDir.W[0]).toBe(staticAnchors.W)
+    expect(full8Partial.framesByDir.N[0]).toBe(staticAnchors.N)
+    expect(full8Partial.framesByDir.E[0]).not.toBe(staticAnchors.E)
+
+    // mirror_5 with ONLY E generated: E and W animate (W mirrors E), other 6 keep their static anchors!
+    const mirror5Partial = buildProcessed8DirWalk({
+      rawFramesByDir: { E: rawEastFrames },
+      directionMode: 'mirror_5',
+      frameCount: 4,
+      processConfig: cfg,
+      fallbackAnchors: staticAnchors,
+    })
+    for (const dir of DIRECTIONS_8) {
+      expect(getOpaqueBBox(mirror5Partial.framesByDir[dir][0])).not.toBeNull()
+    }
+    expect(mirror5Partial.framesByDir.W[0]).not.toBe(staticAnchors.W)
+    expect(mirror5Partial.framesByDir.N[0]).toBe(staticAnchors.N)
+    expect(mirror5Partial.framesByDir.S[0]).toBe(staticAnchors.S)
+
+    // Empty action (0 generated directions): all 8 directions cleanly display static 8-dir anchors
+    const emptyAction = buildProcessed8DirWalk({
+      rawFramesByDir: {},
+      directionMode: 'full_8',
+      frameCount: 4,
+      processConfig: cfg,
+      fallbackAnchors: staticAnchors,
+    })
+    for (const dir of DIRECTIONS_8) {
+      expect(emptyAction.framesByDir[dir][0]).toBe(staticAnchors[dir])
+    }
   })
 })

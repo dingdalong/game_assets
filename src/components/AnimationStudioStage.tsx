@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,6 +9,7 @@ import {
   Download,
   Film,
   FlipHorizontal2,
+  Footprints,
   Keyboard,
   Loader2,
   Palette,
@@ -23,7 +24,9 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Swords,
   Upload,
+  User,
   X,
   Zap,
 } from 'lucide-react'
@@ -39,6 +42,7 @@ import {
   formatBytesApprox,
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
+  isCoreStudioAction,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
   MOTION_RENDER_STYLE_LABELS_ZH,
@@ -61,6 +65,13 @@ import {
 import type { SkeletonClip } from '@shared/skeletonCore'
 import { getOpaqueBBox, type PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
+import {
+  createInitialPreviewState,
+  PREVIEW_STATE_LABELS_ZH,
+  stepPreviewController,
+  type PreviewActionState,
+  type PreviewControllerState,
+} from '@/lib/previewState'
 import { slugifyName, type ExportActionPayload } from '@/lib/exporters'
 import { PixelCanvas } from './PixelCanvas'
 import { PixelFrameEditorModal } from './PixelFrameEditorModal'
@@ -83,6 +94,12 @@ export interface CachedDirVideo {
   periodNorm?: number
 }
 
+export interface PreviewActionPool {
+  framesByDir: Record<Direction8, PixelBuffer[]>
+  animatedDirs: Direction8[]
+  fps: number
+}
+
 interface AnimationStudioStageProps {
   config: CharacterConfig
   onConfigChange: (next: CharacterConfig) => void
@@ -101,9 +118,10 @@ interface AnimationStudioStageProps {
   readyActionDirs?: Direction8[]
   onActionChange: (action: ActionType) => void
   actionReadyCounts: Record<string, number>
-  hasRunFrames: boolean
-  runFramesByDir?: Record<Direction8, PixelBuffer[]>
-  runFps?: number
+  /** Pre-processed pools for the 3 interactive preview states (`walk` / `idle` / `attack`) with static 8-dir fallback */
+  previewPools: Record<PreviewActionState, PreviewActionPool>
+  /** Directions with real animation (including mirror_5 mirrors) for `activeAction` */
+  activeAnimatedDirs: Direction8[]
   extraExportActions?: ExportActionPayload[]
   characterName: string
   bible: CharacterBible | null
@@ -146,20 +164,10 @@ interface AnimationStudioStageProps {
 }
 
 type ArenaTheme = 'meadow' | 'dungeon' | 'checker' | 'darkgrid'
-type SandboxMode = 'treadmill' | 'free' | 'live3d' | 'video'
+type SandboxMode = 'free' | 'treadmill' | 'live3d' | 'video'
 type VideoViewMode = 'ai' | 'template' | 'compare'
 
-const VECTOR_TO_DIR = (dx: number, dy: number): Direction8 | null => {
-  if (dx === 0 && dy === 0) return null
-  if (dx === 0 && dy > 0) return 'S'
-  if (dx < 0 && dy > 0) return 'SW'
-  if (dx < 0 && dy === 0) return 'W'
-  if (dx < 0 && dy < 0) return 'NW'
-  if (dx === 0 && dy < 0) return 'N'
-  if (dx > 0 && dy < 0) return 'NE'
-  if (dx > 0 && dy === 0) return 'E'
-  return 'SE'
-}
+const STAGE_MODE_ORDER: readonly SandboxMode[] = ['free', 'treadmill', 'live3d', 'video'] as const
 
 const DIR_TO_VEC: Record<Direction8, { dx: number; dy: number }> = {
   S: { dx: 0, dy: 1 },
@@ -414,9 +422,8 @@ export function AnimationStudioStage({
   readyActionDirs = [],
   onActionChange,
   actionReadyCounts,
-  hasRunFrames,
-  runFramesByDir,
-  runFps = 14,
+  previewPools,
+  activeAnimatedDirs,
   extraExportActions = [],
   characterName,
   bible,
@@ -511,8 +518,8 @@ export function AnimationStudioStage({
   // Progressive disclosure panel for generation parameters & tools
   const [genSettingsOpen, setGenSettingsOpen] = useState(false)
 
-  // Sandbox state
-  const [sandboxMode, setSandboxMode] = useState<SandboxMode>('treadmill')
+  // Sandbox state (defaults to interactive 3-state playable preview: idle / walk / attack)
+  const [sandboxMode, setSandboxMode] = useState<SandboxMode>('free')
   const [videoViewMode, setVideoViewMode] = useState<VideoViewMode>('ai')
   const [treadmillWalking, setTreadmillWalking] = useState(true)
   const [live3dClip, setLive3dClip] = useState<SkeletonClip | null>(null)
@@ -538,9 +545,12 @@ export function AnimationStudioStage({
   const [showShadow, setShowShadow] = useState(true)
   const [showHitbox, setShowHitbox] = useState(false)
   const [currentDir, setCurrentDir] = useState<Direction8>('S')
-  const [isMoving, setIsMoving] = useState(true)
+  const [livePreviewState, setLivePreviewState] = useState<PreviewActionState>('idle')
+  const [autoWalk, setAutoWalk] = useState(false)
   const [padDir, setPadDir] = useState<Direction8 | null>(null)
   const [matrixPlaying, setMatrixPlaying] = useState(true)
+  const actionTablistRef = useRef<HTMLDivElement>(null)
+  const stageTablistRef = useRef<HTMLDivElement>(null)
 
   // Modals
   const [motionLibraryOpen, setMotionLibraryOpen] = useState(false)
@@ -631,35 +641,100 @@ export function AnimationStudioStage({
     return bg
   }, [theme])
 
-  // Pre-convert frames to offscreen canvases + measure airborne lift ratio for realistic jump shadows
+  // Pre-convert active action frames and 3-state preview pools to offscreen canvases
+  // (deduplicates repeated static 8-dir fallback buffers via Map so idle/missing pools stay < 1ms)
   const { frameCanvases, frameLiftRatios } = useMemo(() => {
     const map = {} as Record<Direction8, HTMLCanvasElement[]>
     const lifts = {} as Record<Direction8, number[]>
+    const canvasCache = new Map<PixelBuffer, HTMLCanvasElement>()
+    const liftCache = new Map<PixelBuffer, number>()
     for (const dir of DIRECTIONS_8) {
       const bufs = framesByDir[dir] || []
-      map[dir] = bufs.map((b) => pixelBufferToCanvas(b))
+      map[dir] = bufs.map((b) => {
+        let c = canvasCache.get(b)
+        if (!c) {
+          c = pixelBufferToCanvas(b)
+          canvasCache.set(b, c)
+        }
+        return c
+      })
       lifts[dir] = bufs.map((b) => {
+        const cached = liftCache.get(b)
+        if (cached !== undefined) return cached
         const bbox = getOpaqueBBox(b)
-        if (!bbox) return 0
         const floorY = Math.max(1, b.height - 1 - processConfig.footMarginPx)
-        return Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
+        const lift = bbox
+          ? Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
+          : 0
+        liftCache.set(b, lift)
+        return lift
       })
     }
     return { frameCanvases: map, frameLiftRatios: lifts }
   }, [framesByDir, processConfig.footMarginPx])
 
-  const runFrameCanvases = useMemo(() => {
-    if (!runFramesByDir) return null
-    const map = {} as Record<Direction8, HTMLCanvasElement[]>
-    for (const dir of DIRECTIONS_8) {
-      map[dir] = (runFramesByDir[dir] || []).map((b) => pixelBufferToCanvas(b))
+  const { previewCanvasPools, previewLiftPools, previewAnimatedSets } = useMemo(() => {
+    const canvasCache = new Map<PixelBuffer, HTMLCanvasElement>()
+    const liftCache = new Map<PixelBuffer, number>()
+    const convertPool = (pool: PreviewActionPool) => {
+      const canvases = {} as Record<Direction8, HTMLCanvasElement[]>
+      const lifts = {} as Record<Direction8, number[]>
+      for (const dir of DIRECTIONS_8) {
+        const bufs = pool.framesByDir[dir] || []
+        canvases[dir] = bufs.map((b) => {
+          let c = canvasCache.get(b)
+          if (!c) {
+            c = pixelBufferToCanvas(b)
+            canvasCache.set(b, c)
+          }
+          return c
+        })
+        lifts[dir] = bufs.map((b) => {
+          const cached = liftCache.get(b)
+          if (cached !== undefined) return cached
+          const bbox = getOpaqueBBox(b)
+          const floorY = Math.max(1, b.height - 1 - processConfig.footMarginPx)
+          const lift = bbox
+            ? Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
+            : 0
+          liftCache.set(b, lift)
+          return lift
+        })
+      }
+      return { canvases, lifts, animatedSet: new Set<Direction8>(pool.animatedDirs) }
     }
-    return map
-  }, [runFramesByDir])
+
+    const idle = convertPool(previewPools.idle)
+    const walk = convertPool(previewPools.walk)
+    const attack = convertPool(previewPools.attack)
+    return {
+      previewCanvasPools: {
+        idle: idle.canvases,
+        walk: walk.canvases,
+        attack: attack.canvases,
+      } satisfies Record<PreviewActionState, Record<Direction8, HTMLCanvasElement[]>>,
+      previewLiftPools: {
+        idle: idle.lifts,
+        walk: walk.lifts,
+        attack: attack.lifts,
+      } satisfies Record<PreviewActionState, Record<Direction8, number[]>>,
+      previewAnimatedSets: {
+        idle: idle.animatedSet,
+        walk: walk.animatedSet,
+        attack: attack.animatedSet,
+      } satisfies Record<PreviewActionState, Set<Direction8>>,
+    }
+  }, [previewPools, processConfig.footMarginPx])
+
+  const activeAnimatedSet = useMemo(() => new Set<Direction8>(activeAnimatedDirs), [activeAnimatedDirs])
 
   // Refs for 60fps Sandbox loop
   const keysRef = useRef<Set<string>>(new Set())
   const padDirRef = useRef<Direction8 | null>(null)
+  const autoWalkRef = useRef<boolean>(false)
+  const attackPendingRef = useRef<boolean>(false)
+  const forceIdlePendingRef = useRef<boolean>(false)
+  const previewCtrlRef = useRef<PreviewControllerState>(createInitialPreviewState('S'))
   const posRef = useRef({ x: 320, y: 215 })
   const dirRef = useRef<Direction8>('S')
   const animTimeRef = useRef(0)
@@ -669,6 +744,10 @@ export function AnimationStudioStage({
   useEffect(() => {
     padDirRef.current = padDir
   }, [padDir])
+
+  useEffect(() => {
+    autoWalkRef.current = autoWalk
+  }, [autoWalk])
 
   useEffect(() => {
     sandboxModeRef.current = sandboxMode
@@ -681,12 +760,68 @@ export function AnimationStudioStage({
     treadmillWalkingRef.current = treadmillWalking
   }, [treadmillWalking])
 
+  const triggerPreviewAttack = () => {
+    if (sandboxModeRef.current === 'treadmill') {
+      setSandboxMode('free')
+    }
+    attackPendingRef.current = true
+  }
+
+  const triggerPreviewIdle = () => {
+    autoWalkRef.current = false
+    setAutoWalk(false)
+    setPadDir(null)
+    keysRef.current.clear()
+    forceIdlePendingRef.current = true
+  }
+
+  const togglePreviewWalk = () => {
+    if (sandboxModeRef.current === 'treadmill') {
+      setSandboxMode('free')
+    }
+    setAutoWalk((prev) => {
+      const next = !prev
+      autoWalkRef.current = next
+      if (!next) {
+        forceIdlePendingRef.current = true
+      }
+      return next
+    })
+  }
+
   const focusSandboxDirection = (dir: Direction8) => {
     dirRef.current = dir
+    previewCtrlRef.current = { ...previewCtrlRef.current, direction: dir }
     setCurrentDir(dir)
     if (sandboxModeRef.current === 'treadmill') {
       setTreadmillWalking(true)
     }
+  }
+
+  const handleTablistKeyDown = <T extends string>(
+    e: ReactKeyboardEvent<HTMLElement>,
+    items: readonly T[],
+    current: T,
+    onSelect: (next: T) => void,
+    containerRef: React.RefObject<HTMLDivElement | null>
+  ) => {
+    if (items.length <= 1) return
+    const idx = items.indexOf(current)
+    let nextIdx = idx
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % items.length
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + items.length) % items.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = items.length - 1
+    else return
+
+    e.preventDefault()
+    const nextItem = items[nextIdx]
+    onSelect(nextItem)
+    const btn = containerRef.current?.querySelector<HTMLButtonElement>(
+      `[role="tab"][data-tab-key="${CSS.escape(nextItem)}"]`
+    )
+    btn?.focus()
+    btn?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 
   // Track which directions actually contain visible pixels for the current action
@@ -702,9 +837,7 @@ export function AnimationStudioStage({
   }, [framesByDir])
   const populatedDirsKey = populatedDirs.join(',')
 
-  // When switching character or action, if the currently focused direction is empty
-  // while another direction has visible frames (e.g. single-direction E trial run),
-  // automatically focus a populated direction so the stage never looks blank.
+  // If the currently focused direction is blank while another direction has visible pixels, focus it
   useEffect(() => {
     if (populatedDirs.length === 0) return
     if (populatedDirs.includes(dirRef.current)) return
@@ -714,6 +847,7 @@ export function AnimationStudioStage({
         ? 'E'
         : populatedDirs[0]
     dirRef.current = preferred
+    previewCtrlRef.current = { ...previewCtrlRef.current, direction: preferred }
     setCurrentDir(preferred)
   }, [activeAction, characterName, populatedDirsKey])
 
@@ -805,15 +939,49 @@ export function AnimationStudioStage({
         return
       }
       const key = e.key.toLowerCase()
-      if (
-        ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'].includes(
-          key
-        )
-      ) {
+      const isMoveKey = [
+        'w',
+        'a',
+        's',
+        'd',
+        'arrowup',
+        'arrowdown',
+        'arrowleft',
+        'arrowright',
+      ].includes(key)
+
+      if (isMoveKey) {
+        // Don't hijack ArrowLeft/ArrowRight while user is navigating a tablist with keyboard
+        if (key.startsWith('arrow') && target?.closest('[role="tablist"]')) return
         if (key.startsWith('arrow')) e.preventDefault()
         keysRef.current.add(key)
-        if (sandboxModeRef.current === 'treadmill' && key !== 'shift') {
+        if (autoWalkRef.current) {
+          autoWalkRef.current = false
+          setAutoWalk(false)
+        }
+        if (sandboxModeRef.current === 'treadmill') {
           setSandboxMode('free')
+        }
+        return
+      }
+
+      if (key === 'j' && !e.repeat) {
+        if (sandboxModeRef.current === 'free' || sandboxModeRef.current === 'treadmill') {
+          if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
+          attackPendingRef.current = true
+        }
+        return
+      }
+
+      if (key === ' ' && !e.repeat) {
+        // Never hijack native button/link/tab Space activation (accessibility)
+        if (target?.closest('button, a, [role="tab"], [role="button"], input, textarea, select')) {
+          return
+        }
+        if (sandboxModeRef.current === 'free' || sandboxModeRef.current === 'treadmill') {
+          e.preventDefault()
+          if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
+          attackPendingRef.current = true
         }
       }
     }
@@ -869,106 +1037,145 @@ export function AnimationStudioStage({
 
     let rafId = 0
     let lastTs = performance.now()
-    let lastMovingState = true
+    let lastPreviewModeState: PreviewActionState = previewCtrlRef.current.mode
     let lastDirState: Direction8 = dirRef.current
+
+    const fpsByState: Record<PreviewActionState, number> = {
+      idle: previewPools.idle.fps,
+      walk: previewPools.walk.fps,
+      attack: previewPools.attack.fps,
+    }
+    const hasRealPreviewFrames = (state: PreviewActionState, dir: Direction8) =>
+      previewAnimatedSets[state].has(dir)
 
     const loop = (ts: number) => {
       const dt = Math.min(0.05, (ts - lastTs) / 1000)
       lastTs = ts
 
-      let dx = 0
-      let dy = 0
-      const k = keysRef.current
-      if (k.has('w') || k.has('arrowup')) dy -= 1
-      if (k.has('s') || k.has('arrowdown')) dy += 1
-      if (k.has('a') || k.has('arrowleft')) dx -= 1
-      if (k.has('d') || k.has('arrowright')) dx += 1
-
-      if (dx === 0 && dy === 0 && padDirRef.current) {
-        dx = DIR_TO_VEC[padDirRef.current].dx
-        dy = DIR_TO_VEC[padDirRef.current].dy
-      }
-
-      const nextDir = VECTOR_TO_DIR(dx, dy)
-      if (nextDir) dirRef.current = nextDir
-
       const drawW = (frameSize * scale) / arenaDpr
       const drawH = (frameSize * scale) / arenaDpr
 
-      let moving = false
-      let sprinting = activeAction === 'run'
+      let sprite: HTMLCanvasElement | undefined
+      let liftNorm = 0
+      let hudColor = '#22D3EE'
+      let hudLabel = ''
+
       if (sandboxModeRef.current === 'treadmill') {
-        moving = treadmillWalkingRef.current
         posRef.current.x = ARENA_W / 2
         posRef.current.y = Math.round(ARENA_H * 0.72)
-        if (moving) {
-          animTimeRef.current += dt * fps
-        } else {
-          animTimeRef.current = 1
+        const dir = dirRef.current
+        const dirFrames = frameCanvases[dir] || []
+        const frameLen = Math.max(1, dirFrames.length)
+        const isAnimatedDir = activeAnimatedSet.has(dir)
+
+        let frameIdx = 0
+        if (isAnimatedDir) {
+          if (treadmillWalkingRef.current) {
+            animTimeRef.current += dt * fps
+            if (!isActiveLooping) {
+              const holdExtra = activeLoopMode === 'oneshot_hold' ? 6 : 3
+              const rawStep = Math.floor(animTimeRef.current) % (frameLen + holdExtra)
+              frameIdx = Math.min(frameLen - 1, rawStep)
+            } else {
+              frameIdx = Math.floor(animTimeRef.current) % frameLen
+            }
+          } else {
+            frameIdx = Math.min(1, frameLen - 1)
+          }
         }
+
+        sprite = dirFrames[frameIdx] ?? dirFrames[0] ?? previewCanvasPools.idle[dir]?.[0]
+        liftNorm = isAnimatedDir ? (frameLiftRatios[dir]?.[frameIdx] ?? 0) : 0
+        hudColor = isAnimatedDir ? '#22D3EE' : '#94A3B8'
+        hudLabel = isAnimatedDir
+          ? `DIR:${dir.padEnd(2, ' ')}  ${actionLabelShort}  F${frameIdx + 1}/${frameCount}`
+          : `DIR:${dir.padEnd(2, ' ')}  ${actionLabelShort} · 静态8向`
       } else {
-        moving = dx !== 0 || dy !== 0
-        const shiftHeld = k.has('shift')
-        sprinting = activeAction === 'run' || (shiftHeld && Boolean(runFrameCanvases))
-        const speed = (shiftHeld || activeAction === 'run' ? 215 : 125) * dt
-        if (moving) {
-          const len = Math.hypot(dx, dy) || 1
-          posRef.current.x += (dx / len) * speed
-          posRef.current.y += (dy / len) * speed
-          const activeRate = sprinting
-            ? runFrameCanvases && activeAction !== 'run'
-              ? runFps
-              : fps
-            : shiftHeld
-              ? fps * 1.45
-              : fps
-          animTimeRef.current += dt * activeRate
-        } else {
-          animTimeRef.current = 1
+        let dx = 0
+        let dy = 0
+        const k = keysRef.current
+        if (k.has('w') || k.has('arrowup')) dy -= 1
+        if (k.has('s') || k.has('arrowdown')) dy += 1
+        if (k.has('a') || k.has('arrowleft')) dx -= 1
+        if (k.has('d') || k.has('arrowright')) dx += 1
+
+        if (dx === 0 && dy === 0 && padDirRef.current) {
+          dx = DIR_TO_VEC[padDirRef.current].dx
+          dy = DIR_TO_VEC[padDirRef.current].dy
+        }
+        if (dx === 0 && dy === 0 && autoWalkRef.current) {
+          dx = DIR_TO_VEC[previewCtrlRef.current.direction].dx
+          dy = DIR_TO_VEC[previewCtrlRef.current.direction].dy
+        }
+
+        const attackTriggered = attackPendingRef.current
+        attackPendingRef.current = false
+        const forceIdle = forceIdlePendingRef.current
+        forceIdlePendingRef.current = false
+
+        const stepped = stepPreviewController(previewCtrlRef.current, {
+          dt,
+          dx,
+          dy,
+          attackTriggered,
+          forceIdle,
+          fpsByState,
+          frameCount,
+          hasRealFrames: hasRealPreviewFrames,
+        })
+        previewCtrlRef.current = stepped.state
+        dirRef.current = stepped.state.direction
+
+        if (stepped.shouldTranslate) {
+          const speed = 135 * dt
+          posRef.current.x += stepped.moveVx * speed
+          posRef.current.y += stepped.moveVy * speed
         }
         const padX = Math.round(drawW / 2)
         posRef.current.x = Math.max(padX, Math.min(ARENA_W - padX, posRef.current.x))
-        posRef.current.y = Math.max(Math.round(drawH * 0.65), Math.min(ARENA_H - 18, posRef.current.y))
-      }
+        posRef.current.y = Math.max(
+          Math.round(drawH * 0.65),
+          Math.min(ARENA_H - 18, posRef.current.y)
+        )
 
-      if (moving !== lastMovingState) {
-        lastMovingState = moving
-        setIsMoving(moving)
-      }
-      if (dirRef.current !== lastDirState) {
-        lastDirState = dirRef.current
-        setCurrentDir(dirRef.current)
+        if (stepped.state.mode !== lastPreviewModeState) {
+          lastPreviewModeState = stepped.state.mode
+          setLivePreviewState(stepped.state.mode)
+        }
+        if (stepped.state.direction !== lastDirState) {
+          lastDirState = stepped.state.direction
+          setCurrentDir(stepped.state.direction)
+        }
+
+        const dir = stepped.state.direction
+        const mode = stepped.state.mode
+        const dirFrames = previewCanvasPools[mode][dir] || []
+        sprite =
+          dirFrames[stepped.frameIndex] ??
+          dirFrames[0] ??
+          previewCanvasPools.idle[dir]?.[0] ??
+          previewCanvasPools.idle.S?.[0]
+        liftNorm = stepped.isStaticFallback
+          ? 0
+          : (previewLiftPools[mode][dir]?.[stepped.frameIndex] ?? 0)
+        hudColor =
+          mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
+        const stateText = PREVIEW_STATE_LABELS_ZH[mode]
+        hudLabel = stepped.isStaticFallback
+          ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
+          : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${frameCount}`
       }
 
       ctx.setTransform(arenaDpr, 0, 0, arenaDpr, 0, 0)
       ctx.imageSmoothingEnabled = false
       ctx.drawImage(arenaBgCanvas, 0, 0, ARENA_W, ARENA_H)
 
-      const activePool =
-        sandboxModeRef.current === 'free' && sprinting && runFrameCanvases
-          ? runFrameCanvases
-          : frameCanvases
-      const dirFrames = activePool[dirRef.current] || []
-      const frameLen = Math.max(1, dirFrames.length)
-      let frameIdx = Math.min(1, frameLen - 1)
-      if (moving) {
-        if (sandboxModeRef.current === 'treadmill' && !isActiveLooping) {
-          const holdExtra = activeLoopMode === 'oneshot_hold' ? 6 : 3
-          const rawStep = Math.floor(animTimeRef.current) % (frameLen + holdExtra)
-          frameIdx = Math.min(frameLen - 1, rawStep)
-        } else {
-          frameIdx = Math.floor(animTimeRef.current) % frameLen
-        }
-      }
-      const sprite = dirFrames[frameIdx]
-
-      const footPadLogical = (isHdSmooth && frameSize >= 256 ? 4 : 2) * (drawH / Math.max(1, frameSize))
+      const footPadLogical =
+        (isHdSmooth && frameSize >= 256 ? 4 : 2) * (drawH / Math.max(1, frameSize))
       const drawX = Math.round((posRef.current.x - drawW / 2) * arenaDpr) / arenaDpr
       const drawY = Math.round((posRef.current.y - drawH + footPadLogical) * arenaDpr) / arenaDpr
 
       if (showShadow) {
-        const liftNorm =
-          activePool === frameCanvases ? (frameLiftRatios[dirRef.current]?.[frameIdx] ?? 0) : 0
         const shScale = Math.max(0.45, 1 - liftNorm * 0.5)
         const shAlpha = Math.max(0.14, 0.36 - liftNorm * 0.2)
         ctx.fillStyle = `rgba(0, 0, 0, ${shAlpha.toFixed(3)})`
@@ -999,25 +1206,11 @@ export function AnimationStudioStage({
         ctx.fillRect(posRef.current.x - 2, posRef.current.y - 2, 4, 4)
       }
 
-      const modeText =
-        sandboxModeRef.current === 'treadmill'
-          ? activeAction === 'run'
-            ? '原地跑'
-            : activeAction === 'walk'
-              ? '原地走'
-              : `原地${actionLabelShort}`
-          : sprinting
-            ? '冲刺跑'
-            : '自由走'
-      ctx.fillStyle = 'rgba(11, 14, 20, 0.78)'
-      ctx.fillRect(10, 10, 232, 28)
-      ctx.fillStyle = sprinting ? '#F59E0B' : '#22D3EE'
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+      ctx.fillRect(10, 10, 248, 28)
+      ctx.fillStyle = hudColor
       ctx.font = '600 12px "JetBrains Mono", monospace'
-      ctx.fillText(
-        `DIR:${dirRef.current.padEnd(2, ' ')}  ${modeText}  F${frameIdx + 1}/${frameCount}`,
-        18,
-        28
-      )
+      ctx.fillText(hudLabel, 18, 28)
 
       rafId = requestAnimationFrame(loop)
     }
@@ -1028,12 +1221,17 @@ export function AnimationStudioStage({
     sandboxMode,
     frameCanvases,
     frameLiftRatios,
-    runFrameCanvases,
+    activeAnimatedSet,
+    previewCanvasPools,
+    previewLiftPools,
+    previewAnimatedSets,
+    previewPools.idle.fps,
+    previewPools.walk.fps,
+    previewPools.attack.fps,
     activeAction,
     activeLoopMode,
     isActiveLooping,
     actionLabelShort,
-    runFps,
     frameSize,
     frameCount,
     fps,
@@ -1077,9 +1275,7 @@ export function AnimationStudioStage({
           ? treadmillWalking
             ? '暂停'
             : '播放'
-          : isMoving
-            ? '停止'
-            : '待机'
+          : '攻击'
 
   return (
     <div className="space-y-4">
@@ -1106,45 +1302,59 @@ export function AnimationStudioStage({
           <div className="flex min-w-[240px] flex-1 items-center gap-2">
             <h1 className="sr-only">动画试玩与导出</h1>
             <div
+              ref={actionTablistRef}
               role="tablist"
-              aria-label="已固定动作列表"
+              aria-label="动作列表"
+              onKeyDown={(e) => {
+                if (busy) return
+                handleTablistKeyDown(e, pinnedActions, activeAction, onActionChange, actionTablistRef)
+              }}
               className="studio-scroll flex min-w-0 items-center gap-1 overflow-x-auto rounded-lg border border-slate-800 bg-[#0D111A] p-1"
             >
               {pinnedActions.map((act) => {
                 const active = activeAction === act
                 const meta = motionCatalog.find((m) => m.id === act)
                 const label =
-                  meta?.labelZh ||
-                  (ACTION_LABELS_ZH[act] ? ACTION_LABELS_ZH[act].split(' ')[0] : act)
+                  act === 'walk'
+                    ? '行走'
+                    : act === 'idle'
+                      ? '待机'
+                      : act === 'attack'
+                        ? '攻击'
+                        : meta?.labelZh ||
+                          (ACTION_LABELS_ZH[act] ? ACTION_LABELS_ZH[act].split(' ')[0] : act)
                 const readyCnt = actionReadyCounts[act] || 0
                 const totalCnt = canonicalDirs.length
+                const isFixedCore = isCoreStudioAction(act)
                 return (
                   <div key={act} className="inline-flex shrink-0 items-center">
                     <button
                       type="button"
                       role="tab"
+                      data-tab-key={act}
                       aria-selected={active}
+                      tabIndex={active ? 0 : -1}
                       disabled={busy}
                       onClick={() => onActionChange(act)}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors duration-150 disabled:opacity-50 ${
-                        active
-                          ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
-                          : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-                      }`}
+                      className="relative inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-400 transition-colors duration-150 hover:bg-slate-800/60 hover:text-slate-200 disabled:opacity-50 aria-[selected=true]:bg-cyan-500/18 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
                     >
-                      {act === 'run' ? (
+                      {act === 'walk' ? (
+                        <Footprints className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : act === 'idle' ? (
+                        <User className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : act === 'attack' ? (
+                        <Swords className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : act === 'run' ? (
                         <Zap className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      ) : act === 'walk' ? (
-                        <Play className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       ) : (
                         <Film className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       )}
                       <span>{label}</span>
                       <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
-                        {readyCnt > 0 ? `${readyCnt}/${totalCnt}` : '待生成'}
+                        {readyCnt > 0 ? `${readyCnt}/${totalCnt}` : '静态'}
                       </span>
                     </button>
-                    {act !== 'walk' && pinnedActions.length > 2 && !busy && (
+                    {!isFixedCore && !busy && (
                       <button
                         type="button"
                         onClick={() => onUnpinAction(act)}
@@ -1716,54 +1926,70 @@ export function AnimationStudioStage({
           {/* 1. Interactive Preview Stage */}
           <section className="space-y-3.5 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {/* Clean Single-Accent Stage Mode Tabs */}
+              {/* Clean Single-Row Accessible Stage Mode Tabs */}
               <div
+                ref={stageTablistRef}
                 role="tablist"
                 aria-label="预览舞台模式"
-                className="flex flex-wrap items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+                onKeyDown={(e) =>
+                  handleTablistKeyDown(
+                    e,
+                    STAGE_MODE_ORDER,
+                    sandboxMode,
+                    (nextMode) => {
+                      if (nextMode === 'video') {
+                        openVideoViewer()
+                      } else if (nextMode === 'live3d') {
+                        setLive3dScrub(null)
+                        setSandboxMode('live3d')
+                      } else if (nextMode === 'treadmill') {
+                        setSandboxMode('treadmill')
+                        setTreadmillWalking(true)
+                      } else {
+                        setSandboxMode('free')
+                      }
+                    },
+                    stageTablistRef
+                  )
+                }
+                className="studio-scroll flex items-center gap-0.5 overflow-x-auto rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
               >
                 <button
                   type="button"
                   role="tab"
+                  data-tab-key="free"
+                  aria-selected={sandboxMode === 'free'}
+                  tabIndex={sandboxMode === 'free' ? 0 : -1}
+                  onClick={() => setSandboxMode('free')}
+                  className="relative shrink-0 cursor-pointer rounded-md px-2.5 py-1 font-medium text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-cyan-500/18 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
+                >
+                  试玩预览
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-tab-key="treadmill"
                   aria-selected={sandboxMode === 'treadmill'}
+                  tabIndex={sandboxMode === 'treadmill' ? 0 : -1}
                   onClick={() => {
                     setSandboxMode('treadmill')
                     setTreadmillWalking(true)
                   }}
-                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    sandboxMode === 'treadmill'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className="relative shrink-0 cursor-pointer rounded-md px-2.5 py-1 font-medium text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-cyan-500/18 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
                 >
-                  原地预览
+                  单动作循环
                 </button>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={sandboxMode === 'free'}
-                  onClick={() => setSandboxMode('free')}
-                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    sandboxMode === 'free'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  WASD 试玩
-                </button>
-                <button
-                  type="button"
-                  role="tab"
+                  data-tab-key="live3d"
                   aria-selected={sandboxMode === 'live3d'}
+                  tabIndex={sandboxMode === 'live3d' ? 0 : -1}
                   onClick={() => {
                     setLive3dScrub(null)
                     setSandboxMode('live3d')
                   }}
-                  className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    sandboxMode === 'live3d'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className="relative inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-medium text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-cyan-500/18 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
                 >
                   <Compass className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>3D 参考动作</span>
@@ -1771,13 +1997,11 @@ export function AnimationStudioStage({
                 <button
                   type="button"
                   role="tab"
+                  data-tab-key="video"
                   aria-selected={sandboxMode === 'video'}
+                  tabIndex={sandboxMode === 'video' ? 0 : -1}
                   onClick={() => openVideoViewer()}
-                  className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors duration-150 ${
-                    sandboxMode === 'video'
-                      ? 'bg-cyan-500/18 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className="relative inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 font-medium text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-cyan-500/18 aria-[selected=true]:text-cyan-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-cyan-400"
                 >
                   <Film className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>AI 原视频</span>
@@ -1813,17 +2037,93 @@ export function AnimationStudioStage({
 
                 {sandboxMode === 'free' && (
                   <>
-                    <span className="hidden text-xs text-slate-400 sm:inline">
-                      <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-cyan-200">
-                        WASD
-                      </kbd>{' '}
-                      移动{hasRunFrames ? ' · Shift 冲刺' : ''}
-                    </span>
+                    <div
+                      role="group"
+                      aria-label="三状态切换预览"
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={livePreviewState === 'idle'}
+                        onClick={triggerPreviewIdle}
+                        title={
+                          previewAnimatedSets.idle.has(currentDir)
+                            ? `切换到待机状态（${currentDir} 向已生成动态待机）`
+                            : `切换到待机状态（${currentDir} 向未生成待机，以静态 8 向展示）`
+                        }
+                        className={`inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors duration-150 ${
+                          livePreviewState === 'idle'
+                            ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            previewAnimatedSets.idle.has(currentDir)
+                              ? 'bg-emerald-400'
+                              : 'bg-slate-600'
+                          }`}
+                        />
+                        <span>待机</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={livePreviewState === 'walk'}
+                        onClick={togglePreviewWalk}
+                        title={
+                          previewAnimatedSets.walk.has(currentDir)
+                            ? `切换行走状态或按住 WASD 移动（${currentDir} 向已生成动态行走）`
+                            : `切换行走状态或按住 WASD 移动（${currentDir} 向未生成行走，以静态 8 向展示）`
+                        }
+                        className={`inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors duration-150 ${
+                          livePreviewState === 'walk'
+                            ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            previewAnimatedSets.walk.has(currentDir)
+                              ? 'bg-emerald-400'
+                              : 'bg-slate-600'
+                          }`}
+                        />
+                        <span>{autoWalk ? '行走中' : '行走'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={livePreviewState === 'attack'}
+                        onClick={triggerPreviewAttack}
+                        title={
+                          previewAnimatedSets.attack.has(currentDir)
+                            ? `触发一次攻击（快捷键 J / 空格，${currentDir} 向已生成动态攻击）`
+                            : `触发一次攻击（快捷键 J / 空格，${currentDir} 向未生成攻击，以静态 8 向展示）`
+                        }
+                        className={`inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors duration-150 ${
+                          livePreviewState === 'attack'
+                            ? 'bg-amber-500/22 text-amber-200 ring-1 ring-amber-400/45'
+                            : 'text-slate-400 hover:text-amber-200'
+                        }`}
+                      >
+                        <Swords className="h-3 w-3" aria-hidden="true" />
+                        <span>攻击</span>
+                        <kbd className="rounded bg-slate-800/90 px-1 font-mono text-[10px] text-slate-300">
+                          J
+                        </kbd>
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
                         posRef.current = { x: 320, y: 215 }
                         dirRef.current = 'S'
+                        previewCtrlRef.current = createInitialPreviewState('S')
+                        autoWalkRef.current = false
+                        setAutoWalk(false)
+                        setPadDir(null)
+                        setLivePreviewState('idle')
                         setCurrentDir('S')
                       }}
                       className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#0D111A] px-2.5 py-1 text-xs text-slate-300 transition-colors duration-150 hover:bg-slate-800 hover:text-white"
@@ -2386,7 +2686,9 @@ export function AnimationStudioStage({
                 <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-slate-400">
                   <Keyboard className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
                   <span>
-                    {sandboxMode === 'free' ? '按住方向键走动' : '点击切换 8 个朝向'}
+                    {sandboxMode === 'free'
+                      ? 'WASD/按住走动 · 松开待机 · 中键/J 攻击'
+                      : '点击切换 8 个朝向'}
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
@@ -2406,12 +2708,19 @@ export function AnimationStudioStage({
                                 m === 'ai' ? 'template' : m === 'template' ? 'compare' : 'ai'
                               )
                             } else {
-                              setPadDir(null)
+                              triggerPreviewAttack()
                             }
                           }}
-                          className="flex h-8 w-12 cursor-pointer items-center justify-center rounded-md border border-slate-700 bg-[#111622] text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-slate-600 hover:text-white"
+                          className={`flex h-8 w-12 cursor-pointer items-center justify-center gap-0.5 rounded-md border text-[11px] font-medium transition-colors duration-150 ${
+                            sandboxMode === 'free'
+                              ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                              : 'border-slate-700 bg-[#111622] text-slate-300 hover:border-slate-600 hover:text-white'
+                          }`}
                         >
-                          {centerPadLabel}
+                          {sandboxMode === 'free' && (
+                            <Swords className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{centerPadLabel}</span>
                         </button>
                       )
                     }
@@ -2438,7 +2747,13 @@ export function AnimationStudioStage({
                           }
                         }}
                         onPointerDown={() => {
-                          if (sandboxMode === 'free') setPadDir(slot)
+                          if (sandboxMode === 'free') {
+                            if (autoWalkRef.current) {
+                              autoWalkRef.current = false
+                              setAutoWalk(false)
+                            }
+                            setPadDir(slot)
+                          }
                         }}
                         onPointerUp={() => setPadDir(null)}
                         onPointerCancel={() => setPadDir(null)}
@@ -2506,6 +2821,7 @@ export function AnimationStudioStage({
                 const isRunning = dirProgress[dir]?.status === 'running'
                 const hasCachedVideo = Boolean(cachedVideos[dir]?.videoUrl)
                 const isFocused = currentDir === dir
+                const isRowAnimated = activeAnimatedSet.has(dir)
 
                 return (
                   <div
@@ -2531,7 +2847,7 @@ export function AnimationStudioStage({
                       >
                         <AnimatedRowThumb
                           canvases={rowCanvases}
-                          playing={matrixPlaying}
+                          playing={matrixPlaying && isRowAnimated}
                           fps={fps}
                           size={48}
                           smooth={isHdSmooth}
@@ -2546,6 +2862,11 @@ export function AnimationStudioStage({
                           <span className="truncate text-xs font-medium text-slate-200">
                             {DIRECTION_LABELS_ZH[dir].split(' ')[0]}
                           </span>
+                          {!isRowAnimated && (
+                            <span className="shrink-0 rounded border border-slate-700/80 bg-slate-800/80 px-1 py-0.5 text-[9px] leading-none text-slate-400">
+                              静态占位
+                            </span>
+                          )}
                         </div>
 
                         {mirroredFrom ? (

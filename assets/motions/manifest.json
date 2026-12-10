@@ -317,7 +317,7 @@
     },
     {
       "id": "attack",
-      "labelZh": "近战挥砍",
+      "labelZh": "攻击",
       "category": "combat",
       "loopMode": "oneshot_return",
       "recommendedFps": 12,

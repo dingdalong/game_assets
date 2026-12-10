@@ -3,10 +3,14 @@ import { AlertCircle, X } from 'lucide-react'
 import {
   ACTION_LABELS_ZH,
   CANONICAL_5,
+  CORE_STUDIO_ACTION_FPS,
+  CORE_STUDIO_ACTIONS,
   DEFAULT_STUDIO_ACTIONS,
   DIRECTIONS_8,
+  isCoreStudioAction,
   MIRROR_SOURCE,
   normalizeHexColor,
+  normalizePinnedActions,
   pickHydratedProjectView,
   type ActionType,
   type CharacterBible,
@@ -99,7 +103,9 @@ import {
   AnimationStudioStage,
   type CachedDirVideo,
   type DirProgressInfo,
+  type PreviewActionPool,
 } from '@/components/AnimationStudioStage'
+import { resolveAnimatedDirections, type PreviewActionState } from '@/lib/previewState'
 
 async function fetchUrlAsDataUrl(url: string): Promise<string> {
   const resp = await fetch(url)
@@ -195,14 +201,14 @@ export default function App() {
   const [busyLabel, setBusyLabel] = useState('')
   const [regeneratingDir, setRegeneratingDir] = useState<Direction8 | null>(null)
   const [motionCatalog, setMotionCatalog] = useState<MotionClipMeta[]>([])
-  const [pinnedActions, setPinnedActions] = useState<ActionType[]>([...DEFAULT_STUDIO_ACTIONS])
+  const [pinnedActions, setPinnedActions] = useState<ActionType[]>([...CORE_STUDIO_ACTIONS])
   const [activeAction, setActiveAction] = useState<ActionType>('walk')
   const [actionDirProgress, setActionDirProgress] = useState<
     Record<ActionType, Partial<Record<Direction8, DirProgressInfo>>>
-  >({ walk: {}, run: {} })
+  >({ walk: {}, idle: {}, attack: {} })
   const [actionCachedVideos, setActionCachedVideos] = useState<
     Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>>
-  >({ walk: {}, run: {} })
+  >({ walk: {}, idle: {}, attack: {} })
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<QAFrameReport | null>(null)
 
@@ -220,20 +226,20 @@ export default function App() {
   const [rawAnchorsDataUrl, setRawAnchorsDataUrl] = useState<Partial<Record<Direction8, string>>>({})
   const [rawActionFrames, setRawActionFrames] = useState<
     Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
-  >({ walk: {}, run: {} })
+  >({ walk: {}, idle: {}, attack: {} })
 
   // Real-time Pixel Post-Processing State
   const [processConfig, setProcessConfig] = useState<PixelProcessConfig>(DEFAULT_PROCESS_CONFIG)
   const [actionFps, setActionFps] = useState<Record<ActionType, number>>({
+    ...CORE_STUDIO_ACTION_FPS,
     walk: DEMO_PRESETS[0].recommendedFrames >= 8 ? 10 : 8,
-    run: 14,
   })
   const [actionOffsets, setActionOffsets] = useState<
     Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
-  >({ walk: {}, run: {} })
+  >({ walk: {}, idle: {}, attack: {} })
   const [actionManualOverrides, setActionManualOverrides] = useState<
     Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
-  >({ walk: {}, run: {} })
+  >({ walk: {}, idle: {}, attack: {} })
 
   const [cost, setCost] = useState<CostMetrics>({
     imageCalls: 0,
@@ -370,11 +376,13 @@ export default function App() {
       // 3. Per-action Strips + Cached MP4 URLs
       const loadedFrames: Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>> = {
         walk: {},
-        run: {},
+        idle: {},
+        attack: {},
       }
       const loadedVideos: Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>> = {
         walk: {},
-        run: {},
+        idle: {},
+        attack: {},
       }
       const actionTasks: Promise<void>[] = []
       for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
@@ -407,7 +415,8 @@ export default function App() {
       // 4. Manual Pixel Frame Overrides
       const loadedOverrides: Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>> = {
         walk: {},
-        run: {},
+        idle: {},
+        attack: {},
       }
       const overrideTasks: Promise<void>[] = []
       for (const [act, dirMap] of Object.entries(manifest.assets.overrides || {})) {
@@ -460,8 +469,8 @@ export default function App() {
       if (opts?.autoSelectStep) {
         setActiveStep(hydratedView.step)
       }
-      setActionFps({ walk: 10, run: 14, ...(manifest.actionFps || {}) })
-      setActionOffsets({ walk: {}, run: {}, ...(manifest.actionOffsets || {}) })
+      setActionFps({ ...CORE_STUDIO_ACTION_FPS, ...(manifest.actionFps || {}) })
+      setActionOffsets({ walk: {}, idle: {}, attack: {}, ...(manifest.actionOffsets || {}) })
       setRawMasterBuf(masterBuf)
       setRawMasterDataUrl(masterUrl)
       setRawTurnaroundSheetUrl(turnaroundUrl)
@@ -470,7 +479,7 @@ export default function App() {
       setRawActionFrames(loadedFrames)
       setActionCachedVideos(loadedVideos)
       setActionManualOverrides(loadedOverrides)
-      setActionDirProgress({ walk: {}, run: {} })
+      setActionDirProgress({ walk: {}, idle: {}, attack: {} })
       setQaReport(null)
     } finally {
       // Allow React state commit to settle before re-enabling debounced metadata auto-save
@@ -625,9 +634,10 @@ export default function App() {
     setLastSyncResult(null)
     void saveStudioWorkspaceConfig({ lastOpenedProjectId: null }).catch(() => {})
     setActivePresetId(preset.id)
+    setPinnedActions([...CORE_STUDIO_ACTIONS])
     setActiveAction('walk')
-    setActionDirProgress({ walk: {}, run: {} })
-    setActionCachedVideos({ walk: {}, run: {} })
+    setActionDirProgress({ walk: {}, idle: {}, attack: {} })
+    setActionCachedVideos({ walk: {}, idle: {}, attack: {} })
     // Always load showcase assets on click (0 API cost) in one atomic state commit so we never
     // waste a synchronous intermediate render re-processing the OLD character at the new resolution!
     if (demoMode || preset.hasRealAiAssets) {
@@ -669,7 +679,7 @@ export default function App() {
         setRawTurnaroundSheetUrl(realSuite.rawTurnaroundSheetUrl)
         setRawAnchors(realSuite.rawAnchors)
         setRawAnchorsDataUrl(realSuite.rawAnchorsDataUrl)
-        setRawActionFrames({ walk: realSuite.rawWalkFrames, run: {} })
+        setRawActionFrames({ walk: realSuite.rawWalkFrames, idle: {}, attack: {} })
         setConfig((prev) => ({
           ...prev,
           prompt: m.config.prompt,
@@ -689,9 +699,13 @@ export default function App() {
           targetSize: m.config.spriteSize,
           maxColors: m.recommendedMaxColors,
         }))
-        setActionFps((prev) => ({ ...prev, walk: m.config.walkFrameCount >= 8 ? 10 : 8 }))
-        setActionOffsets({ walk: {}, run: {} })
-        setActionManualOverrides({ walk: {}, run: {} })
+        setActionFps((prev) => ({
+          ...CORE_STUDIO_ACTION_FPS,
+          ...prev,
+          walk: m.config.walkFrameCount >= 8 ? 10 : 8,
+        }))
+        setActionOffsets({ walk: {}, idle: {}, attack: {} })
+        setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
         setQaReport(null)
         return
       }
@@ -713,7 +727,7 @@ export default function App() {
       anchorUrls[d] = pixelBufferToDataUrl(pack.rawAnchors[d])
     }
     setRawAnchorsDataUrl(anchorUrls)
-    setRawActionFrames({ walk: pack.rawWalkFrames, run: {} })
+    setRawActionFrames({ walk: pack.rawWalkFrames, idle: {}, attack: {} })
     setConfig((prev) => ({
       ...prev,
       prompt: pack.preset.prompt,
@@ -731,9 +745,13 @@ export default function App() {
       targetSize: pack.preset.recommendedSize,
       maxColors: pack.preset.recommendedMaxColors,
     }))
-    setActionFps((prev) => ({ ...prev, walk: pack.preset.recommendedFrames >= 8 ? 10 : 8 }))
-    setActionOffsets({ walk: {}, run: {} })
-    setActionManualOverrides({ walk: {}, run: {} })
+    setActionFps((prev) => ({
+      ...CORE_STUDIO_ACTION_FPS,
+      ...prev,
+      walk: pack.preset.recommendedFrames >= 8 ? 10 : 8,
+    }))
+    setActionOffsets({ walk: {}, idle: {}, attack: {} })
+    setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
     setQaReport(null)
   }
 
@@ -776,30 +794,18 @@ export default function App() {
     Object.values(rawActionFrames[action] || {}).some((arr) => arr && arr.length > 0)
 
   const hasWalkFrames = useMemo(() => hasActionFrames('walk'), [rawActionFrames])
-  const hasRunFrames = useMemo(() => hasActionFrames('run'), [rawActionFrames])
+  const hasIdleFrames = useMemo(() => hasActionFrames('idle'), [rawActionFrames])
+  const hasAttackFrames = useMemo(() => hasActionFrames('attack'), [rawActionFrames])
   const activeActionHasFrames = useMemo(
     () => hasActionFrames(activeAction),
     [rawActionFrames, activeAction]
   )
 
-  const resolveEffectiveDirMode = (
-    rawMap: Partial<Record<Direction8, PixelBuffer[]>> | undefined
-  ): 'mirror_5' | 'full_8' =>
-    config.directionMode === 'full_8' &&
-    Boolean(rawMap?.SW?.length || rawMap?.W?.length || rawMap?.NW?.length)
-      ? 'full_8'
-      : 'mirror_5'
-
-  // Effective direction mode for processing: switching mirror_5 <-> full_8 when SW/W/NW have no independent
-  // raw frames yet requires 0ms recomputation AND keeps SW/W/NW populated via mirror fallback!
+  // Effective direction mode for static anchors: mirror SW/W/NW when independent raw anchors don't exist yet.
   const anchorsEffectiveMode: 'mirror_5' | 'full_8' =
     config.directionMode === 'full_8' && Boolean(rawAnchors.SW || rawAnchors.W || rawAnchors.NW)
       ? 'full_8'
       : 'mirror_5'
-
-  const walkEffectiveMode = resolveEffectiveDirMode(rawActionFrames.walk)
-  const runEffectiveMode = resolveEffectiveDirMode(rawActionFrames.run)
-  const activeEffectiveMode = resolveEffectiveDirMode(rawActionFrames[activeAction])
 
   const processedAnchors = useMemo(() => {
     if (!shouldComputeDownstream) return {} as Partial<Record<Direction8, PixelBuffer>>
@@ -832,106 +838,128 @@ export default function App() {
     return out
   }, [shouldComputeDownstream, rawAnchors, anchorsEffectiveMode, resolvedProcessConfig])
 
-  // Real-time processed 8-Direction Matrices for Walk & Run actions (cached across step & mode switches!)
+  // Guaranteed non-blank static 8-direction fallback map (falls back to South master if Step 2 not generated yet)
+  const staticAnchors8Dir = useMemo(() => {
+    const out: Partial<Record<Direction8, PixelBuffer>> = {}
+    const masterFallback = processedAnchors.S || processedMaster || undefined
+    for (const dir of DIRECTIONS_8) {
+      const buf = processedAnchors[dir] || masterFallback
+      if (buf) out[dir] = buf
+    }
+    return out
+  }, [processedAnchors, processedMaster])
+
+  const buildStaticActionFallback = (paletteHint: string[] = []) => {
+    const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+    const blank = createPixelBuffer(
+      resolvedProcessConfig.targetSize,
+      resolvedProcessConfig.targetSize
+    )
+    for (const d of DIRECTIONS_8) {
+      const anchor = staticAnchors8Dir[d] || blank
+      framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
+    }
+    const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
+    return { framesByDir, masterSheet, palette: paletteHint }
+  }
+
+  // Real-time processed 8-Direction Matrices for the 3 fixed core actions (`walk`, `idle`, `attack`)
+  // Every ungenerated direction automatically falls back to its static 8-direction anchor (zero blanks!).
   const processedWalk = useMemo(() => {
     if (!hasWalkFrames || !shouldComputeDownstream) {
-      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-      const blank = createPixelBuffer(
-        resolvedProcessConfig.targetSize,
-        resolvedProcessConfig.targetSize
-      )
-      for (const d of DIRECTIONS_8) {
-        const anchor = processedAnchors[d] || blank
-        framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
-      }
-      const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
-      return { framesByDir, masterSheet, palette: [] as string[] }
+      return buildStaticActionFallback([])
     }
     return buildProcessed8DirWalk({
-      rawFramesByDir: rawActionFrames.walk,
-      directionMode: walkEffectiveMode,
+      rawFramesByDir: rawActionFrames.walk || {},
+      directionMode: config.directionMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
+      fallbackAnchors: staticAnchors8Dir,
       offsets: actionOffsets.walk,
       manualOverrides: actionManualOverrides.walk,
     })
   }, [
     hasWalkFrames,
     shouldComputeDownstream,
-    processedAnchors,
+    staticAnchors8Dir,
     rawActionFrames.walk,
-    walkEffectiveMode,
+    config.directionMode,
     config.walkFrameCount,
     resolvedProcessConfig,
     actionOffsets.walk,
     actionManualOverrides.walk,
   ])
 
-  const processedRun = useMemo(() => {
-    // Fast path (< 1ms!): when Run hasn't been generated yet, reuse the already-processed 96px standing anchors
-    // instead of running processSpriteBatch on 40 duplicate copies of high-res raw anchor images!
-    if (!hasRunFrames || !shouldComputeDownstream) {
-      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-      const blank = createPixelBuffer(
-        resolvedProcessConfig.targetSize,
-        resolvedProcessConfig.targetSize
-      )
-      for (const d of DIRECTIONS_8) {
-        const anchor = processedAnchors[d] || processedWalk.framesByDir[d]?.[0] || blank
-        framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
-      }
-      const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
-      return { framesByDir, masterSheet, palette: processedWalk.palette }
+  const processedIdle = useMemo(() => {
+    if (!hasIdleFrames || !shouldComputeDownstream) {
+      return buildStaticActionFallback(processedWalk.palette)
     }
-
     return buildProcessed8DirWalk({
-      rawFramesByDir: rawActionFrames.run || {},
-      directionMode: runEffectiveMode,
+      rawFramesByDir: rawActionFrames.idle || {},
+      directionMode: config.directionMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
-      offsets: actionOffsets.run,
-      manualOverrides: actionManualOverrides.run,
+      fallbackAnchors: staticAnchors8Dir,
+      offsets: actionOffsets.idle,
+      manualOverrides: actionManualOverrides.idle,
     })
   }, [
+    hasIdleFrames,
     shouldComputeDownstream,
-    hasRunFrames,
-    processedAnchors,
-    processedWalk.framesByDir,
+    staticAnchors8Dir,
     processedWalk.palette,
-    rawActionFrames.run,
-    runEffectiveMode,
+    rawActionFrames.idle,
+    config.directionMode,
     config.walkFrameCount,
     resolvedProcessConfig,
-    actionOffsets.run,
-    actionManualOverrides.run,
+    actionOffsets.idle,
+    actionManualOverrides.idle,
   ])
 
-  // Compute any other selected action (idle / attack / cast / roll / hit / death / custom) on-demand
+  const processedAttack = useMemo(() => {
+    if (!hasAttackFrames || !shouldComputeDownstream) {
+      return buildStaticActionFallback(processedWalk.palette)
+    }
+    return buildProcessed8DirWalk({
+      rawFramesByDir: rawActionFrames.attack || {},
+      directionMode: config.directionMode,
+      frameCount: config.walkFrameCount,
+      processConfig: resolvedProcessConfig,
+      fallbackAnchors: staticAnchors8Dir,
+      offsets: actionOffsets.attack,
+      manualOverrides: actionManualOverrides.attack,
+    })
+  }, [
+    hasAttackFrames,
+    shouldComputeDownstream,
+    staticAnchors8Dir,
+    processedWalk.palette,
+    rawActionFrames.attack,
+    config.directionMode,
+    config.walkFrameCount,
+    resolvedProcessConfig,
+    actionOffsets.attack,
+    actionManualOverrides.attack,
+  ])
+
+  // Compute any extra selected action from the 3D motion library on-demand
   const processedActiveCustom = useMemo(() => {
     if (activeAction === 'walk') return processedWalk
-    if (activeAction === 'run') return processedRun
+    if (activeAction === 'idle') return processedIdle
+    if (activeAction === 'attack') return processedAttack
     const rawMap = rawActionFrames[activeAction]
     const hasData = Object.values(rawMap || {}).some((arr) => arr && arr.length > 0)
     if (!hasData || !shouldComputeDownstream) {
-      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-      const blank = createPixelBuffer(
-        resolvedProcessConfig.targetSize,
-        resolvedProcessConfig.targetSize
-      )
-      for (const d of DIRECTIONS_8) {
-        const anchor = processedAnchors[d] || processedWalk.framesByDir[d]?.[0] || blank
-        framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
-      }
-      const masterSheet = composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
-      return { framesByDir, masterSheet, palette: processedWalk.palette }
+      return buildStaticActionFallback(processedWalk.palette)
     }
     const activeMeta = motionCatalog.find((m) => m.id === activeAction)
     return buildProcessed8DirWalk({
       rawFramesByDir: rawMap || {},
-      directionMode: activeEffectiveMode,
+      directionMode: config.directionMode,
       frameCount: config.walkFrameCount,
       processConfig: resolvedProcessConfig,
       actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
+      fallbackAnchors: staticAnchors8Dir,
       offsets: actionOffsets[activeAction],
       manualOverrides: actionManualOverrides[activeAction],
     })
@@ -939,11 +967,12 @@ export default function App() {
     activeAction,
     motionCatalog,
     processedWalk,
-    processedRun,
+    processedIdle,
+    processedAttack,
     rawActionFrames,
     shouldComputeDownstream,
-    processedAnchors,
-    activeEffectiveMode,
+    staticAnchors8Dir,
+    config.directionMode,
     config.walkFrameCount,
     resolvedProcessConfig,
     actionOffsets,
@@ -951,6 +980,42 @@ export default function App() {
   ])
 
   const activeProcessed = processedActiveCustom
+  const previewPools: Record<PreviewActionState, PreviewActionPool> = useMemo(
+    () => ({
+      walk: {
+        framesByDir: processedWalk.framesByDir,
+        animatedDirs: resolveAnimatedDirections(rawActionFrames.walk, config.directionMode),
+        fps: actionFps.walk ?? CORE_STUDIO_ACTION_FPS.walk,
+      },
+      idle: {
+        framesByDir: processedIdle.framesByDir,
+        animatedDirs: resolveAnimatedDirections(rawActionFrames.idle, config.directionMode),
+        fps: actionFps.idle ?? CORE_STUDIO_ACTION_FPS.idle,
+      },
+      attack: {
+        framesByDir: processedAttack.framesByDir,
+        animatedDirs: resolveAnimatedDirections(rawActionFrames.attack, config.directionMode),
+        fps: actionFps.attack ?? CORE_STUDIO_ACTION_FPS.attack,
+      },
+    }),
+    [
+      processedWalk.framesByDir,
+      processedIdle.framesByDir,
+      processedAttack.framesByDir,
+      rawActionFrames.walk,
+      rawActionFrames.idle,
+      rawActionFrames.attack,
+      config.directionMode,
+      actionFps.walk,
+      actionFps.idle,
+      actionFps.attack,
+    ]
+  )
+  const activeAnimatedDirs = useMemo(
+    () => resolveAnimatedDirections(rawActionFrames[activeAction], config.directionMode),
+    [rawActionFrames, activeAction, config.directionMode]
+  )
+
   const canonicalDirsForCount = config.directionMode === 'mirror_5' ? CANONICAL_5 : DIRECTIONS_8
   const actionReadyCounts: Record<string, number> = useMemo(() => {
     const counts: Record<string, number> = {}
@@ -975,17 +1040,20 @@ export default function App() {
       const built =
         act === 'walk'
           ? processedWalk
-          : act === 'run'
-            ? processedRun
-            : buildProcessed8DirWalk({
-                rawFramesByDir: rawMap,
-                directionMode: resolveEffectiveDirMode(rawMap),
-                frameCount: config.walkFrameCount,
-                processConfig: resolvedProcessConfig,
-                actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
-                offsets: actionOffsets[act],
-                manualOverrides: actionManualOverrides[act],
-              })
+          : act === 'idle'
+            ? processedIdle
+            : act === 'attack'
+              ? processedAttack
+              : buildProcessed8DirWalk({
+                  rawFramesByDir: rawMap,
+                  directionMode: config.directionMode,
+                  frameCount: config.walkFrameCount,
+                  processConfig: resolvedProcessConfig,
+                  actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
+                  fallbackAnchors: staticAnchors8Dir,
+                  offsets: actionOffsets[act],
+                  manualOverrides: actionManualOverrides[act],
+                })
       extras.push({
         actionType: act,
         masterSheet: built.masterSheet,
@@ -1002,7 +1070,9 @@ export default function App() {
     activeAction,
     motionCatalog,
     processedWalk,
-    processedRun,
+    processedIdle,
+    processedAttack,
+    staticAnchors8Dir,
     config.directionMode,
     config.walkFrameCount,
     resolvedProcessConfig,
@@ -1012,7 +1082,7 @@ export default function App() {
   ])
 
   const handlePinMotion = (motion: MotionClipMeta) => {
-    setPinnedActions((prev) => (prev.includes(motion.id) ? prev : [...prev, motion.id]))
+    setPinnedActions((prev) => normalizePinnedActions([...prev, motion.id]))
     setActionFps((prev) =>
       prev[motion.id] ? prev : { ...prev, [motion.id]: motion.recommendedFps }
     )
@@ -1020,8 +1090,8 @@ export default function App() {
   }
 
   const handleUnpinAction = (action: ActionType) => {
-    if (action === 'walk') return
-    setPinnedActions((prev) => prev.filter((a) => a !== action))
+    if (isCoreStudioAction(action)) return
+    setPinnedActions((prev) => normalizePinnedActions(prev.filter((a) => a !== action)))
     if (activeAction === action) setActiveAction('walk')
   }
 
@@ -1153,7 +1223,7 @@ export default function App() {
         chromaHex: '#00FF00',
         processConfig: DEFAULT_PROCESS_CONFIG,
         pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
-        actionFps: { walk: 10, run: 14 },
+        actionFps: { ...CORE_STUDIO_ACTION_FPS },
       })
       await hydrateProjectFromManifest(created)
       setActiveStep('concept')
@@ -1498,11 +1568,11 @@ export default function App() {
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors({ S: buf })
       setRawAnchorsDataUrl({ S: res.imageDataUrl })
-      setRawActionFrames({ walk: {}, run: {} })
-      setActionOffsets({ walk: {}, run: {} })
-      setActionManualOverrides({ walk: {}, run: {} })
-      setActionDirProgress({ walk: {}, run: {} })
-      setActionCachedVideos({ walk: {}, run: {} })
+      setRawActionFrames({ walk: {}, idle: {}, attack: {} })
+      setActionOffsets({ walk: {}, idle: {}, attack: {} })
+      setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
+      setActionDirProgress({ walk: {}, idle: {}, attack: {} })
+      setActionCachedVideos({ walk: {}, idle: {}, attack: {} })
       setQaReport(null)
       addCost({ textCalls: 1, imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
 
@@ -1546,7 +1616,7 @@ export default function App() {
             processConfig,
             pinnedActions,
             actionFps,
-            actionOffsets: { walk: {}, run: {} },
+            actionOffsets: { walk: {}, idle: {}, attack: {} },
           })
           applySavedManifestMeta(finalManifest)
         }
@@ -2617,9 +2687,8 @@ export default function App() {
             )}
             onActionChange={setActiveAction}
             actionReadyCounts={actionReadyCounts}
-            hasRunFrames={hasRunFrames}
-            runFramesByDir={hasRunFrames ? processedRun.framesByDir : undefined}
-            runFps={actionFps.run ?? 14}
+            previewPools={previewPools}
+            activeAnimatedDirs={activeAnimatedDirs}
             extraExportActions={extraExportActions}
             characterName={activeProjectName || bible?.name || 'pixel_hero'}
             bible={bible}
