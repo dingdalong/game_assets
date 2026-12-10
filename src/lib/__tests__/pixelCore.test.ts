@@ -2473,4 +2473,74 @@ Frame Time: 0.1
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('builds unified 3-state 8-direction PlayableCharacterRuntime shared across Character and Scene workshops', async () => {
+    const { buildPlayableCharacterRuntime } = await import('../characterRuntime')
+
+    // Synthesize simple 16x16 opaque colored character blocks (S anchor, N anchor, E animated 4 frames)
+    const makeSolid = (r: number, g: number, b: number) => {
+      const buf = createPixelBuffer(16, 16)
+      for (let y = 3; y < 14; y++) {
+        for (let x = 5; x < 11; x++) {
+          const i = (y * 16 + x) * 4
+          buf.data[i] = r
+          buf.data[i + 1] = g
+          buf.data[i + 2] = b
+          buf.data[i + 3] = 255
+        }
+      }
+      return buf
+    }
+
+    const masterS = makeSolid(220, 80, 90)
+    const anchorN = makeSolid(60, 120, 210)
+    const walkEFrames = [
+      makeSolid(40, 200, 120),
+      makeSolid(50, 210, 130),
+      makeSolid(60, 220, 140),
+      makeSolid(70, 230, 150),
+    ]
+
+    const runtime = buildPlayableCharacterRuntime({
+      projectId: 'hero_shared',
+      name: '共享动画测试角色',
+      config: { directionMode: 'mirror_5', walkFrameCount: 4 },
+      processConfig: {
+        outputMode: 'hd_smooth',
+        removeBackground: false,
+        chromaHex: '#FF00FF',
+        chromaTolerance: 60,
+        despillStrength: 0,
+        quantizeToGrid: false,
+        targetSize: 32,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 32,
+        alignFeetBaseline: true,
+        verticalAlignMode: 'lock_feet',
+        footMarginPx: 1,
+        addOutline: false,
+        outlineColor: '#111111',
+      },
+      chromaHex: '#FF00FF',
+      rawMasterBuf: masterS,
+      rawAnchors: { S: masterS, N: anchorN },
+      rawActionFrames: { walk: { E: walkEFrames }, idle: {}, attack: {} },
+    })
+
+    expect(runtime.projectId).toBe('hero_shared')
+    expect(runtime.isHdSmooth).toBe(true)
+    expect(runtime.frameCount).toBe(4)
+    // mirror_5 automatically expands animated walk.E -> walk.W
+    expect(runtime.pools.walk.animatedDirs).toEqual(['W', 'E'])
+    expect(runtime.pools.idle.animatedDirs).toEqual([])
+    expect(runtime.pools.attack.animatedDirs).toEqual([])
+    // Every direction across all 3 pools is non-blank (static 8-dir fallback guarantees zero blanks)
+    for (const state of ['walk', 'idle', 'attack'] as const) {
+      for (const dir of DIRECTIONS_8) {
+        expect(runtime.pools[state].framesByDir[dir]).toHaveLength(4)
+        expect(getOpaqueBBox(runtime.pools[state].framesByDir[dir][0])).not.toBeNull()
+      }
+    }
+  })
 })

@@ -167,6 +167,7 @@ import {
   type PreviewActionPool,
 } from '@/components/AnimationStudioStage'
 import { resolveAnimatedDirections, type PreviewActionState } from '@/lib/previewState'
+import type { PlayableCharacterRuntime } from '@/lib/characterRuntime'
 
 async function fetchUrlAsDataUrl(url: string): Promise<string> {
   const resp = await fetch(url)
@@ -960,7 +961,8 @@ export default function App() {
     return () => window.clearTimeout(id)
   }, [activeStep, rawActionFrames, settledWalkRef])
 
-  const shouldComputeDownstream = activeStep !== 'concept' || settledWalkRef === rawActionFrames
+  const shouldComputeDownstream =
+    activeModule === 'scene' || activeStep !== 'concept' || settledWalkRef === rawActionFrames
 
   const hasActionFrames = (action: ActionType): boolean =>
     Object.values(rawActionFrames[action] || {}).some((arr) => arr && arr.length > 0)
@@ -1187,6 +1189,33 @@ export default function App() {
     () => resolveAnimatedDirections(rawActionFrames[activeAction], config.directionMode),
     [rawActionFrames, activeAction, config.directionMode]
   )
+
+  // Unified playable runtime shared directly with SceneWorkshopStage (zero duplication!)
+  const activeCharacterRuntime: PlayableCharacterRuntime = useMemo(() => {
+    const sample =
+      previewPools.walk.framesByDir.S?.[0] ||
+      previewPools.idle.framesByDir.S?.[0] ||
+      processedMaster
+    return {
+      projectId: activeProjectId,
+      name: activeProjectName || bible?.name || '当前角色',
+      frameSize: sample?.width || resolvedProcessConfig.targetSize,
+      frameCount: config.walkFrameCount,
+      isHdSmooth: resolvedProcessConfig.outputMode === 'hd_smooth',
+      footMarginPx: resolvedProcessConfig.footMarginPx,
+      pools: previewPools,
+    }
+  }, [
+    activeProjectId,
+    activeProjectName,
+    bible?.name,
+    previewPools,
+    processedMaster,
+    resolvedProcessConfig.targetSize,
+    resolvedProcessConfig.outputMode,
+    resolvedProcessConfig.footMarginPx,
+    config.walkFrameCount,
+  ])
 
   const canonicalDirsForCount = config.directionMode === 'mirror_5' ? CANONICAL_5 : DIRECTIONS_8
   const actionReadyCounts: Record<string, number> = useMemo(() => {
@@ -3934,6 +3963,7 @@ export default function App() {
               onSyncExportScene={handleSyncExportScene}
               stylePacks={stylePacks}
               savedProjects={savedProjects}
+              activeCharacterRuntime={activeCharacterRuntime}
               imageSize={models.imageSize}
               onImageSizeChange={handleImageSizeChange}
               demoMode={demoMode}

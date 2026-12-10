@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
@@ -33,6 +33,14 @@ import {
 } from '@shared/types'
 import type { SceneStep } from './HeaderBar'
 import { downloadEquipmentIconPng } from '../lib/iconExport'
+import {
+  loadSavedCharacterRuntime,
+  type PlayableCharacterRuntime,
+} from '@/lib/characterRuntime'
+import {
+  PlayableCharacterCanvas,
+  type PlayableSceneBackdrop,
+} from './PlayableCharacterCanvas'
 
 interface SceneWorkshopStageProps {
   scene: SceneProject
@@ -66,6 +74,7 @@ interface SceneWorkshopStageProps {
   onSyncExportScene?: (files: SyncExportFilePayload[], subfolderSlug: string) => Promise<void>
   stylePacks: StylePackSummary[]
   savedProjects: SavedProjectSummary[]
+  activeCharacterRuntime: PlayableCharacterRuntime
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
   demoMode: boolean
@@ -112,6 +121,7 @@ export function SceneWorkshopStage({
   onSyncExportScene,
   stylePacks,
   savedProjects,
+  activeCharacterRuntime,
   imageSize,
   onImageSizeChange,
   demoMode,
@@ -133,14 +143,14 @@ export function SceneWorkshopStage({
   const [propHint, setPropHint] = useState('')
   const [confirmDeletePropId, setConfirmDeletePropId] = useState<string | null>(null)
 
-  // Step 3 Playtest UI state
+  // Step 3 Playtest UI state (powered by shared PlayableCharacterRuntime + PlayableCharacterCanvas!)
   const [playtestBgMode, setPlaytestBgMode] = useState<'layers' | 'tile' | 'master'>('layers')
   const [playtestCharId, setPlaytestCharId] = useState<string>('')
-  const [charPos, setCharPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
-  const [charFacingLeft, setCharFacingLeft] = useState(false)
   const [charScale, setCharScale] = useState(1.0)
-  const [isMoving, setIsMoving] = useState(false)
-  const pressedKeysRef = useRef<Set<string>>(new Set())
+  const [loadedOtherRuntime, setLoadedOtherRuntime] = useState<PlayableCharacterRuntime | null>(
+    null
+  )
+  const [loadingCharRuntime, setLoadingCharRuntime] = useState(false)
 
   const playableProjects = useMemo(
     () => savedProjects.filter((p) => Boolean(p.masterUrl || p.previewUrl)),
@@ -148,10 +158,39 @@ export function SceneWorkshopStage({
   )
 
   useEffect(() => {
-    if (!playtestCharId && playableProjects.length > 0) {
+    if (playtestCharId) return
+    if (activeCharacterRuntime.projectId) {
+      setPlaytestCharId(activeCharacterRuntime.projectId)
+    } else if (playableProjects.length > 0) {
       setPlaytestCharId(playableProjects[0].id)
     }
-  }, [playtestCharId, playableProjects])
+  }, [playtestCharId, activeCharacterRuntime.projectId, playableProjects])
+
+  // Load 8-dir animated runtime whenever user switches to a different saved character than the active one
+  useEffect(() => {
+    if (activeStep !== 'playtest') return
+    if (!playtestCharId || playtestCharId === activeCharacterRuntime.projectId) {
+      setLoadedOtherRuntime(null)
+      setLoadingCharRuntime(false)
+      return
+    }
+    const targetProj = playableProjects.find((p) => p.id === playtestCharId)
+    let cancelled = false
+    setLoadingCharRuntime(true)
+    void loadSavedCharacterRuntime(playtestCharId, targetProj?.updatedAt)
+      .then((rt) => {
+        if (!cancelled) setLoadedOtherRuntime(rt)
+      })
+      .catch(() => {
+        if (!cancelled) setLoadedOtherRuntime(null)
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCharRuntime(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeStep, playtestCharId, activeCharacterRuntime.projectId, playableProjects])
 
   // Auto-select the best available preview tab when assets arrive
   useEffect(() => {
@@ -178,62 +217,6 @@ export function SceneWorkshopStage({
     return () => cancelAnimationFrame(raf)
   }, [autoPan, activeStep])
 
-  // Live WASD / Arrow-Key walk loop in Step 3 In-Scene Playtest
-  useEffect(() => {
-    if (activeStep !== 'playtest') return
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      const key = e.key.toLowerCase()
-      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
-        e.preventDefault()
-        pressedKeysRef.current.add(key)
-      }
-    }
-    const onKeyUp = (e: KeyboardEvent) => {
-      pressedKeysRef.current.delete(e.key.toLowerCase())
-    }
-    window.addEventListener('keydown', onKeyDown)
-    window.addEventListener('keyup', onKeyUp)
-
-    let raf = 0
-    let last = performance.now()
-    const loop = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000)
-      last = now
-      const keys = pressedKeysRef.current
-      let dx = 0
-      let dy = 0
-      if (keys.has('a') || keys.has('arrowleft')) dx -= 1
-      if (keys.has('d') || keys.has('arrowright')) dx += 1
-      if (keys.has('w') || keys.has('arrowup')) dy -= 1
-      if (keys.has('s') || keys.has('arrowdown')) dy += 1
-
-      if (dx !== 0 || dy !== 0) {
-        const len = Math.hypot(dx, dy) || 1
-        const speed = 175
-        if (dx < 0) setCharFacingLeft(true)
-        else if (dx > 0) setCharFacingLeft(false)
-        setIsMoving(true)
-        setCharPos((prev) => ({
-          x: Math.max(-240, Math.min(240, prev.x + (dx / len) * speed * dt)),
-          y: Math.max(-65, Math.min(75, prev.y + (dy / len) * speed * dt)),
-        }))
-      } else {
-        setIsMoving(false)
-      }
-      raf = requestAnimationFrame(loop)
-    }
-    raf = requestAnimationFrame(loop)
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('keyup', onKeyUp)
-      cancelAnimationFrame(raf)
-      pressedKeysRef.current.clear()
-    }
-  }, [activeStep])
-
   const unitCost = estimateImageUnitUsd(imageSize)
   const unitCostLabel = formatUsdApprox(unitCost)
   const decomposeCostLabel = formatUsdApprox(unitCost * decomposeCount + 0.001)
@@ -244,10 +227,28 @@ export function SceneWorkshopStage({
   )
   const isPixelStyle = selectedStyle?.artRoute === 'pixel'
 
-  const playtestChar = useMemo(
-    () => playableProjects.find((p) => p.id === playtestCharId) || null,
-    [playableProjects, playtestCharId]
-  )
+  const effectivePlaytestRuntime: PlayableCharacterRuntime =
+    playtestCharId &&
+    playtestCharId !== activeCharacterRuntime.projectId &&
+    loadedOtherRuntime?.projectId === playtestCharId
+      ? loadedOtherRuntime
+      : activeCharacterRuntime
+
+  const playtestBackdrop: PlayableSceneBackdrop = useMemo(() => {
+    if (playtestBgMode === 'tile' && scene.tileUrl) {
+      return { kind: 'tile', tileUrl: scene.tileUrl, isPixelStyle }
+    }
+    if (playtestBgMode === 'master' && scene.masterUrl) {
+      return { kind: 'master_image', imageUrl: scene.masterUrl, isPixelStyle }
+    }
+    if (scene.layers.length > 0) {
+      return { kind: 'scene_layers', layers: scene.layers, isPixelStyle }
+    }
+    if (scene.tileUrl) {
+      return { kind: 'tile', tileUrl: scene.tileUrl, isPixelStyle }
+    }
+    return { kind: 'master_image', imageUrl: scene.masterUrl || '', isPixelStyle }
+  }, [playtestBgMode, scene.tileUrl, scene.masterUrl, scene.layers, isPixelStyle])
 
   const updateLayer = (layerId: string, patch: Partial<SceneLayerAsset>) => {
     const nextLayers = scene.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l))
@@ -1257,102 +1258,19 @@ export function SceneWorkshopStage({
               </div>
             </div>
 
-            {/* Interactive Walkable Stage */}
-            <div className="relative mx-auto aspect-video max-h-[460px] w-full overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]">
-              {/* Background Layers (behind character) */}
-              {playtestBgMode === 'tile' && scene.tileUrl && (
-                <div
-                  className={`absolute inset-0 ${isPixelStyle ? 'pixel-crisp' : ''}`}
-                  style={{
-                    backgroundImage: `url(${scene.tileUrl})`,
-                    backgroundSize: '256px 256px',
-                    backgroundRepeat: 'repeat',
-                    backgroundPosition: `${-Math.round(charPos.x * 0.9)}px ${-Math.round(charPos.y * 0.9)}px`,
-                  }}
-                />
-              )}
-              {playtestBgMode === 'master' && scene.masterUrl && (
-                <img
-                  src={scene.masterUrl}
-                  alt={scene.name}
-                  className="absolute inset-0 h-full w-full object-cover"
-                />
-              )}
-              {playtestBgMode === 'layers' &&
-                scene.layers
-                  .filter((l) => l.visible && !l.inFrontOfCharacter && l.imageUrl)
-                  .map((layer) => (
-                    <img
-                      key={layer.id}
-                      src={layer.imageUrl}
-                      alt={layer.label}
-                      style={{
-                        transform: `translateX(${Math.round(-charPos.x * 0.22 * layer.parallaxSpeed)}px) scale(1.1)`,
-                      }}
-                      className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
-                        isPixelStyle ? 'pixel-crisp' : ''
-                      }`}
-                    />
-                  ))}
-
-              {/* Walkable Character */}
-              {playtestChar && (playtestChar.masterUrl || playtestChar.previewUrl) && (
-                <div
-                  style={{
-                    transform: `translate(${Math.round(charPos.x)}px, ${Math.round(charPos.y)}px)`,
-                  }}
-                  className="pointer-events-none absolute inset-0 flex items-end justify-center pb-14"
-                >
-                  <div className="relative flex flex-col items-center">
-                    <div
-                      aria-hidden="true"
-                      className="absolute -bottom-1 h-4 w-16 rounded-full bg-slate-950/55 blur-[3px]"
-                    />
-                    <img
-                      src={playtestChar.masterUrl || playtestChar.previewUrl}
-                      alt={playtestChar.name}
-                      style={{
-                        height: Math.round(168 * charScale),
-                        transform: `${charFacingLeft ? 'scaleX(-1)' : ''} ${isMoving ? 'translateY(-3px)' : ''}`,
-                      }}
-                      className={`object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] transition-transform duration-75 ${
-                        isPixelStyle ? 'pixel-crisp' : ''
-                      }`}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Foreground Occlusion Layers (rendered IN FRONT of character!) */}
-              {playtestBgMode === 'layers' &&
-                scene.layers
-                  .filter((l) => l.visible && l.inFrontOfCharacter && l.imageUrl)
-                  .map((layer) => (
-                    <img
-                      key={layer.id}
-                      src={layer.imageUrl}
-                      alt={layer.label}
-                      style={{
-                        transform: `translateX(${Math.round(-charPos.x * 0.28 * layer.parallaxSpeed)}px) scale(1.1)`,
-                      }}
-                      className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
-                        isPixelStyle ? 'pixel-crisp' : ''
-                      }`}
-                    />
-                  ))}
-
-              {/* On-Screen Hint Pill */}
-              <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-md border border-slate-700/80 bg-slate-950/85 px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur-xs">
-                <span>按 WASD / 方向键走动检验前景遮挡与角色醒目度</span>
-                <button
-                  type="button"
-                  onClick={() => setCharPos({ x: 0, y: 0 })}
-                  className="cursor-pointer text-cyan-300 hover:underline"
-                >
-                  回中
-                </button>
+            {/* Shared Animated 8-Direction Playable Canvas (same runtime & state machine as Character Workshop!) */}
+            {loadingCharRuntime && (
+              <div className="flex items-center gap-2 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                <span>正在加载该角色的 8 方位锚点与行走/待机/攻击动画帧…</span>
               </div>
-            </div>
+            )}
+            <PlayableCharacterCanvas
+              runtime={effectivePlaytestRuntime}
+              backdrop={playtestBackdrop}
+              charScale={charScale}
+              active={activeStep === 'playtest'}
+            />
           </div>
 
           {/* Export Bar */}

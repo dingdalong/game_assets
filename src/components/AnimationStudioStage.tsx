@@ -66,6 +66,12 @@ import type { SkeletonClip } from '@shared/skeletonCore'
 import { getOpaqueBBox, type PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
+  compileRuntimeCanvases,
+  DIR_TO_VEC,
+  drawCharacterFrameOnCanvas,
+  type PlayableActionPool,
+} from '@/lib/characterRuntime'
+import {
   createInitialPreviewState,
   PREVIEW_STATE_LABELS_ZH,
   stepPreviewController,
@@ -94,11 +100,7 @@ export interface CachedDirVideo {
   periodNorm?: number
 }
 
-export interface PreviewActionPool {
-  framesByDir: Record<Direction8, PixelBuffer[]>
-  animatedDirs: Direction8[]
-  fps: number
-}
+export type PreviewActionPool = PlayableActionPool
 
 interface AnimationStudioStageProps {
   config: CharacterConfig
@@ -169,17 +171,6 @@ type SandboxMode = 'free' | 'treadmill' | 'live3d' | 'video'
 type VideoViewMode = 'ai' | 'template' | 'compare'
 
 const STAGE_MODE_ORDER: readonly SandboxMode[] = ['free', 'treadmill', 'live3d', 'video'] as const
-
-const DIR_TO_VEC: Record<Direction8, { dx: number; dy: number }> = {
-  S: { dx: 0, dy: 1 },
-  SW: { dx: -1, dy: 1 },
-  W: { dx: -1, dy: 0 },
-  NW: { dx: -1, dy: -1 },
-  N: { dx: 0, dy: -1 },
-  NE: { dx: 1, dy: -1 },
-  E: { dx: 1, dy: 0 },
-  SE: { dx: 1, dy: 1 },
-}
 
 const PAD_LAYOUT: (Direction8 | 'STOP')[] = ['NW', 'N', 'NE', 'W', 'STOP', 'E', 'SW', 'S', 'SE']
 
@@ -707,58 +698,14 @@ export function AnimationStudioStage({
     return { frameCanvases: map, frameLiftRatios: lifts }
   }, [framesByDir, processConfig.footMarginPx])
 
-  const { previewCanvasPools, previewLiftPools, previewAnimatedSets } = useMemo(() => {
-    const canvasCache = new Map<PixelBuffer, HTMLCanvasElement>()
-    const liftCache = new Map<PixelBuffer, number>()
-    const convertPool = (pool: PreviewActionPool) => {
-      const canvases = {} as Record<Direction8, HTMLCanvasElement[]>
-      const lifts = {} as Record<Direction8, number[]>
-      for (const dir of DIRECTIONS_8) {
-        const bufs = pool.framesByDir[dir] || []
-        canvases[dir] = bufs.map((b) => {
-          let c = canvasCache.get(b)
-          if (!c) {
-            c = pixelBufferToCanvas(b)
-            canvasCache.set(b, c)
-          }
-          return c
-        })
-        lifts[dir] = bufs.map((b) => {
-          const cached = liftCache.get(b)
-          if (cached !== undefined) return cached
-          const bbox = getOpaqueBBox(b)
-          const floorY = Math.max(1, b.height - 1 - processConfig.footMarginPx)
-          const lift = bbox
-            ? Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
-            : 0
-          liftCache.set(b, lift)
-          return lift
-        })
-      }
-      return { canvases, lifts, animatedSet: new Set<Direction8>(pool.animatedDirs) }
-    }
-
-    const idle = convertPool(previewPools.idle)
-    const walk = convertPool(previewPools.walk)
-    const attack = convertPool(previewPools.attack)
-    return {
-      previewCanvasPools: {
-        idle: idle.canvases,
-        walk: walk.canvases,
-        attack: attack.canvases,
-      } satisfies Record<PreviewActionState, Record<Direction8, HTMLCanvasElement[]>>,
-      previewLiftPools: {
-        idle: idle.lifts,
-        walk: walk.lifts,
-        attack: attack.lifts,
-      } satisfies Record<PreviewActionState, Record<Direction8, number[]>>,
-      previewAnimatedSets: {
-        idle: idle.animatedSet,
-        walk: walk.animatedSet,
-        attack: attack.animatedSet,
-      } satisfies Record<PreviewActionState, Set<Direction8>>,
-    }
-  }, [previewPools, processConfig.footMarginPx])
+  const {
+    canvases: previewCanvasPools,
+    lifts: previewLiftPools,
+    animatedSets: previewAnimatedSets,
+  } = useMemo(
+    () => compileRuntimeCanvases(previewPools, processConfig.footMarginPx),
+    [previewPools, processConfig.footMarginPx]
+  )
 
   const activeAnimatedSet = useMemo(() => new Set<Direction8>(activeAnimatedDirs), [activeAnimatedDirs])
 
@@ -1204,41 +1151,19 @@ export function AnimationStudioStage({
       ctx.imageSmoothingEnabled = false
       ctx.drawImage(arenaBgCanvas, 0, 0, ARENA_W, ARENA_H)
 
-      const footPadLogical =
-        (isHdSmooth && frameSize >= 256 ? 4 : 2) * (drawH / Math.max(1, frameSize))
-      const drawX = Math.round((posRef.current.x - drawW / 2) * arenaDpr) / arenaDpr
-      const drawY = Math.round((posRef.current.y - drawH + footPadLogical) * arenaDpr) / arenaDpr
-
-      if (showShadow) {
-        const shScale = Math.max(0.45, 1 - liftNorm * 0.5)
-        const shAlpha = Math.max(0.14, 0.36 - liftNorm * 0.2)
-        ctx.fillStyle = `rgba(0, 0, 0, ${shAlpha.toFixed(3)})`
-        ctx.beginPath()
-        ctx.ellipse(
-          posRef.current.x,
-          posRef.current.y - 2,
-          drawW * 0.27 * shScale,
-          drawH * 0.09 * shScale,
-          0,
-          0,
-          Math.PI * 2
-        )
-        ctx.fill()
-      }
-
-      if (sprite) {
-        ctx.imageSmoothingEnabled = isHdSmooth
-        if (isHdSmooth) ctx.imageSmoothingQuality = 'high'
-        ctx.drawImage(sprite, drawX, drawY, drawW, drawH)
-      }
-
-      if (showHitbox) {
-        ctx.strokeStyle = '#22D3EE'
-        ctx.lineWidth = 1.5
-        ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1)
-        ctx.fillStyle = '#F59E0B'
-        ctx.fillRect(posRef.current.x - 2, posRef.current.y - 2, 4, 4)
-      }
+      drawCharacterFrameOnCanvas(ctx, {
+        sprite,
+        x: posRef.current.x,
+        y: posRef.current.y,
+        drawW,
+        drawH,
+        frameSize,
+        dpr: arenaDpr,
+        isHdSmooth,
+        liftNorm,
+        showShadow,
+        showHitbox,
+      })
 
       ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
       ctx.fillRect(10, 10, 248, 28)
