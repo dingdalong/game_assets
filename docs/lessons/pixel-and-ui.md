@@ -80,8 +80,16 @@ Verified · Seen: 1× (2026-12-10)
 
 <a id="l-019"></a>
 
-### L-019 测高须按躯干中轴走廊与「持续头块 + 防膨胀回溯」过滤头顶宽枪头/护手；锚点校色须在同输出分辨率下执行
+### L-019 测高须用「身高上限封顶 + 躯干中轴走廊 + 持续头块防膨胀回溯」同时抗住宽枪头与宽披风；锚点校色须在同输出分辨率下执行
 
-仅按整行像素总宽度首次 `>= 25%` 判头顶时，侧身（如 `W` 视角躯干较瘦）举过头顶的宽菱形枪头，或正背斜角（如 `NW`）悬在头顶上方的横向宽十字护手，都会抢先触发头顶判定并把人物整体压矮 7%~10%。正确做法是在 `measureCoreBodySpan` 中先由中下躯干带（`35%~75%`）求躯干连续宽 `torsoW` 与主轴 `torsoCx`，在 `[torsoCx ± 0.72·torsoW]` 走廊内找持续占高 `>= 5.5%`、连续宽 `>= 42%·torsoW` 的真头块，再向上回溯至发顶并在宽度「收窄后又突然膨胀」时立即截停（过滤悬空护手/宽刃）。同时，用 NB3 8 向锚点为 Omni MP4 视频帧做 Reinhard + 饱和度校色（`matchGroupFramesToAnchorColor`）时，必须在重采样到同输出像素尺度后（`quantized` 与 256px 锚点同口径）再拟合，并按方向组取面积最平静的 1~2 帧拟合、对暗墨描边（`lum < 14`）做位移保护，避免不同分辨率边缘比例差导致校色偏弱或攻击刀光帧闪色。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+仅按 `torsoW * 42%` 判头块时，正前/正背（`S/N` 行走）宽大飘扬披风会把 `torsoW` 撑胖到超过头宽的 2.5 倍，导致跳过真头顶把人物误放大 +18%；仅按 `rowCounts >= 25%` 判头顶时，侧身（`W`）高举的宽菱形枪头或背斜角（`NW`）宽十字护手又会抢先触发把人压矮 7%~10%。正确做法是在 `measureCoreBodySpan` 中把头部门槛、走廊半宽与脚底门槛同时用角色总高 `h` 封顶（`headMassThr = min(torsoW*0.42, h*0.105)`、`corrHalf = min(torsoW*0.72, max(torsoW*0.45, h*0.22))`、`footThr = min(refRowWidth, h*0.45)*0.07`），再在走廊内找持续 `>= 5.5%·h` 的真头块并向上做防膨胀回溯；改动测高逻辑后必须一次性审计全部 8 向锚点 × 行走 × 待机 × 攻击共 25 组素材高度，严禁只验单方向。同时，用 NB3 8 向锚点为 Omni MP4 视频帧做 Reinhard + 饱和度校色（`matchGroupFramesToAnchorColor`）时，必须在重采样到同输出像素尺度后（`quantized` 与 256px 锚点同口径）再拟合，并按方向组取面积最平静的 1~2 帧拟合、对暗墨描边（`lum < 14`）做位移保护。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-020"></a>
+
+### L-020 `useDeferredValue(processConfig)` 严禁延迟加载存档、切换尺寸或输出模式，避免首帧白算旧尺寸并闪缩微图
+
+`App.tsx` 初始 `processConfig` 为默认像素 `96px`，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在 `96`，会导致系统先白跑一整遍 136 帧 `96px` 像素 K-means 量化并把 `96/256 = 37.5%` 缩微人物画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `boundStylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；同时在 `hydrateProjectFromManifest` 中并发预加载 `boundStylePack` 并在同一次状态提交落位，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [src/App.tsx](../../src/App.tsx) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 2× (2026-12-10)

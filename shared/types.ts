@@ -481,6 +481,35 @@ export interface PixelProcessConfig {
   outlineColor: string
 }
 
+/**
+ * Only defer continuous range-slider drags (`chromaTolerance`, `despillStrength`, `footMarginPx`, `maxColors`)
+ * via React's `useDeferredValue`. Discrete structural changes (project hydration, `outputMode`, `targetSize`,
+ * checkboxes, sampling mode) MUST apply synchronously on Render #1 so we never waste an entire 136-frame
+ * batch pass computing a stale 96px sprite and flashing a miniature character before jumping to 256px!
+ */
+export function resolveImmediateProcessConfig(
+  current: PixelProcessConfig,
+  deferred: PixelProcessConfig
+): PixelProcessConfig {
+  if (
+    deferred.outputMode !== current.outputMode ||
+    deferred.targetSize !== current.targetSize ||
+    deferred.quantizeToGrid !== current.quantizeToGrid ||
+    deferred.removeBackground !== current.removeBackground ||
+    deferred.chromaHex !== current.chromaHex ||
+    deferred.matchAnchorColor !== current.matchAnchorColor ||
+    deferred.sampleMethod !== current.sampleMethod ||
+    deferred.lockGlobalPalette !== current.lockGlobalPalette ||
+    deferred.alignFeetBaseline !== current.alignFeetBaseline ||
+    deferred.verticalAlignMode !== current.verticalAlignMode ||
+    deferred.addOutline !== current.addOutline ||
+    deferred.outlineColor !== current.outlineColor
+  ) {
+    return current
+  }
+  return deferred
+}
+
 export interface FrameOffset {
   dx: number
   dy: number

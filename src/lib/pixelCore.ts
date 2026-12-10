@@ -700,11 +700,11 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
       ? midCenters[Math.floor(midCenters.length * 0.5)]
       : totalBBox.minX + totalBBox.width / 2
 
-  // Measure longest contiguous horizontal run inside the body-axis corridor [torsoCx - 0.72*torsoW, torsoCx + 0.72*torsoW].
-  // This naturally excludes off-axis vertical spears/halberds/axes raised beside the head AND prevents thin shafts + gaps
-  // from summing into a fake head width!
-  const corrMinX = Math.max(totalBBox.minX, Math.floor(torsoCx - torsoW * 0.72))
-  const corrMaxX = Math.min(totalBBox.maxX, Math.ceil(torsoCx + torsoW * 0.72))
+  // Measure longest contiguous horizontal run inside the body-axis corridor.
+  // Cap corridor half-width relative to height `h` so billowing capes/wings don't pull in far-off side spears!
+  const corrHalf = Math.min(torsoW * 0.72, Math.max(torsoW * 0.45, h * 0.22))
+  const corrMinX = Math.max(totalBBox.minX, Math.floor(torsoCx - corrHalf))
+  const corrMaxX = Math.min(totalBBox.maxX, Math.ceil(torsoCx + corrHalf))
   const corrRun = new Int32Array(h)
   for (let i = 0; i < h; i++) {
     const rowOff = (totalBBox.minY + i) * w
@@ -721,12 +721,14 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
     corrRun[i] = best
   }
 
-  // Locate the real head mass: a sustained contiguous span >= 42% of torsoW over >= 5.5% of total height.
-  // Rejects both thin upright spearheads (never wide enough) and wide horizontal crossguards/axe blades (never tall enough!).
+  // Locate the real head mass: a sustained contiguous span over >= 5.5% of total height.
+  // Crucially cap thresholds by character HEIGHT (`h * 0.105`) as well as `torsoW * 0.42`:
+  // - Slim side profiles (`W`) use `torsoW * 0.42` -> rejects tall broad diamond spearheads;
+  // - Wide caped/winged front & back views (`S`/`N`) use `h * 0.105` -> wide capes NEVER inflate the threshold above the head!
   const sustainRows = Math.max(2, Math.round(h * 0.055))
-  const headMassThr = Math.max(3, Math.floor(torsoW * 0.42))
-  const crownEdgeThr = Math.max(2, Math.floor(torsoW * 0.16))
-  const swellTol = Math.max(3, Math.round(torsoW * 0.06))
+  const headMassThr = Math.max(3, Math.min(Math.floor(torsoW * 0.42), Math.floor(h * 0.105)))
+  const crownEdgeThr = Math.max(2, Math.min(Math.floor(torsoW * 0.16), Math.floor(h * 0.045)))
+  const swellTol = Math.max(3, Math.min(Math.round(torsoW * 0.06), Math.round(h * 0.025)))
 
   let solidHeadIdx = -1
   for (let i = 0; i <= h - sustainRows; i++) {
@@ -760,7 +762,7 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
     coreMinY = totalBBox.minY + crownIdx
   } else {
     // Fallback for tiny or unusual silhouettes: 2-row P55 threshold scan
-    const headThr = Math.max(3, Math.floor(refRowWidth * 0.25))
+    const headThr = Math.max(3, Math.floor(Math.min(refRowWidth, h * 0.45) * 0.25))
     for (let i = 0; i < h - 1; i++) {
       if (rowCounts[i] >= headThr && rowCounts[i + 1] >= headThr) {
         coreMinY = totalBBox.minY + i
@@ -769,9 +771,8 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
     }
   }
 
-  // Bottom-up: find last sustained row >= 7% of reference body width (skips tiny ~3% dangling weapon tips
-  // below boots while always catching a single planted boot during high-knee front/back strides)
-  const footThr = Math.max(2, Math.floor(refRowWidth * 0.07))
+  // Bottom-up: find last sustained row >= 7% of reference body width (capped by height so wide capes never skip a single boot!)
+  const footThr = Math.max(2, Math.floor(Math.min(refRowWidth, h * 0.45) * 0.07))
   let coreMaxY = totalBBox.maxY
   for (let i = h - 1; i >= 1; i--) {
     if (rowCounts[i] >= footThr && rowCounts[i - 1] >= footThr) {

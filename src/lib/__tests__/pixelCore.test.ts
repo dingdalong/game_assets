@@ -101,6 +101,7 @@ import {
   estimateDataUrlBytes,
   estimateImageUnitUsd,
   resolveActionCanvasScale,
+  resolveImmediateProcessConfig,
   estimateVideoUnitUsd,
   formatBytesApprox,
   formatUsdApprox,
@@ -3932,5 +3933,68 @@ Frame Time: 0.1
     // Peak VFX frame receives the EXACT same torso color as calm frame 0 (0% frame-to-frame color flicker!)
     expect(samplePx(matched[2], 60, 88)).toEqual(afterCape)
     expect(samplePx(matched[2], 60, 58)).toEqual(afterSilver)
+  })
+
+  it('systemic height lock handles slim side-spear, crossguard, AND wide-caped front/back views identically, and resolveImmediateProcessConfig prevents stale small-size flashes', () => {
+    // Wide-caped front/back view (like S/N walk cycles): real head is 44px wide (y=115..165),
+    // while billowing crimson cape flares to 200px wide across the middle band (y=170..380) and boots end at y=435 (real H=321px).
+    // Even with a huge cape inflating torsoW to 200px, headMassThr MUST stay height-capped so the head is NEVER skipped!
+    const wideCapedFront = createPixelBuffer(512, 512)
+    // Thin spear tip above right shoulder (x=175..181, y=90..150)
+    fillRect(wideCapedFront, 176, 90, 6, 80, '#38BDF8')
+    // Head dome (y=115..165, width 22 -> 46px centered at x=256)
+    for (let y = 115; y <= 165; y++) {
+      const halfW = Math.round(11 + ((y - 115) / 50) * 12)
+      fillRect(wideCapedFront, 256 - halfW, y, halfW * 2, 1, '#E6B87A')
+    }
+    // Wide billowing cape + shoulders (y=166..385, 200px wide centered at x=256)
+    fillRect(wideCapedFront, 156, 166, 200, 220, '#9E1B28')
+    // Boots (y=386..435, 56px wide centered at x=256)
+    fillRect(wideCapedFront, 228, 386, 56, 50, '#C8D0DC')
+
+    const spanWideCape = measureCoreBodySpan(wideCapedFront)
+    expect(spanWideCape).not.toBeNull()
+    // Head crown at y=115 MUST be caught cleanly (NOT skipped down to shoulders y=166!)
+    expect(spanWideCape!.coreMinY).toBeGreaterThanOrEqual(114)
+    expect(spanWideCape!.coreMinY).toBeLessThanOrEqual(120)
+    expect(spanWideCape!.coreMaxY).toBeGreaterThanOrEqual(434)
+    expect(spanWideCape!.bodyHeight).toBeGreaterThanOrEqual(316)
+    expect(spanWideCape!.bodyHeight).toBeLessThanOrEqual(324)
+
+    // Verify resolveImmediateProcessConfig: discrete size/mode hydration bypasses stale 96px deferred config immediately,
+    // while continuous slider drags (chromaTolerance / despillStrength / footMarginPx) still keep the deferred copy.
+    const stalePixel96 = {
+      outputMode: 'pixel' as const,
+      removeBackground: true,
+      chromaHex: 'auto' as const,
+      chromaTolerance: 72,
+      despillStrength: 65,
+      matchAnchorColor: true,
+      quantizeToGrid: true,
+      targetSize: 96,
+      sampleMethod: 'majority' as const,
+      lockGlobalPalette: true,
+      maxColors: 32,
+      alignFeetBaseline: true,
+      verticalAlignMode: 'auto' as const,
+      footMarginPx: 2,
+      addOutline: false,
+      outlineColor: '#1A1528',
+    }
+    const hydratedHd256 = {
+      ...stalePixel96,
+      outputMode: 'hd_smooth' as const,
+      quantizeToGrid: false,
+      lockGlobalPalette: false,
+      targetSize: 256,
+      footMarginPx: 4,
+    }
+    expect(resolveImmediateProcessConfig(hydratedHd256, stalePixel96)).toBe(hydratedHd256)
+
+    const sizeClick512 = { ...hydratedHd256, targetSize: 512 }
+    expect(resolveImmediateProcessConfig(sizeClick512, hydratedHd256)).toBe(sizeClick512)
+
+    const sliderDrag = { ...hydratedHd256, chromaTolerance: 95, despillStrength: 40 }
+    expect(resolveImmediateProcessConfig(sliderDrag, hydratedHd256)).toBe(hydratedHd256)
   })
 })

@@ -17,6 +17,7 @@ import {
   normalizePinnedActions,
   pickHydratedProjectView,
   resolveActionCanvasScale,
+  resolveImmediateProcessConfig,
   resolveWorldMetrics,
   stylePackToLegacyCharacterStyle,
   type ActionType,
@@ -587,6 +588,13 @@ export default function App() {
     try {
       const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
       const ver = encodeURIComponent(manifest.updatedAt)
+      // Load bound StylePack in parallel with binary PNG assets so WorldMetrics commits in the exact same frame
+      // (zero secondary canonicalBodyPx jump or duplicate 136-frame recomputation!)
+      const boundPackPromise: Promise<StylePack | null> = manifest.config.stylePackId
+        ? activeStylePack.id === manifest.config.stylePackId
+          ? Promise.resolve(activeStylePack)
+          : apiLoadStylePack(manifest.config.stylePackId).catch(() => null)
+        : Promise.resolve(null)
 
       // 1. Master + Turnaround
       let masterUrl: string | null = null
@@ -694,6 +702,7 @@ export default function App() {
       }
       await Promise.all(overrideTasks)
 
+      const loadedBoundPack = await boundPackPromise
       const hydratedView = pickHydratedProjectView(manifest)
       const normalizedBible = manifest.bible
         ? {
@@ -710,6 +719,7 @@ export default function App() {
       setSaveState('saved')
       setLastSyncResult(null)
       setActivePresetId('')
+      setBoundStylePack(loadedBoundPack)
       setConfig(manifest.config)
       setBible(normalizedBible)
       setChromaHex(manifest.chromaHex)
@@ -833,6 +843,7 @@ export default function App() {
       setBoundStylePack(null)
       return
     }
+    if (boundStylePack?.id === id) return
     if (activeStylePack.id === id) {
       setBoundStylePack(activeStylePack)
       return
@@ -1072,16 +1083,22 @@ export default function App() {
     setQaReport(null)
   }
 
-  // Defer heavy pixel post-processing slightly so slider drags stay buttery 60fps
+  // Defer ONLY continuous slider drags (chromaTolerance/despillStrength/footMarginPx/maxColors) for 60fps UI;
+  // project hydration, outputMode switches, targetSize buttons & checkboxes apply synchronously on Render #1
+  // so opening「动画与导出」NEVER wastes CPU computing a stale 96px sprite or flashes miniature before jumping to 256px!
   const deferredProcessConfig = useDeferredValue(processConfig)
+  const effectiveProcessConfig = useMemo(
+    () => resolveImmediateProcessConfig(processConfig, deferredProcessConfig),
+    [processConfig, deferredProcessConfig]
+  )
 
   const resolvedProcessConfig = useMemo(
     () => ({
-      ...deferredProcessConfig,
+      ...effectiveProcessConfig,
       chromaHex:
-        deferredProcessConfig.chromaHex === 'auto' ? chromaHex : deferredProcessConfig.chromaHex,
+        effectiveProcessConfig.chromaHex === 'auto' ? chromaHex : effectiveProcessConfig.chromaHex,
     }),
-    [deferredProcessConfig, chromaHex]
+    [effectiveProcessConfig, chromaHex]
   )
 
   // Unified World Metric Ruler (Single Source of Truth across Master, 8-Dir Anchors, Walk, Idle, Attack, Scene & Bundle)
@@ -1107,8 +1124,46 @@ export default function App() {
     [resolvedProcessConfig.targetSize, activeWorldMetrics, config.heightScale]
   )
 
+  const walkCanvasScale = resolveActionCanvasScale('walk', config.actionCanvasScales, 'standard')
+  const idleCanvasScale = resolveActionCanvasScale('idle', config.actionCanvasScales, 'standard')
+  const attackCanvasScale = resolveActionCanvasScale('attack', config.actionCanvasScales, 'wide_attack')
+
+  const walkProcessConfig = useMemo(
+    () =>
+      walkCanvasScale === 1
+        ? resolvedProcessConfig
+        : {
+            ...resolvedProcessConfig,
+            targetSize: Math.round(resolvedProcessConfig.targetSize * walkCanvasScale),
+          },
+    [resolvedProcessConfig, walkCanvasScale]
+  )
+  const idleProcessConfig = useMemo(
+    () =>
+      idleCanvasScale === 1
+        ? resolvedProcessConfig
+        : {
+            ...resolvedProcessConfig,
+            targetSize: Math.round(resolvedProcessConfig.targetSize * idleCanvasScale),
+          },
+    [resolvedProcessConfig, idleCanvasScale]
+  )
+  const attackProcessConfig = useMemo(
+    () =>
+      attackCanvasScale === 1
+        ? resolvedProcessConfig
+        : {
+            ...resolvedProcessConfig,
+            targetSize: Math.round(resolvedProcessConfig.targetSize * attackCanvasScale),
+          },
+    [resolvedProcessConfig, attackCanvasScale]
+  )
+
   const resolveActionProcessConfig = useCallback(
     (action: ActionType): PixelProcessConfig => {
+      if (action === 'walk') return walkProcessConfig
+      if (action === 'idle') return idleProcessConfig
+      if (action === 'attack') return attackProcessConfig
       const meta = motionCatalog.find((m) => m.id === action)
       const mult = resolveActionCanvasScale(action, config.actionCanvasScales, meta?.framingProfile)
       if (mult === 1) return resolvedProcessConfig
@@ -1117,7 +1172,14 @@ export default function App() {
         targetSize: Math.round(resolvedProcessConfig.targetSize * mult),
       }
     },
-    [config.actionCanvasScales, motionCatalog, resolvedProcessConfig]
+    [
+      walkProcessConfig,
+      idleProcessConfig,
+      attackProcessConfig,
+      config.actionCanvasScales,
+      motionCatalog,
+      resolvedProcessConfig,
+    ]
   )
 
   const resolveActionFrameCount = useCallback(
@@ -1246,7 +1308,7 @@ export default function App() {
       rawFramesByDir: rawActionFrames.walk || {},
       directionMode: config.directionMode,
       frameCount: fc,
-      processConfig: resolveActionProcessConfig('walk'),
+      processConfig: walkProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
@@ -1260,7 +1322,7 @@ export default function App() {
     rawActionFrames.walk,
     config.directionMode,
     resolveActionFrameCount,
-    resolveActionProcessConfig,
+    walkProcessConfig,
     canonicalBodyPx,
     actionOffsets.walk,
     actionManualOverrides.walk,
@@ -1275,7 +1337,7 @@ export default function App() {
       rawFramesByDir: rawActionFrames.idle || {},
       directionMode: config.directionMode,
       frameCount: fc,
-      processConfig: resolveActionProcessConfig('idle'),
+      processConfig: idleProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
@@ -1290,7 +1352,7 @@ export default function App() {
     rawActionFrames.idle,
     config.directionMode,
     resolveActionFrameCount,
-    resolveActionProcessConfig,
+    idleProcessConfig,
     canonicalBodyPx,
     actionOffsets.idle,
     actionManualOverrides.idle,
@@ -1305,7 +1367,7 @@ export default function App() {
       rawFramesByDir: rawActionFrames.attack || {},
       directionMode: config.directionMode,
       frameCount: fc,
-      processConfig: resolveActionProcessConfig('attack'),
+      processConfig: attackProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
       skipMasterSheet: true,
@@ -1320,7 +1382,7 @@ export default function App() {
     rawActionFrames.attack,
     config.directionMode,
     resolveActionFrameCount,
-    resolveActionProcessConfig,
+    attackProcessConfig,
     canonicalBodyPx,
     actionOffsets.attack,
     actionManualOverrides.attack,
