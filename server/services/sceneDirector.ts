@@ -35,6 +35,7 @@ import {
   GEMINI_BATCH_MAX_CONCURRENCY,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
+  runBackgroundInteraction,
   runGeminiBatch,
   toDataUrl,
   toUserInput,
@@ -664,21 +665,22 @@ export async function generateMasterScene(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: 'high' },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: params.aspectRatio,
         image_size: imageSize,
         background: 'opaque',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    { label: 'scene:master' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -727,21 +729,22 @@ export async function generateSeamlessGroundTile(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: 'high' },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'opaque',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    { label: 'scene:tile' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -833,24 +836,25 @@ export async function extractSingleSceneLayer(params: {
     `[sceneDirector] -> extract ${params.layer.id} (${params.layer.label}, bg=${params.layer.isOpaque ? 'opaque' : 'transparent'})`
   )
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
         { type: 'text', text: prompt },
-      ]) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: 'high' },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: params.aspectRatio,
         image_size: imageSize,
         background: params.layer.isOpaque ? 'opaque' : 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    { label: `scene:layer:${params.layer.id}` }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -977,18 +981,20 @@ export async function evaluateSceneLayersAudit(params: {
           mime_type: 'image/png',
         })
       } else {
+        const compactMasterQa = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 384)
         qaInput.push({
           type: 'image',
-          data: compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 384).data,
-          mime_type: 'image/png',
+          data: compactMasterQa.data,
+          mime_type: compactMasterQa.mime_type,
         })
       }
       params.layers.slice(0, 5).forEach((l) => {
         const r = parseDataUrl(l.imageDataUrl)
+        const compactLayerQa = compactReferencePngBase64(r.data, r.mime_type, 384)
         qaInput.push({
           type: 'image',
-          data: compactReferencePngBase64(r.data, r.mime_type, 384).data,
-          mime_type: 'image/png',
+          data: compactLayerQa.data,
+          mime_type: compactLayerQa.mime_type,
         })
       })
       const layerLegend = params.layers
@@ -1355,24 +1361,25 @@ export async function extractSceneProp(params: {
     stylePack: params.stylePack,
   })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: compact.data, mime_type: compact.mime_type },
         { type: 'text', text: prompt },
-      ]) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: 'high' },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    { label: `scene:prop:${params.propName}` }
   )
 
   const img = extractImageFromInteraction(interaction)

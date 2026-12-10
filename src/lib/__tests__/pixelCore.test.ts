@@ -1524,7 +1524,8 @@ Frame Time: 0.1
     const compacted = compactReferencePngBase64(
       PNG.sync.write(bigSheet).toString('base64'),
       'image/png',
-      1024
+      1024,
+      { preferWebp: false }
     )
     const compactedPng = PNG.sync.read(Buffer.from(compacted.data, 'base64'))
     expect(compactedPng.width).toBe(1024)

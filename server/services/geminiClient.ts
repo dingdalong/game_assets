@@ -1,6 +1,16 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { GoogleGenAI } from '@google/genai'
 import { getApiKey, getNetworkProxyStatus } from '../config.js'
 import { createProxyAwareFetch, DEFAULT_CONNECT_TIMEOUT_MS } from './proxyFetch.js'
+
+const DEFAULT_PENDING_INTERACTIONS_DIR = path.resolve(
+  process.cwd(),
+  '.cache',
+  'pending_interactions'
+)
+const PENDING_INTERACTION_TTL_MS = 30 * 60 * 1000 // 30 minutes
 
 export interface GeminiClientOptions {
   proxyUrl?: string
@@ -45,6 +55,17 @@ export function createGeminiClient(
       maxRetries,
       ...reqOpts,
     })) as typeof ai.interactions.create
+
+  const origGet = ai.interactions.get.bind(ai.interactions)
+  ai.interactions.get = ((
+    id: Parameters<typeof origGet>[0],
+    params?: Parameters<typeof origGet>[1],
+    reqOpts?: Parameters<typeof origGet>[2]
+  ) =>
+    origGet(id, params as never, {
+      maxRetries,
+      ...reqOpts,
+    })) as typeof ai.interactions.get
 
   return ai
 }
@@ -394,6 +415,299 @@ export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): 
     }
   }
   throw lastErr
+}
+
+export interface PendingInteractionRecord {
+  key: string
+  interactionId: string
+  model: string
+  label?: string
+  createdAt: number
+}
+
+export interface BackgroundInteractionClient {
+  interactions: {
+    create: (params: Record<string, unknown>) => Promise<unknown>
+    get: (id: string) => Promise<unknown>
+  }
+}
+
+export interface RunBackgroundInteractionOptions {
+  /** Optional explicit dedupe/resume key; defaults to SHA-256 of the request payload */
+  resumeKey?: string
+  /** Human-readable log label (e.g. "scene:layer_1", "walk:omni:E") */
+  label?: string
+  /** Initial polling delay in ms (default 2000ms) */
+  pollIntervalMs?: number
+  /** Maximum total polling wait time in ms (default 600_000ms = 10 min) */
+  maxWaitMs?: number
+  /** Consecutive transient poll errors tolerated before giving up (default 8) */
+  maxPollErrors?: number
+  /** Override cache directory (useful for isolated tests) */
+  cacheDir?: string
+  /** TTL in ms for persisted pending interaction IDs (default 30 min) */
+  ttlMs?: number
+}
+
+export function computeInteractionResumeKey(createParams: Record<string, unknown>): string {
+  const hash = crypto.createHash('sha256')
+  const stableSubset = {
+    model: createParams.model ?? '',
+    input: createParams.input ?? null,
+    response_format: createParams.response_format ?? null,
+    response_modalities: createParams.response_modalities ?? null,
+    generation_config: createParams.generation_config ?? null,
+    system_instruction: createParams.system_instruction ?? null,
+    previous_interaction_id: createParams.previous_interaction_id ?? null,
+  }
+  hash.update(JSON.stringify(stableSubset))
+  return hash.digest('hex').slice(0, 24)
+}
+
+function getPendingRecordPath(cacheDir: string, key: string): string {
+  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+  return path.join(cacheDir, `${safeKey}.json`)
+}
+
+function readPendingRecord(
+  cacheDir: string,
+  key: string,
+  ttlMs: number
+): PendingInteractionRecord | null {
+  const filePath = getPendingRecordPath(cacheDir, key)
+  try {
+    if (!fs.existsSync(filePath)) return null
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<PendingInteractionRecord>
+    if (!raw.interactionId || typeof raw.createdAt !== 'number') {
+      fs.unlinkSync(filePath)
+      return null
+    }
+    if (Date.now() - raw.createdAt > ttlMs) {
+      fs.unlinkSync(filePath)
+      return null
+    }
+    return {
+      key: raw.key || key,
+      interactionId: raw.interactionId,
+      model: raw.model || '',
+      label: raw.label,
+      createdAt: raw.createdAt,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writePendingRecord(cacheDir: string, record: PendingInteractionRecord): void {
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const filePath = getPendingRecordPath(cacheDir, record.key)
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
+    fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2) + '\n', 'utf8')
+    fs.renameSync(tmpPath, filePath)
+  } catch {
+    // Cache persistence is best-effort and must never fail generation
+  }
+}
+
+function deletePendingRecord(cacheDir: string, key: string): void {
+  const filePath = getPendingRecordPath(cacheDir, key)
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+  } catch {
+    // Ignore cleanup races
+  }
+}
+
+function getInteractionStatus(interaction: unknown): string {
+  const s = (interaction as { status?: unknown } | null)?.status
+  return typeof s === 'string' ? s.toLowerCase() : ''
+}
+
+function getInteractionId(interaction: unknown): string {
+  const id = (interaction as { id?: unknown } | null)?.id
+  return typeof id === 'string' ? id : ''
+}
+
+function isTerminalFailureStatus(status: string): boolean {
+  return (
+    status === 'failed' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    status === 'budget_exceeded' ||
+    status === 'incomplete'
+  )
+}
+
+function isPendingStatus(status: string): boolean {
+  return status === 'in_progress' || status === 'queued' || status === 'pending'
+}
+
+function isBackgroundUnsupportedError(err: unknown): boolean {
+  const msg = unwrapErrorChain(err).toLowerCase()
+  return (
+    (msg.includes('400') || msg.includes('invalid_argument') || msg.includes('invalid argument')) &&
+    (msg.includes('background') || msg.includes('store must be true'))
+  )
+}
+
+function formatInteractionTerminalError(interaction: unknown, label?: string): string {
+  const anyInt = interaction as {
+    status?: string
+    error?: { message?: string; code?: unknown }
+  }
+  const status = anyInt?.status || 'failed'
+  const detail = anyInt?.error?.message ? `：${anyInt.error.message}` : ''
+  return `${label ? `[${label}] ` : ''}Gemini 后台任务终止（status=${status}）${detail}`
+}
+
+/**
+ * Submit a slow Gemini Interaction in `background: true` mode and poll `interactions.get(id)`
+ * until completion, with disk-persisted pending interaction IDs in `.cache/pending_interactions/`
+ * so proxy disconnects, page refreshes, or restarts can resume an already-paid job at $0.
+ */
+export async function runBackgroundInteraction(
+  ai: BackgroundInteractionClient,
+  createParams: Record<string, unknown>,
+  options?: RunBackgroundInteractionOptions
+): Promise<unknown> {
+  const cacheDir = options?.cacheDir ?? DEFAULT_PENDING_INTERACTIONS_DIR
+  const ttlMs = options?.ttlMs ?? PENDING_INTERACTION_TTL_MS
+  const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
+  const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
+  const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
+  const resumeKey = options?.resumeKey ?? computeInteractionResumeKey(createParams)
+  const label = options?.label
+
+  let interactionId = ''
+  let interaction: unknown = null
+
+  // 1) Try resuming an existing in-flight or already-completed paid interaction from disk
+  const existing = readPendingRecord(cacheDir, resumeKey, ttlMs)
+  if (existing) {
+    try {
+      const resumed = await ai.interactions.get(existing.interactionId)
+      const status = getInteractionStatus(resumed)
+      if (status === 'completed' || (!isPendingStatus(status) && !isTerminalFailureStatus(status))) {
+        console.log(
+          `[GeminiAsync] Resumed completed interaction ${existing.interactionId}${label ? ` (${label})` : ''} at $0`
+        )
+        deletePendingRecord(cacheDir, resumeKey)
+        return resumed
+      }
+      if (isPendingStatus(status)) {
+        console.log(
+          `[GeminiAsync] Resuming in-progress interaction ${existing.interactionId}${label ? ` (${label})` : ''}`
+        )
+        interactionId = existing.interactionId
+        interaction = resumed
+      } else {
+        deletePendingRecord(cacheDir, resumeKey)
+      }
+    } catch (resumeErr) {
+      const msg = unwrapErrorChain(resumeErr).toLowerCase()
+      if (msg.includes('404') || msg.includes('not found') || msg.includes('400')) {
+        deletePendingRecord(cacheDir, resumeKey)
+      } else {
+        // Transient network error while checking pending ID — keep ID and let poll loop try
+        interactionId = existing.interactionId
+      }
+    }
+  }
+
+  // 2) Submit a new background interaction if we are not resuming one
+  if (!interactionId) {
+    const bgParams: Record<string, unknown> = {
+      ...createParams,
+      background: true,
+      store: true,
+    }
+    try {
+      interaction = await withGeminiRetry(() => ai.interactions.create(bgParams))
+    } catch (submitErr) {
+      if (isBackgroundUnsupportedError(submitErr)) {
+        console.warn(
+          `[GeminiAsync] background=true unsupported for ${String(createParams.model || 'model')}, falling back to foreground`
+        )
+        return withGeminiRetry(() => ai.interactions.create(createParams))
+      }
+      throw submitErr
+    }
+
+    const status = getInteractionStatus(interaction)
+    if (status === 'completed') {
+      return interaction
+    }
+    if (isTerminalFailureStatus(status)) {
+      throw new Error(formatInteractionTerminalError(interaction, label))
+    }
+    interactionId = getInteractionId(interaction)
+    if (!interactionId || !isPendingStatus(status)) {
+      // Synchronous or output-ready response without pending status
+      return interaction
+    }
+
+    writePendingRecord(cacheDir, {
+      key: resumeKey,
+      interactionId,
+      model: String(createParams.model || ''),
+      label,
+      createdAt: Date.now(),
+    })
+  }
+
+  // 3) Poll until completed / failed / timeout, tolerating transient socket/proxy hiccups
+  const startedAt = Date.now()
+  let consecutivePollErrors = 0
+  let pollCount = 0
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    const waitMs =
+      pollCount < 3
+        ? pollIntervalMs
+        : Math.min(pollIntervalMs * 2, 5000)
+    await new Promise((r) => setTimeout(r, waitMs))
+    pollCount++
+
+    try {
+      const current = await ai.interactions.get(interactionId)
+      consecutivePollErrors = 0
+      const status = getInteractionStatus(current)
+      if (status === 'completed') {
+        deletePendingRecord(cacheDir, resumeKey)
+        return current
+      }
+      if (isTerminalFailureStatus(status)) {
+        deletePendingRecord(cacheDir, resumeKey)
+        throw new Error(formatInteractionTerminalError(current, label))
+      }
+      if (!isPendingStatus(status)) {
+        // Non-pending unexpected status with potential output
+        deletePendingRecord(cacheDir, resumeKey)
+        return current
+      }
+    } catch (pollErr) {
+      const msg = unwrapErrorChain(pollErr).toLowerCase()
+      if (
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('404') ||
+        msg.includes('not found') ||
+        msg.includes('api_key_invalid')
+      ) {
+        deletePendingRecord(cacheDir, resumeKey)
+        throw pollErr
+      }
+      consecutivePollErrors++
+      if (consecutivePollErrors >= maxPollErrors) {
+        throw pollErr
+      }
+    }
+  }
+
+  throw new Error(
+    `${label ? `[${label}] ` : ''}Gemini 后台任务轮询超时（interaction=${interactionId}，可稍后重试以 $0 续传结果）`
+  )
 }
 
 export async function testGeminiConnection(

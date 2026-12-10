@@ -29,10 +29,10 @@ import {
   extractImageFromInteraction,
   GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
+  runBackgroundInteraction,
   runGeminiBatch,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import {
   compactReferencePngBase64,
@@ -195,15 +195,15 @@ ${buildMasterEntryRulesPromptBlock()}
     text: imageRoleNotes.length > 0 ? `${imageRoleNotes.join('\n')}\n\n${prompt}` : prompt,
   })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      ...(activeStylePack
-        ? { generation_config: { thinking_level: 'high' } as never }
-        : {}),
-      response_format: transparentImageResponseFormat(settings.imageSize, '1:1') as never,
-    })
+      input: toUserInput(input),
+      ...(activeStylePack ? { generation_config: { thinking_level: 'high' } } : {}),
+      response_format: transparentImageResponseFormat(settings.imageSize, '1:1'),
+    },
+    { label: 'character:master' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -646,12 +646,14 @@ CRITICAL CONSISTENCY:
   inputParts.push({ type: 'text', text: prompt })
 
   const anchorSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(inputParts) as never,
-      response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
-    })
+      input: toUserInput(inputParts),
+      response_format: transparentImageResponseFormat(anchorSize, '1:1'),
+    },
+    { label: `character:anchor:${direction}` }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -735,12 +737,14 @@ ANATOMICAL CONSISTENCY:
   }
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(inputParts) as never,
-      response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
-    })
+      input: toUserInput(inputParts),
+      response_format: transparentImageResponseFormat(anchorSize, '1:1'),
+    },
+    { label: `character:anchor-edit:${direction}` }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -907,12 +911,14 @@ STRICT RULES:
 
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(inputParts) as never,
-      response_format: transparentImageResponseFormat(keyframeSize, '1:1') as never,
-    })
+      input: toUserInput(inputParts),
+      response_format: transparentImageResponseFormat(keyframeSize, '1:1'),
+    },
+    { label: `character:walk-kf:${direction}:${phase}` }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1122,17 +1128,19 @@ STRICT SPRITE SHEET RULES:
 6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows.`
 
   const stripSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
       model: IMAGE_MODEL,
       input: toUserInput([
         { type: 'image', data: master.data, mime_type: master.mime_type },
         { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
         { type: 'image', data: gaitGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
-      ]) as never,
-      response_format: transparentImageResponseFormat(stripSize, aspectRatio) as never,
-    })
+      ]),
+      response_format: transparentImageResponseFormat(stripSize, aspectRatio),
+    },
+    { label: `character:walk-strip:${direction}` }
   )
 
   const img = extractImageFromInteraction(interaction)

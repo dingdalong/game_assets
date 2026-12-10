@@ -32,9 +32,9 @@ import {
   createGeminiClient,
   extractVideoFromInteraction,
   parseDataUrl,
+  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import { invalidateCachedGeminiFile, uploadCachedVideoForGemini } from './geminiFiles.js'
 import { getMotionEntry } from './motionLibrary.js'
@@ -1643,17 +1643,19 @@ export async function generateOmniWalkStrip(params: {
     }
     inputParts.push({ type: 'text', text: prompt })
 
-    return withGeminiRetry(() =>
-      ai.interactions.create({
+    return runBackgroundInteraction(
+      ai as never,
+      {
         model: settings.videoModel,
-        input: toUserInput(inputParts) as never,
+        input: toUserInput(inputParts),
         response_format: {
           type: 'video',
           aspect_ratio: '16:9',
           resolution,
           duration: `${clampedDuration}s`,
-        } as never,
-      })
+        },
+      },
+      { label: `video:${actionType}:${direction}` }
     )
   }
 

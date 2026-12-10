@@ -1,9 +1,20 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { PNG } from 'pngjs'
 import { describe, expect, it } from 'vitest'
 import {
+  computeInteractionResumeKey,
   GEMINI_BATCH_MAX_CONCURRENCY,
   isGeminiQuotaOrCapacityError,
+  runBackgroundInteraction,
   runGeminiBatch,
+  type BackgroundInteractionClient,
 } from '../geminiClient.js'
+import {
+  compactReferencePngBase64,
+  encodePngBufferToLosslessWebp,
+} from '../templateRenderer.js'
 
 describe('isGeminiQuotaOrCapacityError', () => {
   it('detects 429, RESOURCE_EXHAUSTED, 503, and UNAVAILABLE errors', () => {
@@ -99,5 +110,157 @@ describe('runGeminiBatch', () => {
       skipped: [],
       abortedByQuota: false,
     })
+  })
+})
+
+describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction', () => {
+  it('submits background=true interaction, polls past transient errors, and clears disk cache on completion', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-poll-'))
+    try {
+      let createCalls = 0
+      let getCalls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async (params) => {
+            createCalls++
+            expect(params.background).toBe(true)
+            expect(params.store).toBe(true)
+            return { id: 'int_101', status: 'in_progress' }
+          },
+          get: async (id) => {
+            getCalls++
+            expect(id).toBe('int_101')
+            if (getCalls === 1) return { id, status: 'in_progress' }
+            if (getCalls === 2) throw new Error('ECONNRESET transient socket glitch')
+            return { id, status: 'completed', output_text: 'DONE_101' }
+          },
+        },
+      }
+
+      const out = (await runBackgroundInteraction(
+        mockClient,
+        { model: 'gemini-nano-banana-3', input: 'hello' },
+        { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, label: 'test-poll' }
+      )) as { id: string; status: string; output_text: string }
+
+      expect(createCalls).toBe(1)
+      expect(getCalls).toBe(3)
+      expect(out.output_text).toBe('DONE_101')
+      // Cache file should be deleted upon completion
+      expect(fs.readdirSync(tmpDir)).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('resumes an already-completed persisted interaction from disk at $0 without calling create() again', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-resume-'))
+    try {
+      const payload = { model: 'gemini-nano-banana-3', input: 'resumable-scene-layer-1' }
+      const resumeKey = computeInteractionResumeKey(payload)
+      fs.writeFileSync(
+        path.join(tmpDir, `${resumeKey}.json`),
+        JSON.stringify({
+          key: resumeKey,
+          interactionId: 'int_paid_earlier',
+          model: 'gemini-nano-banana-3',
+          createdAt: Date.now(),
+        })
+      )
+
+      let createCalls = 0
+      let getCalls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => {
+            createCalls++
+            return { id: 'should_not_happen', status: 'completed' }
+          },
+          get: async (id) => {
+            getCalls++
+            expect(id).toBe('int_paid_earlier')
+            return { id, status: 'completed', output_text: 'RECOVERED_FREE' }
+          },
+        },
+      }
+
+      const out = (await runBackgroundInteraction(mockClient, payload, {
+        cacheDir: tmpDir,
+        pollIntervalMs: 50,
+      })) as { output_text: string }
+
+      expect(createCalls).toBe(0)
+      expect(getCalls).toBe(1)
+      expect(out.output_text).toBe('RECOVERED_FREE')
+      expect(fs.readdirSync(tmpDir)).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back cleanly to synchronous create when background=true is explicitly unsupported', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fallback-'))
+    try {
+      let calls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async (params) => {
+            calls++
+            if (params.background) {
+              throw new Error('HTTP 400 INVALID_ARGUMENT: background mode is not supported')
+            }
+            return { id: 'int_sync', status: 'completed', output_text: 'SYNC_OK' }
+          },
+          get: async () => {
+            throw new Error('should not poll')
+          },
+        },
+      }
+
+      const out = (await runBackgroundInteraction(
+        mockClient,
+        { model: 'test-model', input: 'sync' },
+        { cacheDir: tmpDir, pollIntervalMs: 50 }
+      )) as { output_text: string }
+
+      expect(calls).toBe(2)
+      expect(out.output_text).toBe('SYNC_OK')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('losslessly compacts reference PNGs to smaller RGBA WebP via bundled ffmpeg-static', () => {
+    const w = 192
+    const h = 192
+    const png = new PNG({ width: w, height: h })
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const inCircle = (x - 96) ** 2 + (y - 96) ** 2 <= 64 ** 2
+        if (inCircle) {
+          png.data[i] = (x * 3 + y) & 255
+          png.data[i + 1] = (x + y * 2) & 255
+          png.data[i + 2] = ((x ^ y) * 2) & 255
+          png.data[i + 3] = 255
+        } else {
+          png.data[i] = 0
+          png.data[i + 1] = 0
+          png.data[i + 2] = 0
+          png.data[i + 3] = 0
+        }
+      }
+    }
+    const pngBuf = PNG.sync.write(png)
+    const webpBuf = encodePngBufferToLosslessWebp(pngBuf)
+    expect(webpBuf).not.toBeNull()
+    expect(webpBuf!.subarray(0, 4).toString('ascii')).toBe('RIFF')
+    expect(webpBuf!.subarray(8, 12).toString('ascii')).toBe('WEBP')
+    expect(webpBuf!.readUInt32LE(4)).toBe(webpBuf!.length - 8)
+    expect(webpBuf!.length).toBeLessThan(pngBuf.length)
+
+    const compact = compactReferencePngBase64(pngBuf.toString('base64'), 'image/png', 192)
+    expect(compact.mime_type).toBe('image/webp')
+    expect(Buffer.from(compact.data, 'base64').length).toBeLessThan(pngBuf.length)
   })
 })

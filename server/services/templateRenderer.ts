@@ -1,3 +1,9 @@
+import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import ffmpegStatic from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import type { Direction8, WalkFrameCount } from '../../shared/types.js'
 
@@ -630,28 +636,136 @@ export function getChromaRgb(hex: string): RGBA {
   return hexToRgb(hex)
 }
 
+const MAX_COMPACT_REF_CACHE = 64
+const compactRefCache = new Map<string, { data: string; mime_type: string }>()
+
+function resolveFfmpegBinary(): string | null {
+  if (typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0) {
+    return ffmpegStatic
+  }
+  return null
+}
+
 /**
- * Downscale a large PNG base64 reference image to <= maxSide pixels using crisp nearest-neighbor
- * sampling so multi-image reference payloads stay tiny (~150-300KB) and upload fast without timeouts.
+ * Losslessly transcode an RGBA PNG buffer to a spec-compliant single-frame WebP (`libwebp -lossless 1`)
+ * via bundled ffmpeg-static. Uses a seekable temp file (NOT `pipe:1`, because ffmpeg cannot seek back
+ * on stdout pipes to patch the RIFF file-size header at bytes 4..7, leaving `riffSize = 0` which
+ * strict decoders like Gemini API reject with HTTP 400).
+ * Returns `null` safely if encoding fails or ffmpeg is unavailable.
  */
-export function compactReferencePngBase64(base64Data: string, mimeType: string, maxSide = 512): {
+export function encodePngBufferToLosslessWebp(pngBuf: Buffer): Buffer | null {
+  const bin = resolveFfmpegBinary()
+  if (!bin) return null
+  const tmpPath = path.join(
+    os.tmpdir(),
+    `pf_ref_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.webp`
+  )
+  try {
+    execFileSync(
+      bin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-f',
+        'png_pipe',
+        '-i',
+        'pipe:0',
+        '-c:v',
+        'libwebp',
+        '-lossless',
+        '1',
+        '-compression_level',
+        '4',
+        tmpPath,
+      ],
+      {
+        input: pngBuf,
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: 10_000,
+      }
+    )
+    const out = fs.readFileSync(tmpPath)
+    if (
+      out.length >= 16 &&
+      out.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      out.subarray(8, 12).toString('ascii') === 'WEBP' &&
+      out.readUInt32LE(4) === out.length - 8
+    ) {
+      return out
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+    } catch {
+      // Ignore cleanup race
+    }
+  }
+}
+
+/**
+ * Downscale a large PNG base64 reference image to <= maxSide pixels and compress losslessly
+ * to RGBA WebP (`image/webp`, ~30-60% smaller than PNG with pixel-identical alpha) whenever
+ * WebP is smaller than PNG, falling back gracefully to PNG. Cached in an in-memory LRU map
+ * so multi-layer / 8-direction batch calls only encode each shared reference once.
+ */
+export function compactReferencePngBase64(
+  base64Data: string,
+  mimeType: string,
+  maxSide = 512,
+  options?: { preferWebp?: boolean }
+): {
   data: string
   mime_type: string
 } {
   if (mimeType !== 'image/png') {
     return { data: base64Data, mime_type: mimeType }
   }
+  const preferWebp = options?.preferWebp ?? true
+  const cacheKey = `${crypto.createHash('sha1').update(base64Data).digest('hex')}:${maxSide}:${preferWebp ? 'w' : 'p'}`
+  const cached = compactRefCache.get(cacheKey)
+  if (cached) {
+    // Refresh LRU order
+    compactRefCache.delete(cacheKey)
+    compactRefCache.set(cacheKey, cached)
+    return cached
+  }
   try {
     const raw = Buffer.from(base64Data, 'base64')
     const src = PNG.sync.read(raw)
-    if (src.width <= maxSide && src.height <= maxSide) {
-      return { data: base64Data, mime_type: mimeType }
+    let workingPngBuf: Buffer = raw
+    if (src.width > maxSide || src.height > maxSide) {
+      const scale = maxSide / Math.max(src.width, src.height)
+      const dstW = Math.max(1, Math.round(src.width * scale))
+      const dstH = Math.max(1, Math.round(src.height * scale))
+      const dst = resizePngPremultipliedArea(src, dstW, dstH)
+      workingPngBuf = PNG.sync.write(dst)
     }
-    const scale = maxSide / Math.max(src.width, src.height)
-    const dstW = Math.max(1, Math.round(src.width * scale))
-    const dstH = Math.max(1, Math.round(src.height * scale))
-    const dst = resizePngPremultipliedArea(src, dstW, dstH)
-    return { data: PNG.sync.write(dst).toString('base64'), mime_type: 'image/png' }
+
+    let result: { data: string; mime_type: string } = {
+      data: workingPngBuf === raw ? base64Data : workingPngBuf.toString('base64'),
+      mime_type: 'image/png',
+    }
+    if (preferWebp) {
+      const webpBuf = encodePngBufferToLosslessWebp(workingPngBuf)
+      if (webpBuf && webpBuf.length < workingPngBuf.length) {
+        result = {
+          data: webpBuf.toString('base64'),
+          mime_type: 'image/webp',
+        }
+      }
+    }
+
+    if (compactRefCache.size >= MAX_COMPACT_REF_CACHE) {
+      const oldestKey = compactRefCache.keys().next().value
+      if (oldestKey) compactRefCache.delete(oldestKey)
+    }
+    compactRefCache.set(cacheKey, result)
+    return result
   } catch {
     return { data: base64Data, mime_type: mimeType }
   }
