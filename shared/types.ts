@@ -510,6 +510,52 @@ export function resolveImmediateProcessConfig(
   return deferred
 }
 
+export type CalibrationSource = 'ai' | 'manual'
+
+export interface SpriteCalibrationAnchor {
+  /** Character core body top edge (head crown / body top, excluding tall weapons, hats, halos, VFX), normalized 0..1 */
+  coreTopNorm: number
+  /** Character ground contact bottom edge (feet/paws/base, excluding dangling weapon tips & shadows), normalized 0..1 */
+  coreBottomNorm: number
+  /** Standing horizontal center pivot (0..1, locks camera-space registration against horizontal drift) */
+  pivotXNorm: number
+  source: CalibrationSource
+  updatedAt: string
+  /** Optional short explanation from AI vision grounding (e.g. "已排除头顶蓝晶长枪与护手") */
+  note?: string
+}
+
+export interface CharacterCalibrationMap {
+  master?: SpriteCalibrationAnchor
+  anchors: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  actions: Record<string, Partial<Record<Direction8, SpriteCalibrationAnchor>>>
+}
+
+export function createEmptyCalibrationMap(): CharacterCalibrationMap {
+  return { anchors: {}, actions: {} }
+}
+
+export interface CalibrateSpritesItem {
+  direction: Direction8
+  imageDataUrl: string
+}
+
+export interface CalibrateSpritesRequest {
+  scope: 'master' | 'anchors' | 'action'
+  actionType?: ActionType
+  characterName?: string
+  silhouetteHint?: string
+  chromaHex?: ChromaKeyColor
+  items: CalibrateSpritesItem[]
+}
+
+export interface CalibrateSpritesResponse {
+  calibrations: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  fallbackDirs: Direction8[]
+  model: string
+  estimatedCostUsd: number
+}
+
 export interface FrameOffset {
   dx: number
   dy: number
@@ -656,6 +702,8 @@ export interface StudioWorkspaceConfig {
   lastBundleAudit?: CrossAssetStyleAudit | null
   /** Global two-tier quality preset: fast 1K+720p preview vs 2K+1080p production */
   qualityTier?: StudioQualityTier
+  /** Auto-run 1 cheap (~$0.002) Gemini 4 visual calibration immediately after generating Master, 8-dir Anchors, or Action directions (never on page load/refresh; default true) */
+  autoCalibrateOnGenerate?: boolean
   /** Keyed by StylePack ID (or `'__all__'` for mixed-style workspace) */
   styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
@@ -709,6 +757,8 @@ export interface ProjectManifest {
   pinnedActions: ActionType[]
   actionFps: Record<ActionType, number>
   actionOffsets: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+  /** Persisted AI vision & manual ruler height/pivot calibrations (Single Source of Truth across workshops) */
+  calibrations?: CharacterCalibrationMap
   assets: ProjectAssetIndex
   history: ProjectHistoryEntry[]
   lastQaReport?: QAFrameReport | null

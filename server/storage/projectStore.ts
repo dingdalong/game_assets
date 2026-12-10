@@ -9,10 +9,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   CORE_STUDIO_ACTION_FPS,
+  createEmptyCalibrationMap,
   DIRECTIONS_8,
   normalizePinnedActions,
   type ActionType,
   type CharacterBible,
+  type CharacterCalibrationMap,
   type CharacterConfig,
   type ChromaKeyColor,
   type Direction8,
@@ -163,6 +165,7 @@ export interface ProjectMetadataPatch {
   pinnedActions?: ActionType[]
   actionFps?: Record<ActionType, number>
   actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+  calibrations?: CharacterCalibrationMap
   lastQaReport?: QAFrameReport | null
   previewDataUrl?: string
 }
@@ -205,6 +208,13 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         pinnedActions: normalizePinnedActions(parsed.pinnedActions),
         actionFps: { ...CORE_STUDIO_ACTION_FPS, ...(parsed.actionFps || {}) },
         actionOffsets: parsed.actionOffsets || {},
+        calibrations: parsed.calibrations
+          ? {
+              master: parsed.calibrations.master,
+              anchors: parsed.calibrations.anchors || {},
+              actions: parsed.calibrations.actions || {},
+            }
+          : createEmptyCalibrationMap(),
         assets: parsed.assets || emptyAssetIndex(),
         history: Array.isArray(parsed.history) ? parsed.history : [],
         lastQaReport: parsed.lastQaReport ?? null,
@@ -346,6 +356,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         uiHudBinding: parsed.uiHudBinding,
         lastBundleAudit: parsed.lastBundleAudit ?? null,
         qualityTier: parsed.qualityTier === 'production_2k' ? 'production_2k' : 'preview_1k',
+        autoCalibrateOnGenerate: parsed.autoCalibrateOnGenerate !== false,
         styleProfiles:
           parsed.styleProfiles && typeof parsed.styleProfiles === 'object'
             ? parsed.styleProfiles
@@ -412,6 +423,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         patch.lastBundleAudit !== undefined ? patch.lastBundleAudit : current.lastBundleAudit,
       qualityTier:
         patch.qualityTier !== undefined ? patch.qualityTier : current.qualityTier ?? 'preview_1k',
+      autoCalibrateOnGenerate:
+        patch.autoCalibrateOnGenerate !== undefined
+          ? Boolean(patch.autoCalibrateOnGenerate)
+          : current.autoCalibrateOnGenerate !== false,
       styleProfiles: mergedProfiles,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
@@ -493,6 +508,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       pinnedActions: normalizePinnedActions(params.pinnedActions),
       actionFps: { ...CORE_STUDIO_ACTION_FPS, ...(params.actionFps || {}) },
       actionOffsets: params.actionOffsets || {},
+      calibrations: createEmptyCalibrationMap(),
       assets: emptyAssetIndex(),
       history: [],
     }
@@ -525,6 +541,13 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     }
     if (patch.actionFps !== undefined) manifest.actionFps = patch.actionFps
     if (patch.actionOffsets !== undefined) manifest.actionOffsets = patch.actionOffsets
+    if (patch.calibrations !== undefined) {
+      manifest.calibrations = {
+        master: patch.calibrations.master,
+        anchors: patch.calibrations.anchors || {},
+        actions: patch.calibrations.actions || {},
+      }
+    }
     if (patch.lastQaReport !== undefined) manifest.lastQaReport = patch.lastQaReport
 
     if (patch.previewDataUrl) {
@@ -610,6 +633,11 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       params.previewDataUrl ? decodeDataUrlOrBase64(params.previewDataUrl) : masterBuf
     )
     manifest.assets.hasMaster = true
+    // Invalidate stale South/Master calibrations when Master image changes
+    if (manifest.calibrations) {
+      delete manifest.calibrations.master
+      if (manifest.calibrations.anchors) delete manifest.calibrations.anchors.S
+    }
     return writeManifestToDir(dir, manifest)
   }
 
@@ -649,6 +677,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     atomicWriteFile(absPath, decodeDataUrlOrBase64(params.imageDataUrl))
     manifest.assets.anchors[dirCode] = rel
+    // Invalidate stale calibration for this single regenerated anchor direction
+    if (manifest.calibrations?.anchors) {
+      delete manifest.calibrations.anchors[dirCode]
+    }
     return writeManifestToDir(dir, manifest)
   }
 
@@ -712,6 +744,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       videoFile: savedVideoFile,
       startNorm: params.startNorm ?? prevRef?.startNorm,
       periodNorm: params.periodNorm ?? prevRef?.periodNorm,
+    }
+    // Invalidate stale calibration for this single regenerated/retrimmed action direction
+    if (manifest.calibrations?.actions?.[params.actionType]) {
+      delete manifest.calibrations.actions[params.actionType][dirCode]
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -788,6 +824,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       fs.copyFileSync(payloadPng, southAnchorAbs)
       manifest.assets.anchors.S = southAnchorRel
       manifest.assets.hasMaster = true
+      if (manifest.calibrations) {
+        delete manifest.calibrations.master
+        if (manifest.calibrations.anchors) delete manifest.calibrations.anchors.S
+      }
     } else if (snap.kind === 'anchor' && snap.direction) {
       const dirCode = assertValidDirection(snap.direction)
       const rel = `anchors/${dirCode}.png`
@@ -803,6 +843,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       fs.mkdirSync(path.dirname(absPath), { recursive: true })
       fs.copyFileSync(payloadPng, absPath)
       manifest.assets.anchors[dirCode] = rel
+      if (manifest.calibrations?.anchors) {
+        delete manifest.calibrations.anchors[dirCode]
+      }
     } else if (snap.kind === 'action_dir' && snap.actionType && snap.direction) {
       const dirCode = assertValidDirection(snap.direction)
       const actSeg = sanitizeActionSegment(snap.actionType)
@@ -844,6 +887,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         videoFile: restoredVideo ?? prevRef?.videoFile,
         startNorm: prevRef?.startNorm,
         periodNorm: prevRef?.periodNorm,
+      }
+      if (manifest.calibrations?.actions?.[snap.actionType]) {
+        delete manifest.calibrations.actions[snap.actionType][dirCode]
       }
     }
 

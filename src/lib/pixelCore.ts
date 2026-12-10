@@ -10,7 +10,7 @@
  *  6. Optional 1px crisp pixel outline & horizontal mirroring
  */
 
-import type { PixelProcessConfig } from '@shared/types'
+import type { PixelProcessConfig, SpriteCalibrationAnchor } from '@shared/types'
 
 export interface PixelBuffer {
   width: number
@@ -2023,6 +2023,177 @@ export function matchGroupFramesToAnchorColor(
   })
 }
 
+export interface SnappedCalibrationSpan extends CoreBodySpan {
+  pivotX: number
+}
+
+/**
+ * Deterministically pick the calmest standing/baseline frame index from a multi-frame action group
+ * so BOTH AI calibration (`POST /api/calibrate-sprites` / ruler modal) and `processSpriteBatch`
+ * always calibrate on the EXACT same frame (avoiding giant mid-attack VFX explosions!).
+ */
+export function pickCalibrationBaselineFrameIndex(
+  frames: PixelBuffer[],
+  alphaThreshold = 128
+): number {
+  if (frames.length <= 1) return 0
+  const isTransparent = hasNativeTransparentBorder(frames[0])
+  const counts = frames.map((buf) => {
+    const d = buf.data
+    let n = 0
+    if (isTransparent) {
+      for (let i = 3; i < d.length; i += 16) {
+        if (d[i] >= alphaThreshold) n++
+      }
+    } else {
+      // Sample top-left corner chroma RGB so raw green/magenta/cyan video frames match matted area ranking 1:1
+      const cIdx = (Math.min(2, buf.height - 1) * buf.width + Math.min(2, buf.width - 1)) * 4
+      const bgR = d[cIdx]
+      const bgG = d[cIdx + 1]
+      const bgB = d[cIdx + 2]
+      for (let i = 0; i < d.length; i += 16) {
+        if (d[i + 3] < alphaThreshold) continue
+        const dr = d[i] - bgR
+        const dg = d[i + 1] - bgG
+        const db = d[i + 2] - bgB
+        if (dr * dr + dg * dg + db * db > 4225) n++
+      }
+    }
+    return n
+  })
+  let minNonZero = Infinity
+  let minIdx = 0
+  for (let i = 0; i < counts.length; i++) {
+    if (counts[i] > 0 && counts[i] < minNonZero) {
+      minNonZero = counts[i]
+      minIdx = i
+    }
+  }
+  if (!Number.isFinite(minNonZero)) return 0
+  // Prefer Frame 0 (opening anchor-matched stance) whenever it is not an extreme VFX burst (>1.25x min area)
+  if (counts[0] > 0 && counts[0] <= minNonZero * 1.25) return 0
+  return minIdx
+}
+
+/**
+ * Convert a persisted normalized calibration (`ai` or `manual`) into pixel-accurate `CoreBodySpan` + `pivotX`.
+ * - `manual`: honors the user's exact dragged lines with zero auto-override (100% WYSIWYG).
+ * - `ai`: performs tight local pixel-edge snapping (±3% at boots for 0.0px ground contact, ±2.5% at crown
+ *   without ever crossing empty air to grab an overhead weapon), bounded to ±6% height tolerance.
+ */
+export function snapCalibrationToPixels(
+  buf: PixelBuffer,
+  cal: SpriteCalibrationAnchor,
+  alphaThreshold = 128
+): SnappedCalibrationSpan | null {
+  const totalBBox = getOpaqueBBox(buf, alphaThreshold)
+  if (!totalBBox) return null
+
+  const { width: w, height: h, data } = buf
+  if (w < 4 || h < 4) return null
+
+  const rawTop = Math.max(0, Math.min(h - 2, Math.round(cal.coreTopNorm * h)))
+  const rawBottom = Math.max(rawTop + 4, Math.min(h - 1, Math.round(cal.coreBottomNorm * h)))
+  const pivotX = Math.max(0, Math.min(w - 1, cal.pivotXNorm * w))
+
+  if (cal.source === 'manual') {
+    const bodyHeight = Math.max(4, rawBottom - rawTop + 1)
+    return {
+      totalBBox,
+      coreMinY: rawTop,
+      coreMaxY: rawBottom,
+      bodyHeight,
+      headClearance: Math.max(0, rawTop - totalBBox.minY),
+      pivotX,
+    }
+  }
+
+  // AI calibration: snap bottom tightly to ground contact inside standing boot corridor around pivotX (±3% window)
+  // Require real boot width (>=1.5% of frame width) so tiny 2px dangling spear butts below boots are NEVER grabbed!
+  const rawHeight = rawBottom - rawTop + 1
+  const botWin = Math.max(2, Math.round(h * 0.03))
+  const footX0 = Math.max(totalBBox.minX, Math.floor(pivotX - w * 0.16))
+  const footX1 = Math.min(totalBBox.maxX, Math.ceil(pivotX + w * 0.16))
+  const minBootPx = Math.max(2, Math.round(w * 0.015))
+  let snappedBottom = rawBottom
+  const botSearchLo = Math.max(rawTop + 4, rawBottom - botWin)
+  const botSearchHi = Math.min(totalBBox.maxY, rawBottom + botWin)
+  for (let y = botSearchHi; y >= botSearchLo; y--) {
+    const rowOff = y * w
+    let cnt = 0
+    for (let x = footX0; x <= footX1; x++) {
+      if (data[(rowOff + x) * 4 + 3] >= alphaThreshold) cnt++
+    }
+    if (cnt >= minBootPx) {
+      snappedBottom = y
+      break
+    }
+  }
+
+  // Snap top gently inside tight central head corridor (pivotX ± 10% frame width, excluding side-held spears/staves!)
+  // Allow up to 4% downward snap through empty headroom air, and 2.5% upward snap across contiguous solid head rows.
+  const topDownWin = Math.max(3, Math.round(h * 0.045))
+  const topUpWin = Math.max(2, Math.round(h * 0.025))
+  const headX0 = Math.max(totalBBox.minX, Math.floor(pivotX - w * 0.1))
+  const headX1 = Math.min(totalBBox.maxX, Math.ceil(pivotX + w * 0.1))
+  const maxHeadRun = (y: number): number => {
+    if (y < 0 || y >= h) return 0
+    const rowOff = y * w
+    let best = 0
+    let cur = 0
+    for (let x = headX0; x <= headX1; x++) {
+      if (data[(rowOff + x) * 4 + 3] >= alphaThreshold) {
+        cur++
+        if (cur > best) best = cur
+      } else {
+        cur = 0
+      }
+    }
+    return best
+  }
+  const minHeadRun = Math.max(3, Math.round(w * 0.03))
+  let snappedTop = rawTop
+  if (maxHeadRun(rawTop) < minHeadRun) {
+    // AI left slight empty headroom above crown -> walk downward inside tight central corridor to true crown edge
+    const hi = Math.min(snappedBottom - 4, rawTop + topDownWin)
+    for (let y = rawTop + 1; y <= hi; y++) {
+      if (maxHeadRun(y) >= minHeadRun) {
+        snappedTop = y
+        break
+      }
+    }
+  } else {
+    // AI landed slightly inside top of hair -> walk upward ONLY across contiguous solid rows
+    const lo = Math.max(totalBBox.minY, rawTop - topUpWin)
+    let cur = rawTop
+    for (let y = rawTop - 1; y >= lo; y--) {
+      if (maxHeadRun(y) >= minHeadRun) {
+        cur = y
+      } else {
+        break
+      }
+    }
+    snappedTop = cur
+  }
+
+  // Guard: never allow local edge snapping to alter AI height by more than ±8%
+  const snappedH = snappedBottom - snappedTop + 1
+  if (snappedH < 4 || Math.abs(snappedH - rawHeight) > rawHeight * 0.085) {
+    snappedTop = rawTop
+    snappedBottom = Math.min(h - 1, Math.max(rawTop + 4, snappedBottom))
+  }
+
+  const finalBodyH = Math.max(4, snappedBottom - snappedTop + 1)
+  return {
+    totalBBox,
+    coreMinY: snappedTop,
+    coreMaxY: snappedBottom,
+    bodyHeight: finalBodyH,
+    headClearance: Math.max(0, snappedTop - totalBBox.minY),
+    pivotX,
+  }
+}
+
 /**
  * Full batch true-pixel pipeline across a collection of raw frames:
  * chroma removal + AA fringe peel -> optional per-direction anchor color matching ->
@@ -2048,6 +2219,12 @@ export function processSpriteBatch(
      * Omni MP4 video desaturation/color drift relative to native transparent PNG art when `matchAnchorColor !== false`.
      */
     referenceAnchorsByGroup?: Partial<Record<string, PixelBuffer>>
+    /**
+     * Optional persisted AI vision or manual ruler calibrations keyed by `groupId` (e.g. `'S'`, `'W'`, `'__all__'`).
+     * Takes top priority over heuristic `measureCoreBodySpan` so tall weapons, wizard hats, wings, capes,
+     * quadrupeds, slimes, and bosses all normalize identically with zero species-specific hacks!
+     */
+    calibrationsByGroup?: Partial<Record<string, SpriteCalibrationAnchor>>
   }
 ): { frames: PixelBuffer[]; palette: string[]; scaleClamped?: boolean } {
   const isHdSmooth = config.outputMode === 'hd_smooth'
@@ -2075,8 +2252,55 @@ export function processSpriteBatch(
     (modeSetting === 'preserve_arc' ||
       (modeSetting === 'auto' && Boolean(opts?.actionPreserveVerticalArc)))
 
-  // 2. Measure core head-to-foot body span per frame (ignores thin protruding spears/staves)
-  const spans = matted.map((frame) => measureCoreBodySpan(frame))
+  // 2. Measure core head-to-foot body span per frame:
+  //    Priority 1/2: persisted manual or AI visual calibration (`opts.calibrationsByGroup`) snapped to local pixel edges;
+  //    Priority 3: deterministic `measureCoreBodySpan` heuristic fallback (offline / uncalibrated).
+  const groupCalMap = new Map<string, SnappedCalibrationSpan>()
+  if (opts?.calibrationsByGroup) {
+    const groupIndices = new Map<string, number[]>()
+    for (let i = 0; i < matted.length; i++) {
+      const gid = groupIds?.[i] ?? '__all__'
+      const list = groupIndices.get(gid)
+      if (list) list.push(i)
+      else groupIndices.set(gid, [i])
+    }
+    for (const [gid, indices] of groupIndices.entries()) {
+      const cal = opts.calibrationsByGroup[gid]
+      if (!cal) continue
+      const groupBufs = indices.map((idx) => matted[idx])
+      const baseLocalIdx = pickCalibrationBaselineFrameIndex(groupBufs)
+      const snapped = snapCalibrationToPixels(groupBufs[baseLocalIdx], cal)
+      if (snapped) groupCalMap.set(gid, snapped)
+    }
+  }
+
+  const spans = matted.map((frame, i) => {
+    const gid = groupIds?.[i] ?? '__all__'
+    const calSpan = groupCalMap.get(gid)
+    if (calSpan) {
+      const totalBBox = getOpaqueBBox(frame)
+      if (!totalBBox) return null
+      // Preserve each frame's true `totalBBox` for union clamping while locking anatomical core height/ground to the calibrated baseline
+      if (modeSetting === 'lock_feet' && matted.length > 1) {
+        const dyn = measureCoreBodySpan(frame)
+        return {
+          totalBBox,
+          coreMinY: calSpan.coreMinY,
+          coreMaxY: dyn ? dyn.coreMaxY : calSpan.coreMaxY,
+          bodyHeight: calSpan.bodyHeight,
+          headClearance: Math.max(0, calSpan.coreMinY - totalBBox.minY),
+        }
+      }
+      return {
+        totalBBox,
+        coreMinY: calSpan.coreMinY,
+        coreMaxY: calSpan.coreMaxY,
+        bodyHeight: calSpan.bodyHeight,
+        headClearance: Math.max(0, calSpan.coreMinY - totalBBox.minY),
+      }
+    }
+    return measureCoreBodySpan(frame)
+  })
 
   // Compute global headroom ratio above the head crown (for tall spears/hats) & max width ratio
   let maxHeadroomRatio = 0.06
@@ -2104,6 +2328,9 @@ export function processSpriteBatch(
   // Compute per-direction camera registration & union bounds so locked-off AI videos
   // preserve exact pixel stability on stationary feet/body instead of counter-sliding when capes or weapons move!
   const frameAnchorXs = matted.map((frame, i) => {
+    const gid = groupIds?.[i] ?? '__all__'
+    const calSpan = groupCalMap.get(gid)
+    if (calSpan) return calSpan.pivotX
     const sp = spans[i]
     return sp ? measureCoreAnchorX(frame, sp) : frame.width / 2
   })

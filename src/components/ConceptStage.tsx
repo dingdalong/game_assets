@@ -44,6 +44,7 @@ import {
   type PixelArtStyle,
   type PixelProcessConfig,
   type SavedProjectSummary,
+  type SpriteCalibrationAnchor,
   type SpriteSize,
   type StylePack,
   type StylePackSummary,
@@ -88,6 +89,8 @@ interface ConceptStageProps {
   worldMetrics?: WorldMetricsSpec
   canonicalBodyPx?: number
   standardBodyPx?: number
+  masterCalibration?: SpriteCalibrationAnchor | null
+  onOpenMasterCalibrator?: () => void
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -145,6 +148,8 @@ export function ConceptStage({
   worldMetrics,
   canonicalBodyPx,
   standardBodyPx,
+  masterCalibration,
+  onOpenMasterCalibrator,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
@@ -1406,6 +1411,29 @@ export function ConceptStage({
                     >
                       <Ruler className="h-3 w-3" aria-hidden="true" />
                       <span>标尺线</span>
+                    </button>
+                  )}
+                  {onOpenMasterCalibrator && rawMasterDataUrl && (
+                    <button
+                      type="button"
+                      onClick={onOpenMasterCalibrator}
+                      title="打开正视图标尺微调弹窗（$0 手拖头顶/脚底/重心线，或一键重跑 AI 视觉定标）"
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                        masterCalibration
+                          ? masterCalibration.source === 'manual'
+                            ? 'border-amber-400/50 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                            : 'border-emerald-400/45 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                          : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                      }`}
+                    >
+                      <Ruler className="h-3 w-3" aria-hidden="true" />
+                      <span>
+                        {masterCalibration
+                          ? masterCalibration.source === 'manual'
+                            ? '标尺·手动'
+                            : '标尺·AI'
+                          : '调标尺 ($0)'}
+                      </span>
                     </button>
                   )}
                 </div>

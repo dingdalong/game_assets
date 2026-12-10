@@ -12,6 +12,8 @@ import {
   Palette,
   Pencil,
   RefreshCw,
+  Ruler,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react'
@@ -34,6 +36,7 @@ import {
   type PerspectiveMode,
   type PixelProcessConfig,
   type SourceRenderMode,
+  type SpriteCalibrationAnchor,
   type SpriteSize,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
@@ -65,6 +68,10 @@ interface TurnaroundStageProps {
   onRegenerateSingleDir: (dir: Direction8) => Promise<void>
   onEditSingleDir?: (dir: Direction8, instruction: string) => Promise<void>
   onImportExternalTurnaround: (file: File, cols: 4 | 8) => Promise<void>
+  anchorCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  calibratingAnchors?: boolean
+  onCalibrateAllAnchors?: () => Promise<void>
+  onOpenAnchorCalibrator?: (dir: Direction8) => void
   onPrevStage: () => void
   onNextStage: () => void
 }
@@ -105,6 +112,10 @@ export function TurnaroundStage({
   onRegenerateSingleDir,
   onEditSingleDir,
   onImportExternalTurnaround,
+  anchorCalibrations = {},
+  calibratingAnchors = false,
+  onCalibrateAllAnchors,
+  onOpenAnchorCalibrator,
   onPrevStage,
   onNextStage,
 }: TurnaroundStageProps) {
@@ -146,6 +157,10 @@ export function TurnaroundStage({
   const nonBackCostLabel = formatUsdApprox(nonBackDirs.length * singleImageCostUsd)
   const missingDirsCostLabel = formatUsdApprox(missingCanonicalDirs.length * singleImageCostUsd)
   const missingAxisCostLabel = formatUsdApprox(missingAxisDirs.length * singleImageCostUsd)
+  const calibratedCanonicalCount = canonicalDirs.filter((d) => Boolean(anchorCalibrations[d])).length
+  const manualCanonicalCount = canonicalDirs.filter(
+    (d) => anchorCalibrations[d]?.source === 'manual'
+  ).length
 
   return (
     <div className="space-y-4">
@@ -258,6 +273,37 @@ export function TurnaroundStage({
               >
                 <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
                 <span>一致性描述</span>
+              </button>
+            )}
+
+            {onCalibrateAllAnchors && readyCanonicalCount > 0 && (
+              <button
+                type="button"
+                disabled={busy || calibratingAnchors || demoMode}
+                onClick={() => void onCalibrateAllAnchors()}
+                title={
+                  demoMode
+                    ? '当前为演示/离线模式，可直接点单向卡片上的「标尺」手动微调 ($0)'
+                    : '一次性拼图调用 Gemini 4 视觉定标全部已生成方向（自动排除高举长枪、护手、翅膀与光环，并保留已手动锁定的方向；约 $0.002）'
+                }
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 ${
+                  calibratedCanonicalCount > 0
+                    ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                    : 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                }`}
+              >
+                {calibratingAnchors ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="tabular-nums">
+                  {calibratingAnchors
+                    ? 'AI 定标中…'
+                    : calibratedCanonicalCount > 0
+                      ? `AI 定标 ${calibratedCanonicalCount}/${canonicalDirs.length}${manualCanonicalCount > 0 ? ` (手${manualCanonicalCount})` : ''}`
+                      : 'AI 视觉定标 (~$0.002)'}
+                </span>
               </button>
             )}
 
@@ -651,6 +697,34 @@ export function TurnaroundStage({
                     </span>
                   ) : (
                     <div className="flex shrink-0 items-center gap-1">
+                      {onOpenAnchorCalibrator && buf && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAnchorCalibrator(slot)}
+                          aria-label={`微调 ${slot} 方向标尺`}
+                          title={
+                            anchorCalibrations[slot]
+                              ? `已定标（${anchorCalibrations[slot]!.source === 'manual' ? '手动锁定' : 'AI 视觉定标'}${anchorCalibrations[slot]!.note ? ` · ${anchorCalibrations[slot]!.note}` : ''}），点此手拖标尺微调 ($0)`
+                              : `打开 ${slot} 方向标尺微调（$0 手拖头顶/脚底/中轴线）`
+                          }
+                          className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors duration-150 ${
+                            anchorCalibrations[slot]
+                              ? anchorCalibrations[slot]!.source === 'manual'
+                                ? 'border-amber-400/55 bg-amber-500/15 text-amber-200'
+                                : 'border-emerald-400/45 bg-emerald-500/12 text-emerald-200'
+                              : 'border-slate-700/80 bg-[#111622] text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                          }`}
+                        >
+                          <Ruler className="h-3 w-3" aria-hidden="true" />
+                          <span>
+                            {anchorCalibrations[slot]
+                              ? anchorCalibrations[slot]!.source === 'manual'
+                                ? '手标'
+                                : 'AI标'
+                              : '标尺'}
+                          </span>
+                        </button>
+                      )}
                       {onEditSingleDir && buf && !demoMode && (
                         <button
                           type="button"

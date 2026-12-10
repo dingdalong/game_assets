@@ -5,7 +5,10 @@ import type {
   AssetUpscaleResult,
   AssetUpscaleTargetSize,
   BundleInventoryResponse,
+  CalibrateSpritesRequest,
+  CalibrateSpritesResponse,
   CharacterBible,
+  CharacterCalibrationMap,
   CharacterConfig,
   ChromaKeyColor,
   CrossAssetStyleAudit,
@@ -326,6 +329,7 @@ export async function apiUpdateProjectMeta(
     pinnedActions?: ActionType[]
     actionFps?: Record<ActionType, number>
     actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+    calibrations?: CharacterCalibrationMap
     lastQaReport?: QAFrameReport | null
     previewDataUrl?: string
   }
@@ -336,6 +340,12 @@ export async function apiUpdateProjectMeta(
     patch
   )
   return data.project
+}
+
+export async function apiCalibrateSprites(
+  params: CalibrateSpritesRequest & { models?: Partial<ModelSettings> }
+): Promise<CalibrateSpritesResponse> {
+  return postJson<CalibrateSpritesResponse>('/api/calibrate-sprites', params)
 }
 
 export async function apiDuplicateProject(id: string, name?: string): Promise<ProjectManifest> {

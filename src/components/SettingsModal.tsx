@@ -31,6 +31,8 @@ interface SettingsModalProps {
   onModelsChange: (next: ModelSettings) => void
   syncExportConfig: SyncExportConfig
   onSyncExportConfigSaved: (next: SyncExportConfig) => void
+  autoCalibrateOnGenerate?: boolean
+  onAutoCalibrateChange?: (next: boolean) => void
 }
 
 export function SettingsModal({
@@ -42,15 +44,19 @@ export function SettingsModal({
   onModelsChange,
   syncExportConfig,
   onSyncExportConfigSaved,
+  autoCalibrateOnGenerate = true,
+  onAutoCalibrateChange,
 }: SettingsModalProps) {
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [proxyInput, setProxyInput] = useState(status?.network?.configuredProxyUrl || '')
   const [syncDraft, setSyncDraft] = useState<SyncExportConfig>(syncExportConfig)
+  const [autoCalDraft, setAutoCalDraft] = useState<boolean>(autoCalibrateOnGenerate)
   const [prevOpen, setPrevOpen] = useState(open)
   if (open !== prevOpen) {
     setPrevOpen(open)
     if (open) {
       setSyncDraft(syncExportConfig)
+      setAutoCalDraft(autoCalibrateOnGenerate)
       setProxyInput(status?.network?.configuredProxyUrl || '')
     }
   }
@@ -76,8 +82,10 @@ export function SettingsModal({
       onStatusUpdated(updated)
       const wsCfg = await saveStudioWorkspaceConfig({
         defaultSyncExport: syncDraft,
+        autoCalibrateOnGenerate: autoCalDraft,
       })
       onSyncExportConfigSaved(wsCfg.defaultSyncExport)
+      onAutoCalibrateChange?.(wsCfg.autoCalibrateOnGenerate !== false)
       setApiKeyInput('')
       setProxyInput(updated.network?.configuredProxyUrl || '')
       setTestResult({
@@ -338,6 +346,21 @@ export function SettingsModal({
                 value={models.videoModel}
                 className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 font-mono text-xs text-slate-400"
               />
+            </div>
+
+            <div className="rounded-lg border border-cyan-500/20 bg-[#0B0E14] px-3.5 py-2.5 sm:col-span-2">
+              <label className="flex cursor-pointer items-center justify-between gap-3 text-xs font-medium text-slate-200">
+                <span>生成完定妆 / 8 向锚点 / 动作后自动执行 1 次 AI 视觉定标（~$0.002/批）</span>
+                <input
+                  type="checkbox"
+                  checked={autoCalDraft}
+                  onChange={(e) => setAutoCalDraft(e.target.checked)}
+                  className="h-4 w-4 shrink-0 cursor-pointer accent-cyan-400"
+                />
+              </label>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                自动排除高举长枪、护手、宽披风、光环与异形体型干扰，结果永久写入存档；仅在 AI 生成新图/新动作后触发，进入页面、刷新或切换项目绝不触发。
+              </p>
             </div>
           </div>
 

@@ -12,10 +12,12 @@ import {
   matchGroupFramesToAnchorColor,
   measureCoreBodySpan,
   mirrorHorizontal,
+  pickCalibrationBaselineFrameIndex,
   processSpriteBatch,
   quantizeGlobalPalette,
   removeChromaBackground,
   sliceGridBuffer,
+  snapCalibrationToPixels,
 } from '../pixelCore'
 import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
 import { buildProcessed8DirWalk } from '../pixelEngine'
@@ -33,6 +35,10 @@ import {
   buildBackAndMultiViewGuidance,
   planTurnaroundWaves,
 } from '../../../server/services/spriteGenerator'
+import {
+  composeCalibrationGridPng,
+  sanitizeCalibrationResult,
+} from '../../../server/services/spriteCalibrator'
 import { formatGeminiError } from '../../../server/services/geminiClient'
 import {
   createProxyAwareFetch,
@@ -3996,5 +4002,211 @@ Frame Time: 0.1
 
     const sliderDrag = { ...hydratedHd256, chromaTolerance: 95, despillStrength: 40 }
     expect(resolveImmediateProcessConfig(sliderDrag, hydratedHd256)).toBe(hydratedHd256)
+  })
+
+  it('AI vision calibration grid, sanitization, pixel-edge snapping, crouching action lock & single-dir store invalidation work end-to-end', () => {
+    // 1. Compose 4x2 neutral-gray ruler-ticked grid PNG and validate coordinate sanitization
+    const makePngChar = (topY: number, botY: number) => {
+      const png = new PNG({ width: 128, height: 128 })
+      for (let y = topY; y <= botY; y++) {
+        for (let x = 44; x <= 84; x++) {
+          const p = (y * 128 + x) * 4
+          png.data[p] = 180
+          png.data[p + 1] = 60
+          png.data[p + 2] = 80
+          png.data[p + 3] = 255
+        }
+      }
+      return png
+    }
+    const items = [
+      { direction: 'S' as const, png: makePngChar(24, 112) },
+      { direction: 'W' as const, png: makePngChar(28, 110) },
+      { direction: 'N' as const, png: makePngChar(26, 114) },
+      { direction: 'E' as const, png: makePngChar(24, 112) },
+      { direction: 'NW' as const, png: makePngChar(30, 110) },
+    ]
+    const grid = composeCalibrationGridPng(items, 128)
+    expect(grid.cols).toBe(4)
+    expect(grid.rows).toBe(2)
+    expect(grid.png.width).toBe(512)
+    expect(grid.png.height).toBe(256)
+
+    const sanitized = sanitizeCalibrationResult(
+      [
+        { direction: 'S', coreTop: 190, coreBottom: 875, pivotX: 500, note: '标准头脚定标' },
+        // W intentionally inverted -> must be rejected into fallbackDirs without breaking others!
+        { direction: 'W', coreTop: 800, coreBottom: 200, pivotX: 500 },
+        // N collapsed height (<120) -> rejected into fallbackDirs
+        { direction: 'N', coreTop: 400, coreBottom: 460, pivotX: 500 },
+        // E points at blank upper band [0..140] with no opaque pixels -> rejected into fallbackDirs
+        { direction: 'E', coreTop: 10, coreBottom: 140, pivotX: 500 },
+        { direction: 'NW', coreTop: 235, coreBottom: 860, pivotX: 500, note: '已排除护手' },
+      ],
+      items,
+      '2026-12-10T15:40:00.000Z'
+    )
+    expect(Object.keys(sanitized.calibrations).sort()).toEqual(['NW', 'S'])
+    expect(sanitized.fallbackDirs.sort()).toEqual(['E', 'N', 'W'])
+    expect(sanitized.calibrations.S?.source).toBe('ai')
+    expect(sanitized.calibrations.NW?.note).toBe('已排除护手')
+
+    // 2. snapCalibrationToPixels: AI mode snaps slightly-off boot edge to exact 0.0px ground contact
+    //    WITHOUT jumping across air to an overhead weapon; manual mode preserves exact dragged lines!
+    const wizard = createPixelBuffer(256, 256)
+    // Floating orb / tall hat spike at y=18..42 (separated by empty gap y=43..59!)
+    fillRect(wizard, 118, 18, 20, 25, '#38BDF8')
+    // Real head + body at y=60..220 (height = 161px)
+    fillRect(wizard, 96, 60, 64, 161, '#8B5CF6')
+
+    const aiSnapped = snapCalibrationToPixels(wizard, {
+      coreTopNorm: 58 / 256, // 2px into empty air above real crown y=60
+      coreBottomNorm: 217 / 256, // 3px above real boot sole y=220
+      pivotXNorm: 0.5,
+      source: 'ai',
+      updatedAt: '2026-12-10T15:40:00.000Z',
+    })
+    expect(aiSnapped).not.toBeNull()
+    expect(aiSnapped!.coreMinY).toBe(60) // walked down to true crown without grabbing orb at y=18..42!
+    expect(aiSnapped!.coreMaxY).toBe(220) // snapped tightly to exact ground contact y=220!
+
+    const manualSnapped = snapCalibrationToPixels(wizard, {
+      coreTopNorm: 70 / 256,
+      coreBottomNorm: 210 / 256,
+      pivotXNorm: 0.48,
+      source: 'manual',
+      updatedAt: '2026-12-10T15:40:00.000Z',
+    })
+    expect(manualSnapped!.coreMinY).toBe(70)
+    expect(manualSnapped!.coreMaxY).toBe(210)
+
+    // 3. pickCalibrationBaselineFrameIndex + crouching action scale lock:
+    //    Standing Frame 0 (y=60..220, H=161) vs crouched/fallen Frame 1 (y=140..220, H=81) + giant VFX Frame 2
+    const standing = createPixelBuffer(256, 256)
+    fillRect(standing, 0, 0, 256, 256, '#00FF00')
+    fillRect(standing, 96, 60, 64, 161, '#445588')
+
+    const crouched = createPixelBuffer(256, 256)
+    fillRect(crouched, 0, 0, 256, 256, '#00FF00')
+    fillRect(crouched, 96, 140, 64, 81, '#445588')
+
+    const giantVfx = createPixelBuffer(256, 256)
+    fillRect(giantVfx, 0, 0, 256, 256, '#00FF00')
+    fillRect(giantVfx, 20, 20, 210, 200, '#38BDF8')
+
+    expect(pickCalibrationBaselineFrameIndex([giantVfx, standing])).toBe(1)
+    expect(pickCalibrationBaselineFrameIndex([standing, giantVfx])).toBe(0)
+
+    const calBatch = processSpriteBatch(
+      [standing, crouched],
+      {
+        outputMode: 'hd_smooth',
+        removeBackground: true,
+        chromaHex: '#00FF00',
+        chromaTolerance: 70,
+        despillStrength: 60,
+        quantizeToGrid: false,
+        targetSize: 256,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 32,
+        alignFeetBaseline: true,
+        footMarginPx: 4,
+        addOutline: false,
+        outlineColor: '#1A1528',
+      },
+      ['E', 'E'],
+      {
+        fixedTargetBodyPx: 160,
+        calibrationsByGroup: {
+          E: {
+            coreTopNorm: 60 / 256,
+            coreBottomNorm: 220 / 256,
+            pivotXNorm: 0.5,
+            source: 'ai',
+            updatedAt: '2026-12-10T15:40:00.000Z',
+          },
+        },
+      }
+    )
+    const standOut = getOpaqueBBox(calBatch.frames[0])!
+    const crouchOut = getOpaqueBBox(calBatch.frames[1])!
+    // Standing frame locks to ~160px, while crouched frame naturally stays ~80px (half height, NEVER inflated to 160px!)
+    expect(standOut.height).toBeGreaterThanOrEqual(156)
+    expect(standOut.height).toBeLessThanOrEqual(164)
+    expect(crouchOut.height).toBeGreaterThanOrEqual(76)
+    expect(crouchOut.height).toBeLessThanOrEqual(85)
+
+    // 4. projectStore persistence & single-direction invalidation
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-cal-store-'))
+    try {
+      const store = createProjectStore(tmpRoot)
+      const proj = store.createProject({
+        name: 'CalTest',
+        config: {
+          prompt: 'test',
+          style: 'anime_cel',
+          perspective: 'topdown_34',
+          spriteSize: 256,
+          directionMode: 'full_8',
+          walkFrameCount: 8,
+        },
+        processConfig: {
+          outputMode: 'hd_smooth',
+          removeBackground: true,
+          chromaHex: 'auto',
+          chromaTolerance: 72,
+          despillStrength: 65,
+          quantizeToGrid: false,
+          targetSize: 256,
+          sampleMethod: 'majority',
+          lockGlobalPalette: false,
+          maxColors: 32,
+          alignFeetBaseline: true,
+          footMarginPx: 4,
+          addOutline: false,
+          outlineColor: '#1A1528',
+        },
+      })
+      const calEntry = {
+        coreTopNorm: 0.16,
+        coreBottomNorm: 0.88,
+        pivotXNorm: 0.5,
+        source: 'ai' as const,
+        updatedAt: '2026-12-10T15:40:00.000Z',
+      }
+      store.updateProjectMetadata(proj.id, {
+        calibrations: {
+          master: calEntry,
+          anchors: { S: calEntry, W: calEntry, E: calEntry },
+          actions: { attack: { E: calEntry, W: calEntry } },
+        },
+      })
+      expect(store.loadProject(proj.id)?.calibrations?.anchors.W?.coreTopNorm).toBe(0.16)
+
+      const dummyPng = `data:image/png;base64,${PNG.sync.write(makePngChar(24, 112)).toString('base64')}`
+      // Regenerating anchor W invalidates ONLY W (keeps S, E, and actions intact!)
+      store.saveProjectAnchor(proj.id, { direction: 'W', imageDataUrl: dummyPng, skipHistory: true })
+      const afterW = store.loadProject(proj.id)!
+      expect(afterW.calibrations?.anchors.W).toBeUndefined()
+      expect(afterW.calibrations?.anchors.S).toBeDefined()
+      expect(afterW.calibrations?.anchors.E).toBeDefined()
+
+      // Updating action attack/E invalidates ONLY attack/E (keeps attack/W intact!)
+      store.saveProjectActionDir(proj.id, {
+        actionType: 'attack',
+        direction: 'E',
+        stripDataUrl: dummyPng,
+        cols: 1,
+        rows: 1,
+        frameCount: 1,
+        skipHistory: true,
+      })
+      const afterAtkE = store.loadProject(proj.id)!
+      expect(afterAtkE.calibrations?.actions.attack?.E).toBeUndefined()
+      expect(afterAtkE.calibrations?.actions.attack?.W).toBeDefined()
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })

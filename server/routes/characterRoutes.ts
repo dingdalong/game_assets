@@ -8,6 +8,7 @@ import {
   syncBibleFromBackImage,
   syncBibleFromMasterImage,
 } from '../services/characterDirector.js'
+import { calibrateSpritesWithGemini } from '../services/spriteCalibrator.js'
 import {
   editMasterConcept,
   editSingleDirectionAnchor,
@@ -46,6 +47,7 @@ import {
 } from '../storage/projectStore.js'
 import type {
   ActionType,
+  CalibrateSpritesRequest,
   CharacterBible,
   CharacterConfig,
   ChromaKeyColor,
@@ -562,6 +564,25 @@ export function createCharacterRouter(): Router {
       res.json(report)
     } catch (err) {
       const error = logApiError('POST /api/generate/qa', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/calibrate-sprites', async (req, res) => {
+    const startedAt = logApiStart('POST /api/calibrate-sprites')
+    try {
+      const body = req.body as CalibrateSpritesRequest & { models?: Partial<ModelSettings> }
+      const settings = { ...getModelSettings(), ...(body.models || {}) }
+      const result = await calibrateSpritesWithGemini(body, settings)
+      const count = Object.keys(result.calibrations).length
+      logApiDone(
+        'POST /api/calibrate-sprites',
+        startedAt,
+        `scope=${body.scope} ok=${count}/${body.items?.length ?? 0} fallback=${result.fallbackDirs.length}`
+      )
+      res.json(result)
+    } catch (err) {
+      const error = logApiError('POST /api/calibrate-sprites', startedAt, err)
       res.status(500).json({ error })
     }
   })

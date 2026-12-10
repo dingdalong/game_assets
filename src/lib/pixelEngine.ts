@@ -10,6 +10,7 @@ import {
   type DirectionMode,
   type FrameOffset,
   type PixelProcessConfig,
+  type SpriteCalibrationAnchor,
 } from '@shared/types'
 import {
   composeSpriteSheet,
@@ -118,6 +119,8 @@ export function buildProcessed8DirWalk(params: {
   fixedTargetBodyPx?: number
   /** Static processed 8-direction anchors used to fill any ungenerated directions (prevents blank cells/preview) */
   fallbackAnchors?: Partial<Record<Direction8, PixelBuffer>>
+  /** Persisted AI vision or manual ruler calibrations per direction for this action */
+  calibrationsByDir?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
   /** Skip allocating the 8xN composed master sprite sheet when only per-frame preview buffers are needed */
   skipMasterSheet?: boolean
   offsets?: Partial<Record<Direction8, FrameOffset[]>>
@@ -136,6 +139,7 @@ export function buildProcessed8DirWalk(params: {
     actionPreserveVerticalArc = false,
     fixedTargetBodyPx,
     fallbackAnchors,
+    calibrationsByDir,
     skipMasterSheet = false,
     offsets,
     manualOverrides,
@@ -176,6 +180,7 @@ export function buildProcessed8DirWalk(params: {
           actionPreserveVerticalArc,
           fixedTargetBodyPx,
           referenceAnchorsByGroup: fallbackAnchors,
+          calibrationsByGroup: calibrationsByDir,
         })
       : { frames: [] as PixelBuffer[], palette: [] as string[], scaleClamped: false }
 

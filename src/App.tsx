@@ -7,6 +7,7 @@ import {
   computeCanonicalBodyPx,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
+  createEmptyCalibrationMap,
   DEFAULT_STUDIO_ACTIONS,
   DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
@@ -22,6 +23,7 @@ import {
   stylePackToLegacyCharacterStyle,
   type ActionType,
   type CharacterBible,
+  type CharacterCalibrationMap,
   type CharacterConfig,
   type ChromaKeyColor,
   type CostMetrics,
@@ -44,6 +46,7 @@ import {
   type QAFrameReport,
   type SavedProjectSummary,
   type SceneProjectSummary,
+  type SpriteCalibrationAnchor,
   type StudioQualityTier,
   type StudioStatusResponse,
   type StyleArtRoute,
@@ -57,6 +60,7 @@ import {
   type UpscalableAssetKind,
 } from '@shared/types'
 import {
+  apiCalibrateSprites,
   apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
@@ -120,12 +124,14 @@ import {
   createPixelBuffer,
   hasNativeTransparentBorder,
   mirrorHorizontal,
+  pickCalibrationBaselineFrameIndex,
   processSpriteBatch,
   type PixelBuffer,
 } from '@/lib/pixelCore'
 import {
   buildProcessed8DirWalk,
   dataUrlToPixelBuffer,
+  pixelBufferToCanvas,
   pixelBufferToDataUrl,
   sliceDataUrlToBuffers,
 } from '@/lib/pixelEngine'
@@ -186,6 +192,7 @@ import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationC
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
 import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
+import { SpriteRulerCalibratorModal } from '@/components/SpriteRulerCalibratorModal'
 import { ConceptStage } from '@/components/ConceptStage'
 import { TurnaroundStage } from '@/components/TurnaroundStage'
 import {
@@ -348,6 +355,22 @@ export default function App() {
   >({})
   const [qaBusy, setQaBusy] = useState(false)
   const [qaReport, setQaReport] = useState<QAFrameReport | null>(null)
+  const [calibrations, setCalibrations] = useState<CharacterCalibrationMap>(() =>
+    createEmptyCalibrationMap()
+  )
+  const calibrationsRef = useRef<CharacterCalibrationMap>(calibrations)
+  calibrationsRef.current = calibrations
+  const [calibratingScope, setCalibratingScope] = useState<'master' | 'anchors' | 'action' | null>(
+    null
+  )
+  const [autoCalibrateOnGenerate, setAutoCalibrateOnGenerate] = useState<boolean>(true)
+  const autoCalibrateRef = useRef<boolean>(autoCalibrateOnGenerate)
+  autoCalibrateRef.current = autoCalibrateOnGenerate
+  const [calibratorTarget, setCalibratorTarget] = useState<{
+    scope: 'master' | 'anchors' | 'action'
+    direction: Direction8
+    actionType?: ActionType
+  } | null>(null)
 
   const [config, setConfig] = useState<CharacterConfig>(DEFAULT_CONFIG)
   const [activePresetId, setActivePresetId] = useState<string>(DEMO_PRESETS[0].id)
@@ -399,7 +422,9 @@ export default function App() {
         ? 'Gemini 4 正在看图重写一致性描述…'
         : qaBusy
           ? 'Gemini 4 正在执行 8 方向视觉质检…'
-          : null
+          : calibratingScope
+            ? 'Gemini 4 正在执行 AI 视觉定标…'
+            : null
 
   useEffect(() => {
     if (activeTaskLabel) {
@@ -732,6 +757,15 @@ export default function App() {
       }
       setActionFps({ ...CORE_STUDIO_ACTION_FPS, ...(manifest.actionFps || {}) })
       setActionOffsets({ walk: {}, idle: {}, attack: {}, ...(manifest.actionOffsets || {}) })
+      setCalibrations(
+        manifest.calibrations
+          ? {
+              master: manifest.calibrations.master,
+              anchors: manifest.calibrations.anchors || {},
+              actions: manifest.calibrations.actions || {},
+            }
+          : createEmptyCalibrationMap()
+      )
       setRawMasterBuf(masterBuf)
       setRawMasterDataUrl(masterUrl)
       setRawTurnaroundSheetUrl(turnaroundUrl)
@@ -804,6 +838,7 @@ export default function App() {
         if (wsCfg.qualityTier === 'production_2k' || wsCfg.qualityTier === 'preview_1k') {
           setQualityTier(wsCfg.qualityTier)
         }
+        setAutoCalibrateOnGenerate(wsCfg.autoCalibrateOnGenerate !== false)
         if (sceneList.length > 0) {
           const targetSceneId =
             wsCfg.lastOpenedSceneId && sceneList.some((sc) => sc.id === wsCfg.lastOpenedSceneId)
@@ -883,6 +918,7 @@ export default function App() {
             pinnedActions,
             actionFps,
             actionOffsets,
+            calibrations,
           })
           setLastSavedAt(updated.updatedAt)
           setSaveState('saved')
@@ -906,6 +942,7 @@ export default function App() {
     pinnedActions,
     actionFps,
     actionOffsets,
+    calibrations,
   ])
 
   // Decouple AI generation config (`config`) from real-time post-processing (`processConfig`):
@@ -1080,6 +1117,7 @@ export default function App() {
     }))
     setActionOffsets({ walk: {}, idle: {}, attack: {} })
     setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
+    setCalibrations(createEmptyCalibrationMap())
     setQaReport(null)
   }
 
@@ -1192,13 +1230,15 @@ export default function App() {
   )
 
   // Real-time processed South Master preview locked to canonicalBodyPx (~10ms, 0px drift vs all actions!)
+  const masterCalibration = calibrations.master || calibrations.anchors.S || null
   const processedMaster = useMemo(() => {
     if (!rawMasterBuf) return null
-    const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig, undefined, {
+    const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig, ['S'], {
       fixedTargetBodyPx: canonicalBodyPx,
+      calibrationsByGroup: masterCalibration ? { S: masterCalibration } : undefined,
     })
     return frames[0] ?? null
-  }, [rawMasterBuf, resolvedProcessConfig, canonicalBodyPx])
+  }, [rawMasterBuf, resolvedProcessConfig, canonicalBodyPx, masterCalibration])
 
   // Defer heavy Step 2/3 batch computation while sitting on Step 1 so preset clicks paint in < 15ms!
   // Compare object identity (`settledWalkRef === rawActionFrames`) so Render #1 immediately skips heavy
@@ -1256,6 +1296,7 @@ export default function App() {
 
     const { frames } = processSpriteBatch(rawList, resolvedProcessConfig, dirList, {
       fixedTargetBodyPx: canonicalBodyPx,
+      calibrationsByGroup: calibrations.anchors,
     })
     const out: Partial<Record<Direction8, PixelBuffer>> = {}
     dirList.forEach((d, idx) => {
@@ -1270,7 +1311,14 @@ export default function App() {
       }
     }
     return out
-  }, [shouldComputeDownstream, rawAnchors, anchorsEffectiveMode, resolvedProcessConfig, canonicalBodyPx])
+  }, [
+    shouldComputeDownstream,
+    rawAnchors,
+    anchorsEffectiveMode,
+    resolvedProcessConfig,
+    canonicalBodyPx,
+    calibrations.anchors,
+  ])
 
   // Guaranteed non-blank static 8-direction fallback map (falls back to South master if Step 2 not generated yet)
   const staticAnchors8Dir = useMemo(() => {
@@ -1311,6 +1359,7 @@ export default function App() {
       processConfig: walkProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
+      calibrationsByDir: calibrations.actions.walk,
       skipMasterSheet: true,
       offsets: actionOffsets.walk,
       manualOverrides: actionManualOverrides.walk,
@@ -1324,6 +1373,7 @@ export default function App() {
     resolveActionFrameCount,
     walkProcessConfig,
     canonicalBodyPx,
+    calibrations.actions.walk,
     actionOffsets.walk,
     actionManualOverrides.walk,
   ])
@@ -1340,6 +1390,7 @@ export default function App() {
       processConfig: idleProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
+      calibrationsByDir: calibrations.actions.idle,
       skipMasterSheet: true,
       offsets: actionOffsets.idle,
       manualOverrides: actionManualOverrides.idle,
@@ -1354,6 +1405,7 @@ export default function App() {
     resolveActionFrameCount,
     idleProcessConfig,
     canonicalBodyPx,
+    calibrations.actions.idle,
     actionOffsets.idle,
     actionManualOverrides.idle,
   ])
@@ -1370,6 +1422,7 @@ export default function App() {
       processConfig: attackProcessConfig,
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
+      calibrationsByDir: calibrations.actions.attack,
       skipMasterSheet: true,
       offsets: actionOffsets.attack,
       manualOverrides: actionManualOverrides.attack,
@@ -1384,6 +1437,7 @@ export default function App() {
     resolveActionFrameCount,
     attackProcessConfig,
     canonicalBodyPx,
+    calibrations.actions.attack,
     actionOffsets.attack,
     actionManualOverrides.attack,
   ])
@@ -1408,6 +1462,7 @@ export default function App() {
       actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
       fixedTargetBodyPx: canonicalBodyPx,
       fallbackAnchors: staticAnchors8Dir,
+      calibrationsByDir: calibrations.actions[activeAction],
       skipMasterSheet: true,
       offsets: actionOffsets[activeAction],
       manualOverrides: actionManualOverrides[activeAction],
@@ -1425,6 +1480,7 @@ export default function App() {
     resolveActionFrameCount,
     resolveActionProcessConfig,
     canonicalBodyPx,
+    calibrations.actions,
     actionOffsets,
     actionManualOverrides,
   ])
@@ -1548,6 +1604,7 @@ export default function App() {
                   actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
                   fixedTargetBodyPx: canonicalBodyPx,
                   fallbackAnchors: staticAnchors8Dir,
+                  calibrationsByDir: calibrations.actions[act],
                   skipMasterSheet: true,
                   offsets: actionOffsets[act],
                   manualOverrides: actionManualOverrides[act],
@@ -2027,6 +2084,248 @@ export default function App() {
     }
   }
 
+  const pixelBufferToCalibrationDataUrl = (buf: PixelBuffer, maxSide = 384): string => {
+    const src = pixelBufferToCanvas(buf)
+    if (buf.width <= maxSide && buf.height <= maxSide) {
+      return src.toDataURL('image/png')
+    }
+    const scale = maxSide / Math.max(buf.width, buf.height)
+    const w = Math.max(1, Math.round(buf.width * scale))
+    const h = Math.max(1, Math.round(buf.height * scale))
+    const c = document.createElement('canvas')
+    c.width = w
+    c.height = h
+    const ctx = c.getContext('2d')!
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(src, 0, 0, w, h)
+    return c.toDataURL('image/png')
+  }
+
+  const commitCalibrations = async (nextMap: CharacterCalibrationMap) => {
+    calibrationsRef.current = nextMap
+    setCalibrations(nextMap)
+    const projId = activeProjectIdRef.current
+    if (projId) {
+      try {
+        const updated = await apiUpdateProjectMeta(projId, { calibrations: nextMap })
+        applySavedManifestMeta(updated)
+      } catch {
+        // Debounced autosave will retry metadata persistence
+      }
+    }
+  }
+
+  const runAiCalibration = async (params: {
+    scope: 'master' | 'anchors' | 'action'
+    actionType?: ActionType
+    itemsByDir: Partial<Record<Direction8, PixelBuffer>>
+    overrideManual?: boolean
+    silentIfSkipped?: boolean
+    isAuto?: boolean
+  }): Promise<Partial<Record<Direction8, SpriteCalibrationAnchor>>> => {
+    if (demoMode) return {}
+    const {
+      scope,
+      actionType,
+      itemsByDir,
+      overrideManual = false,
+      silentIfSkipped = false,
+      isAuto = false,
+    } = params
+    const cur = calibrationsRef.current
+    const existingMap =
+      scope === 'master'
+        ? cur.master
+          ? { S: cur.master }
+          : {}
+        : scope === 'anchors'
+          ? cur.anchors || {}
+          : (actionType ? cur.actions?.[actionType] : {}) || {}
+
+    const reqItems: { direction: Direction8; imageDataUrl: string }[] = []
+    let skippedManual = 0
+    for (const dir of DIRECTIONS_8) {
+      const buf = itemsByDir[dir]
+      if (!buf) continue
+      if (!overrideManual && existingMap[dir]?.source === 'manual') {
+        skippedManual++
+        continue
+      }
+      reqItems.push({ direction: dir, imageDataUrl: pixelBufferToCalibrationDataUrl(buf, 384) })
+    }
+
+    if (reqItems.length === 0) {
+      if (!silentIfSkipped && skippedManual > 0) {
+        notify({
+          level: 'info',
+          title: '全部方向均为手动锁定标尺',
+          detail: '批量 AI 定标默认保留你的手调结果；如需重标单向请打开标尺弹窗点击「AI 重标本向」。',
+        })
+      }
+      return {}
+    }
+
+    setCalibratingScope(scope)
+    const startedAt = Date.now()
+    try {
+      const res = await apiCalibrateSprites({
+        scope,
+        actionType,
+        characterName: activeProjectName || bible?.name,
+        silhouetteHint: bible?.silhouetteSummary,
+        chromaHex,
+        items: reqItems,
+        models,
+      })
+      const latest = calibrationsRef.current
+      const next: CharacterCalibrationMap = {
+        master: latest.master,
+        anchors: { ...(latest.anchors || {}) },
+        actions: { ...(latest.actions || {}) },
+      }
+      if (scope === 'master' && res.calibrations.S) {
+        next.master = res.calibrations.S
+        if (overrideManual || next.anchors.S?.source !== 'manual') {
+          next.anchors.S = res.calibrations.S
+        }
+      } else if (scope === 'anchors') {
+        for (const [d, cal] of Object.entries(res.calibrations) as [
+          Direction8,
+          SpriteCalibrationAnchor,
+        ][]) {
+          next.anchors[d] = cal
+          if (d === 'S' && (overrideManual || next.master?.source !== 'manual')) {
+            next.master = cal
+          }
+        }
+      } else if (scope === 'action' && actionType) {
+        next.actions[actionType] = {
+          ...(next.actions[actionType] || {}),
+          ...res.calibrations,
+        }
+      }
+
+      await commitCalibrations(next)
+      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      const okCount = Object.keys(res.calibrations).length
+      const scopeLabel =
+        scope === 'master'
+          ? '正面定妆'
+          : scope === 'anchors'
+            ? '8 向锚点'
+            : `「${ACTION_LABELS_ZH[actionType || 'walk']?.split(' ')[0] || actionType}」`
+      notify({
+        level: res.fallbackDirs.length > 0 ? 'warning' : 'success',
+        title: `${isAuto ? '自动 ' : ''}AI 视觉定标完成 · ${scopeLabel}（${okCount}/${reqItems.length} 向）`,
+        detail:
+          res.fallbackDirs.length > 0
+            ? `已写入存档；${res.fallbackDirs.join('/')} 方向自动沿用本地启发式兜底，可随时手拖标尺微调。`
+            : skippedManual > 0
+              ? `已自动排除武器/特效干扰并写入存档（保留了 ${skippedManual} 个手动锁定方向）。`
+              : '已自动排除高举武器/护手/特效干扰并永久写入存档（后续调尺寸与导出均为 $0）。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.calibrations
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify({
+        level: 'warning',
+        title: `${isAuto ? '自动 ' : ''}AI 视觉定标未完成（已自动回退本地测高）`,
+        detail: `${msg}；画面与导出不受影响，也可随时手拖标尺微调 ($0)。`,
+        durationMs: Date.now() - startedAt,
+      })
+      return {}
+    } finally {
+      setCalibratingScope(null)
+    }
+  }
+
+  const handleCalibrateAllAnchors = async () => {
+    const canonicalDirs: Direction8[] =
+      config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+    const items: Partial<Record<Direction8, PixelBuffer>> = {}
+    for (const d of canonicalDirs) {
+      const buf = rawAnchors[d] || (d === 'S' ? rawMasterBuf : undefined)
+      if (buf) items[d] = buf
+    }
+    await runAiCalibration({ scope: 'anchors', itemsByDir: items })
+  }
+
+  const handleCalibrateActiveAction = async () => {
+    const rawMap = rawActionFrames[activeAction] || {}
+    const canonicalDirs: Direction8[] =
+      config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+    const items: Partial<Record<Direction8, PixelBuffer>> = {}
+    for (const d of canonicalDirs) {
+      const frames = rawMap[d]
+      if (!frames || frames.length === 0) continue
+      const baseIdx = pickCalibrationBaselineFrameIndex(frames)
+      if (frames[baseIdx]) items[d] = frames[baseIdx]
+    }
+    await runAiCalibration({ scope: 'action', actionType: activeAction, itemsByDir: items })
+  }
+
+  const handleApplyManualCalibration = (
+    target: { scope: 'master' | 'anchors' | 'action'; direction: Direction8; actionType?: ActionType },
+    nextCal: SpriteCalibrationAnchor
+  ) => {
+    const latest = calibrationsRef.current
+    const next: CharacterCalibrationMap = {
+      master: latest.master,
+      anchors: { ...(latest.anchors || {}) },
+      actions: { ...(latest.actions || {}) },
+    }
+    if (target.scope === 'master') {
+      next.master = nextCal
+      next.anchors.S = nextCal
+    } else if (target.scope === 'anchors') {
+      next.anchors[target.direction] = nextCal
+      if (target.direction === 'S') next.master = nextCal
+    } else if (target.scope === 'action' && target.actionType) {
+      next.actions[target.actionType] = {
+        ...(next.actions[target.actionType] || {}),
+        [target.direction]: nextCal,
+      }
+    }
+    void commitCalibrations(next)
+    notify({
+      level: 'success',
+      title: `已手动锁定 ${target.direction} 方向标尺 ($0)`,
+      detail: '新头顶/脚底/重心线已实时生效并落盘，批量 AI 定标也不会覆盖。',
+    })
+  }
+
+  const handleResetCalibration = (target: {
+    scope: 'master' | 'anchors' | 'action'
+    direction: Direction8
+    actionType?: ActionType
+  }) => {
+    const latest = calibrationsRef.current
+    const next: CharacterCalibrationMap = {
+      master: latest.master,
+      anchors: { ...(latest.anchors || {}) },
+      actions: { ...(latest.actions || {}) },
+    }
+    if (target.scope === 'master') {
+      delete next.master
+      delete next.anchors.S
+    } else if (target.scope === 'anchors') {
+      delete next.anchors[target.direction]
+      if (target.direction === 'S') delete next.master
+    } else if (target.scope === 'action' && target.actionType) {
+      const actCopy = { ...(next.actions[target.actionType] || {}) }
+      delete actCopy[target.direction]
+      next.actions[target.actionType] = actCopy
+    }
+    void commitCalibrations(next)
+    notify({
+      level: 'info',
+      title: `已恢复 ${target.direction} 方向为自动测高`,
+    })
+  }
+
   // --- Step 1: Generate South Master ---
   const handleGenerateMaster = async (presetId?: string) => {
     setErrorBanner(null)
@@ -2136,6 +2435,23 @@ export default function App() {
         costUsd: res.estimatedCostUsd,
         shortcut: archivedPrevious ? 'open_history' : 'open_bible',
       })
+
+      setCalibrations((prev) => {
+        const nextAnchors = { ...(prev.anchors || {}) }
+        delete nextAnchors.S
+        const cleared = { ...prev, master: undefined, anchors: nextAnchors }
+        calibrationsRef.current = cleared
+        return cleared
+      })
+      if (autoCalibrateRef.current) {
+        void runAiCalibration({
+          scope: 'master',
+          itemsByDir: { S: buf },
+          overrideManual: true,
+          silentIfSkipped: true,
+          isAuto: true,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -2286,6 +2602,23 @@ export default function App() {
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',
       })
+
+      setCalibrations((prev) => {
+        const nextAnchors = { ...(prev.anchors || {}) }
+        delete nextAnchors.S
+        const cleared = { ...prev, master: undefined, anchors: nextAnchors }
+        calibrationsRef.current = cleared
+        return cleared
+      })
+      if (autoCalibrateRef.current) {
+        void runAiCalibration({
+          scope: 'master',
+          itemsByDir: { S: buf },
+          overrideManual: true,
+          silentIfSkipped: true,
+          isAuto: true,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -2447,6 +2780,30 @@ export default function App() {
           shortcut: 'open_history',
         })
       }
+
+      setCalibrations((prev) => {
+        const nextAnchors = { ...(prev.anchors || {}) }
+        for (const d of freshDirs) delete nextAnchors[d]
+        const cleared = { ...prev, anchors: nextAnchors }
+        calibrationsRef.current = cleared
+        return cleared
+      })
+      if (autoCalibrateRef.current && freshDirs.length > 0) {
+        const calItems: Partial<Record<Direction8, PixelBuffer>> = {}
+        for (const d of freshDirs) {
+          if (nextAnchors[d]) calItems[d] = nextAnchors[d]
+        }
+        if (!calibrationsRef.current.anchors.S && (nextAnchors.S || rawMasterBuf)) {
+          calItems.S = nextAnchors.S || rawMasterBuf!
+        }
+        void runAiCalibration({
+          scope: 'anchors',
+          itemsByDir: calItems,
+          overrideManual: true,
+          silentIfSkipped: true,
+          isAuto: true,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -2532,6 +2889,27 @@ export default function App() {
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',
       })
+
+      setCalibrations((prev) => {
+        const nextAnchors = { ...(prev.anchors || {}) }
+        delete nextAnchors[dir]
+        const cleared = {
+          ...prev,
+          master: dir === 'S' ? undefined : prev.master,
+          anchors: nextAnchors,
+        }
+        calibrationsRef.current = cleared
+        return cleared
+      })
+      if (autoCalibrateRef.current) {
+        void runAiCalibration({
+          scope: 'anchors',
+          itemsByDir: { [dir]: buf },
+          overrideManual: true,
+          silentIfSkipped: true,
+          isAuto: true,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -2617,6 +2995,27 @@ export default function App() {
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',
       })
+
+      setCalibrations((prev) => {
+        const nextAnchors = { ...(prev.anchors || {}) }
+        delete nextAnchors[dir]
+        const cleared = {
+          ...prev,
+          master: dir === 'S' ? undefined : prev.master,
+          anchors: nextAnchors,
+        }
+        calibrationsRef.current = cleared
+        return cleared
+      })
+      if (autoCalibrateRef.current) {
+        void runAiCalibration({
+          scope: 'anchors',
+          itemsByDir: { [dir]: buf },
+          overrideManual: true,
+          silentIfSkipped: true,
+          isAuto: true,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -2721,6 +3120,7 @@ export default function App() {
     })
 
     const succeededDirs: Direction8[] = []
+    const succeededFramesByDir: Partial<Record<Direction8, PixelBuffer[]>> = {}
     let batchCostUsd = 0
     const errors: { dir: Direction8; msg: string }[] = []
     let fallbackNotice: string | null = null
@@ -2770,9 +3170,11 @@ export default function App() {
           }
 
           const tiles = await sliceDataUrlToBuffers(res.stripDataUrl, res.cols, res.rows)
+          const slicedFrames = tiles.slice(0, res.frameCount)
+          succeededFramesByDir[dir] = slicedFrames
           setRawActionFrames((prev) => ({
             ...prev,
-            [action]: { ...(prev[action] || {}), [dir]: tiles.slice(0, res.frameCount) },
+            [action]: { ...(prev[action] || {}), [dir]: slicedFrames },
           }))
           setActionManualOverrides((prev) => {
             const nextAct = { ...(prev[action] || {}) }
@@ -2879,6 +3281,33 @@ export default function App() {
           costUsd: batchCostUsd,
           shortcut: 'open_history',
         })
+      }
+
+      if (succeededDirs.length > 0) {
+        setCalibrations((prev) => {
+          const actCopy = { ...(prev.actions[action] || {}) }
+          for (const d of succeededDirs) delete actCopy[d]
+          const cleared = { ...prev, actions: { ...prev.actions, [action]: actCopy } }
+          calibrationsRef.current = cleared
+          return cleared
+        })
+        if (autoCalibrateRef.current) {
+          const calItems: Partial<Record<Direction8, PixelBuffer>> = {}
+          for (const d of succeededDirs) {
+            const frames = succeededFramesByDir[d]
+            if (!frames || frames.length === 0) continue
+            const baseIdx = pickCalibrationBaselineFrameIndex(frames)
+            if (frames[baseIdx]) calItems[d] = frames[baseIdx]
+          }
+          void runAiCalibration({
+            scope: 'action',
+            actionType: action,
+            itemsByDir: calItems,
+            overrideManual: true,
+            silentIfSkipped: true,
+            isAuto: true,
+          })
+        }
       }
     } finally {
       setBusy(false)
@@ -3019,6 +3448,13 @@ export default function App() {
       const nextAct = { ...(prev[activeAction] || {}) }
       delete nextAct[dir]
       return { ...prev, [activeAction]: nextAct }
+    })
+    setCalibrations((prev) => {
+      const actCopy = { ...(prev.actions[activeAction] || {}) }
+      delete actCopy[dir]
+      const cleared = { ...prev, actions: { ...prev.actions, [activeAction]: actCopy } }
+      calibrationsRef.current = cleared
+      return cleared
     })
     setActionCachedVideos((prev) => {
       const actPrev = prev[activeAction] || {}
@@ -4442,6 +4878,8 @@ export default function App() {
             worldMetrics={activeWorldMetrics}
             canonicalBodyPx={canonicalBodyPx}
             standardBodyPx={standardBodyPx}
+            masterCalibration={masterCalibration}
+            onOpenMasterCalibrator={() => setCalibratorTarget({ scope: 'master', direction: 'S' })}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
             onImageSizeChange={handleImageSizeChange}
@@ -4486,6 +4924,10 @@ export default function App() {
             onRegenerateSingleDir={handleRegenerateSingleDir}
             onEditSingleDir={handleEditSingleDir}
             onImportExternalTurnaround={handleImportExternalTurnaround}
+            anchorCalibrations={calibrations.anchors}
+            calibratingAnchors={calibratingScope === 'anchors'}
+            onCalibrateAllAnchors={handleCalibrateAllAnchors}
+            onOpenAnchorCalibrator={(dir) => setCalibratorTarget({ scope: 'anchors', direction: dir })}
             onPrevStage={() => setActiveStep('concept')}
             onNextStage={() => setActiveStep('studio')}
           />
@@ -4542,6 +4984,17 @@ export default function App() {
             standardBodyPx={standardBodyPx}
             activeScaleClamped={Boolean(processedActiveCustom.scaleClamped)}
             activeDriftMap={actionCycleDrift[activeAction] || {}}
+            activeActionCalibrations={calibrations.actions[activeAction] || {}}
+            anchorCalibrations={calibrations.anchors}
+            calibratingAction={calibratingScope === 'action'}
+            onCalibrateActiveAction={handleCalibrateActiveAction}
+            onOpenDirCalibrator={(dir, scope) =>
+              setCalibratorTarget(
+                scope === 'action'
+                  ? { scope: 'action', direction: dir, actionType: activeAction }
+                  : { scope: 'anchors', direction: dir }
+              )
+            }
             syncExportConfig={syncExportConfig}
             onSaveSyncExportConfig={handleSaveSyncExportConfig}
             onSyncExportToDisk={handleSyncExportToDisk}
@@ -4612,6 +5065,8 @@ export default function App() {
         }}
         onModelsChange={setModels}
         syncExportConfig={syncExportConfig}
+        autoCalibrateOnGenerate={autoCalibrateOnGenerate}
+        onAutoCalibrateChange={setAutoCalibrateOnGenerate}
         onSyncExportConfigSaved={(next) => {
           setSyncExportConfig(next)
           notify({
@@ -4621,6 +5076,73 @@ export default function App() {
           })
         }}
       />
+
+      {/* Universal Interactive Ruler Calibration Modal (shared across Step 1 Master, Step 2 Anchors & Step 3 Actions) */}
+      {calibratorTarget && (() => {
+        const tgt = calibratorTarget
+        let rawBuf: PixelBuffer | null = null
+        let existingCal: SpriteCalibrationAnchor | null = null
+        let modalTitle = '正面定妆'
+        let modalProcessCfg: PixelProcessConfig = resolvedProcessConfig
+        if (tgt.scope === 'master') {
+          rawBuf = rawMasterBuf || rawAnchors.S || null
+          existingCal = calibrations.master || calibrations.anchors.S || null
+          modalTitle = '正面定妆'
+        } else if (tgt.scope === 'anchors') {
+          const effDir =
+            rawAnchors[tgt.direction]
+              ? tgt.direction
+              : tgt.direction === 'S'
+                ? 'S'
+                : (MIRROR_SOURCE[tgt.direction] ?? tgt.direction)
+          rawBuf = rawAnchors[effDir] || (effDir === 'S' ? rawMasterBuf : null) || null
+          existingCal = calibrations.anchors[tgt.direction] || null
+          modalTitle = '8 方位锚点'
+        } else if (tgt.scope === 'action' && tgt.actionType) {
+          const actMap = rawActionFrames[tgt.actionType] || {}
+          const effDir =
+            (actMap[tgt.direction]?.length || 0) > 0
+              ? tgt.direction
+              : (MIRROR_SOURCE[tgt.direction] ?? tgt.direction)
+          const frames = actMap[effDir] || []
+          const baseIdx = pickCalibrationBaselineFrameIndex(frames)
+          rawBuf = frames[baseIdx] || null
+          existingCal = calibrations.actions[tgt.actionType]?.[effDir] || null
+          modalTitle = `动作·${ACTION_LABELS_ZH[tgt.actionType]?.split(' ')[0] || tgt.actionType}${effDir !== tgt.direction ? ` (源向 ${effDir})` : ''}`
+          modalProcessCfg = resolveActionProcessConfig(tgt.actionType)
+        }
+        return (
+          <SpriteRulerCalibratorModal
+            open={Boolean(calibratorTarget)}
+            title={modalTitle}
+            direction={tgt.direction}
+            rawBuffer={rawBuf}
+            chromaHex={chromaHex}
+            processConfig={modalProcessCfg}
+            fixedTargetBodyPx={canonicalBodyPx}
+            standardBodyPx={standardBodyPx}
+            existingCalibration={existingCal}
+            demoMode={demoMode}
+            aiBusy={calibratingScope !== null}
+            onRunSingleAi={
+              rawBuf
+                ? async () => {
+                    const res = await runAiCalibration({
+                      scope: tgt.scope,
+                      actionType: tgt.actionType,
+                      itemsByDir: { [tgt.direction]: rawBuf! },
+                      overrideManual: true,
+                    })
+                    return res[tgt.direction] || null
+                  }
+                : undefined
+            }
+            onApply={(nextCal) => handleApplyManualCalibration(tgt, nextCal)}
+            onResetToAuto={() => handleResetCalibration(tgt)}
+            onClose={() => setCalibratorTarget(null)}
+          />
+        )
+      })()}
 
       {/* Floating Toast Tips (Top-Layer popover="manual") */}
       <ToastStack

@@ -14,6 +14,7 @@ import {
   resolveActionCanvasScale,
   resolveWorldMetrics,
   type ActionType,
+  type CharacterCalibrationMap,
   type CharacterConfig,
   type ChromaKeyColor,
   type Direction8,
@@ -101,6 +102,7 @@ export function buildPlayableCharacterRuntime(params: {
   actionManualOverrides?: Partial<
     Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
   >
+  calibrations?: CharacterCalibrationMap
 }): PlayableCharacterRuntime {
   const {
     projectId,
@@ -115,6 +117,7 @@ export function buildPlayableCharacterRuntime(params: {
     actionFps = {},
     actionOffsets = {},
     actionManualOverrides = {},
+    calibrations,
   } = params
 
   const resolvedProcess: PixelProcessConfig = {
@@ -133,9 +136,11 @@ export function buildPlayableCharacterRuntime(params: {
     heightScale
   )
 
+  const masterCal = calibrations?.master || calibrations?.anchors?.S
   const processedMaster = rawMasterBuf
-    ? (processSpriteBatch([rawMasterBuf], resolvedProcess, undefined, {
+    ? (processSpriteBatch([rawMasterBuf], resolvedProcess, ['S'], {
         fixedTargetBodyPx: canonicalBodyPx,
+        calibrationsByGroup: masterCal ? { S: masterCal } : undefined,
       }).frames[0] ?? null)
     : null
 
@@ -160,6 +165,7 @@ export function buildPlayableCharacterRuntime(params: {
   if (rawAnchorList.length > 0) {
     const { frames } = processSpriteBatch(rawAnchorList, resolvedProcess, dirList, {
       fixedTargetBodyPx: canonicalBodyPx,
+      calibrationsByGroup: calibrations?.anchors,
     })
     dirList.forEach((d, idx) => {
       processedAnchors[d] = frames[idx]
@@ -214,6 +220,7 @@ export function buildPlayableCharacterRuntime(params: {
           processConfig: stateProcess,
           fixedTargetBodyPx: canonicalBodyPx,
           fallbackAnchors: staticAnchors8Dir,
+          calibrationsByDir: calibrations?.actions?.[state],
           skipMasterSheet: true,
           offsets: actionOffsets[state],
           manualOverrides: actionManualOverrides[state],
@@ -508,6 +515,7 @@ export async function loadSavedCharacterRuntime(
     actionFps: manifest.actionFps,
     actionOffsets: manifest.actionOffsets,
     actionManualOverrides: rawOverrides,
+    calibrations: manifest.calibrations,
   })
 
   runtimeCache.set(exactKey, runtime)

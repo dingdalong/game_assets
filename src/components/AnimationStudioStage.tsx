@@ -73,6 +73,7 @@ import {
   type MotionRenderStyle,
   type PixelProcessConfig,
   type QAFrameReport,
+  type SpriteCalibrationAnchor,
   type SyncExportConfig,
   type SyncExportResult,
   type WalkFrameCount,
@@ -192,6 +193,13 @@ interface AnimationStudioStageProps {
   activeScaleClamped?: boolean
   /** Latest measured maxSilhouetteDrift per direction for active action (micro-motion stability readout) */
   activeDriftMap?: Partial<Record<Direction8, number>>
+  /** Persisted calibrations for active action's directions (AI vision or manual) */
+  activeActionCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  /** Persisted calibrations for static 8-dir anchors (used when clicking calibrate on an ungenerated fallback dir) */
+  anchorCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  calibratingAction?: boolean
+  onCalibrateActiveAction?: () => Promise<void>
+  onOpenDirCalibrator?: (dir: Direction8, scope: 'action' | 'anchors') => void
   syncExportConfig: SyncExportConfig
   onSaveSyncExportConfig: (next: SyncExportConfig) => Promise<void>
   onSyncExportToDisk: (override?: SyncExportConfig) => Promise<SyncExportResult | null>
@@ -482,6 +490,11 @@ export function AnimationStudioStage({
   standardBodyPx,
   activeScaleClamped = false,
   activeDriftMap = {},
+  activeActionCalibrations = {},
+  anchorCalibrations = {},
+  calibratingAction = false,
+  onCalibrateActiveAction,
+  onOpenDirCalibrator,
   syncExportConfig,
   onSaveSyncExportConfig,
   onSyncExportToDisk,
@@ -1740,8 +1753,8 @@ export function AnimationStudioStage({
           </div>
         </div>
 
-        {/* Action-Specific Fidelity & Canvas Controls (Micro-Idle Restraint + Wide Attack 1.5x Canvas) */}
-        {(activeAmplitudeTier === 'micro' || isWideAttackCandidate) && (
+        {/* Action-Specific Fidelity, Canvas & Visual Calibration Controls */}
+        {(activeAmplitudeTier === 'micro' || isWideAttackCandidate || activeActionHasFrames) && (
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800/70 pt-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-3">
               {activeAmplitudeTier === 'micro' && (
@@ -1838,6 +1851,48 @@ export function AnimationStudioStage({
                         : `检测到长武器/刀光仍触边，建议切 2× 超宽画布保住 ${effectiveBodyPx}px 人物原高`}
                     </span>
                   )}
+                </div>
+              )}
+
+              {onCalibrateActiveAction && activeActionHasFrames && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const readyDirs = canonicalDirs.filter((d) => readyCanonicalSet.has(d))
+                    const calCount = readyDirs.filter((d) => Boolean(activeActionCalibrations[d])).length
+                    const manCount = readyDirs.filter(
+                      (d) => activeActionCalibrations[d]?.source === 'manual'
+                    ).length
+                    return (
+                      <button
+                        type="button"
+                        disabled={busy || calibratingAction || demoMode}
+                        onClick={() => void onCalibrateActiveAction()}
+                        title={
+                          demoMode
+                            ? '当前为演示/离线模式，可直接开启下方「身高标尺」手拖微调 ($0)'
+                            : `一次性拼图调用 Gemini 4 校准「${actionLabelShort}」全部已生成方向的基准站姿身高与重心（同向 8 帧共享锁高倍率，保留已手动锁定方向；约 $0.002）`
+                        }
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          calCount > 0
+                            ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                            : 'border-cyan-500/40 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20'
+                        }`}
+                      >
+                        {calibratingAction ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span className="tabular-nums">
+                          {calibratingAction
+                            ? 'AI 定标中…'
+                            : calCount > 0
+                              ? `AI 视觉定标 ${calCount}/${readyDirs.length}${manCount > 0 ? ` (手${manCount})` : ''}`
+                              : `AI 校准${actionLabelShort}身高 (~$0.002)`}
+                        </span>
+                      </button>
+                    )
+                  })()}
                 </div>
               )}
             </div>
@@ -3103,6 +3158,35 @@ export function AnimationStudioStage({
                         <span>身高标尺 (0.0H/1.0H)</span>
                       </span>
                     </label>
+                    {onOpenDirCalibrator && (
+                      (() => {
+                        const isDirAnimated = activeAnimatedSet.has(currentDir)
+                        const effectiveScope: 'action' | 'anchors' = isDirAnimated ? 'action' : 'anchors'
+                        const existingCal = isDirAnimated
+                          ? activeActionCalibrations[currentDir]
+                          : anchorCalibrations[currentDir]
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDirCalibrator(currentDir, effectiveScope)}
+                            title={`打开 ${currentDir} 方向标尺微调弹窗（当前调整：${isDirAnimated ? `${actionLabelShort}动作基准帧` : '静态 8 向锚点'}；$0 手拖头顶/脚底/中轴线）`}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                              existingCal
+                                ? existingCal.source === 'manual'
+                                  ? 'border-amber-400/55 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                                  : 'border-emerald-400/45 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                                : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                            }`}
+                          >
+                            <Ruler className="h-3 w-3" aria-hidden="true" />
+                            <span>
+                              微调 {currentDir} 标尺 ($0)
+                              {existingCal ? (existingCal.source === 'manual' ? ' · 手' : ' · AI') : ''}
+                            </span>
+                          </button>
+                        )
+                      })()
+                    )}
                   </div>
                 </div>
               )}
