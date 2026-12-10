@@ -9,6 +9,7 @@ import {
   createPixelBuffer,
   getOpaqueBBox,
   hexToRgb,
+  matchGroupFramesToAnchorColor,
   measureCoreBodySpan,
   mirrorHorizontal,
   processSpriteBatch,
@@ -3840,5 +3841,96 @@ Frame Time: 0.1
     expect(bbox2x!.width).toBeGreaterThan(330)
     expect(bbox2x!.minX).toBeGreaterThan(2)
     expect(bbox2x!.maxX).toBeLessThan(509)
+  })
+
+  it('measureCoreBodySpan ignores overhead broad spearheads & crossguards, and matchGroupFramesToAnchorColor restores MP4 dullness without outline washout', () => {
+    // 1. Slim side-profile character (torso 96px wide, head crown y=100, boots y=440 -> real height 340px)
+    //    holding an upright spear with a wide 28px diamond spearhead (y=25..78) AND a wide 80px crossguard (y=78..88) above head!
+    const makeSideProfile = (withOverheadSpear: boolean) => {
+      const b = createPixelBuffer(512, 512)
+      // Head dome tapering upward from y=140 (68px wide) to y=100 (28px wide)
+      for (let y = 100; y <= 140; y++) {
+        const halfW = Math.round(14 + ((y - 100) / 40) * 20)
+        fillRect(b, 260 - halfW, y, halfW * 2, 1, '#E6B87A')
+      }
+      // Solid torso + armor + legs from y=141..440 (96px wide centered at x=260)
+      fillRect(b, 212, 141, 96, 300, '#C8D0DC')
+      if (withOverheadSpear) {
+        // Upright shaft at x=196..202
+        fillRect(b, 196, 85, 6, 320, '#94A3B8')
+        // Wide diamond spearhead at y=25..76 reaching 28px width (exceeds legacy 25% threshold on slim side profile!)
+        for (let y = 25; y <= 76; y++) {
+          const halfW = Math.max(1, Math.round(14 - Math.abs(y - 62) * 0.45))
+          fillRect(b, 199 - halfW, y, halfW * 2, 1, '#38BDF8')
+        }
+        // Wide ornate horizontal crossguard right above the head (y=80..88, 76px wide overlapping body column!)
+        fillRect(b, 224, 80, 76, 9, '#F5C14C')
+      }
+      return b
+    }
+
+    const plainSpan = measureCoreBodySpan(makeSideProfile(false))
+    const spearSpan = measureCoreBodySpan(makeSideProfile(true))
+    expect(plainSpan).not.toBeNull()
+    expect(spearSpan).not.toBeNull()
+    // True crown is y=100; overhead diamond spearhead (y=25..76) and crossguard (y=80..88) MUST be ignored!
+    expect(plainSpan!.coreMinY).toBeGreaterThanOrEqual(99)
+    expect(plainSpan!.coreMinY).toBeLessThanOrEqual(103)
+    expect(Math.abs(spearSpan!.coreMinY - plainSpan!.coreMinY)).toBeLessThanOrEqual(2)
+    expect(Math.abs(spearSpan!.bodyHeight - plainSpan!.bodyHeight)).toBeLessThanOrEqual(2)
+
+    // 2. Anchor color matching: vibrant NB3 anchor vs slightly dull/grayish MP4 video frames + bright VFX peak frame
+    const makeCharColors = (
+      cape: string,
+      hair: string,
+      silver: string,
+      outline: string,
+      withGiantVfx = false
+    ) => {
+      const b = createPixelBuffer(128, 128)
+      fillRect(b, 30, 20, 68, 88, outline)
+      fillRect(b, 34, 24, 60, 20, hair)
+      fillRect(b, 34, 44, 60, 30, silver)
+      fillRect(b, 34, 74, 60, 30, cape)
+      if (withGiantVfx) {
+        // Huge glowing cyan slash VFX added outside the body on peak attack frame
+        fillRect(b, 98, 12, 26, 96, '#7DF9FF')
+      }
+      return b
+    }
+
+    const nb3Anchor = makeCharColors('#962834', '#D6AA6E', '#C5CAD4', '#0A0A0E')
+    const mp4Calm0 = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E')
+    const mp4Calm1 = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E')
+    const mp4PeakVfx = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E', true)
+
+    const matched = matchGroupFramesToAnchorColor([mp4Calm0, mp4Calm1, mp4PeakVfx], nb3Anchor)
+    expect(matched).toHaveLength(3)
+
+    const samplePx = (buf: ReturnType<typeof createPixelBuffer>, x: number, y: number) => {
+      const p = (y * buf.width + x) * 4
+      return [buf.data[p], buf.data[p + 1], buf.data[p + 2]]
+    }
+    const distRgb = (a: number[], b: number[]) =>
+      Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    // Crimson cape, golden hair, and cool silver armor all move closer to the NB3 anchor
+    const targetCape = samplePx(nb3Anchor, 60, 88)
+    const beforeCape = samplePx(mp4Calm0, 60, 88)
+    const afterCape = samplePx(matched[0], 60, 88)
+    expect(distRgb(afterCape, targetCape)).toBeLessThan(distRgb(beforeCape, targetCape) * 0.65)
+
+    const targetSilver = samplePx(nb3Anchor, 60, 58)
+    const beforeSilver = samplePx(mp4Calm0, 60, 58)
+    const afterSilver = samplePx(matched[0], 60, 58)
+    expect(distRgb(afterSilver, targetSilver)).toBeLessThan(distRgb(beforeSilver, targetSilver) * 0.65)
+
+    // Deep dark ink outline stays crisp and dark (protected from milky washout)
+    const afterOutline = samplePx(matched[0], 31, 58)
+    expect(Math.max(...afterOutline)).toBeLessThan(24)
+
+    // Peak VFX frame receives the EXACT same torso color as calm frame 0 (0% frame-to-frame color flicker!)
+    expect(samplePx(matched[2], 60, 88)).toEqual(afterCape)
+    expect(samplePx(matched[2], 60, 58)).toEqual(afterSilver)
   })
 })

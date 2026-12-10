@@ -624,15 +624,36 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
   if (!totalBBox) return null
 
   const { width: w, data } = buf
-  const rowCounts = new Int32Array(totalBBox.height)
+  const h = totalBBox.height
+  const rowCounts = new Int32Array(h)
+  const rowMaxRun = new Int32Array(h)
+  const rowMaxRunCenter = new Float32Array(h)
   let maxRowWidth = 0
 
-  for (let y = totalBBox.minY; y <= totalBBox.maxY; y++) {
+  for (let i = 0; i < h; i++) {
+    const y = totalBBox.minY + i
+    const rowOff = y * w
     let cnt = 0
+    let bestRun = 0
+    let bestStart = totalBBox.minX
+    let cur = 0
+    let curStart = totalBBox.minX
     for (let x = totalBBox.minX; x <= totalBBox.maxX; x++) {
-      if (data[(y * w + x) * 4 + 3] >= alphaThreshold) cnt++
+      if (data[(rowOff + x) * 4 + 3] >= alphaThreshold) {
+        cnt++
+        if (cur === 0) curStart = x
+        cur++
+        if (cur > bestRun) {
+          bestRun = cur
+          bestStart = curStart
+        }
+      } else {
+        cur = 0
+      }
     }
-    rowCounts[y - totalBBox.minY] = cnt
+    rowCounts[i] = cnt
+    rowMaxRun[i] = bestRun
+    rowMaxRunCenter[i] = bestRun > 0 ? bestStart + bestRun / 2 : 0
     if (cnt > maxRowWidth) maxRowWidth = cnt
   }
 
@@ -648,9 +669,9 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
 
   // Use 55th-percentile non-zero row width as the robust body-width reference instead of raw maxRowWidth:
   // immune to both thin upright spears/sparkles (bottom tail) AND ultra-wide horizontal attack thrusts /
-  // billowing capes / crescent slash VFX (top outlier tail) that would otherwise raise headThr above the head!
+  // billowing capes / crescent slash VFX (top outlier tail) that would otherwise raise thresholds above the head!
   const nonZeroWidths: number[] = []
-  for (let i = 0; i < rowCounts.length; i++) {
+  for (let i = 0; i < h; i++) {
     if (rowCounts[i] > 0) nonZeroWidths.push(rowCounts[i])
   }
   nonZeroWidths.sort((a, b) => a - b)
@@ -659,13 +680,92 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
       ? nonZeroWidths[Math.min(nonZeroWidths.length - 1, Math.floor(nonZeroWidths.length * 0.55))]
       : maxRowWidth
 
-  // Top-down: find first sustained row >= 25% of reference body width (skips thin spear/staff shafts)
-  const headThr = Math.max(3, Math.floor(refRowWidth * 0.25))
-  let coreMinY = totalBBox.minY
-  for (let i = 0; i < rowCounts.length - 1; i++) {
-    if (rowCounts[i] >= headThr && rowCounts[i + 1] >= headThr) {
-      coreMinY = totalBBox.minY + i
+  // Estimate the character's torso horizontal axis & contiguous body width from the middle-lower band [35%..75%]
+  const midStart = Math.floor(h * 0.35)
+  const midEnd = Math.min(h - 1, Math.floor(h * 0.75))
+  const midWidths: number[] = []
+  const midCenters: number[] = []
+  for (let i = midStart; i <= midEnd; i++) {
+    if (rowMaxRun[i] > 0) {
+      midWidths.push(rowMaxRun[i])
+      midCenters.push(rowMaxRunCenter[i])
+    }
+  }
+  midWidths.sort((a, b) => a - b)
+  midCenters.sort((a, b) => a - b)
+  const torsoW =
+    midWidths.length > 0 ? midWidths[Math.floor(midWidths.length * 0.5)] : refRowWidth
+  const torsoCx =
+    midCenters.length > 0
+      ? midCenters[Math.floor(midCenters.length * 0.5)]
+      : totalBBox.minX + totalBBox.width / 2
+
+  // Measure longest contiguous horizontal run inside the body-axis corridor [torsoCx - 0.72*torsoW, torsoCx + 0.72*torsoW].
+  // This naturally excludes off-axis vertical spears/halberds/axes raised beside the head AND prevents thin shafts + gaps
+  // from summing into a fake head width!
+  const corrMinX = Math.max(totalBBox.minX, Math.floor(torsoCx - torsoW * 0.72))
+  const corrMaxX = Math.min(totalBBox.maxX, Math.ceil(torsoCx + torsoW * 0.72))
+  const corrRun = new Int32Array(h)
+  for (let i = 0; i < h; i++) {
+    const rowOff = (totalBBox.minY + i) * w
+    let best = 0
+    let cur = 0
+    for (let x = corrMinX; x <= corrMaxX; x++) {
+      if (data[(rowOff + x) * 4 + 3] >= alphaThreshold) {
+        cur++
+        if (cur > best) best = cur
+      } else {
+        cur = 0
+      }
+    }
+    corrRun[i] = best
+  }
+
+  // Locate the real head mass: a sustained contiguous span >= 42% of torsoW over >= 5.5% of total height.
+  // Rejects both thin upright spearheads (never wide enough) and wide horizontal crossguards/axe blades (never tall enough!).
+  const sustainRows = Math.max(2, Math.round(h * 0.055))
+  const headMassThr = Math.max(3, Math.floor(torsoW * 0.42))
+  const crownEdgeThr = Math.max(2, Math.floor(torsoW * 0.16))
+  const swellTol = Math.max(3, Math.round(torsoW * 0.06))
+
+  let solidHeadIdx = -1
+  for (let i = 0; i <= h - sustainRows; i++) {
+    let ok = true
+    for (let k = 0; k < sustainRows; k++) {
+      if (corrRun[i + k] < headMassThr) {
+        ok = false
+        break
+      }
+    }
+    if (ok) {
+      solidHeadIdx = i
       break
+    }
+  }
+
+  let coreMinY = totalBBox.minY
+  if (solidHeadIdx >= 0) {
+    // Walk upward from solidHeadIdx to the true hair/helmet crown:
+    // stop as soon as width tapers below crownEdgeThr OR swells wider again after pinching narrower
+    // (a real head dome tapers monotonically upward; swelling wider indicates an overhanging weapon crossguard/blade!).
+    let crownIdx = solidHeadIdx
+    let minWidthSeen = corrRun[solidHeadIdx]
+    for (let i = solidHeadIdx - 1; i >= 0; i--) {
+      const rw = corrRun[i]
+      if (rw < crownEdgeThr) break
+      if (rw > minWidthSeen + swellTol) break
+      if (rw < minWidthSeen) minWidthSeen = rw
+      crownIdx = i
+    }
+    coreMinY = totalBBox.minY + crownIdx
+  } else {
+    // Fallback for tiny or unusual silhouettes: 2-row P55 threshold scan
+    const headThr = Math.max(3, Math.floor(refRowWidth * 0.25))
+    for (let i = 0; i < h - 1; i++) {
+      if (rowCounts[i] >= headThr && rowCounts[i + 1] >= headThr) {
+        coreMinY = totalBBox.minY + i
+        break
+      }
     }
   }
 
@@ -673,7 +773,7 @@ export function measureCoreBodySpan(buf: PixelBuffer, alphaThreshold = 128): Cor
   // below boots while always catching a single planted boot during high-knee front/back strides)
   const footThr = Math.max(2, Math.floor(refRowWidth * 0.07))
   let coreMaxY = totalBBox.maxY
-  for (let i = rowCounts.length - 1; i >= 1; i--) {
+  for (let i = h - 1; i >= 1; i--) {
     if (rowCounts[i] >= footThr && rowCounts[i - 1] >= footThr) {
       coreMaxY = totalBBox.minY + i
       break
@@ -1749,10 +1849,184 @@ export function composeSpriteSheet(rows: PixelBuffer[][]): PixelBuffer {
   return sheet
 }
 
+interface InteriorRgbStats {
+  n: number
+  sR: number
+  sG: number
+  sB: number
+  qR: number
+  qG: number
+  qB: number
+  sChroma: number
+}
+
+function computeInteriorRgbStats(buf: PixelBuffer): InteriorRgbStats | null {
+  const { width: w, height: h, data: d } = buf
+  if (w < 4 || h < 4) return null
+  let n = 0
+  let sR = 0
+  let sG = 0
+  let sB = 0
+  let qR = 0
+  let qG = 0
+  let qB = 0
+  let sChroma = 0
+  for (let y = 1; y < h - 1; y++) {
+    const rowOff = y * w
+    for (let x = 1; x < w - 1; x++) {
+      const idx = rowOff + x
+      const i = idx * 4
+      if (d[i + 3] < 245) continue
+      // Strictly interior opaque pixels (all 4 orthogonal neighbors opaque -> zero edge AA / chroma fringe bias)
+      if (
+        d[(idx - w) * 4 + 3] < 245 ||
+        d[(idx + w) * 4 + 3] < 245 ||
+        d[(idx - 1) * 4 + 3] < 245 ||
+        d[(idx + 1) * 4 + 3] < 245
+      ) {
+        continue
+      }
+      const r = d[i]
+      const g = d[i + 1]
+      const b = d[i + 2]
+      // Skip pure white-out glowing VFX core pixels so attack flashes never skew outfit color statistics
+      if (r > 248 && g > 248 && b > 248) continue
+      n++
+      sR += r
+      sG += g
+      sB += b
+      qR += r * r
+      qG += g * g
+      qB += b * b
+      const mx = r > g ? (r > b ? r : b) : g > b ? g : b
+      const mn = r < g ? (r < b ? r : b) : g < b ? g : b
+      sChroma += mx - mn
+    }
+  }
+  if (n < 32) return null
+  return { n, sR, sG, sB, qR, qG, qB, sChroma }
+}
+
+/**
+ * Harmonize a direction group's chroma-keyed video/action frames to its corresponding static 8-dir
+ * NB3 anchor using one shared per-direction bounded Reinhard RGB + chroma-saturation transfer
+ * ($0 local, 0% frame flicker):
+ * - Fits on the calmest (smallest-area) 1-2 frames in the group so huge glowing attack slash VFX never skew the fit;
+ * - Clamps gain `[0.86..1.18]`, shift `[-18..+18]`, chroma `[0.92..1.18]`, and preserves deep ink outlines (`lum < 14`).
+ */
+export function matchGroupFramesToAnchorColor(
+  frames: PixelBuffer[],
+  refAnchor: PixelBuffer,
+  strength = 0.88
+): PixelBuffer[] {
+  if (frames.length === 0 || strength <= 0) return frames
+  const targetStats = computeInteriorRgbStats(refAnchor)
+  if (!targetStats) return frames
+
+  const perFrameStats: { idx: number; st: InteriorRgbStats }[] = []
+  for (let i = 0; i < frames.length; i++) {
+    const st = computeInteriorRgbStats(frames[i])
+    if (st) perFrameStats.push({ idx: i, st })
+  }
+  if (perFrameStats.length === 0) return frames
+
+  // Pick up to the 2 calmest (smallest opaque interior area) frames to avoid attack/spell VFX bursts skewing outfit color
+  perFrameStats.sort((a, b) => a.st.n - b.st.n)
+  const chosen = perFrameStats.slice(0, Math.min(2, perFrameStats.length))
+  let sN = 0
+  let sR = 0
+  let sG = 0
+  let sB = 0
+  let qR = 0
+  let qG = 0
+  let qB = 0
+  let sChroma = 0
+  for (const item of chosen) {
+    sN += item.st.n
+    sR += item.st.sR
+    sG += item.st.sG
+    sB += item.st.sB
+    qR += item.st.qR
+    qG += item.st.qG
+    qB += item.st.qB
+    sChroma += item.st.sChroma
+  }
+  if (sN < 32) return frames
+
+  const smR = sR / sN
+  const smG = sG / sN
+  const smB = sB / sN
+  const sStdR = Math.sqrt(Math.max(4, qR / sN - smR * smR))
+  const sStdG = Math.sqrt(Math.max(4, qG / sN - smG * smG))
+  const sStdB = Math.sqrt(Math.max(4, qB / sN - smB * smB))
+  const sMeanChroma = sChroma / sN
+
+  const tmR = targetStats.sR / targetStats.n
+  const tmG = targetStats.sG / targetStats.n
+  const tmB = targetStats.sB / targetStats.n
+  const tStdR = Math.sqrt(Math.max(4, targetStats.qR / targetStats.n - tmR * tmR))
+  const tStdG = Math.sqrt(Math.max(4, targetStats.qG / targetStats.n - tmG * tmG))
+  const tStdB = Math.sqrt(Math.max(4, targetStats.qB / targetStats.n - tmB * tmB))
+  const tMeanChroma = targetStats.sChroma / targetStats.n
+
+  // Fast no-op when source already matches reference within negligible rounding tolerance
+  if (
+    Math.abs(tmR - smR) < 1.0 &&
+    Math.abs(tmG - smG) < 1.0 &&
+    Math.abs(tmB - smB) < 1.0 &&
+    Math.abs(tStdR / sStdR - 1) < 0.015 &&
+    Math.abs(tStdG / sStdG - 1) < 0.015 &&
+    Math.abs(tStdB / sStdB - 1) < 0.015 &&
+    Math.abs(tMeanChroma - sMeanChroma) < 1.5
+  ) {
+    return frames
+  }
+
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
+  const gR = 1 + (clamp(tStdR / sStdR, 0.86, 1.18) - 1) * strength
+  const gG = 1 + (clamp(tStdG / sStdG, 0.86, 1.18) - 1) * strength
+  const gB = 1 + (clamp(tStdB / sStdB, 0.86, 1.18) - 1) * strength
+  const shR = clamp(tmR - smR, -18, 18) * strength
+  const shG = clamp(tmG - smG, -18, 18) * strength
+  const shB = clamp(tmB - smB, -18, 18) * strength
+  const avgGain = (gR + gG + gB) / 3
+  const rawSatRatio =
+    sMeanChroma >= 8 && tMeanChroma >= 8 ? tMeanChroma / (sMeanChroma * avgGain) : 1
+  const satGain = 1 + (clamp(rawSatRatio, 0.92, 1.18) - 1) * strength
+
+  return frames.map((src) => {
+    const out = clonePixelBuffer(src)
+    const d = out.data
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue
+      const r0 = d[i]
+      const g0 = d[i + 1]
+      const b0 = d[i + 2]
+      const lum0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+      // Protect deep dark ink outlines (lum < 14) from lifting/washing out while applying full color restoration to midtones & highlights
+      const shiftWeight = clamp((lum0 - 14) / 36, 0.15, 1.0)
+      let r = (r0 - smR) * gR + smR + shR * shiftWeight
+      let g = (g0 - smG) * gG + smG + shG * shiftWeight
+      let b = (b0 - smB) * gB + smB + shB * shiftWeight
+      if (Math.abs(satGain - 1) > 0.005) {
+        const lum1 = 0.299 * r + 0.587 * g + 0.114 * b
+        r = lum1 + (r - lum1) * satGain
+        g = lum1 + (g - lum1) * satGain
+        b = lum1 + (b - lum1) * satGain
+      }
+      d[i] = r <= 0 ? 0 : r >= 255 ? 255 : Math.round(r)
+      d[i + 1] = g <= 0 ? 0 : g >= 255 ? 255 : Math.round(g)
+      d[i + 2] = b <= 0 ? 0 : b >= 255 ? 255 : Math.round(b)
+    }
+    return out
+  })
+}
+
 /**
  * Full batch true-pixel pipeline across a collection of raw frames:
- * chroma removal + AA fringe peel -> per-direction core body-height normalization ->
- * logical grid quantization & foot lock -> optional global palette lock -> optional crisp 1px outline.
+ * chroma removal + AA fringe peel -> optional per-direction anchor color matching ->
+ * per-direction core body-height normalization -> logical grid quantization & foot lock ->
+ * optional global palette lock -> optional crisp 1px outline.
  *
  * Passing `groupIds` (e.g. direction name per frame) normalizes EACH direction's median core
  * body height to the exact same target height while preserving intra-direction walk bob!
@@ -1768,6 +2042,11 @@ export function processSpriteBatch(
      * Guarantees Master, 8-Dir Anchors, Walk, Idle, Attack, Jump, and custom actions share identical character height.
      */
     fixedTargetBodyPx?: number
+    /**
+     * Optional static reference anchor per groupId (e.g. NB3 8-direction anchors) used to eliminate
+     * Omni MP4 video desaturation/color drift relative to native transparent PNG art when `matchAnchorColor !== false`.
+     */
+    referenceAnchorsByGroup?: Partial<Record<string, PixelBuffer>>
   }
 ): { frames: PixelBuffer[]; palette: string[]; scaleClamped?: boolean } {
   const isHdSmooth = config.outputMode === 'hd_smooth'
@@ -2053,6 +2332,29 @@ export function processSpriteBatch(
       anchorSrcY,
     })
   })
+
+  // 3b. Optional per-direction anchor color matching ($0 local Reinhard transfer, apples-to-apples at output pixel scale):
+  // restores Omni MP4 video brightness/saturation/cool-silver sheen back to the crisp NB3 8-dir anchor palette
+  // so static fallback directions and animated video directions blend seamlessly with zero color pop!
+  if (config.matchAnchorColor !== false && opts?.referenceAnchorsByGroup) {
+    const refs = opts.referenceAnchorsByGroup
+    const groupIndices = new Map<string, number[]>()
+    for (let i = 0; i < quantized.length; i++) {
+      const gid = groupIds?.[i] ?? '__all__'
+      const list = groupIndices.get(gid)
+      if (list) list.push(i)
+      else groupIndices.set(gid, [i])
+    }
+    for (const [gid, indices] of groupIndices.entries()) {
+      const refAnchor = refs[gid] || refs.S
+      if (!refAnchor) continue
+      const groupBufs = indices.map((idx) => quantized[idx])
+      const harmonized = matchGroupFramesToAnchorColor(groupBufs, refAnchor)
+      indices.forEach((flatIdx, k) => {
+        quantized[flatIdx] = harmonized[k]
+      })
+    }
+  }
 
   // 4. Optional shared global palette lock across every direction & frame (pixel mode only)
   let palette: string[] = []

@@ -457,6 +457,8 @@ export interface PixelProcessConfig {
   chromaTolerance: number
   /** Despill strength for removing magenta/green halo on outline edges (0-100) */
   despillStrength: number
+  /** Auto-match action/video RGB contrast & saturation to each direction's 8-dir NB3 anchor ($0 local Reinhard transfer, default true) */
+  matchAnchorColor?: boolean
   /** Downsample high-res AI output into crisp logical pixel grid */
   quantizeToGrid: boolean
   /** Target pixel sprite canvas size */

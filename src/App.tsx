@@ -230,6 +230,7 @@ const DEFAULT_PROCESS_CONFIG: PixelProcessConfig = {
   chromaHex: 'auto',
   chromaTolerance: 72,
   despillStrength: 65,
+  matchAnchorColor: true,
   quantizeToGrid: true,
   targetSize: DEMO_PRESETS[0].recommendedSize,
   sampleMethod: 'majority',

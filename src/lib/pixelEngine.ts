@@ -175,6 +175,7 @@ export function buildProcessed8DirWalk(params: {
       ? processSpriteBatch(flatRaw, processConfig, groupIds, {
           actionPreserveVerticalArc,
           fixedTargetBodyPx,
+          referenceAnchorsByGroup: fallbackAnchors,
         })
       : { frames: [] as PixelBuffer[], palette: [] as string[], scaleClamped: false }
 

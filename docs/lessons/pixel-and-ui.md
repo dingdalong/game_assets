@@ -77,3 +77,11 @@ Verified · Seen: 1× (2026-12-10)
 Omni 1.2 Flash 返回的 `16:9` 视频（`1280×720`）中，长枪突刺或宽幅弯月刀光常伸出中央 `720×720` 方框外（左右各有近 `200px` 完整绿幕余量）；若后端 `decodeVideoToSquareFrames` 或前端 `videoFrameExtractor.ts` 硬做 `crop=ih:ih:(iw-ih)/2:0`，会直接一刀切掉枪尖与刀光（且后端 `stitchPngFramesHorizontal` 若未跟进 `768px` 会二次邻近缩糊）。同时，在水平宽武器/刀光帧上，单个峰值行的 `maxRowWidth` 会暴涨至躯干宽的 3 倍以上，导致 `measureCoreBodySpan` 的 `headThr = maxRowWidth * 0.25` 高于角色头宽、跳过整个头部并把人物高度误放大 +33%。正确做法：前后端视频抽帧均先快探全片前景水平跨度，超出中央方框时自动扩宽对称方框至全宽并用首帧四角实采绿幕色上下补齐成 `768×768` 正方形（`stitchPngFramesHorizontal` 同步保持 `768px`），`measureCoreBodySpan` 改用非零行宽第 55 百分位（P55）作为稳健躯干参考宽，宽幅动作提供 `1× / 1.5× / 2×` 画布（攻击默认 `1.5×`，导出元数据 Godot `.tres` / Atlas JSON 按单动作真实 `frameSize` 写入），改动后需通过宽武器 16:9 自适应抽帧与 `2×` 锁高单测并在真机 `$0` 重抽现有 MP4 验证无裁切。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-019"></a>
+
+### L-019 测高须按躯干中轴走廊与「持续头块 + 防膨胀回溯」过滤头顶宽枪头/护手；锚点校色须在同输出分辨率下执行
+
+仅按整行像素总宽度首次 `>= 25%` 判头顶时，侧身（如 `W` 视角躯干较瘦）举过头顶的宽菱形枪头，或正背斜角（如 `NW`）悬在头顶上方的横向宽十字护手，都会抢先触发头顶判定并把人物整体压矮 7%~10%。正确做法是在 `measureCoreBodySpan` 中先由中下躯干带（`35%~75%`）求躯干连续宽 `torsoW` 与主轴 `torsoCx`，在 `[torsoCx ± 0.72·torsoW]` 走廊内找持续占高 `>= 5.5%`、连续宽 `>= 42%·torsoW` 的真头块，再向上回溯至发顶并在宽度「收窄后又突然膨胀」时立即截停（过滤悬空护手/宽刃）。同时，用 NB3 8 向锚点为 Omni MP4 视频帧做 Reinhard + 饱和度校色（`matchGroupFramesToAnchorColor`）时，必须在重采样到同输出像素尺度后（`quantized` 与 256px 锚点同口径）再拟合，并按方向组取面积最平静的 1~2 帧拟合、对暗墨描边（`lum < 14`）做位移保护，避免不同分辨率边缘比例差导致校色偏弱或攻击刀光帧闪色。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+
+Verified · Seen: 1× (2026-12-10)

@@ -702,6 +702,26 @@ export function StudioInspectorPanel({
                   </div>
                 </div>
               )}
+
+              <div className="space-y-1 border-t border-slate-800/60 pt-2.5">
+                <label className="flex cursor-pointer items-center justify-between text-xs font-medium text-slate-200">
+                  <span>锚点自动校色（对齐原画色调 · $0）</span>
+                  <input
+                    type="checkbox"
+                    checked={processConfig.matchAnchorColor !== false}
+                    onChange={(e) =>
+                      onProcessConfigChange({
+                        ...processConfig,
+                        matchAnchorColor: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 cursor-pointer accent-cyan-400"
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  自动把视频动作的亮度与饱和度拉回同方向 8 向原画标准，消除 MP4 发灰与静图回退跳色。
+                </p>
+              </div>
             </div>
 
             {/* Section 2: Logical Grid Size & Foot Alignment */}
