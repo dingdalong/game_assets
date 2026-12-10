@@ -27,7 +27,11 @@ import {
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
-import { buildAnatomicalSideProjectionRule } from '../../../server/services/spriteGenerator'
+import {
+  buildAnatomicalSideProjectionRule,
+  buildBackAndMultiViewGuidance,
+  planTurnaroundWaves,
+} from '../../../server/services/spriteGenerator'
 import { formatGeminiError } from '../../../server/services/geminiClient'
 import {
   createProxyAwareFetch,
@@ -1795,5 +1799,66 @@ Frame Time: 0.1
 
     // Pure proxy-aware fetch factory returns a callable fetch function
     expect(typeof createProxyAwareFetch({ proxyUrl: 'http://127.0.0.1:7897' })).toBe('function')
+  })
+
+  it('plans universal two-wave S->N->multi-view turnaround batches and generates archetype-agnostic dorsal locking rules', () => {
+    // 1. Full 8-direction default places N in Wave 1 and remaining 6 directions in Wave 2
+    const full8 = planTurnaroundWaves({ directionMode: 'full_8' })
+    expect(full8.wave1).toEqual(['N'])
+    expect(full8.wave2).toEqual(['SE', 'E', 'NE', 'NW', 'W', 'SW'])
+    expect(full8.reusesExistingBack).toBe(false)
+
+    // 2. Mirror-5 default places N in Wave 1 and SE/E/NE in Wave 2
+    const mirror5 = planTurnaroundWaves({ directionMode: 'mirror_5' })
+    expect(mirror5.wave1).toEqual(['N'])
+    expect(mirror5.wave2).toEqual(['SE', 'E', 'NE'])
+
+    // 3. 3-view axis preview (N + E) generates N first so E already bridges S + N
+    const axisOnly = planTurnaroundWaves({
+      directionMode: 'full_8',
+      targetDirections: ['S', 'E', 'N'],
+    })
+    expect(axisOnly.wave1).toEqual(['N'])
+    expect(axisOnly.wave2).toEqual(['E'])
+
+    // 4. Reusing an already-approved N skips Wave 1 and runs diagonals immediately with S + N
+    const reuseBack = planTurnaroundWaves({
+      directionMode: 'full_8',
+      targetDirections: ['SE', 'E', 'NE', 'NW', 'W', 'SW'],
+      existingAnchors: { N: 'data:image/png;base64,abc' },
+    })
+    expect(reuseBack.wave1).toEqual([])
+    expect(reuseBack.wave2).toEqual(['SE', 'E', 'NE', 'NW', 'W', 'SW'])
+    expect(reuseBack.reusesExistingBack).toBe(true)
+
+    // 5. Universal back & multi-view rules work for ANY archetype (e.g., backpack/hoodie, not just capes!)
+    const backpackRunnerBible = {
+      name: 'Neon Courier',
+      englishPrompt: 'Cyberpunk courier with tech backpack',
+      silhouetteSummary: 'Sleek hoodie and boxy cyber backpack',
+      colorPalette: ['#1E293B', '#38BDF8', '#F59E0B'],
+      outfitDetails: 'Front: dark zip jacket; Back: cyan tech backpack over hooded jacket',
+      backDesign: 'Boxy matte-black cyber backpack with dual glowing cyan straps over hooded jacket',
+      accessoriesAndWeapons: 'Right hand holds holographic parcel',
+      characterRightSide: 'Right hand grips holographic parcel',
+      characterLeftSide: 'Left hand empty',
+      proportionsNote: '5-head',
+      isAsymmetrical: true,
+      recommendedChromaHex: '#00FF00' as const,
+      negativeConstraints: 'blur',
+    }
+    const backNRule = buildBackAndMultiViewGuidance('N', backpackRunnerBible, false)
+    expect(backNRule).toContain('ZERO FRONT BLEED-THROUGH')
+    expect(backNRule).toContain('matte-black cyber backpack')
+    const backDiagRule = buildBackAndMultiViewGuidance('NW', backpackRunnerBible, true)
+    expect(backDiagRule).toContain('DUAL-VIEW BACK LOCK')
+    expect(backDiagRule).toContain('Image 2')
+    expect(backDiagRule).toContain('matte-black cyber backpack')
+    const sideRule = buildBackAndMultiViewGuidance('E', backpackRunnerBible, true)
+    expect(sideRule).toContain('3-VIEW FRONT-TO-BACK PROFILE BRIDGE')
+    // When Image 2 is Back N, 3D mannequin guide label shifts cleanly to Image 3
+    const shiftedChirality = buildAnatomicalSideProjectionRule('NW', backpackRunnerBible, 'Image 3')
+    expect(shiftedChirality).toContain('Image 3')
+    expect(shiftedChirality).not.toContain('Image 2')
   })
 })

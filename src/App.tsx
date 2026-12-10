@@ -1709,8 +1709,11 @@ export default function App() {
     }
   }
 
-  // --- Step 2: Generate Turnaround Anchors ---
-  const handleGenerateTurnaround = async () => {
+  // --- Step 2: Generate Turnaround Anchors (2-Wave Hierarchical S -> N -> Multi-View Rest) ---
+  const handleGenerateTurnaround = async (opts?: {
+    targetDirections?: Direction8[]
+    modeLabel?: string
+  }) => {
     setErrorBanner(null)
     if (demoMode) {
       const currentPreset = DEMO_PRESETS.find((p) => p.bible.name === bible?.name) || DEMO_PRESETS[0]
@@ -1724,13 +1727,20 @@ export default function App() {
       notify({ level: 'warning', title: '无法生成转向锚点', detail: msg })
       return
     }
-    const generatedCount = config.directionMode === 'mirror_5' ? 4 : 7
+    const targetDirs = opts?.targetDirections
+    const generatedCount =
+      targetDirs && targetDirs.length > 0
+        ? targetDirs.length
+        : config.directionMode === 'mirror_5'
+          ? 4
+          : 7
+    const includesBack = !targetDirs || targetDirs.includes('N')
     const startedAt = Date.now()
     setBusy(true)
     setBusyLabel(
-      config.directionMode === 'mirror_5'
-        ? 'Nano Banana 3 正在并行生成 4 张透明底 1:1 方向锚点（SE/E/NE/N）...'
-        : 'Nano Banana 3 正在并行生成 7 张透明底 1:1 方向锚点...'
+      includesBack
+        ? `两波三视图生成（先锁正背 N → 再以 S+N 双图并行生成其余 ${Math.max(0, generatedCount - 1)} 向）…`
+        : `正在以正面 S + 当前背面 N 双图并行生成 ${generatedCount} 张方向锚点…`
     )
     try {
       const res = await apiGenerateTurnaround({
@@ -1739,26 +1749,54 @@ export default function App() {
         bible,
         chromaHex,
         models,
+        targetDirections: targetDirs,
+        existingAnchors: rawAnchorsDataUrl,
       })
       setRawTurnaroundSheetUrl(res.sheetDataUrl)
-      const tiles = await sliceDataUrlToBuffers(res.sheetDataUrl, res.columns, 1)
-      const nextAnchors: Partial<Record<Direction8, PixelBuffer>> = rawMasterBuf
-        ? { S: rawMasterBuf }
-        : {}
-      const nextAnchorUrls: Partial<Record<Direction8, string>> = rawMasterDataUrl
-        ? { S: rawMasterDataUrl }
-        : {}
+      if (res.bible) {
+        setBible(res.bible)
+      }
 
-      res.sheetDirections.forEach((dir, idx) => {
-        if (tiles[idx]) {
-          nextAnchors[dir] = tiles[idx]
-          nextAnchorUrls[dir] = pixelBufferToDataUrl(tiles[idx])
-        }
-      })
+      const nextAnchors: Partial<Record<Direction8, PixelBuffer>> = {
+        ...rawAnchors,
+        ...(rawMasterBuf ? { S: rawMasterBuf } : {}),
+      }
+      const nextAnchorUrls: Partial<Record<Direction8, string>> = {
+        ...rawAnchorsDataUrl,
+        ...(rawMasterDataUrl ? { S: rawMasterDataUrl } : {}),
+      }
+
+      const freshDirs = res.generatedDirections?.length
+        ? res.generatedDirections
+        : res.sheetDirections.filter((d) => d !== 'S')
+
+      if (res.anchorsByDir && Object.keys(res.anchorsByDir).length > 0) {
+        await Promise.all(
+          freshDirs.map(async (dir) => {
+            const fullUrl = res.anchorsByDir?.[dir]
+            if (fullUrl) {
+              nextAnchorUrls[dir] = fullUrl
+              nextAnchors[dir] = await dataUrlToPixelBuffer(fullUrl)
+            }
+          })
+        )
+      } else {
+        const tiles = await sliceDataUrlToBuffers(res.sheetDataUrl, res.columns, 1)
+        res.sheetDirections.forEach((dir, idx) => {
+          if (tiles[idx] && freshDirs.includes(dir)) {
+            nextAnchors[dir] = tiles[idx]
+            nextAnchorUrls[dir] = pixelBufferToDataUrl(tiles[idx])
+          }
+        })
+      }
 
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextAnchorUrls)
-      addCost({ imageCalls: generatedCount, estimatedUsd: res.estimatedCostUsd })
+      addCost({
+        imageCalls: freshDirs.length,
+        textCalls: includesBack ? 1 : 0,
+        estimatedUsd: res.estimatedCostUsd,
+      })
 
       savingBinaryRef.current = true
       try {
@@ -1766,15 +1804,18 @@ export default function App() {
         if (projId) {
           await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
           let latest: ProjectManifest | null = null
-          for (const dir of res.sheetDirections) {
+          for (const dir of freshDirs) {
             const url = nextAnchorUrls[dir]
             if (url) {
               latest = await apiSaveProjectAnchor(projId, {
                 direction: dir,
                 imageDataUrl: url,
-                label: `重新生成转向表 (${dir}) 前留档`,
+                label: `${opts?.modeLabel || '重新生成转向锚点'} (${dir}) 前留档`,
               })
             }
+          }
+          if (res.bible) {
+            latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
           }
           if (latest) applySavedManifestMeta(latest)
         }
@@ -1784,8 +1825,12 @@ export default function App() {
 
       notify({
         level: 'success',
-        title: `其余 ${generatedCount} 向锚点已生成`,
-        detail: '南向 S 沿用正面定妆（$0），被替换的旧锚点已自动留档。',
+        title: opts?.modeLabel
+          ? `${opts.modeLabel}已生成`
+          : `两波生成完成（共 ${freshDirs.length} 向）`,
+        detail: includesBack
+          ? `已先锁定正背 N 外观，再以正面 S + 背面 N 双图生成 ${freshDirs.join('/')}；旧锚点已自动留档。`
+          : `已复用当前正面 S 与背面 N 双图更新 ${freshDirs.join('/')}；旧锚点已自动留档。`,
         durationMs: Date.now() - startedAt,
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',
@@ -1805,15 +1850,17 @@ export default function App() {
     }
   }
 
-  // --- Step 2B: Regenerate Single Direction Anchor (1:1) ---
+  // --- Step 2B: Regenerate Single Direction Anchor (1:1, auto-attaches approved Back N!) ---
   const handleRegenerateSingleDir = async (dir: Direction8) => {
     if (!rawMasterDataUrl || !bible) return
     setErrorBanner(null)
     setRegeneratingDir(dir)
     const startedAt = Date.now()
+    const backRefUrl = dir !== 'S' && dir !== 'N' ? rawAnchorsDataUrl.N : undefined
     try {
       const res = await apiGenerateSingleAnchor({
         masterDataUrl: rawMasterDataUrl,
+        backAnchorDataUrl: backRefUrl,
         direction: dir,
         config,
         bible,
@@ -1827,7 +1874,14 @@ export default function App() {
         setRawMasterBuf(buf)
         setRawMasterDataUrl(res.imageDataUrl)
       }
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      if (res.bible) {
+        setBible(res.bible)
+      }
+      addCost({
+        imageCalls: 1,
+        textCalls: res.bible ? 1 : 0,
+        estimatedUsd: res.estimatedCostUsd,
+      })
 
       savingBinaryRef.current = true
       try {
@@ -1844,6 +1898,9 @@ export default function App() {
               label: '单向重刷南向 S 前留档',
             })
           }
+          if (res.bible) {
+            latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
+          }
           applySavedManifestMeta(latest)
         }
       } finally {
@@ -1853,7 +1910,12 @@ export default function App() {
       notify({
         level: 'success',
         title: `已重刷 ${dir} 方向锚点`,
-        detail: '旧版锚点已自动留档，可在「留档」随时回滚。',
+        detail:
+          dir === 'N'
+            ? '已同步看图锁定背面外观；现在点击「按当前 S+N 重刷其余各向」或单独重刷 NW/NE 即可全向统一。'
+            : backRefUrl
+              ? '已结合正面 S + 当前背面 N 双图参考生成，旧版锚点已自动留档。'
+              : '旧版锚点已自动留档，可在「留档」随时回滚。',
         durationMs: Date.now() - startedAt,
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',
@@ -1879,10 +1941,12 @@ export default function App() {
     setErrorBanner(null)
     setRegeneratingDir(dir)
     const startedAt = Date.now()
+    const backRefUrl = dir !== 'S' && dir !== 'N' ? rawAnchorsDataUrl.N : undefined
     try {
       const res = await apiEditSingleAnchor({
         currentAnchorDataUrl: currentUrl,
         masterDataUrl: rawMasterDataUrl,
+        backAnchorDataUrl: backRefUrl,
         direction: dir,
         editInstruction: instruction.trim(),
         config,
@@ -1897,7 +1961,14 @@ export default function App() {
         setRawMasterBuf(buf)
         setRawMasterDataUrl(res.imageDataUrl)
       }
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      if (res.bible) {
+        setBible(res.bible)
+      }
+      addCost({
+        imageCalls: 1,
+        textCalls: res.bible ? 1 : 0,
+        estimatedUsd: res.estimatedCostUsd,
+      })
 
       savingBinaryRef.current = true
       try {
@@ -1914,6 +1985,9 @@ export default function App() {
               label: `单向微调南向 S「${instruction.trim().slice(0, 12)}」前留档`,
             })
           }
+          if (res.bible) {
+            latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
+          }
           applySavedManifestMeta(latest)
         }
       } finally {
@@ -1923,7 +1997,10 @@ export default function App() {
       notify({
         level: 'success',
         title: `${dir} 方向锚点微调完成`,
-        detail: `指令「${instruction.trim().slice(0, 22)}」已生效，旧版已自动留档。`,
+        detail:
+          dir === 'N'
+            ? `指令「${instruction.trim().slice(0, 22)}」已生效并锁定背面外观；现在重刷 NW/NE 将自动沿用此背面。`
+            : `指令「${instruction.trim().slice(0, 22)}」已生效，旧版已自动留档。`,
         durationMs: Date.now() - startedAt,
         costUsd: res.estimatedCostUsd,
         shortcut: 'open_history',

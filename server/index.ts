@@ -16,6 +16,7 @@ import { formatGeminiError, testGeminiConnection } from './services/geminiClient
 import {
   buildCharacterBible,
   evaluateSpriteSheetQA,
+  syncBibleFromBackImage,
   syncBibleFromMasterImage,
 } from './services/characterDirector.js'
 import {
@@ -297,15 +298,28 @@ app.post('/api/generate/edit-master', async (req, res) => {
 })
 
 app.post('/api/generate/turnaround', async (req, res) => {
-  const startedAt = logApiStart('POST /api/generate/turnaround')
+  const {
+    masterDataUrl,
+    config,
+    bible,
+    chromaHex,
+    models,
+    targetDirections,
+    existingAnchors,
+  } = req.body as {
+    masterDataUrl: string
+    config: CharacterConfig
+    bible: CharacterBible
+    chromaHex: ChromaKeyColor
+    models?: Partial<ModelSettings>
+    targetDirections?: Direction8[]
+    existingAnchors?: Partial<Record<Direction8, string>>
+  }
+  const startedAt = logApiStart(
+    'POST /api/generate/turnaround',
+    `mode=${config?.directionMode || 'mirror_5'}, targets=${targetDirections?.join('/') || 'all'}, hasBackRef=${Boolean(existingAnchors?.N)}`
+  )
   try {
-    const { masterDataUrl, config, bible, chromaHex, models } = req.body as {
-      masterDataUrl: string
-      config: CharacterConfig
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      models?: Partial<ModelSettings>
-    }
     if (!masterDataUrl || !bible) {
       res.status(400).json({ error: '请先生成并确认正面定妆图。' })
       return
@@ -317,11 +331,13 @@ app.post('/api/generate/turnaround', async (req, res) => {
       bible,
       chromaHex,
       settings,
+      targetDirections,
+      existingAnchors,
     })
     logApiDone(
       'POST /api/generate/turnaround',
       startedAt,
-      `mode=${config?.directionMode || 'mirror_5'}, cost=$${result.estimatedCostUsd}`
+      `generated=${result.generatedDirections?.join('/') || result.columns}, cost=$${result.estimatedCostUsd}`
     )
     res.json(result)
   } catch (err) {
@@ -331,27 +347,56 @@ app.post('/api/generate/turnaround', async (req, res) => {
 })
 
 app.post('/api/generate/direction-anchor', async (req, res) => {
-  const { masterDataUrl, direction, config, bible, chromaHex, models } = req.body as {
+  const {
+    masterDataUrl,
+    backAnchorDataUrl,
+    direction,
+    config,
+    bible,
+    chromaHex,
+    models,
+  } = req.body as {
     masterDataUrl: string
+    backAnchorDataUrl?: string | null
     direction: Direction8
     config: CharacterConfig
     bible: CharacterBible
     chromaHex: ChromaKeyColor
     models?: Partial<ModelSettings>
   }
-  const startedAt = logApiStart('POST /api/generate/direction-anchor', `dir=${direction || '?'}`)
+  const startedAt = logApiStart(
+    'POST /api/generate/direction-anchor',
+    `dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
+  )
   try {
     const settings = { ...getModelSettings(), ...(models || {}) }
     const result = await generateSingleDirectionAnchor({
       masterDataUrl,
+      backAnchorDataUrl,
       direction,
       config,
       bible,
       chromaHex,
       settings,
     })
+    let updatedBible: CharacterBible | undefined
+    let totalCost = result.estimatedCostUsd
+    if (direction === 'N' && bible) {
+      try {
+        updatedBible = await syncBibleFromBackImage(bible, result.imageDataUrl, settings)
+        totalCost = Number((totalCost + 0.001).toFixed(4))
+      } catch (syncErr) {
+        console.warn(
+          `[PixelForge API] syncBibleFromBackImage skipped (non-fatal): ${formatGeminiError(syncErr)}`
+        )
+      }
+    }
     logApiDone('POST /api/generate/direction-anchor', startedAt, `dir=${direction}`)
-    res.json(result)
+    res.json({
+      ...result,
+      bible: updatedBible,
+      estimatedCostUsd: totalCost,
+    })
   } catch (err) {
     const error = logApiError('POST /api/generate/direction-anchor', startedAt, err)
     res.status(500).json({ error })
@@ -362,6 +407,7 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
   const {
     currentAnchorDataUrl,
     masterDataUrl,
+    backAnchorDataUrl,
     direction,
     editInstruction,
     config,
@@ -371,6 +417,7 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
   } = req.body as {
     currentAnchorDataUrl: string
     masterDataUrl: string
+    backAnchorDataUrl?: string | null
     direction: Direction8
     editInstruction: string
     config: CharacterConfig
@@ -378,7 +425,10 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
     chromaHex: ChromaKeyColor
     models?: Partial<ModelSettings>
   }
-  const startedAt = logApiStart('POST /api/generate/edit-anchor', `dir=${direction || '?'}`)
+  const startedAt = logApiStart(
+    'POST /api/generate/edit-anchor',
+    `dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
+  )
   try {
     if (!currentAnchorDataUrl || !masterDataUrl || !editInstruction?.trim()) {
       res.status(400).json({ error: '缺少当前方向锚点图或微调指令。' })
@@ -388,6 +438,7 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
     const result = await editSingleDirectionAnchor({
       currentAnchorDataUrl,
       masterDataUrl,
+      backAnchorDataUrl,
       direction,
       editInstruction,
       config,
@@ -395,8 +446,29 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
       chromaHex,
       settings,
     })
+    let updatedBible: CharacterBible | undefined
+    let totalCost = result.estimatedCostUsd
+    if (direction === 'N' && bible) {
+      try {
+        updatedBible = await syncBibleFromBackImage(
+          bible,
+          result.imageDataUrl,
+          settings,
+          editInstruction
+        )
+        totalCost = Number((totalCost + 0.001).toFixed(4))
+      } catch (syncErr) {
+        console.warn(
+          `[PixelForge API] syncBibleFromBackImage after edit skipped (non-fatal): ${formatGeminiError(syncErr)}`
+        )
+      }
+    }
     logApiDone('POST /api/generate/edit-anchor', startedAt, `dir=${direction}`)
-    res.json(result)
+    res.json({
+      ...result,
+      bible: updatedBible,
+      estimatedCostUsd: totalCost,
+    })
   } catch (err) {
     const error = logApiError('POST /api/generate/edit-anchor', startedAt, err)
     res.status(500).json({ error })

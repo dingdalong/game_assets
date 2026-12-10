@@ -254,6 +254,27 @@ export function CharacterBibleModal({
                     />
                   </div>
                 </div>
+
+                <div className="space-y-1 border-t border-slate-800/80 pt-2.5">
+                  <label
+                    htmlFor="bible-modal-back-design"
+                    className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-200"
+                  >
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full bg-indigo-400"
+                      aria-hidden="true"
+                    />
+                    <span>背面外观锁定（正北 N 生成/微调后自动看图锁定，供 NW / NE / 侧面与背面动画共用）</span>
+                  </label>
+                  <textarea
+                    id="bible-modal-back-design"
+                    rows={2}
+                    value={bible.backDesign || ''}
+                    onChange={(e) => updateField('backDesign', e.target.value)}
+                    placeholder="例如：整块外披从肩部连贯垂至小腿、发尾垂落、背包/箭袋/翅膀/背甲结构…（留空将自动从正北 N 图提取）"
+                    className="w-full resize-y rounded-lg border border-slate-700/80 bg-[#111622] p-2 text-xs leading-relaxed text-slate-200 placeholder-slate-500 transition-colors duration-150 focus:border-indigo-400"
+                  />
+                </div>
               </div>
 
               {/* Editable Color Palette */}

@@ -13,7 +13,11 @@ import {
   type WalkStripResult,
 } from '../../shared/types.js'
 import { estimateImageCostUsd } from '../config.js'
-import { getPerspectivePromptText, getStylePromptText } from './characterDirector.js'
+import {
+  getPerspectivePromptText,
+  getStylePromptText,
+  syncBibleFromBackImage,
+} from './characterDirector.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -247,11 +251,90 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
 }
 
 /**
+ * Pure two-wave planner for hierarchical multi-view turnaround generation.
+ * Ensures pure back view (`N`) is synthesized in Wave 1 before any back-diagonal / side view
+ * (`NW`, `NE`, `E`, `W`, `SE`, `SW`), so Wave 2 always receives BOTH Front (`S`) AND Back (`N`)
+ * visual references with zero extra API calls.
+ */
+export function planTurnaroundWaves(params: {
+  directionMode: CharacterConfig['directionMode']
+  targetDirections?: Direction8[]
+  existingAnchors?: Partial<Record<Direction8, string>>
+}): {
+  sheetDirections: Direction8[]
+  wave1: Direction8[]
+  wave2: Direction8[]
+  reusesExistingBack: boolean
+} {
+  const sheetDirections: Direction8[] =
+    params.directionMode === 'mirror_5'
+      ? ['SE', 'E', 'NE', 'N']
+      : ['S', 'SE', 'E', 'NE', 'N', 'NW', 'W', 'SW']
+
+  const allowedSet = new Set<Direction8>(sheetDirections)
+  const requested =
+    Array.isArray(params.targetDirections) && params.targetDirections.length > 0
+      ? params.targetDirections.filter((d) => d !== 'S' && allowedSet.has(d))
+      : sheetDirections.filter((d) => d !== 'S')
+
+  // Deduplicate preserving order
+  const uniqueTargets = Array.from(new Set<Direction8>(requested))
+  if (uniqueTargets.includes('N')) {
+    return {
+      sheetDirections,
+      wave1: ['N'],
+      wave2: uniqueTargets.filter((d) => d !== 'N'),
+      reusesExistingBack: false,
+    }
+  }
+  return {
+    sheetDirections,
+    wave1: [],
+    wave2: uniqueTargets,
+    reusesExistingBack: Boolean(params.existingAnchors?.N),
+  }
+}
+
+/**
+ * Universal dorsal/back-layering & multi-view consistency rules for ANY character archetype
+ * (capes, cloaks, coats, robes, backpacks, quivers, wings, scabbards, long hair, armor backplates).
+ */
+export function buildBackAndMultiViewGuidance(
+  direction: Direction8,
+  bible: CharacterBible,
+  hasBackRef: boolean
+): string {
+  const backSpec = bible.backDesign?.trim() || bible.outfitDetails
+  if (direction === 'N') {
+    return `UNIVERSAL BACK-VIEW INTEGRITY (PURE 180° DORSAL ANATOMY — ZERO FRONT BLEED-THROUGH!):
+- This is the pure 180-degree BACK view facing straight away from the camera.
+- NEVER copy front-only torso elements onto the back (NO face/eyes, NO front chestplate emblem, NO front belt buckle, NO front hip/groin apron!).
+- RESPECT TRUE 3D OUTER-TO-INNER BACK LAYERING: Render the character's back design (${backSpec}) continuously and physically coherently from neck/shoulders down to boots. If the character wears an outer back garment (cape, cloak, mantle, coat, robe, hood) or back-mounted gear (backpack, quiver, wings, scabbard, long hair/ponytail), drape that outer layer continuously across the back in one cohesive piece down to its true full hem length — NEVER artificially crop, cut off, or split an outer garment mid-waist just to expose front-facing waist/skirt armor seen in Image 1!`
+  }
+  if (!hasBackRef) {
+    return `BACK/SIDE CONTINUITY: Keep back hair, outer garments, and back-mounted gear strictly consistent with (${backSpec}).`
+  }
+  if (direction === 'NE' || direction === 'NW') {
+    return `DUAL-VIEW BACK LOCK (CRITICAL — COPY IMAGE 2'S EXACT BACK DESIGN VERBATIM!):
+- Image 2 is the APPROVED 180-degree back-view (N) anchor of this exact character.
+- Copy Image 2's EXACT back structure rotated to this 135-degree back-diagonal angle: exact outer garment drape, continuity, width, slit/split pattern, trim, and full hem length (e.g., if Image 2 shows one continuous draped cape/cloak/coat, draw THAT EXACT continuous drape — NEVER break it into ribbons or invent a different back cut!), exact back hairstyle/ponytail placement, and exact back-mounted gear (${backSpec}).
+- Use Image 1 (front S) for visible profile face edge, front armor trim, and held weapon design.`
+  }
+  if (direction === 'E' || direction === 'W') {
+    return `3-VIEW FRONT-TO-BACK PROFILE BRIDGE (CRITICAL!):
+- Bridge Image 1 (approved front S) and Image 2 (approved back N) smoothly into ONE physically solid 90-degree side profile: front face/chest/weapon match Image 1; rear silhouette, outer back garment attachment/length/sweep, back hair, and any back-mounted gear match Image 2 (${backSpec}).`
+  }
+  return `FRONT-DIAGONAL WITH BACK-SILHOUETTE LOCK:
+- Match Image 1 (approved front S) for all front-facing features, face, chest, and weapon; match Image 2 (approved back N) for any rear elements peeking behind the shoulders, waist, or legs (outer cloak/coat hem, long hair tail, wings, backpack edge: ${backSpec}).`
+}
+
+/**
  * Generate a multi-direction standing turnaround strip locked to the approved South Master.
- * Uses parallel dedicated `1:1` (`1K`) per-direction anchor synthesis (instead of fragile `4:1`/`8:1` wide strips)
- * to completely eliminate middle-slot ghosting, shoulder color-fog bleeding, and left-to-right chroma drift!
- * - `mirror_5` mode: generates 4 parallel `1:1` anchors for `[SE, E, NE, N]` (since S is already approved!).
- * - `full_8` mode: reuses `masterDataUrl` for `S` and generates 7 parallel `1:1` anchors for `[SE, E, NE, N, NW, W, SW]`.
+ * Uses hierarchical 2-wave 1:1 per-direction anchor synthesis (zero extra API calls!):
+ * - Wave 1: generates pure back view `N` first (when requested) and vision-locks `bible.backDesign`.
+ * - Wave 2: generates remaining requested directions in parallel passing BOTH Front `S` AND Back `N`
+ *   (+ true 3D clay mannequin proxy) so back-facing diagonals (NW/NE) and side profiles (E/W)
+ *   stay 100% locked to the exact same back garment/hair/gear design!
  */
 export async function generateTurnaroundSheet(params: {
   masterDataUrl: string
@@ -259,29 +342,59 @@ export async function generateTurnaroundSheet(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
+  targetDirections?: Direction8[]
+  existingAnchors?: Partial<Record<Direction8, string>>
 }): Promise<TurnaroundResult> {
-  const { masterDataUrl, config, bible, chromaHex, settings } = params
+  const { masterDataUrl, config, chromaHex, settings, targetDirections, existingAnchors } = params
+  let workingBible = params.bible
 
-  const sheetDirections: Direction8[] =
-    config.directionMode === 'mirror_5'
-      ? ['SE', 'E', 'NE', 'N']
-      : ['S', 'SE', 'E', 'NE', 'N', 'NW', 'W', 'SW']
+  const plan = planTurnaroundWaves({
+    directionMode: config.directionMode,
+    targetDirections,
+    existingAnchors,
+  })
+  const { sheetDirections, wave1, wave2 } = plan
 
-  const tileByDir: Partial<Record<Direction8, string>> = {}
-  const dirsToGenerate: Direction8[] = []
-
-  for (const dir of sheetDirections) {
-    if (dir === 'S') {
-      tileByDir.S = masterDataUrl
-    } else {
-      dirsToGenerate.push(dir)
-    }
+  const tileByDir: Partial<Record<Direction8, string>> = {
+    ...(existingAnchors || {}),
+    S: masterDataUrl,
   }
 
   let totalCostUsd = 0
   let lastInteractionId = ''
-  const concurrency = Math.min(4, dirsToGenerate.length)
-  const queue = [...dirsToGenerate]
+  const generatedDirections: Direction8[] = []
+  const anchorsByDir: Partial<Record<Direction8, string>> = {}
+
+  // Wave 1: Pure back view (N) establishes ground-truth back design for all other angles
+  for (const dir of wave1) {
+    const res = await generateSingleDirectionAnchor({
+      masterDataUrl,
+      direction: dir,
+      config,
+      bible: workingBible,
+      chromaHex,
+      settings,
+    })
+    tileByDir[dir] = res.imageDataUrl
+    anchorsByDir[dir] = res.imageDataUrl
+    generatedDirections.push(dir)
+    totalCostUsd += res.estimatedCostUsd
+    if (res.interactionId) lastInteractionId = res.interactionId
+
+    if (dir === 'N') {
+      try {
+        workingBible = await syncBibleFromBackImage(workingBible, res.imageDataUrl, settings)
+        totalCostUsd += 0.001
+      } catch {
+        // Non-fatal: keep existing bible if back vision lock hits transient error
+      }
+    }
+  }
+
+  // Wave 2: Remaining directions in parallel with BOTH Front (S) and Back (N) visual references!
+  const backAnchorDataUrl = tileByDir.N || null
+  const concurrency = Math.min(4, Math.max(1, wave2.length))
+  const queue = [...wave2]
 
   const workers = Array.from({ length: concurrency }, async () => {
     while (queue.length > 0) {
@@ -289,13 +402,16 @@ export async function generateTurnaroundSheet(params: {
       if (!dir) break
       const res = await generateSingleDirectionAnchor({
         masterDataUrl,
+        backAnchorDataUrl,
         direction: dir,
         config,
-        bible,
+        bible: workingBible,
         chromaHex,
         settings,
       })
       tileByDir[dir] = res.imageDataUrl
+      anchorsByDir[dir] = res.imageDataUrl
+      generatedDirections.push(dir)
       totalCostUsd += res.estimatedCostUsd
       if (res.interactionId) lastInteractionId = res.interactionId
     }
@@ -312,6 +428,9 @@ export async function generateTurnaroundSheet(params: {
     sheetDataUrl,
     columns: sheetDirections.length,
     sheetDirections,
+    anchorsByDir,
+    generatedDirections,
+    bible: workingBible,
     chromaHex,
     estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
   }
@@ -326,7 +445,8 @@ export async function generateTurnaroundSheet(params: {
  */
 export function buildAnatomicalSideProjectionRule(
   direction: Direction8,
-  bible: CharacterBible
+  bible: CharacterBible,
+  guideImageLabel = 'Image 2'
 ): string {
   const rightDesc = bible.characterRightSide?.trim()
   const leftDesc = bible.characterLeftSide?.trim()
@@ -338,11 +458,11 @@ export function buildAnatomicalSideProjectionRule(
   const sideInventory =
     rightDesc || leftDesc
       ? `LOCKED ANATOMICAL SIDES (verified from front-view Image 1 — DO NOT SWAP LEFT & RIGHT!):
-  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in Image 2): ${rightDesc || 'matches viewer-left half of Image 1'}
-  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in Image 2): ${leftDesc || 'matches viewer-right half of Image 1'}`
+  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in ${guideImageLabel}): ${rightDesc || 'matches viewer-left half of Image 1'}
+  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in ${guideImageLabel}): ${leftDesc || 'matches viewer-right half of Image 1'}`
       : `LOCKED ANATOMICAL SIDES (derived from front-view Image 1 — DO NOT SWAP LEFT & RIGHT!):
-  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in Image 2)
-  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in Image 2)${gearFallback ? `\n  * Gear reference: ${gearFallback}` : ''}`
+  * CHARACTER'S OWN RIGHT SIDE (= VIEWER'S LEFT half in Image 1, coded BRIGHT AMBER in ${guideImageLabel})
+  * CHARACTER'S OWN LEFT SIDE (= VIEWER'S RIGHT half in Image 1, coded DARK BLUE-SLATE in ${guideImageLabel})${gearFallback ? `\n  * Gear reference: ${gearFallback}` : ''}`
 
   const rightIsExplicitlyEmpty = Boolean(
     rightDesc &&
@@ -360,22 +480,22 @@ export function buildAnatomicalSideProjectionRule(
   )
 
   const eSideRule = rightIsExplicitlyEmpty
-    ? `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (AMBER in Image 2) — keep this foreground arm empty/relaxed matching characterRightSide (${rightDesc}). The character's OWN LEFT ARM (${leftDesc || 'characterLeftSide'}) is on the far side behind the chest.`
-    : `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (the 90-degree forward-bent BRIGHT AMBER arm in Image 2). Follow Image 2's EXACT single-arm silhouette: bend THAT visible foreground right arm 90 degrees forward at the elbow across the front of the waist/chest so THIS foreground right gauntlet directly holds/carries [${rightDesc || gearFallback || 'characterRightSide'}] out in front of her! There is ZERO arm hanging down at her hip — the single visible near arm bends forward to grip! ${leftIsExplicitlyEmpty ? `Her empty left arm (${leftDesc}) is completely hidden behind the far side of her chest and torso.` : `Her far-side left arm (${leftDesc || 'characterLeftSide'}) stays behind the far side of her torso.`}`
+    ? `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (AMBER in ${guideImageLabel}) — keep this foreground arm empty/relaxed matching characterRightSide (${rightDesc}). The character's OWN LEFT ARM (${leftDesc || 'characterLeftSide'}) is on the far side behind the chest.`
+    : `PURE RIGHT PROFILE ANATOMY (E, facing viewer's RIGHT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL RIGHT ARM (the 90-degree forward-bent BRIGHT AMBER arm in ${guideImageLabel}). Follow ${guideImageLabel}'s EXACT single-arm silhouette: bend THAT visible foreground right arm 90 degrees forward at the elbow across the front of the waist/chest so THIS foreground right gauntlet directly holds/carries [${rightDesc || gearFallback || 'characterRightSide'}] out in front of her! There is ZERO arm hanging down at her hip — the single visible near arm bends forward to grip! ${leftIsExplicitlyEmpty ? `Her empty left arm (${leftDesc}) is completely hidden behind the far side of her chest and torso.` : `Her far-side left arm (${leftDesc || 'characterLeftSide'}) stays behind the far side of her torso.`}`
 
   const wSideRule = leftIsExplicitlyEmpty
-    ? `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (DARK BLUE-SLATE foreground arm in Image 2) — keep this foreground left arm relaxed/empty at her side matching characterLeftSide (${leftDesc}). Her OWN RIGHT ARM (${rightDesc || gearFallback || 'characterRightSide'}) is on the far side behind the chest, extending cleanly from behind the far side of her torso.`
-    : `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (the 90-degree forward-bent DARK BLUE-SLATE arm in Image 2). Bend THAT visible foreground left arm 90 degrees forward at the elbow so THIS foreground left gauntlet directly holds/carries [${leftDesc || 'characterLeftSide'}] in the foreground! ${rightIsExplicitlyEmpty ? `Her empty right arm (${rightDesc}) stays hidden behind the far side of her torso.` : `Her far-side right arm (${rightDesc || gearFallback || 'characterRightSide'}) stays on the far side behind the torso.`}`
+    ? `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (DARK BLUE-SLATE foreground arm in ${guideImageLabel}) — keep this foreground left arm relaxed/empty at her side matching characterLeftSide (${leftDesc}). Her OWN RIGHT ARM (${rightDesc || gearFallback || 'characterRightSide'}) is on the far side behind the chest, extending cleanly from behind the far side of her torso.`
+    : `PURE LEFT PROFILE ANATOMY (W, facing viewer's LEFT — SINGLE FOREGROUND ARM COMPOSITION!): The visible foreground shoulder & arm closest to the camera IS the character's OWN ANATOMICAL LEFT ARM (the 90-degree forward-bent DARK BLUE-SLATE arm in ${guideImageLabel}). Bend THAT visible foreground left arm 90 degrees forward at the elbow so THIS foreground left gauntlet directly holds/carries [${leftDesc || 'characterLeftSide'}] in the foreground! ${rightIsExplicitlyEmpty ? `Her empty right arm (${rightDesc}) stays hidden behind the far side of her torso.` : `Her far-side right arm (${rightDesc || gearFallback || 'characterRightSide'}) stays on the far side behind the torso.`}`
 
   const projectionByDir: Record<Direction8, string> = {
     S: 'At S (front): place the character\'s RIGHT side (AMBER) on VIEWER\'S LEFT, and LEFT side (SLATE) on VIEWER\'S RIGHT.',
     SE: 'At SE (front-right 3/4): place the character\'s RIGHT side (AMBER) on VIEWER\'S LEFT in the FOREGROUND (closer to camera), and LEFT side (SLATE) on VIEWER\'S RIGHT slightly recessed.',
     E: eSideRule,
-    NE: 'At NE (back-right 3/4): the character turned away toward upper-right — place the character\'s OWN RIGHT SIDE (AMBER in Image 2) on VIEWER\'S RIGHT in the FOREGROUND (closer to camera), and LEFT side (SLATE in Image 2) on VIEWER\'S LEFT in the background behind the torso/cape.',
-    N: 'CRITICAL BACK-VIEW CHIRALITY AT N (pure facing AWAY): because the character turned 180° away from the viewer, screen left and right REVERSE relative to Image 1! Place the character\'s OWN RIGHT SIDE (AMBER in Image 2) strictly on VIEWER\'S RIGHT, and the character\'s OWN LEFT SIDE (SLATE in Image 2) strictly on VIEWER\'S LEFT!',
-    NW: 'CRITICAL BACK-LEFT CHIRALITY AT NW (facing AWAY toward upper-left): because the character turned 135° away from the viewer, screen left and right REVERSE relative to Image 1! The character\'s OWN RIGHT SIDE (BRIGHT AMBER in Image 2) MUST rotate onto VIEWER\'S RIGHT (the far/right side of the torso — NEVER leave right-side weapons/items on the viewer\'s left like Image 1!), while the character\'s OWN LEFT SIDE (DARK SLATE in Image 2) is on VIEWER\'S LEFT in the FOREGROUND closest to the camera!',
+    NE: `At NE (back-right 3/4): the character turned away toward upper-right — place the character's OWN RIGHT SIDE (AMBER in ${guideImageLabel}) on VIEWER'S RIGHT in the FOREGROUND (closer to camera), and LEFT side (SLATE in ${guideImageLabel}) on VIEWER'S LEFT in the background behind the torso/garment.`,
+    N: `CRITICAL BACK-VIEW CHIRALITY AT N (pure facing AWAY): because the character turned 180° away from the viewer, screen left and right REVERSE relative to Image 1! Place the character's OWN RIGHT SIDE (AMBER in ${guideImageLabel}) strictly on VIEWER'S RIGHT, and the character's OWN LEFT SIDE (SLATE in ${guideImageLabel}) strictly on VIEWER'S LEFT!`,
+    NW: `CRITICAL BACK-LEFT CHIRALITY AT NW (facing AWAY toward upper-left): because the character turned 135° away from the viewer, screen left and right REVERSE relative to Image 1! The character's OWN RIGHT SIDE (BRIGHT AMBER in ${guideImageLabel}) MUST rotate onto VIEWER'S RIGHT (the far/right side of the torso — NEVER leave right-side weapons/items on the viewer's left like Image 1!), while the character's OWN LEFT SIDE (DARK SLATE in ${guideImageLabel}) is on VIEWER'S LEFT in the FOREGROUND closest to the camera!`,
     W: wSideRule,
-    SW: 'At SW (front-left 3/4): place the character\'s OWN LEFT SIDE (SLATE in Image 2) on VIEWER\'S RIGHT in the FOREGROUND (closer to camera), and the character\'s OWN RIGHT SIDE (AMBER in Image 2) on VIEWER\'S LEFT on the leading far side.',
+    SW: `At SW (front-left 3/4): place the character's OWN LEFT SIDE (SLATE in ${guideImageLabel}) on VIEWER'S RIGHT in the FOREGROUND (closer to camera), and the character's OWN RIGHT SIDE (AMBER in ${guideImageLabel}) on VIEWER'S LEFT on the leading far side.`,
   }
 
   return `${sideInventory}\n- 3D ANGLE PROJECTION (${direction}): ${projectionByDir[direction]}`
@@ -383,10 +503,12 @@ export function buildAnatomicalSideProjectionRule(
 
 /**
  * Generate or regenerate a single standing direction anchor (dedicated 1:1 canvas) guided by our
- * true 3D skinned clay mannequin turnaround proxy with hand-bone-locked 3D placeholder props.
+ * true 3D skinned clay mannequin turnaround proxy with hand-bone-locked 3D placeholder props,
+ * and optional approved back-view (`N`) anchor for universal front+back multi-view consistency.
  */
 export async function generateSingleDirectionAnchor(params: {
   masterDataUrl: string
+  backAnchorDataUrl?: string | null
   direction: Direction8
   config: CharacterConfig
   bible: CharacterBible
@@ -394,9 +516,18 @@ export async function generateSingleDirectionAnchor(params: {
   settings: ModelSettings
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { masterDataUrl, direction, config, bible, settings } = params
+  const { masterDataUrl, backAnchorDataUrl, direction, config, bible, settings } = params
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const useBackRef = Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')
+  const backCompact =
+    useBackRef && backAnchorDataUrl
+      ? (() => {
+          const parsed = parseDataUrl(backAnchorDataUrl)
+          return compactReferencePngBase64(parsed.data, parsed.mime_type, 512)
+        })()
+      : null
+
   const handProps = inferHandPropsFromBible(bible)
   const proxy3dBase64 = renderTurnaroundMannequinProxyBase64({
     direction,
@@ -409,40 +540,53 @@ export async function generateSingleDirectionAnchor(params: {
   const used3dProxy = Boolean(proxy3dBase64)
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const singleNoun = getMediumNoun(renderMode)
-  const chiralityRule = buildAnatomicalSideProjectionRule(direction, bible)
+  const guideImgLabel = backCompact ? 'Image 3' : 'Image 2'
+  const chiralityRule = buildAnatomicalSideProjectionRule(direction, bible, guideImgLabel)
+  const backAndMultiViewRule = buildBackAndMultiViewGuidance(direction, bible, Boolean(backCompact))
 
   const guideInstruction = used3dProxy
-    ? `- Image 2: TRUE 3D STUDIO CLAY PROXY MANNEQUIN already rotated to the exact target camera angle (${direction}) and already holding a 3D placeholder weapon/prop bound to the EXACT anatomically correct hand!
-  * FOLLOW IMAGE 2'S 3D POSE, FACING ANGLE, ARM BEND, AND WEAPON-HOLDING HAND PIXEL-FOR-PIXEL!
-  * If Image 2 shows the foreground arm bent forward gripping the 3D placeholder pole/item directly in front of the torso (with zero hanging arm at the hip), you MUST draw THAT EXACT foreground arm bent forward gripping the real weapon from Image 1 in the exact same position!
+    ? `- ${guideImgLabel}: TRUE 3D STUDIO CLAY PROXY MANNEQUIN already rotated to the exact target camera angle (${direction}) and already holding a 3D placeholder weapon/prop bound to the EXACT anatomically correct hand!
+  * FOLLOW ${guideImgLabel}'S 3D POSE, FACING ANGLE, ARM BEND, AND WEAPON-HOLDING HAND PIXEL-FOR-PIXEL!
+  * If ${guideImgLabel} shows the foreground arm bent forward gripping the 3D placeholder pole/item directly in front of the torso (with zero hanging arm at the hip), you MUST draw THAT EXACT foreground arm bent forward gripping the real weapon from Image 1 in the exact same position!
   * Replace the grey 3D clay mannequin, dark joints, dashed guide lines, and plain 3D placeholder stick/block 100% with the finished character and real detailed weapon from Image 1 — ZERO grey clay parts or placeholder sticks left in your output!`
-    : `- Image 2: Single-panel 3D facing & anatomical-side blueprint for ${direction}: the cyan arrow shows the exact required facing direction, BRIGHT AMBER limbs mark the character's OWN ANATOMICAL RIGHT side (= viewer's LEFT in Image 1), and DARK BLUE-SLATE limbs mark the character's OWN ANATOMICAL LEFT side (= viewer's RIGHT in Image 1), drawn in true near-vs-far depth order. Follow BOTH the facing angle AND the AMBER/SLATE anatomical side placement STRICTLY — NEVER draw any mannequin, amber/slate dummy limbs, grid box, or arrows in your output!`
+    : `- ${guideImgLabel}: Single-panel 3D facing & anatomical-side blueprint for ${direction}: the cyan arrow shows the exact required facing direction, BRIGHT AMBER limbs mark the character's OWN ANATOMICAL RIGHT side (= viewer's LEFT in Image 1), and DARK BLUE-SLATE limbs mark the character's OWN ANATOMICAL LEFT side (= viewer's RIGHT in Image 1), drawn in true near-vs-far depth order. Follow BOTH the facing angle AND the AMBER/SLATE anatomical side placement STRICTLY — NEVER draw any mannequin, amber/slate dummy limbs, grid box, or arrows in your output!`
 
-  const prompt = `Redraw ONE single isolated ${singleNoun} matching the exact character identity in Image 1, re-posed and rotated to match the exact 3D body angle, arm pose, and hand placement of Image 2 (${DIRECTION_ANGLES_EN[direction]}).
+  const backRefLine = backCompact
+    ? `\n- Image 2: Approved 180-degree Back-facing (North) anchor of this EXACT SAME character — lock all back-side garments, drape/length, back hairstyle, and back-mounted gear strictly to Image 2!`
+    : ''
+
+  const prompt = `Redraw ONE single isolated ${singleNoun} matching the exact character identity in Image 1${backCompact ? ' and Image 2' : ''}, re-posed and rotated to match the exact 3D body angle, arm pose, and hand placement of ${guideImgLabel} (${DIRECTION_ANGLES_EN[direction]}).
 
 INPUT IMAGES:
-- Image 1: Approved Front-facing (South) Master character reference (copy exact face, hairstyle, armor/outfit, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
+- Image 1: Approved Front-facing (South) Master character reference (copy exact face, hairstyle, armor/outfit, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).${backRefLine}
 ${guideInstruction}
+
+${backAndMultiViewRule}
 
 ANATOMICAL LEFT/RIGHT CONSISTENCY (STRICT 3D ROTATION):
 - ${chiralityRule}
 
 CRITICAL CONSISTENCY:
 - Draw STRICTLY ONE single character centered in the frame — ZERO duplicate silhouettes, ZERO ghost afterimages behind the body, ZERO split panels.
-- Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}).
-- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, cloak, and boots (ZERO foggy/blurry color smudges!).
+- Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; back design: ${bible.backDesign || 'consistent with back view'}; gear: ${bible.accessoriesAndWeapons}).
+- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, garments, and boots (ZERO foggy/blurry color smudges!).
 - Perspective: ${getPerspectivePromptText(config.perspective)}.
 - ${buildTransparentBackgroundRules(renderMode)}`
+
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: master.data, mime_type: master.mime_type },
+  ]
+  if (backCompact) {
+    inputParts.push({ type: 'image', data: backCompact.data, mime_type: backCompact.mime_type })
+  }
+  inputParts.push({ type: 'image', data: dirGuideBase64, mime_type: 'image/png' })
+  inputParts.push({ type: 'text', text: prompt })
 
   const anchorSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: master.data, mime_type: master.mime_type },
-        { type: 'image', data: dirGuideBase64, mime_type: 'image/png' },
-        { type: 'text', text: prompt },
-      ]) as never,
+      input: toUserInput(inputParts) as never,
       response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
     })
   )
@@ -461,12 +605,13 @@ CRITICAL CONSISTENCY:
 
 /**
  * Surgical conversational edit on ONE single direction anchor (Step 2 fallback):
- * Keeps the current direction angle & character identity locked to Image 1 (current anchor)
- * and Image 2 (South master reference) while applying the user's targeted edit instruction.
+ * Keeps the current direction angle & character identity locked to Image 1 (current anchor),
+ * Image 2 (South master reference), and optional Image 3 (North back anchor) while applying the fix.
  */
 export async function editSingleDirectionAnchor(params: {
   currentAnchorDataUrl: string
   masterDataUrl: string
+  backAnchorDataUrl?: string | null
   direction: Direction8
   editInstruction: string
   config: CharacterConfig
@@ -475,12 +620,28 @@ export async function editSingleDirectionAnchor(params: {
   settings: ModelSettings
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { currentAnchorDataUrl, masterDataUrl, direction, editInstruction, config, bible, settings } =
-    params
+  const {
+    currentAnchorDataUrl,
+    masterDataUrl,
+    backAnchorDataUrl,
+    direction,
+    editInstruction,
+    config,
+    bible,
+    settings,
+  } = params
   const rawAnchor = parseDataUrl(currentAnchorDataUrl)
   const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 1024)
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const backCompact =
+    backAnchorDataUrl && direction !== 'S' && direction !== 'N'
+      ? (() => {
+          const parsed = parseDataUrl(backAnchorDataUrl)
+          return compactReferencePngBase64(parsed.data, parsed.mime_type, 512)
+        })()
+      : null
+
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const singleNoun = getMediumNoun(renderMode)
   const chiralityRule = buildAnatomicalSideProjectionRule(direction, bible)
@@ -490,22 +651,31 @@ export async function editSingleDirectionAnchor(params: {
 
 INPUT IMAGES:
 - Image 1: Current ${direction}-facing direction anchor to modify. Keep its exact camera angle (${direction}), character scale, foot baseline, and clean framing while applying ONLY the requested fix!
-- Image 2: Approved front-facing Master reference (keep exact face, armor, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).
+- Image 2: Approved front-facing Master reference (keep exact face, armor, weapon design, rendering style, and locked palette: ${bible.colorPalette.join(', ')}).${
+    backCompact
+      ? '\n- Image 3: Approved 180-degree Back-facing (North) reference — keep all back garments, drape/length, back hair, and back gear consistent with Image 3!'
+      : ''
+  }
 
 ANATOMICAL CONSISTENCY:
 - ${chiralityRule}
-- Outfit: ${bible.outfitDetails}; gear: ${bible.accessoriesAndWeapons}.
+- Outfit: ${bible.outfitDetails}; back design: ${bible.backDesign || 'consistent with back view'}; gear: ${bible.accessoriesAndWeapons}.
 - ${buildTransparentBackgroundRules(renderMode)}
 - ZERO duplicate characters, ZERO text labels, ZERO floor shadows.`
+
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
+    { type: 'image', data: master.data, mime_type: master.mime_type },
+  ]
+  if (backCompact) {
+    inputParts.push({ type: 'image', data: backCompact.data, mime_type: backCompact.mime_type })
+  }
+  inputParts.push({ type: 'text', text: prompt })
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
-        { type: 'image', data: master.data, mime_type: master.mime_type },
-        { type: 'text', text: prompt },
-      ]) as never,
+      input: toUserInput(inputParts) as never,
       response_format: transparentImageResponseFormat(anchorSize, '1:1') as never,
     })
   )

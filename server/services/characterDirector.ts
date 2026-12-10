@@ -74,6 +74,11 @@ const CHARACTER_BIBLE_SCHEMA = {
       description:
         "Everything on the character's OWN ANATOMICAL LEFT side (which appears on the VIEWER'S RIGHT half of a front-facing S portrait): left-hand held item or empty hand, left shoulder/pauldron, ponytail/braid drape, eye-patch/scar, prosthetic, cape clasp, belt pouch, etc.",
     },
+    backDesign: {
+      type: 'string',
+      description:
+        'Complete, physically coherent 180-degree dorsal/back-view design of the character: back hairstyle/headgear, continuous outer back garment structure and hem length (e.g., uninterrupted cape/cloak/coat/robe from shoulders to hem, or bare armor backplate/jacket back), any back-mounted gear (backpack, quiver, wings, sheathed weapon, tail, straps), and back of legs/boots.',
+    },
     proportionsNote: {
       type: 'string',
       description: 'Head-to-body ratio and pixel proportions suited to the target sprite resolution',
@@ -103,6 +108,7 @@ const CHARACTER_BIBLE_SCHEMA = {
     'accessoriesAndWeapons',
     'characterRightSide',
     'characterLeftSide',
+    'backDesign',
     'proportionsNote',
     'isAsymmetrical',
     'recommendedChromaHex',
@@ -215,6 +221,7 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     accessoriesAndWeapons: parsed.accessoriesAndWeapons || 'None',
     characterRightSide: parsed.characterRightSide || '',
     characterLeftSide: parsed.characterLeftSide || '',
+    backDesign: parsed.backDesign || '',
     proportionsNote:
       parsed.proportionsNote ||
       (isHd2dArt
@@ -256,6 +263,11 @@ const MASTER_VISION_LOCK_SCHEMA = {
       type: 'string',
       description: 'Front, side, and consistent inferred back outfit details matching the actual rendered artwork',
     },
+    backDesign: {
+      type: 'string',
+      description:
+        'Physically coherent dorsal/back-view design inferred strictly from this front artwork: back of hairstyle, continuous outer back garment drape and hem length (if a cape/cloak/coat/robe peeks behind the body, specify its continuous uninterrupted back coverage from shoulders to hem!), back-mounted gear, and back of boots.',
+    },
     silhouetteSummary: {
       type: 'string',
       description: 'Key silhouette landmarks visible in the actual rendered artwork',
@@ -271,6 +283,7 @@ const MASTER_VISION_LOCK_SCHEMA = {
     'characterLeftSide',
     'accessoriesAndWeapons',
     'outfitDetails',
+    'backDesign',
     'silhouetteSummary',
     'isAsymmetrical',
   ],
@@ -336,9 +349,86 @@ Record EVERY visible detail on each side (weapons, shields, empty hands, single 
     characterLeftSide: patch.characterLeftSide || currentBible.characterLeftSide || '',
     accessoriesAndWeapons: patch.accessoriesAndWeapons || currentBible.accessoriesAndWeapons,
     outfitDetails: patch.outfitDetails || currentBible.outfitDetails,
+    backDesign: patch.backDesign || currentBible.backDesign || '',
     silhouetteSummary: patch.silhouetteSummary || currentBible.silhouetteSummary,
     isAsymmetrical:
       typeof patch.isAsymmetrical === 'boolean' ? patch.isAsymmetrical : currentBible.isAsymmetrical,
+  }
+}
+
+const BACK_VISION_LOCK_SCHEMA = {
+  type: 'object',
+  properties: {
+    backDesign: {
+      type: 'string',
+      description:
+        'Exact pixel-verified dorsal/back design actually visible in this 180-degree back-view sprite: back hairstyle/headgear, exact outer garment structure/continuity/hem shape/length (cape, cloak, coat, jacket, armor backplate), back-mounted gear (backpack, quiver, wings, scabbard, tail, straps), and back of legs/boots.',
+    },
+    outfitDetails: {
+      type: 'string',
+      description:
+        'Updated cohesive Front / Side / Back outfit description preserving the original Front details while locking the Back details strictly to what is visibly rendered in this back-view image.',
+    },
+  },
+  required: ['backDesign', 'outfitDetails'],
+}
+
+/**
+ * Lightweight post-back-view workflow vision lock (<$0.001):
+ * Inspects the ACTUAL rendered 180-degree back-view (North) anchor and locks the true dorsal design
+ * (garment drape/continuity, back hair, backpack/wings/gear, hem shape) into CharacterBible
+ * so NW/NE/E/W turnaround angles and Step 3 back-facing animations stay 100% consistent.
+ */
+export async function syncBibleFromBackImage(
+  currentBible: CharacterBible,
+  backImageDataUrl: string,
+  settings: ModelSettings,
+  editInstruction?: string
+): Promise<CharacterBible> {
+  const ai = createGeminiClient()
+  const rawBack = parseDataUrl(backImageDataUrl)
+  const compact = compactReferencePngBase64(rawBack.data, rawBack.mime_type, 512)
+  const editNote = editInstruction
+    ? `\nThe user just edited this back view with instruction: "${editInstruction}". Make sure backDesign strictly reflects this edited image.`
+    : ''
+
+  const interaction = await ai.interactions.create({
+    model: settings.textModel,
+    input: toUserInput([
+      {
+        type: 'image',
+        data: compact.data,
+        mime_type: compact.mime_type,
+      },
+      {
+        type: 'text',
+        text: `Inspect this ACTUAL 180-degree back-facing (North) 2D game character sprite for "${currentBible.name}" and lock its exact visible back design for downstream back-diagonal (NW/NE), side-profile (E/W), and animation consistency.${editNote}
+
+Existing outfit summary (keep Front details intact, lock Back details to the actual image):
+${currentBible.outfitDetails}
+
+Describe objectively and precisely EVERY structure visible from behind in this image:
+- Back of hair / ponytail / hood / helmet
+- Outer back garment continuity, attachment at shoulders/neck, folds, splits/slits, trim, and exact hem length (e.g., whether a cape/cloak/coat covers the back continuously from collar to calf, or is split/cropped, or shows bare armor/shirt back)
+- Any back-mounted gear (backpack, quiver, wings, scabbard, straps, tail, pouches)
+- Back of legs, greaves, boots/heels.`,
+      },
+    ]) as never,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: BACK_VISION_LOCK_SCHEMA,
+    } as never,
+    store: false,
+  })
+
+  const rawText = extractTextFromInteraction(interaction)
+  const patch = JSON.parse(rawText) as { backDesign?: string; outfitDetails?: string }
+
+  return {
+    ...currentBible,
+    backDesign: patch.backDesign?.trim() || currentBible.backDesign || '',
+    outfitDetails: patch.outfitDetails?.trim() || currentBible.outfitDetails,
   }
 }
 

@@ -880,11 +880,15 @@ export function buildOmniWalkPrompt(params: {
         : ` Use the attached ${isOpenPoseRef ? 'OpenPose skeleton' : '3D clay mannequin'} reference video STRICTLY as a 3D motion choreography and timing guide: transfer ONLY the exact limb trajectories, body lean, weight shift, ${preserveVerticalArc ? 'airborne vertical jump height, ' : ''}and timing to the character from Image 1 — ${refForbidden}`
     : ''
 
+  const backNote =
+    (direction === 'N' || direction === 'NE' || direction === 'NW') && bible.backDesign?.trim()
+      ? ` Back-view design: ${bible.backDesign.trim()}.`
+      : ''
   const craftRule = isHd2dArt
-    ? `Preserve exact smooth high-resolution non-pixel 2D art style from Image 1 (ZERO pixelation, ZERO retro pixel blocks, ZERO motion blur, ZERO depth-of-field blur, ZERO background bloom/fog), keeping outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), facial clarity, and exact colors consistent across every frame.`
+    ? `Preserve exact smooth high-resolution non-pixel 2D art style from Image 1 (ZERO pixelation, ZERO retro pixel blocks, ZERO motion blur, ZERO depth-of-field blur, ZERO background bloom/fog), keeping outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}),${backNote} facial clarity, and exact colors consistent across every frame.`
     : isHdCel
-      ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
-      : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}), and exact color palette from Image 1.`
+      ? `Preserve exact crisp 2D cel-shaded anime style with clean uniform dark ink outlines, flat solid ungraded color fills (NO soft painterly airbrushing, NO motion blur, NO depth-of-field blur, NO bloom), outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}),${backNote} and exact color palette from Image 1.`
+      : `Preserve exact crisp pixel-art aesthetic, outfit (${bible.outfitDetails}), accessories (${bible.accessoriesAndWeapons}),${backNote} and exact color palette from Image 1.`
 
   const qualityCue = isHd2dArt
     ? `Keep ${isRun ? 'sprinting strides' : isWalk ? 'footsteps' : 'body poses and weapon arcs'} fluid, crisp, and production-ready like Hades / Hollow Knight / Vanillaware 2D hand-animated game sprites with ZERO motion blur and ZERO pixelation.`

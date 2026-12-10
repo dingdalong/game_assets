@@ -111,31 +111,45 @@ export async function apiGenerateTurnaround(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
+  targetDirections?: Direction8[]
+  existingAnchors?: Partial<Record<Direction8, string>>
 }): Promise<TurnaroundResult> {
   return postJson<TurnaroundResult>('/api/generate/turnaround', params)
 }
 
 export async function apiGenerateSingleAnchor(params: {
   masterDataUrl: string
+  backAnchorDataUrl?: string | null
   direction: Direction8
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
-}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+}): Promise<{
+  interactionId: string
+  imageDataUrl: string
+  bible?: CharacterBible
+  estimatedCostUsd: number
+}> {
   return postJson('/api/generate/direction-anchor', params)
 }
 
 export async function apiEditSingleAnchor(params: {
   currentAnchorDataUrl: string
   masterDataUrl: string
+  backAnchorDataUrl?: string | null
   direction: Direction8
   editInstruction: string
   config: CharacterConfig
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
-}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+}): Promise<{
+  interactionId: string
+  imageDataUrl: string
+  bible?: CharacterBible
+  estimatedCostUsd: number
+}> {
   return postJson('/api/generate/edit-anchor', params)
 }
 

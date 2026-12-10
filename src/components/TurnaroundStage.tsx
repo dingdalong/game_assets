@@ -58,7 +58,10 @@ interface TurnaroundStageProps {
   busy: boolean
   busyLabel: string
   regeneratingDir: Direction8 | null
-  onGenerateTurnaround: () => Promise<void>
+  onGenerateTurnaround: (opts?: {
+    targetDirections?: Direction8[]
+    modeLabel?: string
+  }) => Promise<void>
   onRegenerateSingleDir: (dir: Direction8) => Promise<void>
   onEditSingleDir?: (dir: Direction8, instruction: string) => Promise<void>
   onImportExternalTurnaround: (file: File, cols: 4 | 8) => Promise<void>
@@ -132,9 +135,17 @@ export function TurnaroundStage({
 
   const canonicalDirs: Direction8[] =
     directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+  const nonSouthCanonical = canonicalDirs.filter((d) => d !== 'S')
   const readyCanonicalCount = canonicalDirs.filter((d) => Boolean(processedAnchors[d])).length
   const readyTotalCount = DIRECTIONS_8.filter((d) => Boolean(processedAnchors[d])).length
   const hasAllAnchors = Boolean(processedAnchors.S && processedAnchors.N && processedAnchors.E)
+  const hasBackAnchor = Boolean(processedAnchors.N)
+  const missingCanonicalDirs = nonSouthCanonical.filter((d) => !processedAnchors[d])
+  const missingAxisDirs = (['N', 'E'] as Direction8[]).filter((d) => !processedAnchors[d])
+  const nonBackDirs = nonSouthCanonical.filter((d) => d !== 'N')
+  const nonBackCostLabel = formatUsdApprox(nonBackDirs.length * singleImageCostUsd)
+  const missingDirsCostLabel = formatUsdApprox(missingCanonicalDirs.length * singleImageCostUsd)
+  const missingAxisCostLabel = formatUsdApprox(missingAxisDirs.length * singleImageCostUsd)
 
   return (
     <div className="space-y-4">
@@ -271,16 +282,66 @@ export function TurnaroundStage({
               <span>导入转向图</span>
             </button>
 
+            {/* Secondary 3-View Axis / Reuse-N Action (Zero extra cost vs full turnaround!) */}
+            {!demoMode && missingAxisDirs.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void onGenerateTurnaround({
+                    targetDirections: missingAxisDirs,
+                    modeLabel: `三视图主轴（${missingAxisDirs.join(' + ')}）`,
+                  })
+                }
+                title={`先独立生成 1:1 满画幅 ${missingAxisDirs.join(' + ')} 凑齐三视图（正 S / 侧 E / 背 N）供你检查与微调，后续补齐斜角自动复用不重复收费；预估 ${missingAxisCostLabel}`}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors duration-150 hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Compass className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                <span className="tabular-nums">
+                  先出主轴 {missingAxisDirs.join('+')} ({missingAxisCostLabel})
+                </span>
+              </button>
+            )}
+
+            {!demoMode && hasBackAnchor && missingCanonicalDirs.length === 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void onGenerateTurnaround({
+                    targetDirections: nonBackDirs,
+                    modeLabel: `按当前 S+N 重刷其余 ${nonBackDirs.length} 向`,
+                  })
+                }
+                title={`保留你当前已确认的正面 S 与背面 N ($0)，用 S + N 双图参考一次性重刷其余 ${nonBackDirs.length} 个方向（${nonBackDirs.join('/')}），让侧面与后斜角严格统一到当前背面；预估 ${nonBackCostLabel}`}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-400/45 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition-colors duration-150 hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                <span className="tabular-nums">
+                  按当前 S+N 重刷其余 {nonBackDirs.length} 向 ({nonBackCostLabel})
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={busy}
-              onClick={() => void onGenerateTurnaround()}
+              onClick={() =>
+                void onGenerateTurnaround(
+                  !demoMode && hasBackAnchor && missingCanonicalDirs.length > 0
+                    ? {
+                        targetDirections: missingCanonicalDirs,
+                        modeLabel: `按三视图补齐其余 ${missingCanonicalDirs.length} 向`,
+                      }
+                    : undefined
+                )
+              }
               title={
                 demoMode
                   ? '加载当前范例的 8 方位锚点'
-                  : directionMode === 'mirror_5'
-                    ? `正面 S 直接复用第 1 步定妆图 ($0)；本次仅调用 Nano Banana 3 (${imageSize}) 生成 SE/E/NE/N 共 4 张主方向并免费镜像其余 3 向，预估费用 ${batchCostLabel}`
-                    : `正面 S 直接复用第 1 步定妆图 ($0)；本次仅调用 Nano Banana 3 (${imageSize}) 生成 SE/E/NE/N/NW/W/SW 共 7 张，预估费用 ${batchCostLabel}`
+                  : hasBackAnchor && missingCanonicalDirs.length > 0
+                    ? `复用已就绪的正面 S 与背面 N ($0)，仅补齐缺失的 ${missingCanonicalDirs.join('/')} 共 ${missingCanonicalDirs.length} 张，预估 ${missingDirsCostLabel}`
+                    : `两波三视图生成：正面 S 复用 ($0) → 第 1 波先生成正背 N 并锁定背面外观 → 第 2 波用 S + N 双图并行生成其余方向，共 ${batchImageCount} 张，预估 ${batchCostLabel}`
               }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-cyan-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -297,13 +358,15 @@ export function TurnaroundStage({
                       ? hasAllAnchors
                         ? '重新加载全部锚点'
                         : '加载 8 向范例锚点'
-                      : directionMode === 'mirror_5'
-                        ? hasAllAnchors
-                          ? `重刷其余 4 主向 (${batchCostLabel})`
-                          : `补齐 4 主向+镜像3向 (${batchCostLabel})`
-                        : hasAllAnchors
-                          ? `重刷其余 7 向锚点 (${batchCostLabel})`
-                          : `补齐其余 7 向锚点 (${batchCostLabel})`}
+                      : hasBackAnchor && missingCanonicalDirs.length > 0
+                        ? `按 S+N 补齐其余 ${missingCanonicalDirs.length} 向 (${missingDirsCostLabel})`
+                        : directionMode === 'mirror_5'
+                          ? hasAllAnchors
+                            ? `两波重刷其余 4 主向 (${batchCostLabel})`
+                            : `两波补齐 4 主向 (${batchCostLabel})`
+                          : hasAllAnchors
+                            ? `两波重刷其余 7 向 (${batchCostLabel})`
+                            : `两波补齐其余 7 向 (${batchCostLabel})`}
                   </span>
                 </>
               )}
@@ -323,15 +386,21 @@ export function TurnaroundStage({
 
         {/* Transparent Pipeline I/O Summary Strip */}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800/80 bg-[#0D111A]/85 px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
-          <span className="font-sans font-medium text-slate-500">本步链路</span>
+          <span className="font-sans font-medium text-slate-500">两波三视图链路</span>
           <span>
-            复用正面 S ({rawAnchorSize ? `${rawAnchorSize.width}px` : `${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px`} · $0，发模型 512px) + 真 3D 素模代理
+            复用正面 S ({rawAnchorSize ? `${rawAnchorSize.width}px` : `${GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px`} · $0)
+          </span>
+          <span aria-hidden="true" className="text-slate-600">
+            →
+          </span>
+          <span className="text-indigo-300">
+            先锁正背 N {hasBackAnchor ? '(已就绪)' : '(第 1 波)'}
           </span>
           <span aria-hidden="true" className="text-slate-600">
             →
           </span>
           <span className="text-cyan-300">
-            AI 仅生成其余 {batchImageCount} 张 1:1 透明 PNG ({imageSize} · {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px)
+            以 S + N 双图 + 真 3D 素模生成其余各向 ({imageSize} 1:1 透明 PNG · 单向重刷也自动沿用 N)
           </span>
           <span aria-hidden="true" className="text-slate-600">
             →
@@ -562,6 +631,14 @@ export function TurnaroundStage({
                         复用定妆 · $0
                       </span>
                     )}
+                    {slot === 'N' && Boolean(buf) && (
+                      <span
+                        title="正北 N 作为背面视觉基准：重刷 NW / NE / E / W / SE / SW 时会自动同时参考正面 S 与当前背面 N"
+                        className="shrink-0 rounded bg-indigo-500/18 px-1.5 py-0.5 font-mono text-[10px] text-indigo-200"
+                      >
+                        背面基准
+                      </span>
+                    )}
                   </div>
 
                   {mirroredFrom ? (
@@ -606,7 +683,9 @@ export function TurnaroundStage({
                         title={
                           demoMode
                             ? '切换到顶部「AI 实时」模式可单独重刷某个方向'
-                            : `调用 Nano Banana 3 (${imageSize}) 单独重新生成 ${slot} 方向底片，预估费用 ${singleCostLabel}`
+                            : hasBackAnchor && slot !== 'S' && slot !== 'N'
+                              ? `调用 Nano Banana 3 (${imageSize}) 结合正面 S + 当前背面 N 双图参考单独重刷 ${slot}，预估费用 ${singleCostLabel}`
+                              : `调用 Nano Banana 3 (${imageSize}) 单独重新生成 ${slot} 方向底片，预估费用 ${singleCostLabel}`
                         }
                         className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
                       >

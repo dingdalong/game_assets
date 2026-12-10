@@ -369,6 +369,8 @@ export interface CharacterBible {
   characterRightSide?: string
   /** Everything on the character's OWN anatomical left side (viewer's RIGHT in front view S): shield/empty hand, eye-patch, pouch, ponytail tail, prosthetic, etc. */
   characterLeftSide?: string
+  /** Complete dorsal/back-view design locked from the approved North (back) anchor: cape/cloak/coat continuity, back hair, backpack, quiver, wings, armor backplate, etc. */
+  backDesign?: string
   proportionsNote: string
   isAsymmetrical: boolean
   recommendedChromaHex: ChromaKeyColor
@@ -456,6 +458,12 @@ export interface TurnaroundResult {
   columns: number
   /** Which directions are laid out left-to-right in sheetDataUrl */
   sheetDirections: Direction8[]
+  /** Full-resolution 1:1 PNG data URLs for each freshly generated direction (preserves 1K/2K/4K without strip downscaling) */
+  anchorsByDir?: Partial<Record<Direction8, string>>
+  /** Subset of directions freshly generated in this call (excludes reused S / existing anchors) */
+  generatedDirections?: Direction8[]
+  /** Updated CharacterBible when pure back view (N) was generated and vision-locked */
+  bible?: CharacterBible
   chromaHex: ChromaKeyColor
   estimatedCostUsd: number
 }
