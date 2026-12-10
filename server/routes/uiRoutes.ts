@@ -3,12 +3,13 @@ import { getModelSettings } from '../config.js'
 import { auditUiAssetReadability, generateUiAsset } from '../services/uiDirector.js'
 import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
 import { uiStore, type UpdateUiAssetPatch } from '../storage/uiStore.js'
-import type {
-  GeminiImageSize,
-  ModelSettings,
-  PixelArtStyle,
-  UiAssetCategory,
-  UiOutputMode,
+import {
+  PIXEL_ART_STYLES,
+  type GeminiImageSize,
+  type ModelSettings,
+  type PixelArtStyle,
+  type UiAssetCategory,
+  type UiOutputMode,
 } from '../../shared/types.js'
 import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
 
@@ -97,6 +98,16 @@ export function createUiRouter(): Router {
         return
       }
       const pack = stylePackId ? loadStylePack(stylePackId) : null
+      const isPixelRoute = pack
+        ? pack.fusion.artRoute === 'pixel'
+        : Boolean(fallbackStyle && PIXEL_ART_STYLES.includes(fallbackStyle))
+      if (outputMode === 'svg_layering' && isPixelRoute) {
+        res.status(400).json({
+          error:
+            '像素画风不支持矢量分层 SVG（会丢失像素网格质感），请改用「透明光栅 PNG」管线。',
+        })
+        return
+      }
       const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
 
       let suiteRefDataUrl: string | null = null

@@ -74,6 +74,7 @@ import {
   type BundleInventoryResponse,
   type ModelSettings,
   type OrphanCharacterProjectInfo,
+  type StyleArtRoute,
   type UpscalableAssetKind,
 } from '../../shared/types.js'
 import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
@@ -108,8 +109,16 @@ function collectBundleInventory(stylePackId?: string | null): {
   const orphanProjects: OrphanCharacterProjectInfo[] = []
 
   const stylePackNames = new Map<string, string>()
+  const stylePackRoutes = new Map<string, StyleArtRoute>()
   for (const sp of listStylePacks()) {
     stylePackNames.set(sp.id, sp.name)
+    stylePackRoutes.set(sp.id, sp.artRoute)
+  }
+  const resolveIsPixelStyle = (stylePackId?: string | null, fallbackIsPixel?: boolean): boolean => {
+    if (stylePackId && stylePackRoutes.has(stylePackId)) {
+      return stylePackRoutes.get(stylePackId) === 'pixel'
+    }
+    return Boolean(fallbackIsPixel)
   }
 
   const ensureLineage = (key: string): AssetLineageSummary => {
@@ -173,6 +182,10 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: proj.name,
         categoryLabel: '角色定妆原图',
         stylePackId: proj.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(
+          proj.stylePackId,
+          manifest.config?.sourceRenderMode === 'native_pixel'
+        ),
         imageUrl:
           proj.masterUrl ||
           proj.previewUrl ||
@@ -202,6 +215,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: body.name,
         categoryLabel: '标准体模',
         stylePackId: body.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(body.stylePackId),
         imageUrl:
           body.imageUrl || `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}`,
         width: m.width,
@@ -228,6 +242,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: part.name,
         categoryLabel: getModularPartSlotMeta(part.slot)?.label || '装备散件',
         stylePackId: part.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(part.stylePackId),
         imageUrl:
           part.imageUrl || `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}`,
         width: m.width,
@@ -253,6 +268,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: comp.name,
         categoryLabel: comp.mode === 'swap_slot' ? '局部换装定妆' : '融合定妆留档',
         stylePackId: comp.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(comp.stylePackId),
         imageUrl:
           comp.imageUrl ||
           `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}`,
@@ -282,6 +298,7 @@ function collectBundleInventory(stylePackId?: string | null): {
             name: `${scene.name} · 主场景`,
             categoryLabel: `场景定调 (${scene.aspectRatio})`,
             stylePackId: scene.stylePackId ?? null,
+            isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
             imageUrl: scene.masterUrl,
             width: m.width,
             height: m.height,
@@ -305,6 +322,7 @@ function collectBundleInventory(stylePackId?: string | null): {
             name: `${scene.name} · 无缝地砖`,
             categoryLabel: '无缝地砖',
             stylePackId: scene.stylePackId ?? null,
+            isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
             imageUrl: scene.tileUrl,
             width: m.width,
             height: m.height,
@@ -330,6 +348,7 @@ function collectBundleInventory(stylePackId?: string | null): {
           name: sp.name,
           categoryLabel: '场景提取物件',
           stylePackId: scene.stylePackId ?? null,
+          isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
           imageUrl: sp.imageUrl,
           width: m.width,
           height: m.height,
@@ -371,6 +390,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: prop.name,
         categoryLabel: PROP_ICON_CATEGORY_META[prop.category]?.shortLabel || '道具/图标',
         stylePackId: prop.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(prop.stylePackId, prop.isPixelStyle),
         imageUrl: prop.imageUrl || `/api/props/${encodeURIComponent(prop.id)}/asset/${prop.file}`,
         width: m.width,
         height: m.height,
@@ -393,6 +413,7 @@ function collectBundleInventory(stylePackId?: string | null): {
           name: `${prop.name} · ${variant.label}`,
           categoryLabel: '道具状态变体',
           stylePackId: prop.stylePackId ?? null,
+          isPixelStyle: resolveIsPixelStyle(prop.stylePackId, prop.isPixelStyle),
           imageUrl:
             variant.imageUrl || `/api/props/${encodeURIComponent(prop.id)}/asset/${variant.file}`,
           width: vm.width,
@@ -435,6 +456,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         name: ui.name,
         categoryLabel: UI_CATEGORY_META[ui.category]?.shortLabel || 'UI 组件',
         stylePackId: ui.stylePackId ?? null,
+        isPixelStyle: resolveIsPixelStyle(ui.stylePackId, ui.isPixelStyle),
         imageUrl: ui.imageUrl || `/api/ui-assets/${encodeURIComponent(ui.id)}/asset/${ui.file}`,
         width: m.width,
         height: m.height,
@@ -729,7 +751,16 @@ export function createBundleRouter(): Router {
       parentId?: string
       targetSize?: AssetUpscaleTargetSize
     }
-    const safeTarget: AssetUpscaleTargetSize = targetSize === '4K' ? '4K' : '2K'
+    const validTargets: readonly AssetUpscaleTargetSize[] = [
+      '2K',
+      '4K',
+      '8K',
+      'pixel_2x',
+      'pixel_4x',
+    ]
+    const safeTarget: AssetUpscaleTargetSize = validTargets.includes(targetSize)
+      ? targetSize
+      : '2K'
     const startedAt = logApiStart(
       'POST /api/assets/upscale',
       `kind=${assetKind || '?'}, id=${assetId || '?'}, target=${safeTarget}`
@@ -737,6 +768,17 @@ export function createBundleRouter(): Router {
     try {
       if (!assetKind || !assetId) {
         res.status(400).json({ error: '缺少待超分的资产类型或 ID。' })
+        return
+      }
+
+      const { allItemsByKey } = collectBundleInventory(null)
+      const invItem = allItemsByKey.get(itemKey(assetKind, assetId, parentId))
+      const isPixelStyle = Boolean(invItem?.isPixelStyle)
+      if (isPixelStyle && safeTarget !== 'pixel_2x' && safeTarget !== 'pixel_4x') {
+        res.status(400).json({
+          error:
+            '像素画资产已自动启用防糊化护栏：禁止使用 AI 2K/4K/8K 超分，请改用本地 2× / 4× 整数倍无损放大（$0）。',
+        })
         return
       }
 
@@ -785,24 +827,30 @@ export function createBundleRouter(): Router {
       const upscaled = await upscaleImageWithNanoBanana3({
         imageDataUrl: sourceDataUrl,
         targetSize: safeTarget,
+        isPixelStyle,
       })
+
+      const snapLabel =
+        upscaled.mode === 'pixel_nearest'
+          ? `像素整数倍无损放大 (${safeTarget === 'pixel_4x' ? '4×' : '2×'})`
+          : `Nano Banana 3 原生超分 (${safeTarget})`
 
       let updatedImageUrl = ''
       if (assetKind === 'character_master') {
         const proj = saveProjectMaster(assetId, {
           imageDataUrl: upscaled.imageDataUrl,
-          label: `Nano Banana 3 原生超分 (${safeTarget})`,
+          label: snapLabel,
         })
         const ver = encodeURIComponent(proj.updatedAt)
         updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?v=${ver}`
       } else if (assetKind === 'modular_body') {
-        const body = replaceBodyImage(assetId, upscaled.imageDataUrl, `原生超分 (${safeTarget}) 前留档`)
+        const body = replaceBodyImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
         updatedImageUrl = body.imageUrl || ''
       } else if (assetKind === 'modular_part') {
-        const part = replacePartImage(assetId, upscaled.imageDataUrl, `原生超分 (${safeTarget}) 前留档`)
+        const part = replacePartImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
         updatedImageUrl = part.imageUrl || ''
       } else if (assetKind === 'modular_composite') {
-        const comp = replaceCompositeImage(assetId, upscaled.imageDataUrl, `原生超分 (${safeTarget}) 前留档`)
+        const comp = replaceCompositeImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
         updatedImageUrl = comp.imageUrl || ''
       } else if (assetKind === 'scene_master') {
         const scene = saveSceneMaster(assetId, upscaled.imageDataUrl)
@@ -815,14 +863,14 @@ export function createBundleRouter(): Router {
           parentId,
           assetId,
           upscaled.imageDataUrl,
-          `原生超分 (${safeTarget}) 前留档`
+          `${snapLabel} 前留档`
         )
         updatedImageUrl = scene.props.find((p) => p.id === assetId)?.imageUrl || ''
       } else if (assetKind === 'prop') {
         const prop = propStore.replacePropImage(
           assetId,
           upscaled.imageDataUrl,
-          `原生超分 (${safeTarget}) 前留档`
+          `${snapLabel} 前留档`
         )
         updatedImageUrl = prop.imageUrl || ''
       } else if (assetKind === 'prop_variant' && parentId) {
@@ -830,14 +878,14 @@ export function createBundleRouter(): Router {
           parentId,
           assetId,
           upscaled.imageDataUrl,
-          `原生超分 (${safeTarget}) 前留档`
+          `${snapLabel} 前留档`
         )
         updatedImageUrl = prop.variants.find((v) => v.id === assetId)?.imageUrl || ''
       } else if (assetKind === 'ui') {
         const ui = uiStore.replaceUiImage(
           assetId,
           upscaled.imageDataUrl,
-          `原生超分 (${safeTarget}) 前留档`
+          `${snapLabel} 前留档`
         )
         updatedImageUrl = ui.imageUrl || ''
       }
@@ -850,6 +898,7 @@ export function createBundleRouter(): Router {
         afterWidth: upscaled.afterWidth,
         afterHeight: upscaled.afterHeight,
         targetSize: safeTarget,
+        mode: upscaled.mode,
         imageUrl: updatedImageUrl,
         estimatedCostUsd: upscaled.estimatedCostUsd,
       }

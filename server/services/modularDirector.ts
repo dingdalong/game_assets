@@ -31,7 +31,7 @@ import {
   type PixelArtStyle,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -329,7 +329,7 @@ export async function generateBaseBody(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('base_body') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -393,7 +393,7 @@ export async function generateEquipmentPart(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('equipment_single') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -450,7 +450,7 @@ export async function extractEquipmentPartFromImage(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -729,7 +729,7 @@ export async function composeModularCharacter(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('modular_fusion') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',

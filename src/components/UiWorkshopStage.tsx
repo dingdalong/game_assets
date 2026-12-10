@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import {
   estimateImageUnitUsd,
+  estimateSvgLayeringUnitUsd,
   formatUsdApprox,
   UI_ASSET_PRESETS,
   UI_CATEGORY_META,
@@ -207,7 +208,20 @@ export function UiWorkshopStage({
     [stylePacks, filterStylePackId]
   )
   const isPixelStyle = activeStyleSummary?.artRoute === 'pixel'
-  const unitCostLabel = formatUsdApprox(estimateImageUnitUsd(imageSize))
+  const [category, setCategory] = useState<UiAssetCategory>('panel')
+  const [outputMode, setOutputMode] = useState<UiOutputMode>('png_rgba')
+  const unitCostLabel = formatUsdApprox(
+    outputMode === 'svg_layering'
+      ? estimateSvgLayeringUnitUsd(imageSize)
+      : estimateImageUnitUsd(imageSize)
+  )
+
+  // Pixel-art guardrail: automatically fall back to raster PNG when switching to a pixel StylePack
+  useEffect(() => {
+    if (isPixelStyle && outputMode === 'svg_layering') {
+      setOutputMode('png_rgba')
+    }
+  }, [isPixelStyle, outputMode])
 
   const visibleUiAssets = useMemo(
     () => (filterStylePackId ? uiAssets.filter((a) => a.stylePackId === filterStylePackId) : uiAssets),
@@ -215,8 +229,6 @@ export function UiWorkshopStage({
   )
 
   // --- Step 1: Creation & 9-Slice Margin Calibrator ---
-  const [category, setCategory] = useState<UiAssetCategory>('panel')
-  const [outputMode, setOutputMode] = useState<UiOutputMode>('png_rgba')
   const [uiName, setUiName] = useState('')
   const [uiPrompt, setUiPrompt] = useState('')
   const [paletteNote, setPaletteNote] = useState('')
@@ -566,21 +578,29 @@ export function UiWorkshopStage({
                   <button
                     type="button"
                     aria-pressed={outputMode === 'svg_layering'}
+                    disabled={isPixelStyle}
+                    title={
+                      isPixelStyle
+                        ? '像素画风不支持矢量 SVG 分层，已自动锁定为透明光栅 PNG'
+                        : '生成带命名 <g> 图层的可编辑矢量 SVG（约 3–5 分钟）'
+                    }
                     onClick={() => setOutputMode('svg_layering')}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
+                    className={`cursor-pointer rounded px-2 py-0.5 font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
                       outputMode === 'svg_layering'
                         ? 'bg-indigo-500/25 text-indigo-100'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    矢量分层 SVG
+                    矢量分层 SVG{isPixelStyle ? ' (仅高清2D)' : ''}
                   </button>
                 </div>
               </div>
               <p className="text-[10px] text-slate-400">
                 {outputMode === 'svg_layering'
-                  ? '调用 Nano Banana 3 原生 svg_layering，同时输出可编辑 <g> 分层矢量 .svg 与预览图（约 30–60 秒）'
-                  : '输出原生透明底 RGBA PNG，最还原手绘/赛璐璐/像素材质质感，直接切 9-Slice 进 Godot/Unity'}
+                  ? '调用 Nano Banana 3 后台任务原生 svg_layering，同时输出带语义命名 <g> 的可编辑矢量 .svg 与预览图（约 3–5 分钟 · 思考消耗较高）'
+                  : isPixelStyle
+                    ? '像素画风已启用保护：仅使用原生透明光栅 PNG，100% 保留硬边缘像素格，直接切 9-Slice 进 Godot/Unity'
+                    : '输出原生透明底 RGBA PNG，最还原手绘/赛璐璐/像素材质质感，直接切 9-Slice 进 Godot/Unity'}
               </p>
             </div>
 

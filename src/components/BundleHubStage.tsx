@@ -57,7 +57,7 @@ import {
   computeCanonicalBodyPx,
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_PAPER_DOLL_SOCKETS,
-  estimateImageUnitUsd,
+  estimateUpscaleUnitUsd,
   resolveWorldMetrics,
   type AssetLineageRef,
   type AssetManageAction,
@@ -155,7 +155,7 @@ function downloadText(text: string, filename: string, mime = 'text/plain;charset
 function formatResolutionBadge(w: number, h: number): string {
   if (!w || !h) return '未知尺寸'
   const maxDim = Math.max(w, h)
-  const tier = maxDim >= 3600 ? '4K' : maxDim >= 1800 ? '2K' : '1K'
+  const tier = maxDim >= 6000 ? '8K' : maxDim >= 3600 ? '4K' : maxDim >= 1800 ? '2K' : '1K'
   return `${w}×${h} · ${tier}`
 }
 
@@ -1052,10 +1052,10 @@ export function BundleHubStage({
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                   <Sparkles className="h-4 w-4 text-cyan-300" aria-hidden="true" />
-                  <span>全工坊统一资产管理器 · 血缘追踪 · 版本撤回 & 原生超分（2K / 4K）</span>
+                  <span>全工坊统一资产管理器 · 血缘追踪 · 版本撤回 & 超分（2K / 4K / 8K / 像素整数倍）</span>
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  所有资产改名、切换画风包、版本撤回、安全删除与 2K/4K 无损超分统一收敛于此；任意覆盖或超分前均自动留档历史快照，删除被引用资产时自动拦截提示。
+                  所有资产改名、切换画风包、版本撤回、安全删除与超分统一收敛于此；高清 2D 支持 Nano Banana 3 原生 2K/4K/8K 超分，像素画资产自动锁为本地 2×/4× 无损最近邻放大（$0）防止糊化。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
@@ -1100,6 +1100,9 @@ export function BundleHubStage({
                   const maxDim = Math.max(item.width, item.height)
                   const already2K = maxDim >= 1800
                   const already4K = maxDim >= 3600
+                  const already8K = maxDim >= 6000
+                  const canPixel2x = maxDim > 0 && maxDim * 2 <= 8192
+                  const canPixel4x = maxDim > 0 && maxDim * 4 <= 8192
                   const nonStyleParents = (item.lineage?.parents || []).filter(
                     (p) => p.kind !== 'style_pack'
                   )
@@ -1420,54 +1423,127 @@ export function BundleHubStage({
                           )}
                         </div>
 
-                        {/* Native 2K / 4K Upscale Row */}
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={busy || demoMode || already2K}
-                            onClick={() =>
-                              void onUpscaleAsset({
-                                assetKind: item.kind,
-                                assetId: item.id,
-                                parentId: item.parentId,
-                                assetName: item.name,
-                                targetSize: '2K',
-                              })
-                            }
-                            className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2 py-1.5 text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/22 disabled:cursor-not-allowed disabled:opacity-40"
-                          >
-                            {isUpscalingThis ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Sparkles className="h-3 w-3" />
-                            )}
-                            <span>
-                              {already2K
-                                ? '已达 2K+'
-                                : `超分 2K (~$${estimateImageUnitUsd('2K').toFixed(2)})`}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy || demoMode || already4K}
-                            onClick={() =>
-                              void onUpscaleAsset({
-                                assetKind: item.kind,
-                                assetId: item.id,
-                                parentId: item.parentId,
-                                assetName: item.name,
-                                targetSize: '4K',
-                              })
-                            }
-                            className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2 py-1.5 text-[11px] font-semibold text-violet-200 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-40"
-                          >
-                            <span>
-                              {already4K
-                                ? '已达 4K'
-                                : `超分 4K (~$${estimateImageUnitUsd('4K').toFixed(2)})`}
-                            </span>
-                          </button>
-                        </div>
+                        {/* Upscale Row: Pixel Nearest-Neighbor ($0) vs HD-2D Native 2K / 4K / 8K */}
+                        {item.isPixelStyle ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy || !canPixel2x}
+                                title="像素画保护：本地最近邻整数倍放大，100% 保留硬边缘像素格 ($0)"
+                                onClick={() =>
+                                  void onUpscaleAsset({
+                                    assetKind: item.kind,
+                                    assetId: item.id,
+                                    parentId: item.parentId,
+                                    assetName: item.name,
+                                    targetSize: 'pixel_2x',
+                                  })
+                                }
+                                className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-1.5 text-[11px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                {isUpscalingThis ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3 w-3" />
+                                )}
+                                <span>{canPixel2x ? '像素 2× 无损 ($0)' : '已超 8K 上限'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy || !canPixel4x}
+                                title="像素画保护：本地最近邻 4× 整数倍放大，零 AI 糊化 ($0)"
+                                onClick={() =>
+                                  void onUpscaleAsset({
+                                    assetKind: item.kind,
+                                    assetId: item.id,
+                                    parentId: item.parentId,
+                                    assetName: item.name,
+                                    targetSize: 'pixel_4x',
+                                  })
+                                }
+                                className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-teal-500/35 bg-teal-500/12 px-2 py-1.5 text-[11px] font-semibold text-teal-200 transition-colors hover:bg-teal-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                <span>{canPixel4x ? '像素 4× 无损 ($0)' : '4× 超限'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busy || demoMode || already2K}
+                              onClick={() =>
+                                void onUpscaleAsset({
+                                  assetKind: item.kind,
+                                  assetId: item.id,
+                                  parentId: item.parentId,
+                                  assetName: item.name,
+                                  targetSize: '2K',
+                                })
+                              }
+                              className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-1.5 py-1.5 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              {isUpscalingThis ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3 w-3" />
+                              )}
+                              <span>
+                                {already2K
+                                  ? '2K+'
+                                  : `2K (~$${estimateUpscaleUnitUsd('2K').toFixed(2)})`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || demoMode || already4K}
+                              onClick={() =>
+                                void onUpscaleAsset({
+                                  assetKind: item.kind,
+                                  assetId: item.id,
+                                  parentId: item.parentId,
+                                  assetName: item.name,
+                                  targetSize: '4K',
+                                })
+                              }
+                              className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/12 px-1.5 py-1.5 text-[10px] font-semibold text-violet-200 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <span>
+                                {already4K
+                                  ? '4K+'
+                                  : `4K (~$${estimateUpscaleUnitUsd('4K').toFixed(2)})`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || demoMode || already8K || maxDim < 1200}
+                              title={
+                                maxDim < 1200
+                                  ? '8K 原生超分单次最大 4×，请先超分至 2K 或 4K（长边 ≥ 1200px）后再升级 8K'
+                                  : 'Nano Banana 3 原生 8K 印刷/宣传级超分（后台轮询，约 30-120 秒）'
+                              }
+                              onClick={() =>
+                                void onUpscaleAsset({
+                                  assetKind: item.kind,
+                                  assetId: item.id,
+                                  parentId: item.parentId,
+                                  assetName: item.name,
+                                  targetSize: '8K',
+                                })
+                              }
+                              className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/12 px-1.5 py-1.5 text-[10px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <span>
+                                {already8K
+                                  ? '已 8K'
+                                  : maxDim < 1200
+                                    ? '8K (需≥2K)'
+                                    : `8K (~$${estimateUpscaleUnitUsd('8K').toFixed(2)})`}
+                              </span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )

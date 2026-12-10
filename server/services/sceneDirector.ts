@@ -28,7 +28,7 @@ import {
   type SceneReadabilityAudit,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -599,7 +599,7 @@ export async function generateScenePartSegMap(params: {
         { type: 'text', text: prompt },
       ]),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: 'high' },
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_part_seg') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -778,7 +778,7 @@ export async function generateMasterScene(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: 'high' },
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_master') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -842,7 +842,7 @@ export async function generateSeamlessGroundTile(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: 'high' },
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_tile') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -973,7 +973,7 @@ export async function extractSingleSceneLayer(params: {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: 'high' },
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_decompose') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -1585,7 +1585,7 @@ export async function extractSceneProp(params: {
         { type: 'text', text: prompt },
       ]),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: 'high' },
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',

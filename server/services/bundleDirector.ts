@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import { PNG } from 'pngjs'
 import {
   COLOR_GRADE_PRESETS,
+  estimateUpscaleUnitUsd,
   type AssetUpscaleTargetSize,
   type BundleAssetInventoryItem,
   type ColorGradePresetId,
@@ -28,12 +29,12 @@ import {
   type StylePack,
   type UpscalableAssetKind,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
+  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
   withGeminiRetry,
@@ -177,78 +178,186 @@ export function composeCrossAssetContactSheetPng(
   return PNG.sync.write(sheet)
 }
 
+const MAX_PIXEL_NEAREST_DIM = 8192
+
 /**
- * Direct Nano Banana 3 native lossless upscaling (`v1beta` `image_config.task = 'upscale'`).
- * Per official Gemini API spec:
- * - Image-only input (no text prompt)
- * - Omit `aspect_ratio`
- * - `timeoutMs: 300_000`
- * - Preserves alpha transparency if source PNG had transparent borders.
+ * Pure-Node ($0) exact integer nearest-neighbor upscaler for pixel-art assets.
+ * Preserves crisp square pixel clusters and full RGBA transparency with zero AI smearing.
+ */
+export function upscalePixelArtIntegerNearest(params: {
+  imageDataUrl: string
+  scaleFactor: 2 | 4
+}): {
+  imageDataUrl: string
+  beforeWidth: number
+  beforeHeight: number
+  afterWidth: number
+  afterHeight: number
+  mode: 'pixel_nearest'
+  estimatedCostUsd: number
+} {
+  const factor = params.scaleFactor === 4 ? 4 : 2
+  const raw = parseDataUrl(params.imageDataUrl)
+  const srcBuf = Buffer.from(raw.data, 'base64')
+  let src: PNG
+  try {
+    src = PNG.sync.read(srcBuf)
+  } catch {
+    throw new Error('源 PNG 无法解析，请确认该资产文件完整。')
+  }
+  if (src.width <= 0 || src.height <= 0) {
+    throw new Error('源 PNG 尺寸异常，无法执行整数倍放大。')
+  }
+  const afterWidth = src.width * factor
+  const afterHeight = src.height * factor
+  if (afterWidth > MAX_PIXEL_NEAREST_DIM || afterHeight > MAX_PIXEL_NEAREST_DIM) {
+    throw new Error(
+      `当前像素图尺寸已达 ${src.width}×${src.height}，执行 ${factor}× 整数放大将超过 ${MAX_PIXEL_NEAREST_DIM}px 安全上限。`
+    )
+  }
+
+  const out = new PNG({ width: afterWidth, height: afterHeight })
+  for (let y = 0; y < src.height; y++) {
+    const srcRow = y * src.width
+    for (let x = 0; x < src.width; x++) {
+      const sp = (srcRow + x) * 4
+      const r = src.data[sp]
+      const g = src.data[sp + 1]
+      const b = src.data[sp + 2]
+      const a = src.data[sp + 3]
+      const baseY = y * factor
+      const baseX = x * factor
+      for (let dy = 0; dy < factor; dy++) {
+        const dstRow = (baseY + dy) * afterWidth + baseX
+        for (let dx = 0; dx < factor; dx++) {
+          const dp = (dstRow + dx) * 4
+          out.data[dp] = r
+          out.data[dp + 1] = g
+          out.data[dp + 2] = b
+          out.data[dp + 3] = a
+        }
+      }
+    }
+  }
+
+  const outBase64 = PNG.sync.write(out).toString('base64')
+  return {
+    imageDataUrl: toDataUrl(outBase64, 'image/png'),
+    beforeWidth: src.width,
+    beforeHeight: src.height,
+    afterWidth,
+    afterHeight,
+    mode: 'pixel_nearest',
+    estimatedCostUsd: 0,
+  }
+}
+
+/**
+ * Direct Nano Banana 3 native lossless upscaling (`v1beta` `image_config.task = 'upscale'`)
+ * for non-pixel HD-2D assets (`2K` / `4K` / `8K`), or exact $0 integer nearest-neighbor
+ * upscaling (`pixel_2x` / `pixel_4x`) for pixel art.
  */
 export async function upscaleImageWithNanoBanana3(params: {
   imageDataUrl: string
   targetSize: AssetUpscaleTargetSize
+  isPixelStyle?: boolean
 }): Promise<{
   imageDataUrl: string
   beforeWidth: number
   beforeHeight: number
   afterWidth: number
   afterHeight: number
+  mode: 'ai_nb3' | 'pixel_nearest'
   estimatedCostUsd: number
 }> {
+  if (params.targetSize === 'pixel_2x' || params.targetSize === 'pixel_4x') {
+    return upscalePixelArtIntegerNearest({
+      imageDataUrl: params.imageDataUrl,
+      scaleFactor: params.targetSize === 'pixel_4x' ? 4 : 2,
+    })
+  }
+
+  if (params.isPixelStyle) {
+    throw new Error(
+      '像素风资产禁止使用 Nano Banana 3 AI 超分（AI 超分会把清晰像素块糊成噪点色块）。请改用免费的「2× / 4× 整数无损放大 ($0)」。'
+    )
+  }
+
   const raw = parseDataUrl(params.imageDataUrl)
   const srcBuf = Buffer.from(raw.data, 'base64')
   const before = inspectPngMetrics(srcBuf)
   if (before.width <= 0 || before.height <= 0) {
     throw new Error('源 PNG 无法解析，请确认该资产文件完整。')
   }
+  if (params.targetSize === '8K' && Math.max(before.width, before.height) < 1200) {
+    throw new Error(
+      `8K 原生超分单次最大放大倍率为 4×，要求源图长边 ≥ 1200px（当前 ${before.width}×${before.height}）。请先超分至 2K 或 4K 后再执行 8K 超分。`
+    )
+  }
 
-  const ai = createGeminiClient(undefined, { timeoutMs: 300_000 })
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
-      model: IMAGE_MODEL,
-      input: toUserInput([
-        {
-          type: 'image',
-          data: raw.data,
-          mime_type: raw.mime_type || 'image/png',
-        },
-      ]) as never,
-      response_modalities: ['image'] as never,
-      generation_config: {
-        image_config: { task: 'upscale' },
-      } as never,
-      response_format: {
+  const ai = createGeminiClient(undefined, {
+    timeoutMs: params.targetSize === '8K' ? 360_000 : 300_000,
+    maxRetries: 0,
+  })
+  const createPayload = {
+    model: IMAGE_MODEL,
+    input: toUserInput([
+      {
         type: 'image',
-        image_size: params.targetSize,
-        mime_type: 'image/png',
-      } as never,
-      store: false,
-    })
-  )
+        data: raw.data,
+        mime_type: raw.mime_type || 'image/png',
+      },
+    ]),
+    response_modalities: ['image'],
+    generation_config: {
+      image_config: { task: 'upscale' },
+    },
+    response_format: {
+      type: 'image',
+      image_size: params.targetSize,
+      ...(params.targetSize === '8K' ? {} : { mime_type: 'image/png' }),
+    },
+  }
+
+  const interaction =
+    params.targetSize === '8K' || params.targetSize === '4K'
+      ? await runBackgroundInteraction(ai as never, createPayload, {
+          label: `bundle:upscale:${params.targetSize}`,
+        })
+      : await withGeminiRetry(() =>
+          ai.interactions.create({
+            ...createPayload,
+            store: false,
+          } as never)
+        )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
     throw new Error(`Nano Banana 3 超分（${params.targetSize}）未返回图像。`)
   }
 
-  // If the source asset was natively alpha-transparent (character/prop/UI/modular),
-  // defensively peel any solid uniform outer canvas backdrop introduced during upscale.
-  const finalBase64 =
-    before.hasAlphaBorder && img.mimeType.toLowerCase().includes('png')
-      ? peelOpaqueOuterBackdropPng(img.data)
-      : img.data
+  const rawOutBuf = Buffer.from(img.data, 'base64')
+  const rawAfter = inspectPngMetrics(rawOutBuf)
 
-  const afterBuf = Buffer.from(finalBase64, 'base64')
-  const after = inspectPngMetrics(afterBuf)
+  // If the source asset was natively alpha-transparent (character/prop/UI/modular) AND the upscaled
+  // PNG lost its transparent border, defensively peel any solid uniform outer canvas backdrop.
+  const shouldPeel =
+    before.hasAlphaBorder &&
+    !rawAfter.hasAlphaBorder &&
+    img.mimeType.toLowerCase().includes('png')
+  const finalBase64 = shouldPeel ? peelOpaqueOuterBackdropPng(img.data) : img.data
+  const after = shouldPeel
+    ? inspectPngMetrics(Buffer.from(finalBase64, 'base64'))
+    : rawAfter
 
   return {
-    imageDataUrl: toDataUrl(finalBase64, 'image/png'),
+    imageDataUrl: toDataUrl(finalBase64, img.mimeType || 'image/png'),
     beforeWidth: before.width,
     beforeHeight: before.height,
     afterWidth: after.width || before.width * 2,
     afterHeight: after.height || before.height * 2,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, params.targetSize),
+    mode: 'ai_nb3',
+    estimatedCostUsd: estimateUpscaleUnitUsd(params.targetSize),
   }
 }
 

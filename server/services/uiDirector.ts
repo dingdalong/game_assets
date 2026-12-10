@@ -16,6 +16,8 @@
 
 import { PNG } from 'pngjs'
 import {
+  estimateSvgLayeringUnitUsd,
+  PIXEL_ART_STYLES,
   UI_CATEGORY_META,
   type GeminiImageSize,
   type ModelSettings,
@@ -25,13 +27,14 @@ import {
   type UiAssetReadabilityAudit,
   type UiOutputMode,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
+  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
   withGeminiRetry,
@@ -493,7 +496,9 @@ export function peelOpaqueOuterBackdropPng(base64Png: string): string {
     }
   }
 
-  return PNG.sync.write(png).toString('base64')
+  return PNG.sync
+    .write(png, total > 4_000_000 ? { filterType: 1, deflateLevel: 3 } : undefined)
+    .toString('base64')
 }
 
 /** Clean embedded `data:image/png;base64,...` bitmaps inside Nano Banana 3 layered SVGs so outer opaque white backdrops become transparent. */
@@ -534,13 +539,23 @@ export async function generateUiAsset(params: {
 }> {
   const outputMode: UiOutputMode =
     params.outputMode === 'svg_layering' ? 'svg_layering' : 'png_rgba'
+  const isPixelStyle = params.stylePack
+    ? params.stylePack.fusion.artRoute === 'pixel'
+    : Boolean(params.fallbackStyle && PIXEL_ART_STYLES.includes(params.fallbackStyle))
+
+  if (outputMode === 'svg_layering' && isPixelStyle) {
+    throw new Error(
+      '像素风画风包不支持「矢量分层 SVG」（Nano Banana 3 处理像素图会超出 131,072 token 上限并耗时失败）。请使用「透明光栅 PNG」，像素边缘更锐利且速度更快。'
+    )
+  }
+
   const catMeta = UI_CATEGORY_META[params.category]
   const aspectRatio = catMeta.aspectRatio
   const imageSize = params.imageSize || '1K'
 
   const ai = createGeminiClient(
     undefined,
-    outputMode === 'svg_layering' ? { timeoutMs: 300_000 } : undefined
+    outputMode === 'svg_layering' ? { timeoutMs: 360_000, maxRetries: 0 } : undefined
   )
 
   const input: Array<Record<string, unknown>> = []
@@ -565,7 +580,7 @@ export async function generateUiAsset(params: {
     imgIdx++
   }
 
-  const prompt = buildUiAssetPrompt({
+  const basePrompt = buildUiAssetPrompt({
     category: params.category,
     prompt: params.prompt,
     paletteNote: params.paletteNote,
@@ -573,25 +588,30 @@ export async function generateUiAsset(params: {
     fallbackStyle: params.fallbackStyle,
     roleNotes,
   })
+  const prompt =
+    outputMode === 'svg_layering'
+      ? `${basePrompt}\n\nSVG STRUCTURE GUIDANCE:\n- Prefer clean native SVG vector shapes (<path>, <rect>, <polygon>, <linearGradient>) organized into semantic named <g> groups (e.g. #layer-frame-outer, #layer-corner-ornaments, #layer-interior-panel, #layer-inner-bevel) rather than opaque raster dumps.`
+      : basePrompt
   input.push({ type: 'text', text: prompt })
 
   if (outputMode === 'svg_layering') {
-    const interaction = await withGeminiRetry(() =>
-      ai.interactions.create({
+    const interaction = await runBackgroundInteraction(
+      ai as never,
+      {
         model: IMAGE_MODEL,
-        input: toUserInput(input) as never,
-        response_modalities: ['text', 'image'] as never,
+        input: toUserInput(input),
+        response_modalities: ['text', 'image'],
         generation_config: {
           image_config: { task: 'svg_layering' },
-          thinking_level: 'medium',
-        } as never,
+          thinking_level: getNb3ThinkingLevel('ui_svg_layering'),
+        },
         response_format: {
           type: 'image',
           aspect_ratio: aspectRatio,
           image_size: imageSize,
-        } as never,
-        store: false,
-      })
+        },
+      },
+      { label: `ui:svg:${params.category}` }
     )
 
     const allOutputs = extractAllImagesFromInteraction(interaction)
@@ -631,7 +651,7 @@ export async function generateUiAsset(params: {
       svgGroupCount: svgText ? countSvgGroups(svgText) : undefined,
       outputMode: 'svg_layering',
       aspectRatio,
-      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+      estimatedCostUsd: estimateSvgLayeringUnitUsd(imageSize),
     }
   }
 
@@ -640,7 +660,7 @@ export async function generateUiAsset(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('ui_raster') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',

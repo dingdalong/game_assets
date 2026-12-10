@@ -13,7 +13,7 @@ import {
   type TurnaroundResult,
   type WalkStripResult,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   buildMasterEntryRulesPromptBlock,
   getPerspectivePromptText,
@@ -68,7 +68,7 @@ function buildDensityRule(
   sourceRenderMode: SourceRenderMode = 'native_pixel'
 ): string {
   if (sourceRenderMode === 'hd_2d_art') {
-    return `Source Render Craft (High-Resolution Non-Pixel 2D Game Sprite, target ${spriteSize}x${spriteSize} RGBA): Smooth, crisp, production-grade 2D game character art with refined expressive facial features, clean anti-aliased contours, cohesive lighting, and rich outfit detail — ZERO pixelation, ZERO retro pixel blocks, ZERO photographic blur, ZERO soft floating fog or glowing aura extending into the background.`
+    return `Source Render Craft (High-Resolution Non-Pixel 2D Game Sprite, target ${spriteSize}x${spriteSize} RGBA): Smooth, crisp, production-grade 2D game character art with refined expressive facial features, clean anti-aliased contours, cohesive lighting, and rich outfit detail — ZERO pixelation, ZERO retro pixel blocks, ZERO photographic blur. Intentional localized soft-alpha translucent details (e.g., ethereal wisps, crystal/glass sheen, spectral veils) are allowed ONLY when part of the character design; strictly ZERO dirty ambient fog, floor cast shadow, or outer background halo.`
   }
   if (sourceRenderMode === 'hd_cel') {
     return `Source Render Craft (HD Cel-Shaded Anime -> ${spriteSize}px Pixel Pipeline): Clean 2D hand-drawn Japanese anime game sprite art with bold crisp dark ink outlines (thick enough to survive ${spriteSize}x${spriteSize} quantization), flat solid ungraded color fills, crisp 2-tone hard cel-shading edges, strong readable facial features and eyes, ZERO painterly gradients, ZERO soft airbrush shadows, ZERO bloom or glow haze.`
@@ -85,7 +85,7 @@ function buildDensityRule(
 function buildTransparentBackgroundRules(sourceRenderMode: SourceRenderMode = 'native_pixel'): string {
   const craftLine =
     sourceRenderMode === 'hd_2d_art'
-      ? `HIGH-RES 2D GAME SPRITE CRAFT: Clean, crisp, anti-aliased outer silhouette with intact hair tips and equipment edges ready for direct RGBA compositing in game engines (NO pixelation, NO semi-transparent smoke/mist halos, NO text or labels).`
+      ? `HIGH-RES 2D GAME SPRITE CRAFT: Clean, crisp, anti-aliased outer silhouette with intact hair tips and equipment edges ready for direct RGBA compositing in game engines (native soft alpha permitted ONLY for intentional translucent materials like glass/ghostly wisps, ZERO dirty backdrop mist/haze halos, NO pixelation, NO text or labels).`
       : sourceRenderMode === 'hd_cel'
         ? `2D CEL-SHADED CRAFT: Bold crisp dark ink outlines, flat solid color regions with hard cel-shaded shadow boundaries (NO soft gradients, NO airbrushed bloom, NO semi-transparent aura), readable silhouette designed for clean pixel downsampling, no text or labels.`
         : `PIXEL ART CRAFT: Authentic crisp hard-edged pixel art with clean 1-pixel dark colored outlines, distinct square pixel blocks, readable silhouette designed for game sprites, no blur, no painterly anti-aliasing, no text or labels.`
@@ -160,6 +160,7 @@ ${styleBlock}
 
 ${buildTransparentBackgroundRules(renderMode)}
 ${buildMasterEntryRulesPromptBlock()}
+- ORIGINALITY LOCK: Create a strictly original game character design with zero recognizable commercial anime/game/film IP characters or trademarked logos.
 - Avoid: ${bible.negativeConstraints}${activeStylePack?.bible.negativeStyleRules ? `, ${activeStylePack.bible.negativeStyleRules}` : ''}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
 
   // Ordered multi-image role binding for Nano Banana 3 (supports up to 14 refs cleanly):
@@ -200,7 +201,7 @@ ${buildMasterEntryRulesPromptBlock()}
     {
       model: IMAGE_MODEL,
       input: toUserInput(input),
-      ...(activeStylePack ? { generation_config: { thinking_level: 'high' } } : {}),
+      generation_config: { thinking_level: getNb3ThinkingLevel('character_master') },
       response_format: transparentImageResponseFormat(settings.imageSize, '1:1'),
     },
     { label: 'character:master' }
@@ -247,6 +248,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     ]) as never
   }
 
+  const editThinking = getNb3ThinkingLevel('quick_edit')
   let interaction: unknown
   if (previousInteractionId) {
     try {
@@ -254,12 +256,14 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
         model: IMAGE_MODEL,
         previous_interaction_id: previousInteractionId,
         input: textPrompt,
+        generation_config: { thinking_level: editThinking } as never,
         response_format: format as never,
       })
     } catch {
       interaction = await ai.interactions.create({
         model: IMAGE_MODEL,
         input: fallbackImageInput(),
+        generation_config: { thinking_level: editThinking } as never,
         response_format: format as never,
       })
     }
@@ -267,6 +271,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     interaction = await ai.interactions.create({
       model: IMAGE_MODEL,
       input: fallbackImageInput(),
+      generation_config: { thinking_level: editThinking } as never,
       response_format: format as never,
     })
   }
@@ -651,6 +656,7 @@ CRITICAL CONSISTENCY:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
+      generation_config: { thinking_level: getNb3ThinkingLevel('turnaround_anchor') },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
     { label: `character:anchor:${direction}` }
@@ -742,6 +748,7 @@ ANATOMICAL CONSISTENCY:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
+      generation_config: { thinking_level: getNb3ThinkingLevel('quick_edit') },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
     { label: `character:anchor-edit:${direction}` }
@@ -916,6 +923,7 @@ STRICT RULES:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
+      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(keyframeSize, '1:1'),
     },
     { label: `character:walk-kf:${direction}:${phase}` }
@@ -1138,6 +1146,7 @@ STRICT SPRITE SHEET RULES:
         { type: 'image', data: gaitGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]),
+      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(stripSize, aspectRatio),
     },
     { label: `character:walk-strip:${direction}` }

@@ -4,14 +4,19 @@ import dotenv from 'dotenv'
 import {
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
+  resolveNb3ThinkingLevel,
   type GeminiImageModel,
   type GeminiImageSize,
   type GeminiTextModel,
   type GeminiVideoModel,
   type GeminiVideoResolution,
   type ModelSettings,
+  type Nb3TaskKind,
+  type Nb3ThinkingLevel,
   type NetworkProxyStatus,
+  type StudioQualityTier,
 } from '../shared/types.js'
+import { getStudioConfig } from './storage/projectStore.js'
 import {
   invalidateMacOsProxyCache,
   normalizeProxyInput,
@@ -135,7 +140,18 @@ export function saveApiKeyToLocalEnv(newKey: string): void {
   upsertLocalEnvVar('GEMINI_API_KEY', cleaned)
 }
 
-export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: GeminiImageSize): number {
+export function getNb3ThinkingLevel(
+  taskKind: Nb3TaskKind,
+  overrideTier?: StudioQualityTier
+): Nb3ThinkingLevel {
+  const tier = overrideTier ?? getStudioConfig().qualityTier ?? 'preview_1k'
+  return resolveNb3ThinkingLevel(taskKind, tier)
+}
+
+export function estimateImageCostUsd(
+  _model: GeminiImageModel,
+  imageSize: GeminiImageSize | '512' | '8K'
+): number {
   return estimateImageUnitUsd(imageSize)
 }
 

@@ -313,11 +313,87 @@ export interface ModelSettings {
   batchImageSize?: GeminiImageSize
 }
 
+/** Supported `generation_config.thinking_level` values for `gemini-nano-banana-3` on `v1beta` Interactions API (`low` returns HTTP 400). */
+export type Nb3ThinkingLevel = 'minimal' | 'medium' | 'high'
+
+export type Nb3TaskKind =
+  | 'prop_single'
+  | 'equipment_single'
+  | 'quick_edit'
+  | 'expression_variant'
+  | 'palette_swap'
+  | 'character_master'
+  | 'turnaround_anchor'
+  | 'ui_raster'
+  | 'scene_master'
+  | 'scene_tile'
+  | 'base_body'
+  | 'prop_variant'
+  | 'relight_map'
+  | 'vfx_sheet'
+  | 'ui_svg_layering'
+  | 'style_benchmark'
+  | 'modular_fusion'
+  | 'scene_decompose'
+  | 'scene_part_seg'
+  | 'scene_extract'
+  | 'walk_mocap_strip'
+
+/**
+ * Resolve optimal Nano Banana 3 thinking depth per task complexity & studio quality tier.
+ * - Simple single-subject/local edits run `minimal` in fast preview (~40-65% faster) and `medium` in production.
+ * - Standard structured generations run `medium` in preview and `high` in production.
+ * - Complex spatial/multi-image tasks (style decoupling, modular fusion, scene layer decomposition,
+ *   multi-object extraction, 4-color mocap strips) stay locked to `high`.
+ * - `ui_svg_layering` stays capped at `medium` to avoid extreme 25K+ thinking-token blowups.
+ */
+export function resolveNb3ThinkingLevel(
+  taskKind: Nb3TaskKind,
+  qualityTier: StudioQualityTier = 'preview_1k'
+): Nb3ThinkingLevel {
+  if (taskKind === 'ui_svg_layering') return 'medium'
+  if (
+    taskKind === 'style_benchmark' ||
+    taskKind === 'modular_fusion' ||
+    taskKind === 'scene_decompose' ||
+    taskKind === 'scene_part_seg' ||
+    taskKind === 'scene_extract' ||
+    taskKind === 'walk_mocap_strip'
+  ) {
+    return 'high'
+  }
+  if (
+    taskKind === 'prop_single' ||
+    taskKind === 'equipment_single' ||
+    taskKind === 'quick_edit' ||
+    taskKind === 'expression_variant' ||
+    taskKind === 'palette_swap'
+  ) {
+    return qualityTier === 'production_2k' ? 'medium' : 'minimal'
+  }
+  return qualityTier === 'production_2k' ? 'high' : 'medium'
+}
+
 /** Official unit price (USD) for a single gemini-nano-banana-3 image call ($30 / 1M output image tokens) */
-export function estimateImageUnitUsd(imageSize: GeminiImageSize): number {
+export function estimateImageUnitUsd(imageSize: GeminiImageSize | '512' | '8K'): number {
+  if (imageSize === '8K') return 0.2688
   if (imageSize === '4K') return 0.1134
   if (imageSize === '2K') return 0.0504
+  if (imageSize === '512') return 0.022
   return 0.0336
+}
+
+/** Realistic reference cost (USD) for `svg_layering` (high thinking + SVG output tokens; 3-5 min). */
+export function estimateSvgLayeringUnitUsd(imageSize: GeminiImageSize): number {
+  if (imageSize === '4K') return 1.2
+  if (imageSize === '2K') return 1.05
+  return 0.9
+}
+
+/** Reference unit cost (USD) for asset upscaling (`pixel_2x`/`pixel_4x` run locally at $0). */
+export function estimateUpscaleUnitUsd(targetSize: AssetUpscaleTargetSize): number {
+  if (targetSize === 'pixel_2x' || targetSize === 'pixel_4x') return 0
+  return estimateImageUnitUsd(targetSize)
 }
 
 /** Official unit price (USD) for a gemini-omni-1.2-flash video call (output video + optional reference input tokens) */
@@ -2574,7 +2650,7 @@ export type UpscalableAssetKind =
   | 'prop_variant'
   | 'ui'
 
-export type AssetUpscaleTargetSize = '2K' | '4K'
+export type AssetUpscaleTargetSize = '2K' | '4K' | '8K' | 'pixel_2x' | 'pixel_4x'
 
 export interface AssetLineageRef {
   module: 'style' | 'character' | 'modular' | 'scene' | 'prop' | 'ui'
@@ -2602,6 +2678,7 @@ export interface BundleAssetInventoryItem {
   width: number
   height: number
   hasAlphaBorder: boolean
+  isPixelStyle?: boolean
   hasSvg?: boolean
   historyCount?: number
   lineage?: AssetLineageSummary
@@ -2668,6 +2745,7 @@ export interface AssetUpscaleResult {
   afterWidth: number
   afterHeight: number
   targetSize: AssetUpscaleTargetSize
+  mode?: 'ai_nb3' | 'pixel_nearest'
   imageUrl: string
   estimatedCostUsd: number
 }

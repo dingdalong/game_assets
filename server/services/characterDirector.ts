@@ -237,7 +237,8 @@ Rules:
    - Prefer "#00FF00" (chroma green) whenever the character wears purple, magenta, pink, deep indigo/violet clothing/armor, or uses cyberpunk/neon themes (prevents magenta neon glow or purple haze from bleeding onto dark indigo shoulders!).
    - Otherwise prefer "#FF00FF" unless the character wears bright green/lime (in which case pick "#00FFFF").
 4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.
-5. ANATOMICAL LEFT/RIGHT CHIRALITY LOCK: Always populate characterRightSide and characterLeftSide strictly in the character's OWN body anatomy (NEVER confuse viewer screen sides with character body sides! In a front-facing S portrait, the VIEWER'S LEFT half of the image IS the character's RIGHT side, and the VIEWER'S RIGHT half IS the character's LEFT side). Record EVERY left/right difference — held weapons, shields, empty hands, single pauldrons, hair sweep/ponytail tail, eye-patches, scars, prosthetics, sash/belt buckles.`
+5. ANATOMICAL LEFT/RIGHT CHIRALITY LOCK: Always populate characterRightSide and characterLeftSide strictly in the character's OWN body anatomy (NEVER confuse viewer screen sides with character body sides! In a front-facing S portrait, the VIEWER'S LEFT half of the image IS the character's RIGHT side, and the VIEWER'S RIGHT half IS the character's LEFT side). Record EVERY left/right difference — held weapons, shields, empty hands, single pauldrons, hair sweep/ponytail tail, eye-patches, scars, prosthetics, sash/belt buckles.
+6. ORIGINALITY LOCK: Always synthesize a 100% original character design with zero resemblance to recognizable commercial game, anime, or film IP characters or trademarked logos.`
 
   const input: Array<Record<string, unknown>> = []
   if (masterImageDataUrl) {

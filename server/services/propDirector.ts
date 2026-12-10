@@ -30,7 +30,7 @@ import {
   type SkillIconFraming,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -139,7 +139,7 @@ ${params.paletteNote?.trim() ? `- Signature Local Palette (60-30-10): ${params.p
 AAA 32PX–64PX ICON READABILITY RULES:
 - Iconic 3/4 display angle (or crisp 45-degree diagonal presentation for elongated items like keys/scrolls/daggers) maximizing silhouette clarity.
 - ONE-FEATURE RULE: Emphasize ONE unmistakable focal silhouette and exaggerate key proportions (e.g., narrow bottle neck, bold crossguard, chunky gem facets); eliminate noisy micro-engravings that blur into mud at 32×32px.
-- Consistent top-left key lighting with strong light-to-shadow value contrast and a clean outer rim/contour so the icon pops sharply against dark inventory slots.
+- Consistent top-left key lighting with strong light-to-shadow value contrast, crisp specular highlights (especially on glass vials, crystals, liquid menisci, and polished metal), and a clean outer rim/contour so the icon pops sharply against dark inventory slots.
 - Centered cleanly inside the 1:1 transparent canvas (~78% fill, ~11% transparent margin all around, ZERO cut-off edges).
 - MODULAR FRAME SEPARATION: Output ONLY the isolated item on 100% transparent RGBA — STRICTLY ZERO square border, ZERO slot background, ZERO rarity frame, ZERO pedestal, ZERO cast shadow, ZERO hands, ZERO text or quantity numbers.
 
@@ -303,7 +303,7 @@ export async function generatePropIconAsset(params: {
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('prop_single') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',
@@ -356,7 +356,7 @@ export async function generatePropStateVariant(params: {
         { type: 'text', text: prompt },
       ]) as never,
       response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: 'high' } as never,
+      generation_config: { thinking_level: getNb3ThinkingLevel('prop_variant') } as never,
       response_format: {
         type: 'image',
         mime_type: 'image/png',

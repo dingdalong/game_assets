@@ -8,7 +8,7 @@
 
 import { PNG } from 'pngjs'
 import type { GeminiImageSize, SceneAspectRatio } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -210,7 +210,7 @@ export async function generateRelightMaps(params: {
             { type: 'text', text: prompt },
           ]),
           response_modalities: ['text', 'image'],
-          generation_config: { thinking_level: 'high' },
+          generation_config: { thinking_level: getNb3ThinkingLevel('relight_map') },
           response_format: {
             type: 'image',
             mime_type: 'image/png',

@@ -555,9 +555,13 @@ function formatInteractionTerminalError(interaction: unknown, label?: string): s
   const anyInt = interaction as {
     status?: string
     error?: { message?: string; code?: unknown }
+    errors?: Array<{ message?: string; code?: unknown }>
   }
   const status = anyInt?.status || 'failed'
-  const detail = anyInt?.error?.message ? `：${anyInt.error.message}` : ''
+  const firstErr = Array.isArray(anyInt?.errors) && anyInt.errors.length > 0 ? anyInt.errors[0] : anyInt?.error
+  const codePart = firstErr?.code ? `[${String(firstErr.code)}] ` : ''
+  const msgPart = firstErr?.message ? String(firstErr.message) : ''
+  const detail = codePart || msgPart ? `：${codePart}${msgPart}` : ''
   return `${label ? `[${label}] ` : ''}Gemini 后台任务终止（status=${status}）${detail}`
 }
 
@@ -669,23 +673,10 @@ export async function runBackgroundInteraction(
     await new Promise((r) => setTimeout(r, waitMs))
     pollCount++
 
+    let current: unknown
     try {
-      const current = await ai.interactions.get(interactionId)
+      current = await ai.interactions.get(interactionId)
       consecutivePollErrors = 0
-      const status = getInteractionStatus(current)
-      if (status === 'completed') {
-        deletePendingRecord(cacheDir, resumeKey)
-        return current
-      }
-      if (isTerminalFailureStatus(status)) {
-        deletePendingRecord(cacheDir, resumeKey)
-        throw new Error(formatInteractionTerminalError(current, label))
-      }
-      if (!isPendingStatus(status)) {
-        // Non-pending unexpected status with potential output
-        deletePendingRecord(cacheDir, resumeKey)
-        return current
-      }
     } catch (pollErr) {
       const msg = unwrapErrorChain(pollErr).toLowerCase()
       if (
@@ -702,6 +693,22 @@ export async function runBackgroundInteraction(
       if (consecutivePollErrors >= maxPollErrors) {
         throw pollErr
       }
+      continue
+    }
+
+    const status = getInteractionStatus(current)
+    if (status === 'completed') {
+      deletePendingRecord(cacheDir, resumeKey)
+      return current
+    }
+    if (isTerminalFailureStatus(status)) {
+      deletePendingRecord(cacheDir, resumeKey)
+      throw new Error(formatInteractionTerminalError(current, label))
+    }
+    if (!isPendingStatus(status)) {
+      // Non-pending unexpected status with potential output
+      deletePendingRecord(cacheDir, resumeKey)
+      return current
     }
   }
 

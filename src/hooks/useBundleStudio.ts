@@ -292,11 +292,15 @@ export function useBundleStudio({
       const key = params.parentId
         ? `${params.assetKind}:${params.parentId}:${params.assetId}`
         : `${params.assetKind}:${params.assetId}`
+      const isPixelNearest =
+        params.targetSize === 'pixel_2x' || params.targetSize === 'pixel_4x'
       setErrorBanner(null)
       setUpscalingKey(key)
       setBusy(true)
       setBusyLabel(
-        `Nano Banana 3 正在无损超分「${params.assetName}」至 ${params.targetSize}（约 25–60 秒）…`
+        isPixelNearest
+          ? `正在本地无损整数倍放大「${params.assetName}」(${params.targetSize === 'pixel_4x' ? '4×' : '2×'})…`
+          : `Nano Banana 3 正在无损超分「${params.assetName}」至 ${params.targetSize}（约 ${params.targetSize === '8K' ? '30–90' : '25–60'} 秒）…`
       )
       const started = Date.now()
       try {
@@ -306,12 +310,17 @@ export function useBundleStudio({
           parentId: params.parentId,
           targetSize: params.targetSize,
         })
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        if (res.estimatedCostUsd > 0) {
+          addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        }
         await onAfterAssetMutationRefresh(params.assetKind, params.parentId || params.assetId)
         await refreshBundleInventory(globalStylePackId || null)
         notify({
           level: 'success',
-          title: `无损超分完成「${params.assetName}」`,
+          title:
+            res.mode === 'pixel_nearest'
+              ? `像素整数倍无损放大完成「${params.assetName}」`
+              : `无损超分完成「${params.assetName}」`,
           detail: `${res.beforeWidth}×${res.beforeHeight} → ${res.afterWidth}×${res.afterHeight}（原版已自动留档可撤回）`,
           durationMs: Date.now() - started,
           costUsd: res.estimatedCostUsd,

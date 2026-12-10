@@ -263,4 +263,38 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
     expect(compact.mime_type).toBe('image/webp')
     expect(Buffer.from(compact.data, 'base64').length).toBeLessThan(pngBuf.length)
   })
+
+  it('aborts immediately on poll #1 when a background interaction transitions to failed with errors[]', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fail-'))
+    try {
+      let pollCalls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => ({ id: 'int_will_fail', status: 'in_progress' }),
+          get: async () => {
+            pollCalls++
+            return {
+              id: 'int_will_fail',
+              status: 'failed',
+              errors: [{ code: 'INVALID_ARGUMENT', message: 'Scale exceeds 4x limit' }],
+            }
+          },
+        },
+      }
+
+      await expect(
+        runBackgroundInteraction(
+          mockClient,
+          { model: 'gemini-nano-banana-3', input: 'fail-test' },
+          { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000 }
+        )
+      ).rejects.toThrow(/\[INVALID_ARGUMENT\] Scale exceeds 4x limit/)
+
+      // Must stop after the very first failed poll (never catch its own terminal error and loop!)
+      expect(pollCalls).toBe(1)
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

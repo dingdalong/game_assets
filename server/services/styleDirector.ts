@@ -38,7 +38,7 @@ import {
   type StylePack,
   type StyleTechSpecs,
 } from '../../shared/types.js'
-import { estimateImageCostUsd } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -137,6 +137,10 @@ export function buildStyleGrammarPromptBlock(
       `- ANTI-COPY CONTENT FIREWALL (STRICTLY FORBIDDEN FROM SOURCE REFERENCE): NEVER copy, inherit, or bleed ANY of these unrelated source-subject elements into the new artwork: ${bible.excludedContentTags.join(', ')}. Transfer ONLY drawing craft, line weight, brushwork/pixel clusters, lighting angle, and shading grammar.`
     )
   }
+
+  lines.push(
+    '- ORIGINALITY FIREWALL: Design strictly original game art with zero recognizable copyrighted commercial game, anime, or movie IP characters, logos, or trademarked emblems.'
+  )
 
   return lines.join('\n')
 }
@@ -600,8 +604,8 @@ ${framingNote}`
       input: toUserInput(input) as never,
       response_modalities: ['text', 'image'] as never,
       generation_config: {
-        // High thinking depth strengthens style-vs-content decoupling on Nano Banana 3
-        thinking_level: 'high',
+        // Tier-aware thinking depth strengthens style-vs-content decoupling on Nano Banana 3
+        thinking_level: getNb3ThinkingLevel('style_benchmark'),
       } as never,
       response_format: responseFormat as never,
       store: false,
