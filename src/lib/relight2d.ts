@@ -343,7 +343,7 @@ void main() {
   } else {
     L_key = normalize(uKeyDir.xyz);
     if (lanOn) {
-      keyAtt = mix(1.0, 0.55, clamp(uLanternPos.w, 0.0, 1.0));
+      keyAtt = mix(1.0, 0.45, clamp(uLanternPos.w, 0.0, 1.0));
     }
   }
 
@@ -656,7 +656,7 @@ export class Relight2DRenderer {
       params.lanternX,
       params.lanternY,
       1.15,
-      params.lanternOn ? 1.75 : 0.0
+      params.lanternOn ? 1.35 : 0.0
     )
     gl.uniform4f(
       this.uniforms.uLanternCol,
