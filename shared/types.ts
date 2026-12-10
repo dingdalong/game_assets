@@ -1710,6 +1710,20 @@ export const SCENE_LAYER_ROLE_LABELS_ZH: Record<SceneLayerRole, string> = {
   prop: '独立物件',
 }
 
+/** Fixed high-contrast flat RGB palette for Stage 0 `part_seg` semantic partition maps (layers 0..5). */
+export const SCENE_PART_SEG_PALETTE: readonly {
+  hex: string
+  nameEn: string
+  rgb: readonly [number, number, number]
+}[] = [
+  { hex: '#2563EB', nameEn: 'PURE COBALT BLUE', rgb: [37, 99, 235] },
+  { hex: '#16A34A', nameEn: 'PURE EMERALD GREEN', rgb: [22, 163, 74] },
+  { hex: '#EF4444', nameEn: 'PURE VERMILION RED', rgb: [239, 68, 68] },
+  { hex: '#EAB308', nameEn: 'PURE CANARY YELLOW', rgb: [234, 179, 8] },
+  { hex: '#A855F7', nameEn: 'PURE AMETHYST PURPLE', rgb: [168, 85, 247] },
+  { hex: '#06B6D4', nameEn: 'PURE CYAN', rgb: [6, 182, 212] },
+] as const
+
 export interface SceneBiomePreset {
   id: string
   label: string
@@ -1771,6 +1785,8 @@ export interface SceneLayerPlanItem {
   removeObjects: string[]
   /** Continuous background/terrain surface to seamlessly inpaint behind removed objects */
   inpaintHint: string
+  /** Assigned flat RGB color hex in Stage 0 `part_seg` semantic partition map */
+  semanticColorHex?: string
 }
 
 export interface SceneDecompositionPlan {
@@ -1803,6 +1819,10 @@ export interface SceneLayerPixelMetrics {
   rawRecompositeDiffRatio?: number | null
   /** Whether optical anchoring was applied to lock visible pixels back to Master RGB */
   opticalAnchoringApplied?: boolean
+  /** Whether pure-Node $0 safe semantic gating from Stage 0 `part_seg` was applied */
+  semanticGateApplied?: boolean
+  /** Fraction of candidate transparent-layer opaque pixels trimmed by safe semantic gating */
+  semanticGateTrimmedRatio?: number
   /** Deterministic 0..100 cleanliness score derived from alpha hygiene, overlap, and recomposite diff */
   objectiveCleanlinessScore: number
 }
@@ -1835,6 +1855,7 @@ export interface SceneLayerAsset {
   keepObjects?: string[]
   removeObjects?: string[]
   inpaintHint?: string
+  semanticColorHex?: string
   updatedAt: string
 }
 
@@ -1896,6 +1917,9 @@ export interface SceneProject {
   /** Saved 3-panel [Master | Recomposite | 5x Diff Heatmap] sheet for VLM & user inspection */
   diffHeatmapFile?: string
   diffHeatmapUrl?: string
+  /** Saved Stage 0 flat-color semantic partition map (`part_seg.png`) guiding & gating layer splits */
+  partSegFile?: string
+  partSegUrl?: string
   /** Saved mutually-exclusive depth plan produced before per-layer extraction */
   decompositionPlan?: SceneDecompositionPlan | null
   layers: SceneLayerAsset[]

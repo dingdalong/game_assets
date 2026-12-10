@@ -6,10 +6,11 @@
  */
 
 import { PNG } from 'pngjs'
-import type {
-  SceneLayerOverlapPair,
-  SceneLayerPixelMetrics,
-  SceneLayerRole,
+import {
+  SCENE_PART_SEG_PALETTE,
+  type SceneLayerOverlapPair,
+  type SceneLayerPixelMetrics,
+  type SceneLayerRole,
 } from '../../shared/types.js'
 
 export interface PngAlphaStats {
@@ -652,6 +653,263 @@ export function applyOpticalAnchoringToSceneLayers(params: {
   }
 }
 
+export interface SafeSemanticGateResult {
+  gatedBuffers: Map<string, Buffer>
+  trimmedPixelsByLayer: Record<string, number>
+  totalTrimmedRatio: number
+  applied: boolean
+}
+
+function parseHexToRgbTuple(hex?: string): [number, number, number] | null {
+  if (!hex) return null
+  const clean = hex.replace('#', '').trim()
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ]
+}
+
+/** Fast separable 2D Chebyshev dilation on a binary uint8 mask (O(W * H)). */
+function dilateBinaryMask(src: Uint8Array, w: number, h: number, radius: number): Uint8Array {
+  const r = Math.max(0, Math.round(radius))
+  if (r === 0) return new Uint8Array(src)
+  const tmp = new Uint8Array(w * h)
+  const out = new Uint8Array(w * h)
+
+  // Horizontal pass
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w
+    let sum = 0
+    for (let x = 0; x <= Math.min(w - 1, r); x++) sum += src[rowOff + x]
+    for (let x = 0; x < w; x++) {
+      if (sum > 0) tmp[rowOff + x] = 1
+      const addX = x + r + 1
+      const subX = x - r
+      if (addX < w) sum += src[rowOff + addX]
+      if (subX >= 0) sum -= src[rowOff + subX]
+    }
+  }
+
+  // Vertical pass
+  for (let x = 0; x < w; x++) {
+    let sum = 0
+    for (let y = 0; y <= Math.min(h - 1, r); y++) sum += tmp[y * w + x]
+    for (let y = 0; y < h; y++) {
+      if (sum > 0) out[y * w + x] = 1
+      const addY = y + r + 1
+      const subY = y - r
+      if (addY < h) sum += tmp[addY * w + x]
+      if (subY >= 0) sum -= tmp[subY * w + x]
+    }
+  }
+
+  return out
+}
+
+/**
+ * Pure Node ($0) Safe Semantic Gate with Bounding-Box Occluder Clamp:
+ * Uses the Stage 0 flat-color `part_seg` map to cleanly trim out-of-region leaks and
+ * duplicate foreground hallucinations on standing/foreground transparent layers while:
+ * 1) Never touching Layer 0 opaque base plates or continuous `ground_base` floor layers;
+ * 2) Preserving generous silhouette dilation around the layer's own semantic region;
+ * 3) Preserving legitimate parallax inpainting behind higher layers (`ownerIdx > layerIdx`)
+ *    ONLY inside a cleaned & padded bounding box of the layer's own region (stopping wild
+ *    far-away hallucinations);
+ * 4) Skipping gating for any layer whose semantic region is missing (< 0.4% pixels) so a
+ *    miscolored `part_seg` never destroys a valid layer.
+ */
+export function applySafeSemanticGateToSceneLayers(params: {
+  partSegPngBuffer: Buffer
+  layers: Array<{
+    id: string
+    index: number
+    role?: SceneLayerRole
+    isOpaque: boolean
+    semanticColorHex?: string
+    pngBuffer: Buffer
+  }>
+}): SafeSemanticGateResult {
+  const gatedBuffers = new Map<string, Buffer>()
+  const trimmedPixelsByLayer: Record<string, number> = {}
+  if (params.layers.length === 0) {
+    return { gatedBuffers, trimmedPixelsByLayer, totalTrimmedRatio: 0, applied: false }
+  }
+
+  const partSegRaw = decodePngBuffer(params.partSegPngBuffer)
+  const decodedLayers = params.layers.map((l) => ({
+    ...l,
+    png: decodePngBuffer(l.pngBuffer),
+  }))
+
+  const baseW = decodedLayers[0].png.width
+  const baseH = decodedLayers[0].png.height
+  const totalPx = baseW * baseH
+  const seg = resizePngToMatch(partSegRaw, baseW, baseH)
+
+  // Build RGB palette aligned to each layer's index
+  const paletteRgb: Array<[number, number, number]> = decodedLayers.map((l, idx) => {
+    const parsed = parseHexToRgbTuple(l.semanticColorHex)
+    if (parsed) return parsed
+    const fallback = SCENE_PART_SEG_PALETTE[idx % SCENE_PART_SEG_PALETTE.length].rgb
+    return [fallback[0], fallback[1], fallback[2]]
+  })
+
+  // Classify every pixel of `part_seg` to its nearest layer index (-1 if ambiguous/unmatched)
+  const ownerIdx = new Int16Array(totalPx)
+  const maxRgbDistSq = 95 * 95 * 3
+  const ownCounts = new Int32Array(decodedLayers.length)
+  for (let p = 0; p < totalPx; p++) {
+    const o = p * 4
+    const r = seg.data[o]
+    const g = seg.data[o + 1]
+    const b = seg.data[o + 2]
+    let bestIdx = -1
+    let bestDistSq = maxRgbDistSq
+    for (let li = 0; li < paletteRgb.length; li++) {
+      const dr = r - paletteRgb[li][0]
+      const dg = g - paletteRgb[li][1]
+      const db = b - paletteRgb[li][2]
+      const d2 = dr * dr + dg * dg + db * db
+      if (d2 < bestDistSq) {
+        bestDistSq = d2
+        bestIdx = li
+      }
+    }
+    ownerIdx[p] = bestIdx
+    if (bestIdx >= 0) ownCounts[bestIdx]++
+  }
+
+  const dilatePx = Math.max(5, Math.round(baseW * 0.006))
+  const featherPx = 3
+  const padX = Math.max(24, Math.round(baseW * 0.06))
+  const padY = Math.max(24, Math.round(baseH * 0.06))
+
+  let totalCandidateOpaque = 0
+  let totalTrimmed = 0
+  let anyApplied = false
+
+  for (let li = 0; li < decodedLayers.length; li++) {
+    const layer = decodedLayers[li]
+    // Never trim opaque base plates or continuous walkable `ground_base` floor plates
+    if (layer.isOpaque || layer.role === 'ground_base') {
+      gatedBuffers.set(layer.id, layer.pngBuffer)
+      trimmedPixelsByLayer[layer.id] = 0
+      continue
+    }
+
+    // Safety guard: skip gating if `part_seg` didn't assign enough visible pixels to this layer
+    if (ownCounts[li] < Math.max(20, Math.round(totalPx * 0.004))) {
+      gatedBuffers.set(layer.id, layer.pngBuffer)
+      trimmedPixelsByLayer[layer.id] = 0
+      continue
+    }
+
+    const ownMask = new Uint8Array(totalPx)
+    const rowHits = new Int32Array(baseH)
+    const colHits = new Int32Array(baseW)
+    for (let y = 0; y < baseH; y++) {
+      const rowOff = y * baseW
+      for (let x = 0; x < baseW; x++) {
+        const p = rowOff + x
+        if (ownerIdx[p] === li) {
+          ownMask[p] = 1
+          rowHits[y]++
+          colHits[x]++
+        }
+      }
+    }
+
+    // Cleaned bounding box (ignore single-pixel edge speckles) + generous parallax pad
+    let minX = baseW
+    let maxX = -1
+    let minY = baseH
+    let maxY = -1
+    for (let x = 0; x < baseW; x++) {
+      if (colHits[x] >= 2) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+      }
+    }
+    for (let y = 0; y < baseH; y++) {
+      if (rowHits[y] >= 2) {
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+    if (minX > maxX || minY > maxY) {
+      gatedBuffers.set(layer.id, layer.pngBuffer)
+      trimmedPixelsByLayer[layer.id] = 0
+      continue
+    }
+    const bx0 = Math.max(0, minX - padX)
+    const bx1 = Math.min(baseW - 1, maxX + padX)
+    const by0 = Math.max(0, minY - padY)
+    const by1 = Math.min(baseH - 1, maxY + padY)
+
+    const ownDilated = dilateBinaryMask(ownMask, baseW, baseH, dilatePx)
+    const allowedHard = new Uint8Array(totalPx)
+    for (let y = 0; y < baseH; y++) {
+      const rowOff = y * baseW
+      const inY = y >= by0 && y <= by1
+      for (let x = 0; x < baseW; x++) {
+        const p = rowOff + x
+        if (ownDilated[p]) {
+          allowedHard[p] = 1
+        } else if (inY && x >= bx0 && x <= bx1 && ownerIdx[p] > li) {
+          // Behind a higher occluder INSIDE this layer's expanded bounding box -> preserve for parallax!
+          allowedHard[p] = 1
+        }
+      }
+    }
+
+    // 3-step soft border ramp so trimmed alpha never looks stair-stepped
+    const allowedF1 = dilateBinaryMask(allowedHard, baseW, baseH, 1)
+    const allowedF2 = dilateBinaryMask(allowedHard, baseW, baseH, Math.max(2, featherPx - 1))
+    const allowedF3 = dilateBinaryMask(allowedHard, baseW, baseH, featherPx)
+
+    const srcAligned =
+      layer.png.width === baseW && layer.png.height === baseH
+        ? layer.png
+        : resizePngToMatch(layer.png, baseW, baseH)
+    const outPng = new PNG({ width: baseW, height: baseH })
+    srcAligned.data.copy(outPng.data)
+
+    let trimmed = 0
+    for (let p = 0; p < totalPx; p++) {
+      const o = p * 4
+      const a = outPng.data[o + 3]
+      if (a <= 16) continue
+      totalCandidateOpaque++
+      if (allowedHard[p]) continue
+      if (allowedF1[p]) {
+        outPng.data[o + 3] = Math.round(a * 0.72)
+      } else if (allowedF2[p]) {
+        outPng.data[o + 3] = Math.round(a * 0.36)
+      } else if (allowedF3[p]) {
+        outPng.data[o + 3] = Math.round(a * 0.12)
+      } else {
+        outPng.data[o + 3] = 0
+        trimmed++
+      }
+    }
+
+    anyApplied = true
+    totalTrimmed += trimmed
+    trimmedPixelsByLayer[layer.id] = trimmed
+    gatedBuffers.set(layer.id, PNG.sync.write(outPng))
+  }
+
+  return {
+    gatedBuffers,
+    trimmedPixelsByLayer,
+    totalTrimmedRatio:
+      totalCandidateOpaque > 0 ? Number((totalTrimmed / totalCandidateOpaque).toFixed(4)) : 0,
+    applied: anyApplied,
+  }
+}
+
 export const DEFAULT_OVERLAP_WARN_THRESHOLD = 0.1
 export const DEFAULT_OVERLAP_FAIL_THRESHOLD = 0.14
 /** Mean per-channel RGB difference (0..255) below which overlapping opaque pixels are treated as duplicate copies */
@@ -671,6 +929,8 @@ export function analyzeSceneLayersQuality(params: {
   overlapWarnThreshold?: number
   rawRecompositeDiffRatio?: number | null
   opticalAnchoringApplied?: boolean
+  semanticGateApplied?: boolean
+  semanticGateTrimmedRatio?: number
 }): SceneLayerAnalysisOutput {
   const warnThreshold = params.overlapWarnThreshold ?? DEFAULT_OVERLAP_WARN_THRESHOLD
   const decoded: Array<{
@@ -823,6 +1083,12 @@ export function analyzeSceneLayersQuality(params: {
         : {}),
       ...(params.opticalAnchoringApplied !== undefined
         ? { opticalAnchoringApplied: params.opticalAnchoringApplied }
+        : {}),
+      ...(params.semanticGateApplied !== undefined
+        ? { semanticGateApplied: params.semanticGateApplied }
+        : {}),
+      ...(params.semanticGateTrimmedRatio !== undefined
+        ? { semanticGateTrimmedRatio: params.semanticGateTrimmedRatio }
         : {}),
       objectiveCleanlinessScore,
     },

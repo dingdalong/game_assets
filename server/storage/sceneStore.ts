@@ -110,6 +110,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       diffHeatmapUrl: scene.diffHeatmapFile
         ? `${base}/${scene.diffHeatmapFile}?v=${ver}`
         : undefined,
+      partSegUrl: scene.partSegFile ? `${base}/${scene.partSegFile}?v=${ver}` : undefined,
       layers: (scene.layers || []).map((l) => ({
         ...l,
         imageUrl: `${base}/${l.file}?v=${ver}`,
@@ -127,6 +128,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       tileUrl: _t,
       recompositedUrl: _r,
       diffHeatmapUrl: _dh,
+      partSegUrl: _ps,
       ...rest
     } = scene
     return {
@@ -164,6 +166,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
         recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
         diffHeatmapFile: parsed.diffHeatmapFile ? String(parsed.diffHeatmapFile) : undefined,
+        partSegFile: parsed.partSegFile ? String(parsed.partSegFile) : undefined,
         decompositionPlan: parsed.decompositionPlan ?? null,
         layers: Array.isArray(parsed.layers) ? parsed.layers : [],
         props: Array.isArray(parsed.props) ? parsed.props : [],
@@ -343,12 +346,14 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       keepObjects?: string[]
       removeObjects?: string[]
       inpaintHint?: string
+      semanticColorHex?: string
       imageDataUrl: string
     }>,
     options?: {
       decompositionPlan?: SceneDecompositionPlan | null
       recompositedPngBuffer?: Buffer | null
       diffHeatmapPngBuffer?: Buffer | null
+      partSegPngBuffer?: Buffer | null
     }
   ): SceneProject => {
     const existing = loadScene(id)
@@ -378,6 +383,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         keepObjects: item.keepObjects,
         removeObjects: item.removeObjects,
         inpaintHint: item.inpaintHint,
+        semanticColorHex: item.semanticColorHex,
         updatedAt: now,
       }
     })
@@ -395,6 +401,13 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     } else if (options && 'diffHeatmapPngBuffer' in options && !options.diffHeatmapPngBuffer) {
       diffHeatmapFile = undefined
     }
+    let partSegFile = existing.partSegFile
+    if (options?.partSegPngBuffer) {
+      partSegFile = 'part_seg.png'
+      atomicWriteFile(path.join(dir, partSegFile), options.partSegPngBuffer)
+    } else if (options && 'partSegPngBuffer' in options && !options.partSegPngBuffer) {
+      partSegFile = undefined
+    }
     return writeScene(dir, {
       ...existing,
       decompositionPlan:
@@ -403,6 +416,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
           : existing.decompositionPlan,
       recompositedFile,
       diffHeatmapFile,
+      partSegFile,
       layers: savedLayers,
     })
   }
@@ -421,6 +435,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       keepObjects?: string[]
       removeObjects?: string[]
       inpaintHint?: string
+      semanticColorHex?: string
       imageDataUrl: string
     },
     options?: { recompositedPngBuffer?: Buffer | null }
@@ -452,6 +467,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       keepObjects: layerInput.keepObjects ?? prev?.keepObjects,
       removeObjects: layerInput.removeObjects ?? prev?.removeObjects,
       inpaintHint: layerInput.inpaintHint ?? prev?.inpaintHint,
+      semanticColorHex: layerInput.semanticColorHex ?? prev?.semanticColorHex,
       updatedAt: now,
     }
 

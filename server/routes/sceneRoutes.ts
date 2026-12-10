@@ -347,6 +347,7 @@ export function createSceneRouter(): Router {
         decompositionPlan: result.plan,
         recompositedPngBuffer: result.recompositedPngBuffer,
         diffHeatmapPngBuffer: result.diffHeatmapPngBuffer,
+        partSegPngBuffer: result.partSegPngBuffer,
       })
       updated = updateScene(scene.id, { lastAudit: result.audit })
       logApiDone(
@@ -420,6 +421,9 @@ export function createSceneRouter(): Router {
 
       const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
+      const partSegDataUrl = scene.partSegFile
+        ? readSceneAssetDataUrl(scene.id, scene.partSegFile)
+        : null
 
       const extracted = await extractSingleSceneLayer({
         masterSceneDataUrl: masterDataUrl,
@@ -429,6 +433,7 @@ export function createSceneRouter(): Router {
         stylePack: pack,
         imageSize: size,
         userInstruction,
+        partSegDataUrl,
       })
 
       let updated = saveSingleSceneLayer(scene.id, {

@@ -159,7 +159,7 @@ export function SceneWorkshopStage({
   // Step 2 UI state (camera pan driven directly via DOM refs — 0 React re-renders/sec during 60fps autoPan!)
   const [decomposeCount, setDecomposeCount] = useState<number | 'auto'>('auto')
   const [stageViewMode, setStageViewMode] = useState<
-    'parallax' | 'recomposite' | 'heatmap' | 'master'
+    'parallax' | 'recomposite' | 'heatmap' | 'partseg' | 'master'
   >('parallax')
   const parallaxCameraXRef = useRef<number>(0)
   const parallaxSliderRef = useRef<HTMLInputElement>(null)
@@ -231,10 +231,13 @@ export function SceneWorkshopStage({
   }, [scene.tileUrl, scene.masterUrl])
 
   useEffect(() => {
-    if (stageViewMode === 'heatmap' && !scene.diffHeatmapUrl) {
+    if (
+      (stageViewMode === 'heatmap' && !scene.diffHeatmapUrl) ||
+      (stageViewMode === 'partseg' && !scene.partSegUrl)
+    ) {
       setStageViewMode('parallax')
     }
-  }, [stageViewMode, scene.diffHeatmapUrl])
+  }, [stageViewMode, scene.diffHeatmapUrl, scene.partSegUrl])
 
   useEffect(() => {
     if (scene.layers.length > 0) setPlaytestBgMode('layers')
@@ -1036,6 +1039,11 @@ export function SceneWorkshopStage({
                               已光学锚定
                             </span>
                           )}
+                          {scene.lastAudit.pixelMetrics.semanticGateApplied && (
+                            <span className="rounded bg-indigo-500/18 px-2 py-0.5 text-indigo-200">
+                              已语义门控
+                            </span>
+                          )}
                         </>
                       )}
                     </>
@@ -1117,7 +1125,9 @@ export function SceneWorkshopStage({
                       : stageViewMode === 'recomposite'
                         ? '0 偏移原位回叠体检（检错位与漏拆）'
                         : stageViewMode === 'heatmap'
-                          ? '5× 差异热力图三联对比（左原图 · 中回叠 · 右 5× 差异）'
+                        ? '5× 差异热力图三联对比（左原图 · 中回叠 · 右 5× 差异）'
+                        : stageViewMode === 'partseg'
+                          ? 'Stage 0 语义分区图（硬锁每层像素归属边界）'
                           : stageViewMode === 'master'
                             ? '定调原图参照（快速 A/B 对比）'
                             : '实时 2.5D 视差叠层预览（防露边 · $0）'}
@@ -1138,6 +1148,7 @@ export function SceneWorkshopStage({
                             ['parallax', '2.5D 视差'],
                             ['recomposite', '0偏移回叠'],
                             ['heatmap', '5×热力图'],
+                            ['partseg', '语义分区'],
                             ['master', '定调原图'],
                           ] as const
                         ).map(([modeId, modeLabel]) => (
@@ -1146,7 +1157,8 @@ export function SceneWorkshopStage({
                             type="button"
                             disabled={
                               (modeId === 'master' && !scene.masterUrl) ||
-                              (modeId === 'heatmap' && !scene.diffHeatmapUrl)
+                              (modeId === 'heatmap' && !scene.diffHeatmapUrl) ||
+                              (modeId === 'partseg' && !scene.partSegUrl)
                             }
                             aria-pressed={stageViewMode === modeId}
                             onClick={() => {
@@ -1157,7 +1169,9 @@ export function SceneWorkshopStage({
                               stageViewMode === modeId
                                 ? modeId === 'heatmap'
                                   ? 'bg-amber-500/20 text-amber-100'
-                                  : 'bg-emerald-500/20 text-emerald-100'
+                                  : modeId === 'partseg'
+                                    ? 'bg-indigo-500/25 text-indigo-100'
+                                    : 'bg-emerald-500/20 text-emerald-100'
                                 : 'text-slate-400 hover:text-slate-200'
                             }`}
                           >
@@ -1238,6 +1252,25 @@ export function SceneWorkshopStage({
                       <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300">
                         <span>左：定调原图 ｜ 中：0 偏移回叠 ｜ 右：5× 差异热力图</span>
                         <span className="text-amber-300">黑 = 完美吻合 · 亮黄/白 = 错位或漏拆</span>
+                      </div>
+                    </div>
+                  ) : stageViewMode === 'partseg' && scene.partSegUrl ? (
+                    <div className="relative flex h-full w-full items-center justify-center bg-[#090C12]">
+                      <img
+                        src={scene.partSegUrl}
+                        alt="Stage 0 语义分区图"
+                        className="h-full w-full object-cover"
+                      />
+                      <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center gap-2 rounded bg-slate-950/85 px-2.5 py-1.5 text-[10px] text-slate-200">
+                        {scene.layers.map((l) => (
+                          <span key={l.id} className="inline-flex items-center gap-1">
+                            <span
+                              className="inline-block h-2.5 w-2.5 rounded-sm border border-white/25"
+                              style={{ backgroundColor: l.semanticColorHex || '#64748B' }}
+                            />
+                            <span>{l.label}</span>
+                          </span>
+                        ))}
                       </div>
                     </div>
                   ) : stageViewMode === 'master' && scene.masterUrl ? (

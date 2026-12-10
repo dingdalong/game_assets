@@ -15,6 +15,7 @@
 
 import {
   resolveWorldMetrics,
+  SCENE_PART_SEG_PALETTE,
   type GeminiImageSize,
   type ModelSettings,
   type PerspectiveMode,
@@ -44,6 +45,7 @@ import {
 import {
   analyzeSceneLayersQuality,
   applyOpticalAnchoringToSceneLayers,
+  applySafeSemanticGateToSceneLayers,
   decodePngBuffer,
   DEFAULT_OVERLAP_FAIL_THRESHOLD,
   measurePngAlphaStats,
@@ -384,6 +386,8 @@ export function normalizeSceneDecompositionPlan(
         (isOpaque
           ? 'Seamlessly inpaint continuous background atmosphere, horizon, and clean surface behind every removed object.'
           : 'Keep clean edges with 100% pure native transparent alpha everywhere outside the kept objects.'),
+      semanticColorHex:
+        item.semanticColorHex || SCENE_PART_SEG_PALETTE[idx % SCENE_PART_SEG_PALETTE.length].hex,
     }
   })
 
@@ -535,6 +539,91 @@ Return STRICT JSON matching the schema.`
 }
 
 /**
+ * Build Stage 0 prompt for generating a pixel-registered flat solid-color semantic partition map
+ * (`part_seg`) aligned 1:1 to the Master Scene and the mutually exclusive `SceneDecompositionPlan`.
+ */
+export function buildScenePartSegPrompt(params: {
+  plan: SceneDecompositionPlan
+  aspectRatio: SceneAspectRatio
+}): string {
+  const legendLines = params.plan.layers
+    .map((layer, idx) => {
+      const swatch = SCENE_PART_SEG_PALETTE[idx % SCENE_PART_SEG_PALETTE.length]
+      const hex = layer.semanticColorHex || swatch.hex
+      return `  - ${hex} (${swatch.nameEn}) => ${layer.id} "${layer.label}" [ONLY visible pixels of: ${layer.keepObjects.join(', ')}]`
+    })
+    .join('\n')
+
+  return `PIXEL-REGISTERED FLAT SEMANTIC SEGMENTATION MAP (${params.aspectRatio}):
+Convert Image 1 (the master game scene) into a 100% FLAT, SOLID-COLOR semantic partition mask assigning EVERY visible pixel to its EXACT layer color from this legend:
+${legendLines}
+
+STRICT SEGMENTATION RULES (CRITICAL):
+1. ZERO shading, ZERO gradients, ZERO lighting, ZERO outlines, ZERO textures, ZERO text labels, and ZERO extra colors — ONLY the exact flat solid hex colors listed above.
+2. Assign each visible pixel according to the FRONT-MOST visible object at that exact coordinate (exact pixel-to-pixel alignment with Image 1 — DO NOT crop, shift, zoom, or redraw geometry!).
+3. Keep whole objects painted in one solid color (e.g., an entire tree's trunk + canopy share that layer's single solid hex color; do not split an object across colors).
+4. Output a 100% opaque ${params.aspectRatio} PNG matching Image 1's exact composition.`
+}
+
+/**
+ * Stage 1.5: Generate a pixel-aligned flat solid-color `part_seg` partition map via Nano Banana 3 (1K).
+ */
+export async function generateScenePartSegMap(params: {
+  masterSceneDataUrl: string
+  aspectRatio: SceneAspectRatio
+  plan: SceneDecompositionPlan
+  precompactedMaster?: { data: string; mime_type: string }
+}): Promise<{ imageDataUrl: string; pngBuffer: Buffer; estimatedCostUsd: number }> {
+  const ai = createGeminiClient(undefined, {
+    timeoutMs: 150_000,
+    connectTimeoutMs: 15_000,
+    maxRetries: 0,
+  })
+  const compactMaster =
+    params.precompactedMaster ??
+    (() => {
+      const raw = parseDataUrl(params.masterSceneDataUrl)
+      return compactReferencePngBase64(raw.data, raw.mime_type, 768)
+    })()
+
+  const prompt = buildScenePartSegPrompt({
+    plan: params.plan,
+    aspectRatio: params.aspectRatio,
+  })
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
+        { type: 'text', text: prompt },
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: 'high' },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: params.aspectRatio,
+        image_size: '1K',
+        background: 'opaque',
+      },
+    },
+    { label: 'scene:part-seg' }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error('生成场景语义分区图 (part_seg) 失败：模型未返回图像。')
+  }
+  const pngBuffer = Buffer.from(img.data, 'base64')
+  return {
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    pngBuffer,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+  }
+}
+
+/**
  * Build a hyper-focused, pixel-locked extraction prompt for ONE single layer.
  * Automatically merges all OTHER layers' `keepObjects` into the explicit exclusion list so
  * Nano Banana 3 never duplicates elements across layers.
@@ -545,8 +634,26 @@ export function buildSingleLayerExtractionPrompt(params: {
   aspectRatio: SceneAspectRatio
   stylePack?: StylePack | null
   userInstruction?: string
+  hasPartSegMap?: boolean
 }): string {
-  const { layer, allLayers, aspectRatio, stylePack, userInstruction } = params
+  const { layer, allLayers, aspectRatio, stylePack, userInstruction, hasPartSegMap } = params
+  const swatch =
+    SCENE_PART_SEG_PALETTE[
+      Math.max(0, layer.index) % SCENE_PART_SEG_PALETTE.length
+    ]
+  const layerHex = layer.semanticColorHex || swatch.hex
+  const partSegBlock = hasPartSegMap
+    ? `\nSEMANTIC PARTITION GUIDE (Image 2 — HIGHEST SPATIAL AUTHORITY):
+- Image 2 is a pixel-aligned flat color semantic map of Image 1.
+- YOUR TARGET LAYER ("${layer.label}") is painted in ${layerHex} (${swatch.nameEn}) in Image 2.
+- Every region painted in OTHER colors in Image 2 belongs strictly to other layers: ${
+        layer.isOpaque
+          ? 'ERASE objects painted in other colors and seamlessly inpaint continuous background behind them.'
+          : layer.role === 'ground_base'
+            ? 'KEEP the continuous walkable ground surface across its full extent (seamlessly inpainting underneath objects painted in foreground/midground colors), while leaving distant sky/backdrop areas 100% transparent.'
+            : 'LEAVE visible areas painted in lower/peer colors 100% transparent; only paint behind higher foreground occluders when completing an occluded edge of YOUR own objects.'
+      }\n`
+    : ''
   const styleNote = stylePack
     ? `Maintain the exact rendering craft, brushwork, line weight, lighting, and palette of Style Pack "${stylePack.name}" and Image 1.`
     : 'Maintain the exact rendering craft, brushwork, line weight, lighting, and colors of Image 1.'
@@ -587,7 +694,7 @@ ${removeLines || '  - All foreground and midground structures, trees, pillars, r
 SEAMLESS INPAINTING REQUIREMENT:
 - ${layer.inpaintHint}
 - Fill every erased region seamlessly with continuous natural texture and matching ambient lighting so no ghostly outlines, duplicate steps, or remnant halos remain.
-${refinementBlock}
+${partSegBlock}${refinementBlock}
 STRICT PIXEL-LOCK INVARIANTS (CRITICAL):
 - Preserve the EXACT original ${aspectRatio} framing, camera perspective, horizon line, lighting, and pixel coordinates of Image 1.
 - DO NOT crop, zoom, pan, re-center, rescale, shift, or add any border or frame.
@@ -604,7 +711,7 @@ ${keepLines}
 
 STRICTLY EXCLUDE / LEAVE 100% TRANSPARENT (these belong to OTHER layers — ZERO duplication allowed!):
 ${removeLines || '  - Background sky, distant horizon, and all elements assigned to other layers'}
-${refinementBlock}
+${partSegBlock}${refinementBlock}
 STRICT PIXEL-LOCK & TRUE TRANSPARENCY RULES (CRITICAL):
 - Preserve the EXACT original ${aspectRatio} framing, camera perspective, scale, lighting, brushwork, and exact pixel coordinates of Image 1 — DO NOT crop, zoom, pan, re-center, rescale, shift, or add borders.
 - Output a true 4-channel RGBA PNG with a 100% pure native transparent alpha background (NO solid color fill, NO white background, NO black background, NO checkerboard pattern, NO baked background sky or unrelated floor).
@@ -803,6 +910,8 @@ export async function extractSingleSceneLayer(params: {
   imageSize?: GeminiImageSize
   userInstruction?: string
   precompactedMaster?: { data: string; mime_type: string }
+  partSegDataUrl?: string | null
+  precompactedPartSeg?: { data: string; mime_type: string } | null
 }): Promise<{
   imageDataUrl: string
   pngBuffer: Buffer
@@ -824,26 +933,45 @@ export async function extractSingleSceneLayer(params: {
       return compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
     })()
 
+  const compactPartSeg =
+    params.precompactedPartSeg ??
+    (params.partSegDataUrl
+      ? (() => {
+          const rawSeg = parseDataUrl(params.partSegDataUrl)
+          return compactReferencePngBase64(rawSeg.data, rawSeg.mime_type, 768)
+        })()
+      : null)
+
   const prompt = buildSingleLayerExtractionPrompt({
     layer: params.layer,
     allLayers: params.allLayers,
     aspectRatio: params.aspectRatio,
     stylePack: params.stylePack,
     userInstruction: params.userInstruction,
+    hasPartSegMap: Boolean(compactPartSeg),
   })
 
   console.log(
-    `[sceneDirector] -> extract ${params.layer.id} (${params.layer.label}, bg=${params.layer.isOpaque ? 'opaque' : 'transparent'})`
+    `[sceneDirector] -> extract ${params.layer.id} (${params.layer.label}, bg=${params.layer.isOpaque ? 'opaque' : 'transparent'}, partSeg=${Boolean(compactPartSeg)})`
   )
+
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
+  ]
+  if (compactPartSeg) {
+    inputParts.push({
+      type: 'image',
+      data: compactPartSeg.data,
+      mime_type: compactPartSeg.mime_type,
+    })
+  }
+  inputParts.push({ type: 'text', text: prompt })
 
   const interaction = await runBackgroundInteraction(
     ai as never,
     {
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
-        { type: 'text', text: prompt },
-      ]),
+      input: toUserInput(inputParts),
       response_modalities: ['text', 'image'],
       generation_config: { thinking_level: 'high' },
       response_format: {
@@ -898,6 +1026,8 @@ export async function evaluateSceneLayersAudit(params: {
   skipVisionAudit?: boolean
   rawRecompositeDiffRatio?: number | null
   opticalAnchoringApplied?: boolean
+  semanticGateApplied?: boolean
+  semanticGateTrimmedRatio?: number
 }): Promise<{
   audit: SceneReadabilityAudit
   recompositedPngBuffer: Buffer | null
@@ -917,6 +1047,8 @@ export async function evaluateSceneLayersAudit(params: {
     })),
     rawRecompositeDiffRatio: params.rawRecompositeDiffRatio,
     opticalAnchoringApplied: params.opticalAnchoringApplied,
+    semanticGateApplied: params.semanticGateApplied,
+    semanticGateTrimmedRatio: params.semanticGateTrimmedRatio,
   })
   const pm = analysis.metrics
   const layerLabelMap = new Map(params.layers.map((l) => [l.id, l.label]))
@@ -1159,6 +1291,7 @@ export interface DecomposedSceneLayerOutput {
   keepObjects: string[]
   removeObjects: string[]
   inpaintHint: string
+  semanticColorHex?: string
   imageDataUrl: string
 }
 
@@ -1173,6 +1306,8 @@ export async function decomposeSceneIntoLayers(params: {
   aspectRatio: SceneAspectRatio
   layerCount?: number | 'auto'
   existingPlan?: SceneDecompositionPlan | null
+  existingPartSegDataUrl?: string | null
+  skipPartSeg?: boolean
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
   settings: ModelSettings
@@ -1186,6 +1321,7 @@ export async function decomposeSceneIntoLayers(params: {
   audit: SceneReadabilityAudit | null
   recompositedPngBuffer: Buffer | null
   diffHeatmapPngBuffer: Buffer | null
+  partSegPngBuffer: Buffer | null
   estimatedCostUsd: number
 }> {
   const imageSize = params.imageSize || '1K'
@@ -1226,9 +1362,43 @@ export async function decomposeSceneIntoLayers(params: {
     }
   }
 
-  // Pre-compact Master Scene ONCE for all parallel layer extractions
+  // Pre-compact Master Scene ONCE for Stage 1.5 & all parallel layer extractions
   const rawMaster = parseDataUrl(params.masterSceneDataUrl)
   const precompactedMaster = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
+
+  // Stage 1.5: Generate (or reuse) pixel-aligned flat solid-color semantic partition map (`part_seg`)
+  let partSegPngBuffer: Buffer | null = null
+  let precompactedPartSeg: { data: string; mime_type: string } | null = null
+  if (params.existingPartSegDataUrl) {
+    const rawSeg = parseDataUrl(params.existingPartSegDataUrl)
+    partSegPngBuffer = Buffer.from(rawSeg.data, 'base64')
+    precompactedPartSeg = compactReferencePngBase64(rawSeg.data, rawSeg.mime_type, 768)
+  } else if (!params.skipPartSeg) {
+    try {
+      const segStart = Date.now()
+      const segRes = await generateScenePartSegMap({
+        masterSceneDataUrl: params.masterSceneDataUrl,
+        aspectRatio: params.aspectRatio,
+        plan,
+        precompactedMaster,
+      })
+      partSegPngBuffer = segRes.pngBuffer
+      totalCost += segRes.estimatedCostUsd
+      precompactedPartSeg = compactReferencePngBase64(
+        segRes.pngBuffer.toString('base64'),
+        'image/png',
+        768
+      )
+      console.log(
+        `[sceneDirector] Stage 1.5 part_seg ready in ${((Date.now() - segStart) / 1000).toFixed(1)}s ($${segRes.estimatedCostUsd})`
+      )
+    } catch (segErr) {
+      if (isGeminiQuotaOrCapacityError(segErr)) {
+        throw segErr
+      }
+      console.warn('[sceneDirector] Stage 1.5 part_seg skipped (non-fatal):', segErr)
+    }
+  }
 
   // Stage 2: Per-layer dedicated Nano Banana 3 extraction (max 3 concurrent + 429/503 circuit breaker)
   const batch = await runGeminiBatch(
@@ -1242,6 +1412,7 @@ export async function decomposeSceneIntoLayers(params: {
         stylePack: params.stylePack,
         imageSize,
         precompactedMaster,
+        precompactedPartSeg,
       }),
     { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
   )
@@ -1261,6 +1432,7 @@ export async function decomposeSceneIntoLayers(params: {
       keepObjects: lp.keepObjects,
       removeObjects: lp.removeObjects,
       inpaintHint: lp.inpaintHint,
+      semanticColorHex: lp.semanticColorHex,
       imageDataUrl: ok.value.imageDataUrl,
     }
   })
@@ -1278,6 +1450,46 @@ export async function decomposeSceneIntoLayers(params: {
 
   if (layers.length === 0) {
     throw new Error(failedLayers[0]?.message || '多图层拆解失败：模型未返回任何图层图像。')
+  }
+
+  // Stage 2.2 ($0 Pure Node): Safe Semantic Gate trims out-of-region leaks using `part_seg`
+  // while preserving continuous `ground_base` floors & bbox-clamped behind-occluder parallax fill.
+  let semanticGateApplied = false
+  let semanticGateTrimmedRatio: number | undefined = undefined
+  if (partSegPngBuffer && layers.length >= 2) {
+    try {
+      const gate = applySafeSemanticGateToSceneLayers({
+        partSegPngBuffer,
+        layers: layers.map((l) => ({
+          id: l.id,
+          index: l.index,
+          role: l.role,
+          isOpaque: l.isOpaque,
+          semanticColorHex: l.semanticColorHex,
+          pngBuffer: Buffer.from(parseDataUrl(l.imageDataUrl).data, 'base64'),
+        })),
+      })
+      if (gate.applied) {
+        for (const layer of layers) {
+          const gatedBuf = gate.gatedBuffers.get(layer.id)
+          if (gatedBuf) {
+            layer.imageDataUrl = toDataUrl(gatedBuf.toString('base64'), 'image/png')
+            try {
+              layer.transparentRatio = measurePngAlphaStats(decodePngBuffer(gatedBuf)).transparentRatio
+            } catch {
+              // keep prior transparentRatio
+            }
+          }
+        }
+        semanticGateApplied = true
+        semanticGateTrimmedRatio = gate.totalTrimmedRatio
+        console.log(
+          `[sceneDirector] Safe semantic gate ($0): trimmed ${(gate.totalTrimmedRatio * 100).toFixed(1)}% leaked pixels`
+        )
+      }
+    } catch (gateErr) {
+      console.warn('[sceneDirector] Safe semantic gate skipped (non-fatal):', gateErr)
+    }
   }
 
   // Stage 2.5 ($0 Pure Node): Optical Anchoring locks unoccluded visible pixels back to Master RGB
@@ -1325,6 +1537,8 @@ export async function decomposeSceneIntoLayers(params: {
     skipVisionAudit: batch.abortedByQuota,
     rawRecompositeDiffRatio,
     opticalAnchoringApplied,
+    semanticGateApplied: semanticGateApplied || undefined,
+    semanticGateTrimmedRatio,
   })
   totalCost += qa.estimatedCostUsd
 
@@ -1338,6 +1552,7 @@ export async function decomposeSceneIntoLayers(params: {
     audit: qa.audit,
     recompositedPngBuffer: qa.recompositedPngBuffer,
     diffHeatmapPngBuffer: qa.diffHeatmapPngBuffer,
+    partSegPngBuffer,
     estimatedCostUsd: Number(totalCost.toFixed(4)),
   }
 }

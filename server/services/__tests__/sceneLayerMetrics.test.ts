@@ -3,6 +3,7 @@ import { PNG } from 'pngjs'
 import {
   analyzeSceneLayersQuality,
   applyOpticalAnchoringToSceneLayers,
+  applySafeSemanticGateToSceneLayers,
   compositeSceneLayersPng,
   measurePngAlphaStats,
   renderSceneDiffHeatmapSheetPng,
@@ -15,6 +16,7 @@ import {
   MASTER_ENTRY_RULES,
 } from '../characterDirector.js'
 import {
+  buildScenePartSegPrompt,
   buildSingleLayerExtractionPrompt,
   normalizeSceneDecompositionPlan,
 } from '../sceneDirector.js'
@@ -417,5 +419,106 @@ describe('Step 1: 5x diff heatmap, optical anchoring & master entry gate', () =>
     expect(clippedAudit.report.strictPass).toBe(false)
     expect(clippedAudit.report.issues.some((i) => i.category === 'framing')).toBe(true)
     expect(clippedAudit.report.suggestedEditPrompt).toBeTruthy()
+  })
+})
+
+describe('Step 3: Stage 0 part_seg prompt & bbox-clamped safe semantic gate', () => {
+  it('assigns deterministic semanticColorHex colors and builds flat part_seg + Image 2 extraction prompts', () => {
+    const plan = normalizeSceneDecompositionPlan({
+      rationale: '四层景深拆分',
+      layers: [
+        { label: '远景天空', role: 'background', keepObjects: ['distant misty sky'] },
+        { label: '石板地面', role: 'ground_base', keepObjects: ['stone floor'] },
+        { label: '中景古树', role: 'midground', keepObjects: ['ancient oak tree'] },
+        { label: '前景蕨叶', role: 'foreground', keepObjects: ['foreground fern'] },
+      ],
+    })
+    expect(plan.layers.every((l) => /^#[0-9A-F]{6}$/i.test(l.semanticColorHex || ''))).toBe(true)
+    const segPrompt = buildScenePartSegPrompt({ plan, aspectRatio: '16:9' })
+    expect(segPrompt).toContain(plan.layers[0].semanticColorHex!)
+    expect(segPrompt).toContain(plan.layers[2].semanticColorHex!)
+    expect(segPrompt).toContain('ancient oak tree')
+
+    const extractPrompt = buildSingleLayerExtractionPrompt({
+      layer: plan.layers[2],
+      allLayers: plan.layers,
+      aspectRatio: '16:9',
+      hasPartSegMap: true,
+    })
+    expect(extractPrompt).toContain('Image 2')
+    expect(extractPrompt).toContain(plan.layers[2].semanticColorHex!)
+  })
+
+  it('trims out-of-region leaks & distant hallucinations while preserving ground_base and bbox-clamped behind-occluder parallax fill', () => {
+    const w = 160
+    const h = 90
+    const seg = new PNG({ width: w, height: h })
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4
+        let rgb: [number, number, number] = [37, 99, 235] // L0 sky
+        if (y >= 55) rgb = [22, 163, 74] // L1 floor
+        if (x >= 100 && x < 130 && y >= 15 && y < 70) rgb = [239, 68, 68] // L2 tree on right
+        if (x >= 110 && x < 135 && y >= 50 && y < 80) rgb = [234, 179, 8] // L3 fern occluding bottom of L2 tree
+        if (x >= 5 && x < 25 && y >= 50 && y < 80) rgb = [234, 179, 8] // L3 distant left fern (outside L2 bbox!)
+        seg.data[o] = rgb[0]
+        seg.data[o + 1] = rgb[1]
+        seg.data[o + 2] = rgb[2]
+        seg.data[o + 3] = 255
+      }
+    }
+    const partSegBuf = PNG.sync.write(seg)
+
+    const l0 = makeRectPng(w, h, [40, 80, 120, 255])
+    const l1Floor = makeRectPng(w, h, [0, 0, 0, 0], {
+      x0: 0,
+      y0: 50,
+      x1: w,
+      y1: h,
+      rgba: [150, 145, 130, 255],
+    })
+    const l2Png = new PNG({ width: w, height: h })
+    const paintRect = (x0: number, y0: number, x1: number, y1: number) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const o = (y * w + x) * 4
+          l2Png.data[o] = 120
+          l2Png.data[o + 1] = 85
+          l2Png.data[o + 2] = 50
+          l2Png.data[o + 3] = 255
+        }
+      }
+    }
+    paintRect(100, 15, 130, 70)
+    paintRect(30, 15, 50, 35)
+    paintRect(10, 58, 20, 72)
+    const l2Buf = PNG.sync.write(l2Png)
+    const l3Fern = makeRectPng(w, h, [0, 0, 0, 0], {
+      x0: 110,
+      y0: 50,
+      x1: 135,
+      y1: 80,
+      rgba: [50, 175, 70, 255],
+    })
+
+    const res = applySafeSemanticGateToSceneLayers({
+      partSegPngBuffer: partSegBuf,
+      layers: [
+        { id: 'layer_0', index: 0, role: 'background', isOpaque: true, pngBuffer: l0 },
+        { id: 'layer_1', index: 1, role: 'ground_base', isOpaque: false, pngBuffer: l1Floor },
+        { id: 'layer_2', index: 2, role: 'midground', isOpaque: false, pngBuffer: l2Buf },
+        { id: 'layer_3', index: 3, role: 'foreground', isOpaque: false, pngBuffer: l3Fern },
+      ],
+    })
+
+    expect(res.applied).toBe(true)
+    expect(res.trimmedPixelsByLayer.layer_1).toBe(0)
+    expect(res.trimmedPixelsByLayer.layer_2).toBeGreaterThan(400)
+
+    const gatedL2 = PNG.sync.read(res.gatedBuffers.get('layer_2')!)
+    expect(gatedL2.data[(30 * w + 115) * 4 + 3]).toBe(255)
+    expect(gatedL2.data[(60 * w + 118) * 4 + 3]).toBe(255)
+    expect(gatedL2.data[(25 * w + 40) * 4 + 3]).toBe(0)
+    expect(gatedL2.data[(65 * w + 15) * 4 + 3]).toBe(0)
   })
 })
