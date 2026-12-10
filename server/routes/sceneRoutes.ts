@@ -5,6 +5,7 @@ import {
   decomposeSceneIntoLayers,
   evaluateSceneLayersAudit,
   extractSceneProp,
+  extractScenePropsBatchSheet,
   extractSingleSceneLayer,
   generateMasterScene,
   generateSeamlessGroundTile,
@@ -609,39 +610,133 @@ export function createSceneRouter(): Router {
         res.status(400).json({ error: '请先生成整张场景定调图，再从中提取透明场景物件。' })
         return
       }
-      const { propName, propHint, imageSize } = req.body as {
-        propName: string
+      const {
+        propName,
+        propHint,
+        imageSize,
+        markupDataUrl,
+        placementMode = 'centered',
+        removeFromBackdrop = false,
+        updateSceneMaster = false,
+      } = req.body as {
+        propName?: string
         propHint?: string
         imageSize?: GeminiImageSize
+        markupDataUrl?: string | null
+        placementMode?: 'centered' | 'placed'
+        removeFromBackdrop?: boolean
+        updateSceneMaster?: boolean
       }
-      if (!propName?.trim()) {
+      const cleanName = (propName || '').trim() || (markupDataUrl ? '圈选提取物件' : '')
+      if (!cleanName) {
         res
           .status(400)
-          .json({ error: '请输入要从场景中提取的物件名称（例如：石碑拱门、发光古树）。' })
+          .json({ error: '请输入要从场景中提取的物件名称，或在场景图上红笔圈选目标。' })
         return
       }
       const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
       const result = await extractSceneProp({
         masterSceneDataUrl: masterDataUrl,
-        propName,
+        aspectRatio: scene.aspectRatio,
+        propName: cleanName,
         propHint,
+        markupDataUrl,
+        placementMode: placementMode === 'placed' ? 'placed' : 'centered',
+        removeFromBackdrop: Boolean(removeFromBackdrop),
         stylePack: pack,
         imageSize: size,
       })
+      if (updateSceneMaster && result.cleanedSceneDataUrl) {
+        saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
+      }
       const updated = saveSceneProp(scene.id, {
-        name: propName.trim(),
-        prompt: propHint?.trim() || propName.trim(),
+        name: cleanName,
+        prompt: propHint?.trim() || cleanName,
         imageDataUrl: result.imageDataUrl,
       })
       logApiDone(
         'POST /api/scenes/:id/extract-prop',
         startedAt,
-        `prop=${propName}, cost=$${result.estimatedCostUsd}`
+        `prop=${cleanName}, 2out=${Boolean(result.cleanedSceneDataUrl)}, placement=${placementMode}, cost=$${result.estimatedCostUsd}`
       )
-      res.json({ scene: updated, estimatedCostUsd: result.estimatedCostUsd })
+      res.json({
+        scene: updated,
+        cleanedSceneDataUrl: result.cleanedSceneDataUrl,
+        estimatedCostUsd: result.estimatedCostUsd,
+      })
     } catch (err) {
       const error = logApiError('POST /api/scenes/:id/extract-prop', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/extract-props-batch', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/extract-props-batch', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      if (!masterDataUrl) {
+        res.status(400).json({ error: '请先生成整张场景定调图，再执行批量拆件。' })
+        return
+      }
+      const {
+        propNames = [],
+        markupDataUrl,
+        removeFromBackdrop = false,
+        updateSceneMaster = false,
+        imageSize,
+      } = (req.body || {}) as {
+        propNames?: string[]
+        markupDataUrl?: string | null
+        removeFromBackdrop?: boolean
+        updateSceneMaster?: boolean
+        imageSize?: GeminiImageSize
+      }
+      const names = Array.isArray(propNames) ? propNames.map((n) => String(n).trim()).filter(Boolean) : []
+      if (!markupDataUrl && names.length === 0) {
+        res.status(400).json({ error: '请在场景图上圈选标号或填写至少 1 个物件名称。' })
+        return
+      }
+      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
+      const size = imageSize || '2K'
+      const result = await extractScenePropsBatchSheet({
+        masterSceneDataUrl: masterDataUrl,
+        aspectRatio: scene.aspectRatio,
+        propNames: names,
+        markupDataUrl,
+        removeFromBackdrop: Boolean(removeFromBackdrop),
+        stylePack: pack,
+        imageSize: size,
+      })
+      if (updateSceneMaster && result.cleanedSceneDataUrl) {
+        saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
+      }
+      let updated = scene
+      for (const item of result.items) {
+        updated = saveSceneProp(scene.id, {
+          name: item.name,
+          prompt: `批量同板拆件：${item.name}`,
+          imageDataUrl: item.imageDataUrl,
+        })
+      }
+      logApiDone(
+        'POST /api/scenes/:id/extract-props-batch',
+        startedAt,
+        `extracted=${result.items.length}, 2out=${Boolean(result.cleanedSceneDataUrl)}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json({
+        scene: updated,
+        extractedCount: result.items.length,
+        cleanedSceneDataUrl: result.cleanedSceneDataUrl,
+        estimatedCostUsd: result.estimatedCostUsd,
+      })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/extract-props-batch', startedAt, err)
       res.status(500).json({ error })
     }
   })

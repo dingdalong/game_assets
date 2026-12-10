@@ -1261,3 +1261,259 @@ export function buildCenterCrossSeamMaskPng(
   }
   return PNG.sync.write(mask)
 }
+
+export interface SlicedAlphaComponent {
+  index: number
+  bbox: { x: number; y: number; width: number; height: number }
+  pixelArea: number
+  pngBuffer: Buffer
+}
+
+/**
+ * Pure Node ($0) 8-connected alpha component slicer for transparent sprite sheets & batch prop sheets.
+ * - Extracts distinct foreground islands (`alpha >= alphaThreshold`).
+ * - Merges tiny detached sparks/weapon tips into their nearest host island (`mergeProximityPx`).
+ * - Sorts components in natural reading order (rows top-to-bottom, left-to-right; or strictly left-to-right for 1-row strips).
+ * - Exports each component cleanly centered inside a padded square (or tight) RGBA PNG.
+ */
+export function sliceAlphaConnectedComponentsPng(
+  pngBuffer: Buffer,
+  options?: {
+    alphaThreshold?: number
+    minAreaPx?: number
+    mergeProximityPx?: number
+    maxComponents?: number
+    expectedCount?: number
+    readingOrder?: 'grid' | 'horizontal'
+    paddingRatio?: number
+    squareOutput?: boolean
+  }
+): SlicedAlphaComponent[] {
+  const png = decodePngBuffer(pngBuffer)
+  const { width: w, height: h, data } = png
+  const total = w * h
+  if (total === 0) return []
+
+  const alphaThreshold = options?.alphaThreshold ?? 20
+  const minAreaPx = options?.minAreaPx ?? Math.max(48, Math.round(total * 0.0004))
+  const mergeProximityPx = options?.mergeProximityPx ?? Math.max(10, Math.round(Math.min(w, h) * 0.02))
+  const maxComponents = options?.maxComponents ?? 16
+  const readingOrder = options?.readingOrder ?? 'grid'
+  const paddingRatio = options?.paddingRatio ?? 0.1
+  const squareOutput = options?.squareOutput ?? true
+
+  // 1) Find 8-connected foreground components via BFS
+  const labels = new Int32Array(total)
+  const queue = new Int32Array(total)
+  interface RawComp {
+    id: number
+    minX: number
+    maxX: number
+    minY: number
+    maxY: number
+    area: number
+    cx: number
+    cy: number
+    mergedInto: number | null
+  }
+  const comps: RawComp[] = []
+  let nextId = 1
+
+  for (let start = 0; start < total; start++) {
+    if (labels[start] !== 0 || data[start * 4 + 3] < alphaThreshold) continue
+    const cid = nextId++
+    let head = 0
+    let tail = 0
+    queue[tail++] = start
+    labels[start] = cid
+
+    let minX = w
+    let maxX = 0
+    let minY = h
+    let maxY = 0
+    let area = 0
+    let sumX = 0
+    let sumY = 0
+
+    while (head < tail) {
+      const idx = queue[head++]
+      const x = idx % w
+      const y = (idx - x) / w
+      area++
+      sumX += x
+      sumY += y
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy
+        if (ny < 0 || ny >= h) continue
+        const nRow = ny * w
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue
+          const nx = x + dx
+          if (nx < 0 || nx >= w) continue
+          const nIdx = nRow + nx
+          if (labels[nIdx] === 0 && data[nIdx * 4 + 3] >= alphaThreshold) {
+            labels[nIdx] = cid
+            queue[tail++] = nIdx
+          }
+        }
+      }
+    }
+
+    comps.push({
+      id: cid,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      area,
+      cx: sumX / area,
+      cy: sumY / area,
+      mergedInto: null,
+    })
+  }
+
+  if (comps.length === 0) return []
+
+  const bboxDist = (a: RawComp, b: RawComp): number => {
+    const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX))
+    const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY))
+    return Math.hypot(dx, dy)
+  }
+
+  const maxArea = Math.max(...comps.map((c) => c.area))
+  const minorAreaCutoff = Math.max(minAreaPx * 2, Math.round(maxArea * 0.08))
+
+  // 2) Merge tiny detached fragments (sparks, sword tips, floating hats) into nearest larger host
+  const byAreaDesc = [...comps].sort((a, b) => b.area - a.area)
+  const hosts = byAreaDesc.filter((c) => c.area >= minorAreaCutoff)
+  if (hosts.length > 0) {
+    for (const c of comps) {
+      if (c.area >= minorAreaCutoff) continue
+      let bestHost: RawComp | null = null
+      let bestDist = Infinity
+      for (const hComp of hosts) {
+        if (hComp.id === c.id) continue
+        const d = bboxDist(c, hComp)
+        if (d < bestDist) {
+          bestDist = d
+          bestHost = hComp
+        }
+      }
+      if (bestHost && bestDist <= mergeProximityPx * 2.5) {
+        c.mergedInto = bestHost.id
+        bestHost.minX = Math.min(bestHost.minX, c.minX)
+        bestHost.maxX = Math.max(bestHost.maxX, c.maxX)
+        bestHost.minY = Math.min(bestHost.minY, c.minY)
+        bestHost.maxY = Math.max(bestHost.maxY, c.maxY)
+        bestHost.area += c.area
+      }
+    }
+  }
+
+  // If caller specifies expectedCount and we still have slightly more hosts (e.g. two-part prop),
+  // iteratively merge closest overlapping/small host pair down to expectedCount
+  let activeHosts = comps.filter((c) => c.mergedInto === null && c.area >= minAreaPx)
+  if (options?.expectedCount && options.expectedCount > 0) {
+    while (activeHosts.length > options.expectedCount) {
+      // Find smallest component and merge it into its nearest neighbor
+      activeHosts.sort((a, b) => a.area - b.area)
+      const smallest = activeHosts[0]
+      let nearest: RawComp | null = null
+      let nearestDist = Infinity
+      for (let i = 1; i < activeHosts.length; i++) {
+        const d = bboxDist(smallest, activeHosts[i])
+        if (d < nearestDist) {
+          nearestDist = d
+          nearest = activeHosts[i]
+        }
+      }
+      if (!nearest) break
+      smallest.mergedInto = nearest.id
+      nearest.minX = Math.min(nearest.minX, smallest.minX)
+      nearest.maxX = Math.max(nearest.maxX, smallest.maxX)
+      nearest.minY = Math.min(nearest.minY, smallest.minY)
+      nearest.maxY = Math.max(nearest.maxY, smallest.maxY)
+      nearest.area += smallest.area
+      activeHosts = activeHosts.filter((c) => c.mergedInto === null)
+    }
+  }
+
+  // Map every original label ID to its final root host ID
+  const rootOf = (id: number): number => {
+    const map = new Map(comps.map((c) => [c.id, c]))
+    let cur = id
+    let guard = 0
+    while (guard++ < 32) {
+      const node = map.get(cur)
+      if (!node || node.mergedInto === null) return cur
+      cur = node.mergedInto
+    }
+    return cur
+  }
+  const labelToRoot = new Int32Array(nextId)
+  for (let id = 1; id < nextId; id++) {
+    labelToRoot[id] = rootOf(id)
+  }
+
+  // Sort active hosts in reading order
+  const medianH =
+    activeHosts.length > 0
+      ? [...activeHosts]
+          .map((c) => c.maxY - c.minY + 1)
+          .sort((a, b) => a - b)[Math.floor(activeHosts.length / 2)]
+      : 64
+  if (readingOrder === 'horizontal') {
+    activeHosts.sort((a, b) => a.cx - b.cx)
+  } else {
+    const rowBand = Math.max(16, medianH * 0.55)
+    activeHosts.sort((a, b) => {
+      if (Math.abs(a.cy - b.cy) > rowBand) return a.cy - b.cy
+      return a.cx - b.cx
+    })
+  }
+
+  const finalHosts = activeHosts.slice(0, maxComponents)
+  const results: SlicedAlphaComponent[] = []
+
+  for (let idx = 0; idx < finalHosts.length; idx++) {
+    const host = finalHosts[idx]
+    const bw = host.maxX - host.minX + 1
+    const bh = host.maxY - host.minY + 1
+    const pad = Math.max(4, Math.round(Math.max(bw, bh) * paddingRatio))
+    const outW = squareOutput ? Math.max(bw, bh) + pad * 2 : bw + pad * 2
+    const outH = squareOutput ? Math.max(bw, bh) + pad * 2 : bh + pad * 2
+    const offsetX = Math.floor((outW - bw) / 2)
+    const offsetY = Math.floor((outH - bh) / 2)
+
+    const out = new PNG({ width: outW, height: outH })
+    out.data.fill(0)
+    for (let y = host.minY; y <= host.maxY; y++) {
+      const srcRow = y * w
+      const dstRow = (y - host.minY + offsetY) * outW
+      for (let x = host.minX; x <= host.maxX; x++) {
+        const sIdx = srcRow + x
+        if (labelToRoot[labels[sIdx]] !== host.id) continue
+        const so = sIdx * 4
+        const doff = (dstRow + (x - host.minX + offsetX)) * 4
+        out.data[doff] = data[so]
+        out.data[doff + 1] = data[so + 1]
+        out.data[doff + 2] = data[so + 2]
+        out.data[doff + 3] = data[so + 3]
+      }
+    }
+
+    results.push({
+      index: idx,
+      bbox: { x: host.minX, y: host.minY, width: bw, height: bh },
+      pixelArea: host.area,
+      pngBuffer: PNG.sync.write(out),
+    })
+  }
+
+  return results
+}

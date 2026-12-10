@@ -138,6 +138,8 @@ export function createCharacterRouter(): Router {
         bible,
         chromaHex,
         models,
+        maskDataUrl,
+        markupDataUrl,
       } = req.body as {
         previousInteractionId?: string
         currentMasterDataUrl: string
@@ -145,6 +147,8 @@ export function createCharacterRouter(): Router {
         bible: CharacterBible
         chromaHex: ChromaKeyColor
         models?: Partial<ModelSettings>
+        maskDataUrl?: string | null
+        markupDataUrl?: string | null
       }
       if (!editInstruction?.trim() || !currentMasterDataUrl) {
         res.status(400).json({ error: '缺少修改指令或当前定妆图。' })
@@ -158,6 +162,8 @@ export function createCharacterRouter(): Router {
         bible,
         chromaHex,
         settings,
+        maskDataUrl,
+        markupDataUrl,
       })
       let lockedBible = bible
       try {
@@ -306,6 +312,8 @@ export function createCharacterRouter(): Router {
       bible,
       chromaHex,
       models,
+      maskDataUrl,
+      markupDataUrl,
     } = req.body as {
       currentAnchorDataUrl: string
       masterDataUrl: string
@@ -316,6 +324,8 @@ export function createCharacterRouter(): Router {
       bible: CharacterBible
       chromaHex: ChromaKeyColor
       models?: Partial<ModelSettings>
+      maskDataUrl?: string | null
+      markupDataUrl?: string | null
     }
     const startedAt = logApiStart(
       'POST /api/generate/edit-anchor',
@@ -337,6 +347,8 @@ export function createCharacterRouter(): Router {
         bible,
         chromaHex,
         settings,
+        maskDataUrl,
+        markupDataUrl,
       })
       let updatedBible: CharacterBible | undefined
       let totalCost = result.estimatedCostUsd

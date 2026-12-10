@@ -485,6 +485,7 @@ export default function App() {
     handleRecomputeSceneAudit,
     handleGenerateSceneRelightMaps,
     handleExtractSceneProp,
+    handleExtractScenePropsBatch,
     handleDeleteSceneProp,
     handlePromoteSceneProp,
     handleSyncExportScene,
@@ -2550,11 +2551,20 @@ export default function App() {
   }
 
   // --- Step 1B: Multi-turn Conversational Edit on South Master ---
-  const handleEditMaster = async (instruction: string) => {
+  const handleEditMaster = async (
+    instruction: string,
+    overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
+  ) => {
     if (!rawMasterDataUrl || !bible) return
     setErrorBanner(null)
     setBusy(true)
-    setBusyLabel('Nano Banana 3 正在局部微调定妆图...')
+    setBusyLabel(
+      overlay?.maskDataUrl
+        ? 'Nano Banana 3 正在按硬遮罩精准局部修改（遮罩外像素 100% 锁定）...'
+        : overlay?.markupDataUrl
+          ? 'Nano Banana 3 正在按红笔涂鸦圈选局部修改...'
+          : 'Nano Banana 3 正在局部微调定妆图...'
+    )
     const startedAt = Date.now()
     try {
       const res = await apiEditMaster({
@@ -2564,6 +2574,8 @@ export default function App() {
         bible,
         chromaHex,
         models,
+        maskDataUrl: overlay?.maskDataUrl,
+        markupDataUrl: overlay?.markupDataUrl,
       })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setMasterInteractionId(res.interactionId)
@@ -2935,7 +2947,11 @@ export default function App() {
   }
 
   // --- Step 2B-2: Surgical Conversational Edit on a Single Direction Anchor ---
-  const handleEditSingleDir = async (dir: Direction8, instruction: string) => {
+  const handleEditSingleDir = async (
+    dir: Direction8,
+    instruction: string,
+    overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
+  ) => {
     const currentUrl = rawAnchorsDataUrl[dir] || (dir === 'S' ? rawMasterDataUrl : undefined)
     if (!currentUrl || !rawMasterDataUrl || !bible || !instruction.trim()) return
     setErrorBanner(null)
@@ -2953,6 +2969,8 @@ export default function App() {
         bible,
         chromaHex,
         models,
+        maskDataUrl: overlay?.maskDataUrl,
+        markupDataUrl: overlay?.markupDataUrl,
       })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setRawAnchors((prev) => ({ ...prev, [dir]: buf }))
@@ -4334,6 +4352,7 @@ export default function App() {
     currentMasterDataUrl?: string | null
     currentProjectId?: string | null
     swapSlot?: ModularPartSlot | null
+    maskDataUrl?: string | null
     faceHairNote?: string
     dressingNote?: string
     stylePackId?: string | null
@@ -4355,6 +4374,7 @@ export default function App() {
         currentMasterDataUrl: params.currentMasterDataUrl,
         currentProjectId: params.currentProjectId,
         swapSlot: params.swapSlot,
+        maskDataUrl: params.maskDataUrl,
         faceHairNote: params.faceHairNote,
         dressingNote: params.dressingNote,
         stylePackId: params.stylePackId,
@@ -4912,6 +4932,7 @@ export default function App() {
               onRecomputeAudit={handleRecomputeSceneAudit}
               onGenerateRelightMaps={handleGenerateSceneRelightMaps}
               onExtractProp={handleExtractSceneProp}
+              onExtractPropsBatch={handleExtractScenePropsBatch}
               onDeleteProp={handleDeleteSceneProp}
               onPromotePropToLibrary={handlePromoteSceneProp}
               onSyncExportScene={handleSyncExportScene}
@@ -5089,6 +5110,7 @@ export default function App() {
             onOpenBibleModal={() => setBibleModalOpen(true)}
             isAsymmetrical={Boolean(bible?.isAsymmetrical)}
             rawTurnaroundSheetUrl={rawTurnaroundSheetUrl}
+            rawAnchorsDataUrl={rawAnchorsDataUrl}
             rawAnchorSize={(() => {
               const sample =
                 rawAnchors.S ||

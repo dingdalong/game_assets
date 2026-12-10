@@ -145,6 +145,8 @@ export async function apiEditMaster(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
+  maskDataUrl?: string | null
+  markupDataUrl?: string | null
 }): Promise<{
   interactionId: string
   imageDataUrl: string
@@ -193,6 +195,8 @@ export async function apiEditSingleAnchor(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   models?: Partial<ModelSettings>
+  maskDataUrl?: string | null
+  markupDataUrl?: string | null
 }): Promise<{
   interactionId: string
   imageDataUrl: string
@@ -712,6 +716,7 @@ export async function apiComposeModularCharacter(params: {
   currentMasterDataUrl?: string | null
   currentProjectId?: string | null
   swapSlot?: ModularPartSlot | null
+  maskDataUrl?: string | null
   faceHairNote?: string
   dressingNote?: string
   stylePackId?: string | null
@@ -911,15 +916,47 @@ export async function apiGenerateSceneRelightMaps(
 export async function apiExtractSceneProp(
   id: string,
   params: {
-    propName: string
+    propName?: string
     propHint?: string
     imageSize?: GeminiImageSize
+    markupDataUrl?: string | null
+    placementMode?: 'centered' | 'placed'
+    removeFromBackdrop?: boolean
+    updateSceneMaster?: boolean
   }
-): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
-  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
-    `/api/scenes/${encodeURIComponent(id)}/extract-prop`,
-    params
-  )
+): Promise<{
+  scene: SceneProject
+  cleanedSceneDataUrl?: string
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    cleanedSceneDataUrl?: string
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/extract-prop`, params)
+}
+
+export async function apiExtractScenePropsBatch(
+  id: string,
+  params: {
+    propNames?: string[]
+    markupDataUrl?: string | null
+    removeFromBackdrop?: boolean
+    updateSceneMaster?: boolean
+    imageSize?: GeminiImageSize
+  }
+): Promise<{
+  scene: SceneProject
+  extractedCount: number
+  cleanedSceneDataUrl?: string
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    extractedCount: number
+    cleanedSceneDataUrl?: string
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/extract-props-batch`, params)
 }
 
 export async function apiDeleteSceneProp(id: string, propId: string): Promise<SceneProject> {

@@ -56,6 +56,10 @@ import type { PixelBuffer } from '@/lib/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
 import { downloadEquipmentIconPng } from '@/lib/iconExport'
 import { PixelCanvas } from './PixelCanvas'
+import {
+  CanvasMarkupMaskOverlay,
+  type CanvasOverlayExport,
+} from './CanvasMarkupMaskOverlay'
 
 interface ConceptStageProps {
   config: CharacterConfig
@@ -78,7 +82,10 @@ interface ConceptStageProps {
   busy: boolean
   busyLabel: string
   onGenerateMaster: (presetId?: string) => Promise<void>
-  onEditMaster: (instruction: string) => Promise<void>
+  onEditMaster: (
+    instruction: string,
+    overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
+  ) => Promise<void>
   onNextStage: () => void
   stylePacks?: StylePackSummary[]
   boundStylePack?: StylePack | null
@@ -166,6 +173,8 @@ export function ConceptStage({
   )
   const [showRuler, setShowRuler] = useState(false)
   const [editPrompt, setEditPrompt] = useState('')
+  const [overlayOpen, setOverlayOpen] = useState(false)
+  const [overlayPayload, setOverlayPayload] = useState<CanvasOverlayExport | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const activeHeightScale =
@@ -283,8 +292,16 @@ export function ConceptStage({
   const handleSubmitEdit = async () => {
     if (!editPrompt.trim() || busy || demoMode) return
     const cmd = editPrompt.trim()
+    const payload = overlayOpen && overlayPayload?.hasDrawing ? overlayPayload : null
     setEditPrompt('')
-    await onEditMaster(cmd)
+    setOverlayOpen(false)
+    setOverlayPayload(null)
+    await onEditMaster(
+      cmd,
+      payload
+        ? { maskDataUrl: payload.maskDataUrl, markupDataUrl: payload.markupDataUrl }
+        : undefined
+    )
   }
 
   return (
@@ -1595,41 +1612,78 @@ export function ConceptStage({
                   提示：切到顶部「AI 实时」模式后，可直接在这里输入指令微调发型、配饰或颜色（例如“把披风改成墨绿色”）。
                 </p>
               ) : (
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <div className="relative flex-1">
-                    <MessageSquarePlus
-                      className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500"
-                      aria-hidden="true"
-                    />
-                    <input
-                      type="text"
-                      name="masterEditPrompt"
-                      autoComplete="off"
-                      aria-label="局部微调指令"
-                      value={editPrompt}
-                      onChange={(e) => setEditPrompt(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          void handleSubmitEdit()
-                        }
-                      }}
-                      placeholder="不满意细节？输入局部微调指令，如“把披风改成墨绿色、加金色头饰”…"
-                      disabled={busy}
-                      className="w-full rounded-lg border border-slate-700/80 bg-[#0D111A] py-2 pr-3 pl-9 text-xs text-slate-100 placeholder-slate-500 transition-colors duration-150 focus:border-cyan-400 disabled:opacity-60"
-                    />
+                <div className="space-y-2.5">
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <div className="relative flex-1">
+                      <MessageSquarePlus
+                        className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        name="masterEditPrompt"
+                        autoComplete="off"
+                        aria-label="局部微调指令"
+                        value={editPrompt}
+                        onChange={(e) => setEditPrompt(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                            void handleSubmitEdit()
+                          }
+                        }}
+                        placeholder="不满意细节？输入局部微调指令，如“把披风改成墨绿色、加金色头饰”…"
+                        disabled={busy}
+                        className="w-full rounded-lg border border-slate-700/80 bg-[#0D111A] py-2 pr-3 pl-9 text-xs text-slate-100 placeholder-slate-500 transition-colors duration-150 focus:border-cyan-400 disabled:opacity-60"
+                      />
+                    </div>
+                    {rawMasterDataUrl && (
+                      <button
+                        type="button"
+                        aria-pressed={overlayOpen}
+                        onClick={() => setOverlayOpen((v) => !v)}
+                        title="在定妆原图上用红笔圈选或涂抹硬遮罩（遮罩外像素 100% 锁定不变暗）"
+                        className={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                          overlayOpen
+                            ? 'border-rose-400/60 bg-rose-500/18 text-rose-100'
+                            : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-100'
+                        }`}
+                      >
+                        <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {overlayOpen
+                            ? overlayPayload?.hasDrawing
+                              ? overlayPayload.mode === 'mask'
+                                ? '已涂硬遮罩'
+                                : '已红笔圈选'
+                              : '收起画板'
+                            : '涂鸦/硬遮罩'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy || !editPrompt.trim()}
+                      onClick={() => void handleSubmitEdit()}
+                      title={`调用 Nano Banana 3 (${imageSize}) 局部修改 AI 原图底片，预估费用 ${singleImageCostLabel}`}
+                      className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-4 py-2 text-xs font-semibold text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="tabular-nums">局部微调 ({singleImageCostLabel})</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={busy || !editPrompt.trim()}
-                    onClick={() => void handleSubmitEdit()}
-                    title={`调用 Nano Banana 3 (${imageSize}) 局部修改 AI 原图底片，预估费用 ${singleImageCostLabel}`}
-                    className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-4 py-2 text-xs font-semibold text-cyan-200 transition-colors duration-150 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span className="tabular-nums">局部微调 ({singleImageCostLabel})</span>
-                  </button>
+
+                  {overlayOpen && rawMasterDataUrl && (
+                    <CanvasMarkupMaskOverlay
+                      imageUrl={rawMasterDataUrl}
+                      allowedModes={['mask', 'markup']}
+                      initialMode="mask"
+                      pixelCrisp={!smooth}
+                      maxHeightClass="max-h-[280px]"
+                      onChange={setOverlayPayload}
+                    />
+                  )}
                 </div>
               )}
             </div>

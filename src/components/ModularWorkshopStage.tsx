@@ -46,6 +46,10 @@ import {
 } from '@shared/types'
 import type { ModularStep } from './HeaderBar'
 import {
+  CanvasMarkupMaskOverlay,
+  type CanvasOverlayExport,
+} from './CanvasMarkupMaskOverlay'
+import {
   downloadEquipmentIconPng,
   getRetinaPhysicalCssSize,
   ICON_RARITY_FRAMES,
@@ -125,6 +129,7 @@ interface ModularWorkshopStageProps {
     currentMasterDataUrl?: string | null
     currentProjectId?: string | null
     swapSlot?: ModularPartSlot | null
+    maskDataUrl?: string | null
     faceHairNote?: string
     dressingNote?: string
     stylePackId?: string | null
@@ -253,6 +258,8 @@ export function ModularWorkshopStage({
     {}
   )
   const [swapSlot, setSwapSlot] = useState<ModularPartSlot>('weapon_main')
+  const [swapMaskOpen, setSwapMaskOpen] = useState(false)
+  const [swapMaskPayload, setSwapMaskPayload] = useState<CanvasOverlayExport | null>(null)
   const [faceHairNote, setFaceHairNote] = useState('')
   const [dressingNote, setDressingNote] = useState('')
   const [composedCharName, setComposedCharName] = useState('')
@@ -538,6 +545,10 @@ export function ModularWorkshopStage({
           ? linkedProject?.id || null
           : null,
       swapSlot: effectiveMode === 'swap_slot' ? swapSlot : null,
+      maskDataUrl:
+        effectiveMode === 'swap_slot' && swapMaskOpen && swapMaskPayload?.hasDrawing
+          ? swapMaskPayload.maskDataUrl
+          : null,
       faceHairNote: faceHairNote.trim() || undefined,
       dressingNote: dressingNote.trim() || undefined,
       stylePackId: filterStylePackId || selectedBody.stylePackId || null,
@@ -1867,6 +1878,40 @@ export function ModularWorkshopStage({
                 />
               </div>
             </div>
+
+            {/* Optional Hard Mask for Localized Slot Swap */}
+            {composeMode === 'swap_slot' && (composeResult?.imageDataUrl || linkedProject?.masterUrl) && (
+              <div className="space-y-2 rounded-lg border border-cyan-500/25 bg-[#0D111A] p-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-cyan-200">
+                    硬遮罩锁体换件（可选 · 未涂区域 100% 锁定原图）
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={swapMaskOpen}
+                    onClick={() => setSwapMaskOpen((v) => !v)}
+                    className="cursor-pointer rounded border border-cyan-500/40 bg-cyan-500/12 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/20"
+                  >
+                    {swapMaskOpen
+                      ? swapMaskPayload?.hasDrawing
+                        ? '已涂换件硬遮罩（点此收起）'
+                        : '收起硬遮罩画板'
+                      : '绘制换件硬遮罩'}
+                  </button>
+                </div>
+                {swapMaskOpen && (
+                  <CanvasMarkupMaskOverlay
+                    imageUrl={composeResult?.imageDataUrl || linkedProject?.masterUrl || ''}
+                    allowedModes={['mask']}
+                    initialMode="mask"
+                    pixelCrisp={isPixelStyle}
+                    maxHeightClass="max-h-[240px]"
+                    hintText="涂蓝要替换的部位（如手部武器或头盔），其余未涂区域将在服务端 100% 锁定原像素不变。"
+                    onChange={setSwapMaskPayload}
+                  />
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
               <div className="flex items-center gap-1.5 text-xs">

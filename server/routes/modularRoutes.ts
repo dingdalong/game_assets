@@ -395,6 +395,7 @@ export function createModularRouter(): Router {
       currentMasterDataUrl,
       currentProjectId,
       swapSlot,
+      maskDataUrl,
       faceHairNote,
       dressingNote,
       stylePackId,
@@ -408,6 +409,7 @@ export function createModularRouter(): Router {
       currentMasterDataUrl?: string | null
       currentProjectId?: string | null
       swapSlot?: ModularPartSlot | null
+      maskDataUrl?: string | null
       faceHairNote?: string
       dressingNote?: string
       stylePackId?: string | null
@@ -464,6 +466,7 @@ export function createModularRouter(): Router {
         parts: loadedParts,
         currentMasterDataUrl: resolvedCurrentMaster,
         swapSlot,
+        maskDataUrl,
         faceHairNote,
         dressingNote,
         stylePack: pack,

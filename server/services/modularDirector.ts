@@ -621,6 +621,7 @@ export async function composeModularCharacter(params: {
   parts: Array<{ part: ModularEquipmentPart; dataUrl: string }>
   currentMasterDataUrl?: string | null
   swapSlot?: ModularPartSlot | null
+  maskDataUrl?: string | null
   faceHairNote?: string
   dressingNote?: string
   stylePack?: StylePack | null
@@ -636,6 +637,7 @@ export async function composeModularCharacter(params: {
     parts,
     currentMasterDataUrl,
     swapSlot,
+    maskDataUrl,
     faceHairNote,
     dressingNote,
     stylePack,
@@ -701,6 +703,16 @@ export async function composeModularCharacter(params: {
     })
   }
 
+  // Optional Hard Mask in swap_slot mode to strictly confine equipment replacement
+  if (isSwap && maskDataUrl) {
+    const rawMask = parseDataUrl(maskDataUrl)
+    const compactMask = compactReferencePngBase64(rawMask.data, rawMask.mime_type, 768)
+    input.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
+    roleNotes.push(
+      `Image ${input.length} is a STRICT BINARY EDIT MASK (WHITE = the ONLY region allowed to change for this equipment swap; BLACK = keep 100% pixel-identical to Image 1!).`
+    )
+  }
+
   // Optional Style Anchor (only when StylePack has a neutral anchor) to reinforce cohesive shading
   if (stylePack && styleAnchorDataUrl) {
     const rawAnchor = parseDataUrl(styleAnchorDataUrl)
@@ -751,9 +763,13 @@ export async function composeModularCharacter(params: {
     try {
       const origBuf = Buffer.from(parseDataUrl(currentMasterDataUrl).data, 'base64')
       const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = maskDataUrl
+        ? Buffer.from(parseDataUrl(maskDataUrl).data, 'base64')
+        : null
       const patched = applyLocalizedEditPatch({
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
+        maskPngBuffer: maskBuf,
         featherPx: stylePack?.fusion.artRoute === 'pixel' ? 0 : 4,
         matchBorderColor: true,
       })

@@ -56,6 +56,10 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from './PlayableCharacterCanvas'
+import {
+  CanvasMarkupMaskOverlay,
+  type CanvasOverlayExport,
+} from './CanvasMarkupMaskOverlay'
 
 interface SceneWorkshopStageProps {
   scene: SceneProject
@@ -95,9 +99,20 @@ interface SceneWorkshopStageProps {
   }) => Promise<void>
   onGenerateRelightMaps?: (params?: { imageSize?: GeminiImageSize }) => Promise<void>
   onExtractProp: (params: {
-    propName: string
+    propName?: string
     propHint?: string
     imageSize: GeminiImageSize
+    markupDataUrl?: string | null
+    placementMode?: 'centered' | 'placed'
+    removeFromBackdrop?: boolean
+    updateSceneMaster?: boolean
+  }) => Promise<void>
+  onExtractPropsBatch?: (params: {
+    propNames?: string[]
+    markupDataUrl?: string | null
+    removeFromBackdrop?: boolean
+    updateSceneMaster?: boolean
+    imageSize?: GeminiImageSize
   }) => Promise<void>
   onDeleteProp: (propId: string) => Promise<void>
   onPromotePropToLibrary?: (propId: string) => Promise<unknown>
@@ -152,6 +167,7 @@ export function SceneWorkshopStage({
   onRecomputeAudit,
   onGenerateRelightMaps,
   onExtractProp,
+  onExtractPropsBatch,
   onDeleteProp,
   onPromotePropToLibrary,
   onSyncExportScene,
@@ -188,6 +204,13 @@ export function SceneWorkshopStage({
   const [regenInstruction, setRegenInstruction] = useState('')
   const [propName, setPropName] = useState('')
   const [propHint, setPropHint] = useState('')
+  const [propExtractMode, setPropExtractMode] = useState<'single' | 'batch'>('single')
+  const [propPlacementMode, setPropPlacementMode] = useState<'centered' | 'placed'>('centered')
+  const [propRemoveFromScene, setPropRemoveFromScene] = useState(false)
+  const [propUpdateMaster, setPropUpdateMaster] = useState(false)
+  const [propCircleOpen, setPropCircleOpen] = useState(false)
+  const [propCirclePayload, setPropCirclePayload] = useState<CanvasOverlayExport | null>(null)
+  const [batchNamesText, setBatchNamesText] = useState('')
   const [confirmDeletePropId, setConfirmDeletePropId] = useState<string | null>(null)
 
   // Step 3 Playtest UI state (powered by shared PlayableCharacterRuntime + PlayableCharacterCanvas!)
@@ -1752,44 +1775,275 @@ export function SceneWorkshopStage({
                 )}
               </div>
 
-              {/* Targeted Single Scene Prop Cutout Extractor */}
+              {/* Targeted Single (2-Out / Placed) & Batch Circle-Numbered Scene Prop Extractor */}
               <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
-                  <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>定向提取单个透明场景物件（独立入库复用）</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
+                    <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>圈选提取场景透明物件（支持双出清背景 & 批量同板拆件）</span>
+                  </div>
+                  <div className="inline-flex rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      aria-pressed={propExtractMode === 'single'}
+                      onClick={() => setPropExtractMode('single')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-semibold ${
+                        propExtractMode === 'single'
+                          ? 'bg-cyan-500/20 text-cyan-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      单件精准/双出
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={propExtractMode === 'batch'}
+                      onClick={() => setPropExtractMode('batch')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-semibold ${
+                        propExtractMode === 'batch'
+                          ? 'bg-emerald-500/20 text-emerald-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      标号批量同板拆 (省8×)
+                    </button>
+                  </div>
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
-                    type="text"
-                    aria-label="要提取的场景物件名称"
-                    value={propName}
-                    onChange={(e) => setPropName(e.target.value)}
-                    placeholder="例：右侧古树 / 风化石柱"
-                    className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
-                  />
-                  <input
-                    type="text"
-                    aria-label="提取细节说明"
-                    value={propHint}
-                    onChange={(e) => setPropHint(e.target.value)}
-                    placeholder="选填说明（例：补全树根边缘）"
-                    className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
-                  />
-                </div>
-                <button
-                  type="button"
-                  disabled={busy || demoMode || !scene.masterUrl || !propName.trim()}
-                  onClick={() =>
-                    void onExtractProp({ propName, propHint, imageSize }).then(() => {
-                      setPropName('')
-                      setPropHint('')
-                    })
-                  }
-                  className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>从场景定调图提取透明物件 ({unitCostLabel})</span>
-                </button>
+
+                {scene.masterUrl && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-400">
+                        {propExtractMode === 'batch'
+                          ? '在场景图上点击「标号 1,2,3」或红笔圈出多件物品，1 次调用自动切图全入库'
+                          : '可直接红笔圈选场景中的任意物件，无需费力用文字描述位置'}
+                      </span>
+                      <button
+                        type="button"
+                        aria-pressed={propCircleOpen}
+                        onClick={() => setPropCircleOpen((v) => !v)}
+                        className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                          propCircleOpen
+                            ? 'border-rose-400/60 bg-rose-500/18 text-rose-100'
+                            : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:border-rose-400/50'
+                        }`}
+                      >
+                        {propCircleOpen
+                          ? propCirclePayload?.hasDrawing
+                            ? `已圈选标注${propCirclePayload.badgeCount ? ` (${propCirclePayload.badgeCount}标号)` : ''} · 收起`
+                            : '收起红笔圈选画板'
+                          : '在主场景图上红笔圈选 / 标号'}
+                      </button>
+                    </div>
+                    {propCircleOpen && (
+                      <CanvasMarkupMaskOverlay
+                        imageUrl={scene.masterUrl}
+                        allowedModes={['markup']}
+                        initialMode="markup"
+                        pixelCrisp={isPixelStyle}
+                        maxHeightClass="max-h-[260px]"
+                        hintText={
+                          propExtractMode === 'batch'
+                            ? '用「标号」依次点击 2–12 个物件，或用红笔画圈；AI 将在 1 张透明合图里按顺序全部拆出并自动切割。'
+                            : '用红笔画圈或拉框圈住想提取的单个物件；勾选下方「同步移除背景」可 1 次调用同时拿干净底图+透明件。'
+                        }
+                        onChange={setPropCirclePayload}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {propExtractMode === 'single' ? (
+                  <>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        aria-label="要提取的场景物件名称"
+                        value={propName}
+                        onChange={(e) => setPropName(e.target.value)}
+                        placeholder={
+                          propCirclePayload?.hasDrawing
+                            ? '给圈选物件起个入库名（例：石灯笼）'
+                            : '例：右侧古树 / 风化石柱'
+                        }
+                        className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
+                      />
+                      <input
+                        type="text"
+                        aria-label="提取细节说明"
+                        value={propHint}
+                        onChange={(e) => setPropHint(e.target.value)}
+                        placeholder="选填说明（例：补全被遮挡的树根与底座）"
+                        className="rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-cyan-400"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={propRemoveFromScene}
+                            onChange={(e) => {
+                              setPropRemoveFromScene(e.target.checked)
+                              if (!e.target.checked) setPropUpdateMaster(false)
+                            }}
+                            className="cursor-pointer accent-cyan-400"
+                          />
+                          <span>1 次调用双出：同时从场景移除并补全背后画面</span>
+                        </label>
+                        {propRemoveFromScene && (
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-emerald-200">
+                            <input
+                              type="checkbox"
+                              checked={propUpdateMaster}
+                              onChange={(e) => setPropUpdateMaster(e.target.checked)}
+                              className="cursor-pointer accent-emerald-400"
+                            />
+                            <span>覆盖更新主场景（自动留档）</span>
+                          </label>
+                        )}
+                      </div>
+                      <div className="inline-flex rounded border border-slate-800 bg-[#0D111A] p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          aria-pressed={propPlacementMode === 'centered'}
+                          onClick={() => setPropPlacementMode('centered')}
+                          className={`cursor-pointer rounded px-2 py-0.5 ${
+                            propPlacementMode === 'centered'
+                              ? 'bg-cyan-500/20 text-cyan-100'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          1:1 居中复用
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={propPlacementMode === 'placed'}
+                          onClick={() => setPropPlacementMode('placed')}
+                          title="按原场景精确像素坐标与比例原位输出透明图，可直接叠回空场景做寻物/交互物件"
+                          className={`cursor-pointer rounded px-2 py-0.5 ${
+                            propPlacementMode === 'placed'
+                              ? 'bg-amber-500/20 text-amber-100'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          原位坐标对齐
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        demoMode ||
+                        !scene.masterUrl ||
+                        (!propName.trim() && !propCirclePayload?.hasDrawing)
+                      }
+                      onClick={() => {
+                        const markupDataUrl =
+                          propCircleOpen && propCirclePayload?.hasDrawing
+                            ? propCirclePayload.markupDataUrl
+                            : null
+                        void onExtractProp({
+                          propName: propName.trim() || '圈选物件',
+                          propHint,
+                          imageSize,
+                          markupDataUrl,
+                          placementMode: propPlacementMode,
+                          removeFromBackdrop: propRemoveFromScene,
+                          updateSceneMaster: propRemoveFromScene && propUpdateMaster,
+                        }).then(() => {
+                          setPropName('')
+                          setPropHint('')
+                          setPropCircleOpen(false)
+                          setPropCirclePayload(null)
+                        })
+                      }}
+                      className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {propRemoveFromScene
+                          ? `双出提取透明物件 + 补全背景 (${formatUsdApprox(estimateImageUnitUsd(imageSize) * 1.5)})`
+                          : `从场景提取透明物件 (${unitCostLabel})`}
+                      </span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      aria-label="批量拆件名称列表"
+                      value={batchNamesText}
+                      onChange={(e) => setBatchNamesText(e.target.value)}
+                      placeholder="按标号顺序列出物件名（逗号分隔，如：古树, 石灯笼, 宝箱, 木桶；已红笔标号时可留空）"
+                      className="w-full rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-white outline-none focus-visible:border-emerald-400"
+                    />
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={propRemoveFromScene}
+                          onChange={(e) => {
+                            setPropRemoveFromScene(e.target.checked)
+                            if (!e.target.checked) setPropUpdateMaster(false)
+                          }}
+                          className="cursor-pointer accent-emerald-400"
+                        />
+                        <span>同时输出清空全部所选物件的干净场景底图</span>
+                      </label>
+                      {propRemoveFromScene && (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-emerald-200">
+                          <input
+                            type="checkbox"
+                            checked={propUpdateMaster}
+                            onChange={(e) => setPropUpdateMaster(e.target.checked)}
+                            className="cursor-pointer accent-emerald-400"
+                          />
+                          <span>覆盖更新主场景</span>
+                        </label>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        demoMode ||
+                        !scene.masterUrl ||
+                        !onExtractPropsBatch ||
+                        (!batchNamesText.trim() && !propCirclePayload?.hasDrawing)
+                      }
+                      onClick={() => {
+                        if (!onExtractPropsBatch) return
+                        const names = batchNamesText
+                          .split(/[,，、;\n]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                        const markupDataUrl =
+                          propCircleOpen && propCirclePayload?.hasDrawing
+                            ? propCirclePayload.markupDataUrl
+                            : null
+                        void onExtractPropsBatch({
+                          propNames: names,
+                          markupDataUrl,
+                          removeFromBackdrop: propRemoveFromScene,
+                          updateSceneMaster: propRemoveFromScene && propUpdateMaster,
+                          imageSize: '2K',
+                        }).then(() => {
+                          setBatchNamesText('')
+                          setPropCircleOpen(false)
+                          setPropCirclePayload(null)
+                        })
+                      }}
+                      className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        1 次同板批量拆件并自动连通域切图入库 (2K · {formatUsdApprox(estimateImageUnitUsd('2K') * (propRemoveFromScene ? 1.5 : 1))})
+                      </span>
+                    </button>
+                  </>
+                )}
 
                 {scene.props.length > 0 && (
                   <div className="grid grid-cols-3 gap-2 pt-1">

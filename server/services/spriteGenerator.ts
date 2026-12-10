@@ -230,30 +230,63 @@ export async function editMasterConcept(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
   maskDataUrl?: string | null
+  markupDataUrl?: string | null
   skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { previousInteractionId, currentMasterDataUrl, editInstruction, settings } = params
+  const {
+    previousInteractionId,
+    currentMasterDataUrl,
+    editInstruction,
+    settings,
+    maskDataUrl,
+    markupDataUrl,
+  } = params
 
-  const textPrompt = `Modify the 2D game character sprite according to this user edit instruction: "${editInstruction}".
+  const hasMask = Boolean(maskDataUrl)
+  const hasMarkup = !hasMask && Boolean(markupDataUrl)
+
+  const textPrompt = hasMask
+    ? `HARD MASK LOCALIZED EDIT TASK:
+- Image 1 is the current 2D game character sprite to edit.
+- Image 2 is a strict binary edit mask: WHITE marks the ONLY editable region; BLACK marks pixels that MUST remain 100% untouched.
+Apply this user edit instruction strictly inside the WHITE region of Image 2: "${editInstruction}".
+Keep everything in the BLACK region 100% identical in pose, colors, lighting, proportions, framing, and 100% NATIVE TRANSPARENT alpha background with NO floor shadow, NO fake checkerboard, and NO borders.`
+    : hasMarkup
+      ? `VISUAL MARKUP LOCALIZED EDIT TASK:
+- Image 1 is the CLEAN original 2D game character sprite.
+- Image 2 is the SAME sprite with red circles, arrows, scribbles, or numbered annotations showing the EXACT region(s) to modify.
+Follow the red visual markups on Image 2 and apply this user edit instruction to Image 1: "${editInstruction}".
+Keep all unmarked areas identical in pose, colors, proportions, framing, and 100% NATIVE TRANSPARENT alpha background. STRICTLY ZERO red marker strokes, circles, arrows, or numbers left in the output image!`
+      : `Modify the 2D game character sprite according to this user edit instruction: "${editInstruction}".
 Keep the exact same pose (facing straight forward South), camera perspective, art rendering style, proportions, framing, and 100% NATIVE TRANSPARENT alpha background with NO floor shadow, NO fake checkerboard, and NO borders.`
 
   const format = transparentImageResponseFormat(settings.imageSize, '1:1')
-  const fallbackImageInput = () => {
+  const buildImageInput = () => {
     const parsed = parseDataUrl(currentMasterDataUrl)
     const imgPart =
       parsed.data.length > 4_000_000
         ? compactReferencePngBase64(parsed.data, parsed.mime_type, 1024)
         : parsed
-    return toUserInput([
+    const parts: Array<Record<string, unknown>> = [
       { type: 'image', data: imgPart.data, mime_type: imgPart.mime_type },
-      { type: 'text', text: textPrompt },
-    ]) as never
+    ]
+    if (hasMask && maskDataUrl) {
+      const parsedMask = parseDataUrl(maskDataUrl)
+      const maskPart = compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
+      parts.push({ type: 'image', data: maskPart.data, mime_type: maskPart.mime_type })
+    } else if (hasMarkup && markupDataUrl) {
+      const parsedMarkup = parseDataUrl(markupDataUrl)
+      const markupPart = compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
+      parts.push({ type: 'image', data: markupPart.data, mime_type: markupPart.mime_type })
+    }
+    parts.push({ type: 'text', text: textPrompt })
+    return toUserInput(parts) as never
   }
 
-  const editThinking = getNb3ThinkingLevel('quick_edit')
+  const editThinking = getNb3ThinkingLevel(hasMask || hasMarkup ? 'character_master' : 'quick_edit')
   let interaction: unknown
-  if (previousInteractionId) {
+  if (previousInteractionId && !hasMask && !hasMarkup) {
     try {
       interaction = await ai.interactions.create({
         model: IMAGE_MODEL,
@@ -265,7 +298,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     } catch {
       interaction = await ai.interactions.create({
         model: IMAGE_MODEL,
-        input: fallbackImageInput(),
+        input: buildImageInput(),
         generation_config: { thinking_level: editThinking } as never,
         response_format: format as never,
       })
@@ -273,7 +306,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
   } else {
     interaction = await ai.interactions.create({
       model: IMAGE_MODEL,
-      input: fallbackImageInput(),
+      input: buildImageInput(),
       generation_config: { thinking_level: editThinking } as never,
       response_format: format as never,
     })
@@ -715,6 +748,7 @@ export async function editSingleDirectionAnchor(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
   maskDataUrl?: string | null
+  markupDataUrl?: string | null
   skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
@@ -727,6 +761,8 @@ export async function editSingleDirectionAnchor(params: {
     config,
     bible,
     settings,
+    maskDataUrl,
+    markupDataUrl,
   } = params
   const rawAnchor = parseDataUrl(currentAnchorDataUrl)
   const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 1024)
@@ -739,6 +775,28 @@ export async function editSingleDirectionAnchor(params: {
           return compactReferencePngBase64(parsed.data, parsed.mime_type, 512)
         })()
       : null
+
+  const hasMask = Boolean(maskDataUrl)
+  const hasMarkup = !hasMask && Boolean(markupDataUrl)
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
+    { type: 'image', data: master.data, mime_type: master.mime_type },
+  ]
+  if (backCompact) {
+    inputParts.push({ type: 'image', data: backCompact.data, mime_type: backCompact.mime_type })
+  }
+  let guideRoleLine = ''
+  if (hasMask && maskDataUrl) {
+    const parsedMask = parseDataUrl(maskDataUrl)
+    const compactMask = compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
+    inputParts.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
+    guideRoleLine = `\n- Image ${inputParts.length}: STRICT BINARY EDIT MASK (WHITE = the ONLY region allowed to change; BLACK = keep 100% identical to Image 1!).`
+  } else if (hasMarkup && markupDataUrl) {
+    const parsedMarkup = parseDataUrl(markupDataUrl)
+    const compactMarkup = compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
+    inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
+    guideRoleLine = `\n- Image ${inputParts.length}: VISUAL MARKUP GUIDE showing red circles/arrows over Image 1 pointing to the exact area to fix (leave ZERO red marker ink in the output!).`
+  }
 
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const singleNoun = getMediumNoun(renderMode)
@@ -753,21 +811,14 @@ INPUT IMAGES:
     backCompact
       ? '\n- Image 3: Approved 180-degree Back-facing (North) reference — keep all back garments, drape/length, back hair, and back gear consistent with Image 3!'
       : ''
-  }
+  }${guideRoleLine}
 
 ANATOMICAL CONSISTENCY:
 - ${chiralityRule}
 - Outfit: ${bible.outfitDetails}; back design: ${bible.backDesign || 'consistent with back view'}; gear: ${bible.accessoriesAndWeapons}.
 - ${buildTransparentBackgroundRules(renderMode)}
-- ZERO duplicate characters, ZERO text labels, ZERO floor shadows.`
+- ZERO duplicate characters, ZERO text labels, ZERO red markup strokes, ZERO floor shadows.`
 
-  const inputParts: Array<Record<string, unknown>> = [
-    { type: 'image', data: anchor.data, mime_type: anchor.mime_type },
-    { type: 'image', data: master.data, mime_type: master.mime_type },
-  ]
-  if (backCompact) {
-    inputParts.push({ type: 'image', data: backCompact.data, mime_type: backCompact.mime_type })
-  }
   inputParts.push({ type: 'text', text: prompt })
 
   const interaction = await runBackgroundInteraction(
@@ -775,7 +826,9 @@ ANATOMICAL CONSISTENCY:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
-      generation_config: { thinking_level: getNb3ThinkingLevel('quick_edit') },
+      generation_config: {
+        thinking_level: getNb3ThinkingLevel(hasMask || hasMarkup ? 'turnaround_anchor' : 'quick_edit'),
+      },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
     { label: `character:anchor-edit:${direction}` }

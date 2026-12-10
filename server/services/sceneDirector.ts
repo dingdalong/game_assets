@@ -32,6 +32,7 @@ import {
 import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
 import {
   createGeminiClient,
+  extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
   GEMINI_BATCH_MAX_CONCURRENCY,
@@ -53,9 +54,11 @@ import {
   measurePngAlphaStats,
   measureSeamlessTileScore,
   rollPngHalfOffset,
+  sliceAlphaConnectedComponentsPng,
   type TileRollAxis,
 } from './sceneLayerMetrics.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
+import { peelOpaqueOuterBackdropPng } from './uiDirector.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import { getPerspectivePromptText } from './characterDirector.js'
 import {
@@ -1563,39 +1566,132 @@ export async function decomposeSceneIntoLayers(params: {
   }
 }
 
-/** Extract ONE named standalone transparent Scene Prop cutout from the Master Scene. */
+/** Extract ONE named or red-circled standalone transparent Scene Prop cutout from the Master Scene.
+ * Supports:
+ * - `placementMode: 'centered'` (1:1 reusable game sprite) or `'placed'` (pixel-registered at exact original coordinates)
+ * - `removeFromBackdrop: true`: 1 single NB3 call returns BOTH Image 1 (cleaned scene with object removed & inpainted)
+ *   AND Image 2 (isolated transparent prop with occluded bits painted in)!
+ */
 export async function extractSceneProp(params: {
   masterSceneDataUrl: string
+  aspectRatio?: SceneAspectRatio
   propName: string
   propHint?: string
+  markupDataUrl?: string | null
+  placementMode?: 'centered' | 'placed'
+  removeFromBackdrop?: boolean
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
+}): Promise<{
+  imageDataUrl: string
+  cleanedSceneDataUrl?: string
+  estimatedCostUsd: number
+}> {
   const ai = createGeminiClient()
   const imageSize = params.imageSize || '1K'
+  const aspectRatio: SceneAspectRatio = params.aspectRatio || '16:9'
+  const placementMode = params.placementMode || 'centered'
+  const removeFromBackdrop = Boolean(params.removeFromBackdrop)
   const raw = parseDataUrl(params.masterSceneDataUrl)
   const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
 
-  const prompt = buildExtractScenePropPrompt({
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: compact.data, mime_type: compact.mime_type },
+  ]
+  const hasMarkup = Boolean(params.markupDataUrl)
+  if (hasMarkup && params.markupDataUrl) {
+    const rawMarkup = parseDataUrl(params.markupDataUrl)
+    const compactMarkup = compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
+    inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
+  }
+
+  const targetDesc = hasMarkup
+    ? `the object circled/marked in red in Image 2 (${params.propName.trim() || 'circled object'})`
+    : `"${params.propName.trim()}"`
+
+  const placementRule =
+    placementMode === 'placed'
+      ? `EXACT PIXEL-REGISTERED PLACEMENT: Leave the extracted object in its EXACT original position, same size, same scale, and facing the exact same direction as Image 1 — DO NOT move, DO NOT center, DO NOT enlarge or crop it! Output on a full-size ${aspectRatio} transparent RGBA PNG canvas so overlaying it on the cleaned scene reproduces the original scene pixel-for-pixel.`
+      : `CENTERED REUSABLE SPRITE: Center the isolated prop cleanly inside the transparent canvas (~76% fill, ~12% margin all around, ZERO cropped edges, ZERO cast ground shadow, ZERO text).`
+
+  if (removeFromBackdrop) {
+    const styleNote = params.stylePack
+      ? `Match the exact brushwork and material craft of Style Pack "${params.stylePack.name}".`
+      : 'Match the exact art style, palette, and lighting of Image 1.'
+    const twoOutPrompt = `Return TWO separate images in order.
+- Image 1 (CLEANED SCENE BACKDROP): Take Image 1 (the clean original scene) with ${targetDesc} completely removed, seamlessly paint in the occluded background terrain/floor/architecture behind where it stood, leave ZERO red marks or ghostly outlines, and keep EVERY other pixel of the scene identical.
+- Image 2 (ISOLATED TRANSPARENT PROP): Extract ONLY ${targetDesc} on its own on a 100% pure native transparent RGBA background, cleanly painting in any hidden/occluded edges so the object is 100% whole. ${placementRule}
+${params.propHint?.trim() ? `Extra guidance: ${params.propHint.trim()}` : ''}
+${styleNote}
+STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.`
+
+    inputParts.push({ type: 'text', text: twoOutPrompt })
+    const interaction = await runBackgroundInteraction(
+      ai as never,
+      {
+        model: IMAGE_MODEL,
+        input: toUserInput(inputParts),
+        response_modalities: ['text', 'image'],
+        generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') },
+        response_format: {
+          type: 'image',
+          aspect_ratio: aspectRatio,
+          image_size: imageSize,
+        },
+      },
+      { label: `scene:prop-2out:${params.propName}` }
+    )
+
+    const imgs = extractAllImagesFromInteraction(interaction)
+    if (imgs.length === 0) {
+      throw new Error(`双出拆取场景物件「${params.propName}」失败：模型未返回图像。`)
+    }
+    if (imgs.length >= 2) {
+      const cleaned = imgs[0]
+      const propRaw = imgs[imgs.length - 1]
+      const cleanPropB64 = propRaw.mimeType.toLowerCase().includes('png')
+        ? peelOpaqueOuterBackdropPng(propRaw.data)
+        : propRaw.data
+      return {
+        cleanedSceneDataUrl: toDataUrl(cleaned.data, cleaned.mimeType),
+        imageDataUrl: toDataUrl(cleanPropB64, propRaw.mimeType.toLowerCase().includes('png') ? 'image/png' : propRaw.mimeType),
+        estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, imageSize) * 1.5).toFixed(4)),
+      }
+    }
+    const only = imgs[0]
+    const cleanPropB64 = only.mimeType.toLowerCase().includes('png')
+      ? peelOpaqueOuterBackdropPng(only.data)
+      : only.data
+    return {
+      imageDataUrl: toDataUrl(cleanPropB64, 'image/png'),
+      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    }
+  }
+
+  const basePrompt = buildExtractScenePropPrompt({
     propName: params.propName,
     propHint: params.propHint,
     stylePack: params.stylePack,
   })
+  const finalPrompt = hasMarkup
+    ? `Image 1 is the clean master scene. Image 2 has red circles/markups pointing to the EXACT object to extract (${params.propName.trim()}). Leave ZERO red marks in your output!\n${placementRule}\n\n${basePrompt}`
+    : placementMode === 'placed'
+      ? `${placementRule}\n\n${basePrompt}`
+      : basePrompt
+
+  inputParts.push({ type: 'text', text: finalPrompt })
 
   const interaction = await runBackgroundInteraction(
     ai as never,
     {
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: compact.data, mime_type: compact.mime_type },
-        { type: 'text', text: prompt },
-      ]),
+      input: toUserInput(inputParts),
       response_modalities: ['text', 'image'],
       generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
-        aspect_ratio: '1:1',
+        aspect_ratio: placementMode === 'placed' ? aspectRatio : '1:1',
         image_size: imageSize,
         background: 'transparent',
       },
@@ -1608,6 +1704,149 @@ export async function extractSceneProp(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/**
+ * Batch Scene Prop Sheet Extractor (`1 NB3 call` -> optional cleaned scene + 1 transparent sprite sheet ->
+ * local $0 connected-component slicer splits into individual props!).
+ */
+export async function extractScenePropsBatchSheet(params: {
+  masterSceneDataUrl: string
+  aspectRatio?: SceneAspectRatio
+  propNames: string[]
+  markupDataUrl?: string | null
+  removeFromBackdrop?: boolean
+  stylePack?: StylePack | null
+  imageSize?: GeminiImageSize
+}): Promise<{
+  items: Array<{ name: string; imageDataUrl: string }>
+  sheetDataUrl: string
+  cleanedSceneDataUrl?: string
+  estimatedCostUsd: number
+}> {
+  const ai = createGeminiClient()
+  const imageSize: GeminiImageSize = params.imageSize || '2K'
+  const aspectRatio: SceneAspectRatio = params.aspectRatio || '16:9'
+  const removeFromBackdrop = Boolean(params.removeFromBackdrop)
+  const cleanNames = params.propNames.map((n) => n.trim()).filter(Boolean).slice(0, 12)
+  const hasMarkup = Boolean(params.markupDataUrl)
+  if (!hasMarkup && cleanNames.length === 0) {
+    throw new Error('请至少在场景上圈选标号物件，或输入要批量拆出的物件名称列表。')
+  }
+
+  const raw = parseDataUrl(params.masterSceneDataUrl)
+  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: compact.data, mime_type: compact.mime_type },
+  ]
+  if (hasMarkup && params.markupDataUrl) {
+    const rawMarkup = parseDataUrl(params.markupDataUrl)
+    const compactMarkup = compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
+    inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
+  }
+
+  const targetCount = cleanNames.length > 0 ? cleanNames.length : undefined
+  const numberedList =
+    cleanNames.length > 0
+      ? cleanNames.map((n, i) => `  ${i + 1}. ${n}`).join('\n')
+      : '  (Extract every object circled/numbered in red in Image 2 in ascending number order 1, 2, 3...)'
+
+  const styleNote = params.stylePack
+    ? `Preserve the exact rendering craft of Style Pack "${params.stylePack.name}".`
+    : 'Preserve the exact art style, palette, and lighting of Image 1.'
+
+  const sheetSpec = `SPRITE SHEET LAYOUT RULES (CRITICAL FOR AUTOMATIC CONNECTED-COMPONENT SLICING):
+- Arrange ALL extracted objects cleanly in reading order (left-to-right, top-to-bottom rows) on ONE single 100% pure native transparent RGBA PNG canvas.
+- Leave generous empty transparent margins (at least 10% empty transparent gap) between EVERY adjacent object so NO two objects ever touch or overlap!
+- Paint in any hidden/occluded edges so EVERY extracted prop is 100% whole and game-ready.
+- STRICTLY ZERO grid lines, ZERO boxes, ZERO numbers, ZERO text labels, ZERO red circles, ZERO cast ground shadows.`
+
+  const prompt = removeFromBackdrop
+    ? `Return TWO separate images in order.
+- Image 1 (CLEANED SCENE BACKDROP): Take Image 1 (the clean original scene) with ALL target objects below completely removed, seamlessly paint in the hidden floor/walls/scenery behind every removed object, leave ZERO red marks, and keep all other pixels untouched.
+- Image 2 (TRANSPARENT PROP SPRITE SHEET): Extract EVERY target object below onto ONE single transparent RGBA sprite sheet.
+${hasMarkup ? 'Image 2 in the input shows red circles/numbers marking the exact target objects in Image 1.' : ''}
+TARGET OBJECTS:
+${numberedList}
+${sheetSpec}
+${styleNote}`
+    : `BATCH SCENE PROP SPRITE SHEET EXTRACTION:
+Inspect Image 1 (clean master scene)${hasMarkup ? ' and Image 2 (red circles/numbered guide marking the exact target objects)' : ''}, and extract EVERY target object below onto ONE single transparent RGBA PNG sprite sheet.
+TARGET OBJECTS:
+${numberedList}
+${sheetSpec}
+${styleNote}`
+
+  inputParts.push({ type: 'text', text: prompt })
+
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(inputParts),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') },
+      response_format: removeFromBackdrop
+        ? {
+            type: 'image',
+            aspect_ratio: aspectRatio,
+            image_size: imageSize,
+          }
+        : {
+            type: 'image',
+            mime_type: 'image/png',
+            aspect_ratio: '1:1',
+            image_size: imageSize,
+            background: 'transparent',
+          },
+    },
+    { label: `scene:props-batch:${cleanNames.length || 'marked'}` }
+  )
+
+  const imgs = extractAllImagesFromInteraction(interaction)
+  if (imgs.length === 0) {
+    throw new Error('批量拆件失败：模型未返回图像。')
+  }
+
+  let cleanedSceneDataUrl: string | undefined
+  let sheetImg = imgs[0]
+  if (removeFromBackdrop && imgs.length >= 2) {
+    cleanedSceneDataUrl = toDataUrl(imgs[0].data, imgs[0].mimeType)
+    sheetImg = imgs[imgs.length - 1]
+  }
+
+  const peeledB64 = sheetImg.mimeType.toLowerCase().includes('png')
+    ? peelOpaqueOuterBackdropPng(sheetImg.data)
+    : sheetImg.data
+  const sheetBuf = Buffer.from(peeledB64, 'base64')
+  const sliced = sliceAlphaConnectedComponentsPng(sheetBuf, {
+    expectedCount: targetCount,
+    maxComponents: 12,
+    readingOrder: 'grid',
+    squareOutput: true,
+    paddingRatio: 0.12,
+  })
+
+  if (sliced.length === 0) {
+    throw new Error('批量拆件切图未检测到有效透明前景物件，请确保目标区域有足够清晰物件。')
+  }
+
+  const items = sliced.map((comp, idx) => ({
+    name: cleanNames[idx] || `场景拆件 #${idx + 1}`,
+    imageDataUrl: toDataUrl(comp.pngBuffer.toString('base64'), 'image/png'),
+  }))
+
+  return {
+    items,
+    sheetDataUrl: toDataUrl(peeledB64, 'image/png'),
+    cleanedSceneDataUrl,
+    estimatedCostUsd: Number(
+      (
+        estimateImageCostUsd(IMAGE_MODEL, imageSize) *
+        (removeFromBackdrop && cleanedSceneDataUrl ? 1.5 : 1)
+      ).toFixed(4)
+    ),
   }
 }
 

@@ -10,6 +10,7 @@ import {
   apiDeleteSceneProp,
   apiDeleteUiAsset,
   apiExtractSceneProp,
+  apiExtractScenePropsBatch,
   apiGeneratePropIcon,
   apiGeneratePropVariant,
   apiGenerateSceneMaster,
@@ -569,11 +570,24 @@ export function useScenePropUiWorkshops({
   )
 
   const handleExtractSceneProp = useCallback(
-    async (params: { propName: string; propHint?: string; imageSize: GeminiImageSize }) => {
+    async (params: {
+      propName?: string
+      propHint?: string
+      imageSize: GeminiImageSize
+      markupDataUrl?: string | null
+      placementMode?: 'centered' | 'placed'
+      removeFromBackdrop?: boolean
+      updateSceneMaster?: boolean
+    }) => {
       if (!activeScene.id) return
+      const label = params.propName?.trim() || '圈选物件'
       setErrorBanner(null)
       setBusy(true)
-      setBusyLabel(`Nano Banana 3 正在提取透明物件「${params.propName}」…`)
+      setBusyLabel(
+        params.removeFromBackdrop
+          ? `Nano Banana 3 正在双出拆取「${label}」并补全背后场景…`
+          : `Nano Banana 3 正在提取透明物件「${label}」…`
+      )
       const started = Date.now()
       try {
         const res = await apiExtractSceneProp(activeScene.id, params)
@@ -582,7 +596,13 @@ export function useScenePropUiWorkshops({
         void refreshScenes()
         notify({
           level: 'success',
-          title: `已提取透明物件「${params.propName}」`,
+          title: `已提取透明物件「${label}」`,
+          detail:
+            params.updateSceneMaster && res.cleanedSceneDataUrl
+              ? '已同步将移除物件后的干净底图更新为主场景（原图已自动留档可撤回）。'
+              : params.placementMode === 'placed'
+                ? '已按原场景坐标原位对齐输出，可直接叠回空场景。'
+                : undefined,
           durationMs: Date.now() - started,
           costUsd: res.estimatedCostUsd,
         })
@@ -590,6 +610,46 @@ export function useScenePropUiWorkshops({
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
         notify({ level: 'error', title: '提取场景物件失败', detail: msg })
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [activeScene.id, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+  )
+
+  const handleExtractScenePropsBatch = useCallback(
+    async (params: {
+      propNames?: string[]
+      markupDataUrl?: string | null
+      removeFromBackdrop?: boolean
+      updateSceneMaster?: boolean
+      imageSize?: GeminiImageSize
+    }) => {
+      if (!activeScene.id) return
+      setErrorBanner(null)
+      setBusy(true)
+      setBusyLabel('Nano Banana 3 正在同板批量拆件并自动连通域切图入库…')
+      const started = Date.now()
+      try {
+        const res = await apiExtractScenePropsBatch(activeScene.id, params)
+        setActiveScene(res.scene)
+        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        void refreshScenes()
+        notify({
+          level: 'success',
+          title: `批量同板拆件完成（共切出 ${res.extractedCount} 件）`,
+          detail:
+            params.updateSceneMaster && res.cleanedSceneDataUrl
+              ? '已将全部物件入库，并同步更新清空后的干净场景底图。'
+              : '已自动通过连通域切图并全部存入下方物件库。',
+          durationMs: Date.now() - started,
+          costUsd: res.estimatedCostUsd,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: '批量同板拆件失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -1035,6 +1095,7 @@ export function useScenePropUiWorkshops({
     handleRecomputeSceneAudit,
     handleGenerateSceneRelightMaps,
     handleExtractSceneProp,
+    handleExtractScenePropsBatch,
     handleDeleteSceneProp,
     handlePromoteSceneProp,
     handleSyncExportScene,

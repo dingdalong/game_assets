@@ -41,6 +41,10 @@ import {
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { PixelCanvas } from './PixelCanvas'
+import {
+  CanvasMarkupMaskOverlay,
+  type CanvasOverlayExport,
+} from './CanvasMarkupMaskOverlay'
 
 interface TurnaroundStageProps {
   directionMode: DirectionMode
@@ -52,6 +56,7 @@ interface TurnaroundStageProps {
   onOpenBibleModal?: () => void
   isAsymmetrical?: boolean
   rawTurnaroundSheetUrl: string | null
+  rawAnchorsDataUrl?: Partial<Record<Direction8, string>>
   rawAnchorSize?: { width: number; height: number } | null
   processedAnchors: Partial<Record<Direction8, PixelBuffer>>
   processConfig: PixelProcessConfig
@@ -66,7 +71,11 @@ interface TurnaroundStageProps {
     modeLabel?: string
   }) => Promise<void>
   onRegenerateSingleDir: (dir: Direction8) => Promise<void>
-  onEditSingleDir?: (dir: Direction8, instruction: string) => Promise<void>
+  onEditSingleDir?: (
+    dir: Direction8,
+    instruction: string,
+    overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
+  ) => Promise<void>
   onImportExternalTurnaround: (file: File, cols: 4 | 8) => Promise<void>
   anchorCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
   calibratingAnchors?: boolean
@@ -99,6 +108,7 @@ export function TurnaroundStage({
   onOpenBibleModal,
   isAsymmetrical = false,
   rawTurnaroundSheetUrl,
+  rawAnchorsDataUrl = {},
   rawAnchorSize = null,
   processedAnchors,
   processConfig,
@@ -123,6 +133,8 @@ export function TurnaroundStage({
   const [tileZoom, setTileZoom] = useState<'actual' | 'fit'>(() => (smooth ? 'actual' : 'fit'))
   const [editingDir, setEditingDir] = useState<Direction8 | null>(null)
   const [dirEditPrompt, setDirEditPrompt] = useState('')
+  const [dirOverlayOpen, setDirOverlayOpen] = useState(false)
+  const [dirOverlayPayload, setDirOverlayPayload] = useState<CanvasOverlayExport | null>(null)
   const [rawSheetNaturalSize, setRawSheetNaturalSize] = useState<{
     width: number
     height: number
@@ -795,49 +807,98 @@ export function TurnaroundStage({
                 </div>
 
                 {editingDir === slot && onEditSingleDir && !demoMode && (
-                  <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800/80 pt-2">
-                    <input
-                      type="text"
-                      aria-label={`${slot} 方向局部微调指令`}
-                      value={dirEditPrompt}
-                      disabled={busy || isRegen}
-                      onChange={(e) => setDirEditPrompt(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  <div className="mt-2 space-y-2 border-t border-slate-800/80 pt-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        aria-label={`${slot} 方向局部微调指令`}
+                        value={dirEditPrompt}
+                        disabled={busy || isRegen}
+                        onChange={(e) => setDirEditPrompt(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                            const cmd = dirEditPrompt.trim()
+                            if (!cmd || busy || isRegen) return
+                            const overlay =
+                              dirOverlayOpen && dirOverlayPayload?.hasDrawing
+                                ? {
+                                    maskDataUrl: dirOverlayPayload.maskDataUrl,
+                                    markupDataUrl: dirOverlayPayload.markupDataUrl,
+                                  }
+                                : undefined
+                            setEditingDir(null)
+                            setDirEditPrompt('')
+                            setDirOverlayOpen(false)
+                            setDirOverlayPayload(null)
+                            void onEditSingleDir(slot, cmd, overlay)
+                          }
+                        }}
+                        placeholder="如：改用前景右手握枪，左手收于胸后…"
+                        className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#111622] px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                      />
+                      {rawAnchorsDataUrl[slot] && (
+                        <button
+                          type="button"
+                          aria-pressed={dirOverlayOpen}
+                          onClick={() => setDirOverlayOpen((v) => !v)}
+                          title="在当前方向锚点上画硬遮罩或红笔圈选"
+                          className={`shrink-0 cursor-pointer rounded-md border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                            dirOverlayOpen
+                              ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
+                              : 'border-slate-700 bg-[#111622] text-slate-300 hover:border-cyan-400/50'
+                          }`}
+                        >
+                          {dirOverlayOpen ? '收起画板' : '遮罩/圈选'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy || isRegen || !dirEditPrompt.trim()}
+                        onClick={() => {
                           const cmd = dirEditPrompt.trim()
-                          if (!cmd || busy || isRegen) return
+                          if (!cmd) return
+                          const overlay =
+                            dirOverlayOpen && dirOverlayPayload?.hasDrawing
+                              ? {
+                                  maskDataUrl: dirOverlayPayload.maskDataUrl,
+                                  markupDataUrl: dirOverlayPayload.markupDataUrl,
+                                }
+                              : undefined
                           setEditingDir(null)
                           setDirEditPrompt('')
-                          void onEditSingleDir(slot, cmd)
-                        }
-                      }}
-                      placeholder="如：改用前景右手握枪，左手收于胸后…"
-                      className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#111622] px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy || isRegen || !dirEditPrompt.trim()}
-                      onClick={() => {
-                        const cmd = dirEditPrompt.trim()
-                        if (!cmd) return
-                        setEditingDir(null)
-                        setDirEditPrompt('')
-                        void onEditSingleDir(slot, cmd)
-                      }}
-                      className="shrink-0 cursor-pointer rounded-md border border-amber-400/50 bg-amber-500/18 px-2 py-1 font-mono text-[10px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/28 disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      应用 {singleCostLabel}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingDir(null)}
-                      aria-label="取消微调"
-                      className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
+                          setDirOverlayOpen(false)
+                          setDirOverlayPayload(null)
+                          void onEditSingleDir(slot, cmd, overlay)
+                        }}
+                        className="shrink-0 cursor-pointer rounded-md border border-amber-400/50 bg-amber-500/18 px-2 py-1 font-mono text-[10px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/28 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        应用 {singleCostLabel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDir(null)
+                          setDirOverlayOpen(false)
+                          setDirOverlayPayload(null)
+                        }}
+                        aria-label="取消微调"
+                        className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                    {dirOverlayOpen && rawAnchorsDataUrl[slot] && (
+                      <CanvasMarkupMaskOverlay
+                        imageUrl={rawAnchorsDataUrl[slot]!}
+                        allowedModes={['mask', 'markup']}
+                        initialMode="mask"
+                        pixelCrisp={!smooth}
+                        maxHeightClass="max-h-[220px]"
+                        onChange={setDirOverlayPayload}
+                      />
+                    )}
                   </div>
                 )}
               </div>
