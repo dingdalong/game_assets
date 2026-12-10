@@ -867,6 +867,228 @@ export function sliceGridBuffer(buf: PixelBuffer, cols: number, rows: number): P
 }
 
 /**
+ * Pure TypeScript zero-DOM 8-connected alpha component frame slicer for transparent sprite strips
+ * & VFX sheets where AI spacing between frames may be uneven.
+ * - Finds all alpha-nonzero islands (`alpha >= alphaThreshold`).
+ * - Merges tiny detached sparks / weapon tips into their nearest host frame.
+ * - Sorts frames left-to-right (or row-major reading order) and centers each inside a uniform canvas.
+ */
+export function sliceFramesByConnectedComponents(
+  buf: PixelBuffer,
+  expectedCount?: number,
+  options?: {
+    alphaThreshold?: number
+    readingOrder?: 'horizontal' | 'grid'
+    paddingRatio?: number
+    uniformCell?: boolean
+  }
+): PixelBuffer[] {
+  const { width: w, height: h, data } = buf
+  const total = w * h
+  if (total === 0) return []
+
+  const alphaThreshold = options?.alphaThreshold ?? 16
+  const readingOrder = options?.readingOrder ?? 'horizontal'
+  const paddingRatio = options?.paddingRatio ?? 0.08
+  const uniformCell = options?.uniformCell ?? true
+  const minAreaPx = Math.max(12, Math.round(total * 0.0003))
+  const mergeProximityPx = Math.max(8, Math.round(Math.min(w, h) * 0.03))
+
+  const labels = new Int32Array(total)
+  const queue = new Int32Array(total)
+  interface Comp {
+    id: number
+    minX: number
+    maxX: number
+    minY: number
+    maxY: number
+    area: number
+    cx: number
+    cy: number
+    mergedInto: number | null
+  }
+  const comps: Comp[] = []
+  let nextId = 1
+
+  for (let start = 0; start < total; start++) {
+    if (labels[start] !== 0 || data[start * 4 + 3] < alphaThreshold) continue
+    const cid = nextId++
+    let head = 0
+    let tail = 0
+    queue[tail++] = start
+    labels[start] = cid
+
+    let minX = w
+    let maxX = 0
+    let minY = h
+    let maxY = 0
+    let area = 0
+    let sumX = 0
+    let sumY = 0
+
+    while (head < tail) {
+      const idx = queue[head++]
+      const x = idx % w
+      const y = (idx - x) / w
+      area++
+      sumX += x
+      sumY += y
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy
+        if (ny < 0 || ny >= h) continue
+        const nRow = ny * w
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue
+          const nx = x + dx
+          if (nx < 0 || nx >= w) continue
+          const nIdx = nRow + nx
+          if (labels[nIdx] === 0 && data[nIdx * 4 + 3] >= alphaThreshold) {
+            labels[nIdx] = cid
+            queue[tail++] = nIdx
+          }
+        }
+      }
+    }
+
+    comps.push({
+      id: cid,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      area,
+      cx: sumX / area,
+      cy: sumY / area,
+      mergedInto: null,
+    })
+  }
+
+  if (comps.length === 0) {
+    return expectedCount && expectedCount > 0 ? sliceGridBuffer(buf, expectedCount, 1) : []
+  }
+
+  const bboxDist = (a: Comp, b: Comp): number => {
+    const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX))
+    const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY))
+    return Math.hypot(dx, dy)
+  }
+
+  const maxArea = Math.max(...comps.map((c) => c.area))
+  const minorCutoff = Math.max(minAreaPx * 2, Math.round(maxArea * 0.08))
+  const hosts = comps.filter((c) => c.area >= minorCutoff)
+  if (hosts.length > 0) {
+    for (const c of comps) {
+      if (c.area >= minorCutoff) continue
+      let best: Comp | null = null
+      let bestD = Infinity
+      for (const hComp of hosts) {
+        if (hComp.id === c.id) continue
+        const d = bboxDist(c, hComp)
+        if (d < bestD) {
+          bestD = d
+          best = hComp
+        }
+      }
+      if (best && bestD <= mergeProximityPx * 2.5) {
+        c.mergedInto = best.id
+        best.minX = Math.min(best.minX, c.minX)
+        best.maxX = Math.max(best.maxX, c.maxX)
+        best.minY = Math.min(best.minY, c.minY)
+        best.maxY = Math.max(best.maxY, c.maxY)
+        best.area += c.area
+      }
+    }
+  }
+
+  let active = comps.filter((c) => c.mergedInto === null && c.area >= minAreaPx)
+  if (expectedCount && expectedCount > 0) {
+    while (active.length > expectedCount) {
+      active.sort((a, b) => a.area - b.area)
+      const smallest = active[0]
+      let nearest: Comp | null = null
+      let bestD = Infinity
+      for (let i = 1; i < active.length; i++) {
+        const d = bboxDist(smallest, active[i])
+        if (d < bestD) {
+          bestD = d
+          nearest = active[i]
+        }
+      }
+      if (!nearest) break
+      smallest.mergedInto = nearest.id
+      nearest.minX = Math.min(nearest.minX, smallest.minX)
+      nearest.maxX = Math.max(nearest.maxX, smallest.maxX)
+      nearest.minY = Math.min(nearest.minY, smallest.minY)
+      nearest.maxY = Math.max(nearest.maxY, smallest.maxY)
+      nearest.area += smallest.area
+      active = active.filter((c) => c.mergedInto === null)
+    }
+  }
+
+  if (active.length === 0) {
+    return expectedCount && expectedCount > 0 ? sliceGridBuffer(buf, expectedCount, 1) : []
+  }
+
+  const byId = new Map(comps.map((c) => [c.id, c]))
+  const rootMap = new Int32Array(nextId)
+  for (let id = 1; id < nextId; id++) {
+    let cur = id
+    let guard = 0
+    while (guard++ < 32) {
+      const node = byId.get(cur)
+      if (!node || node.mergedInto === null) break
+      cur = node.mergedInto
+    }
+    rootMap[id] = cur
+  }
+
+  if (readingOrder === 'horizontal') {
+    active.sort((a, b) => a.cx - b.cx)
+  } else {
+    const heights = active.map((c) => c.maxY - c.minY + 1).sort((a, b) => a - b)
+    const band = Math.max(12, heights[Math.floor(heights.length / 2)] * 0.55)
+    active.sort((a, b) => (Math.abs(a.cy - b.cy) > band ? a.cy - b.cy : a.cx - b.cx))
+  }
+
+  const maxW = Math.max(...active.map((c) => c.maxX - c.minX + 1))
+  const maxH = Math.max(...active.map((c) => c.maxY - c.minY + 1))
+  const uniformPad = Math.max(2, Math.round(Math.max(maxW, maxH) * paddingRatio))
+  const uniformSide = Math.max(maxW, maxH) + uniformPad * 2
+
+  return active.map((host) => {
+    const bw = host.maxX - host.minX + 1
+    const bh = host.maxY - host.minY + 1
+    const pad = Math.max(2, Math.round(Math.max(bw, bh) * paddingRatio))
+    const outW = uniformCell ? uniformSide : bw + pad * 2
+    const outH = uniformCell ? uniformSide : bh + pad * 2
+    const ox = Math.floor((outW - bw) / 2)
+    const oy = Math.floor((outH - bh) / 2)
+    const tile = createPixelBuffer(outW, outH)
+
+    for (let y = host.minY; y <= host.maxY; y++) {
+      const sRow = y * w
+      const dRow = (y - host.minY + oy) * outW
+      for (let x = host.minX; x <= host.maxX; x++) {
+        const sIdx = sRow + x
+        if (rootMap[labels[sIdx]] !== host.id) continue
+        const sp = sIdx * 4
+        const dp = (dRow + (x - host.minX + ox)) * 4
+        tile.data[dp] = data[sp]
+        tile.data[dp + 1] = data[sp + 1]
+        tile.data[dp + 2] = data[sp + 2]
+        tile.data[dp + 3] = data[sp + 3]
+      }
+    }
+    return tile
+  })
+}
+
+/**
  * Downsample a transparent sprite onto a crisp `targetSize x targetSize` logical pixel canvas
  * using majority/median/center cell sampling, direction-consistent scale, and foot-baseline lock.
  */

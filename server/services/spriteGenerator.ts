@@ -44,8 +44,11 @@ import {
 } from './templateRenderer.js'
 import {
   inferHandPropsFromBible,
+  renderMocapStripGuidePng,
   renderTurnaroundMannequinProxyBase64,
 } from './mannequinRasterizer.js'
+import { getMotionEntry } from './motionLibrary.js'
+import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
 import { generateOmniWalkStrip } from './videoWalkPipeline.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 
@@ -53,7 +56,7 @@ const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 function transparentImageResponseFormat(
   imageSize: GeminiImageSize,
-  aspectRatio: '1:1' | '3:2' = '1:1'
+  aspectRatio: '1:1' | '3:2' | '4:1' | '21:9' = '1:1'
 ): Record<string, unknown> {
   return {
     type: 'image',
@@ -1045,11 +1048,163 @@ STRICT RULES:
 }
 
 /**
+ * Single-shot Nano Banana 3 4-Color 3D Mocap Strip Engine (`nb3_mocap_strip`):
+ * - Renders an N-frame (`4 | 6 | 8`) horizontal 4-color anatomical 3D mannequin strip from ANY
+ *   CC0 or custom `.glb`/`.bvh` motion clip (`left leg=GREEN`, `right leg=PURPLE`,
+ *   `left arm=BLUE`, `right arm=RED`, head/torso=neutral clay).
+ * - Sends `[Image 1: 4-color 3D mocap strip, Image 2: standing direction anchor]` to 1 single
+ *   NB3 native-transparent call (`4:1` or `21:9` at `2K`, `thinking_level: high`) with an explicit
+ *   `FINAL OUTPUT CHECK` mannequin-residue guard.
+ * - Slices the returned transparent strip locally via Alpha connected components ($0) and re-stitches
+ *   into a uniform equal-cell `N×1` strip so uneven AI horizontal spacing NEVER causes jitter!
+ */
+export async function generateNb3MocapStrip(params: {
+  anchorDataUrl: string
+  direction: Direction8
+  actionType: ActionType
+  config: CharacterConfig
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  settings: ModelSettings
+  stylePack?: StylePack | null
+}): Promise<WalkStripResult> {
+  const {
+    anchorDataUrl,
+    direction,
+    actionType,
+    config,
+    bible,
+    chromaHex,
+    settings,
+    stylePack,
+  } = params
+
+  const frameCount: 4 | 6 | 8 =
+    config.walkFrameCount === 4 || config.walkFrameCount === 6 ? config.walkFrameCount : 8
+  const motionEntry = getMotionEntry(actionType) || getMotionEntry('walk')
+  if (!motionEntry) {
+    throw new Error(`未找到动作「${actionType}」对应的 3D 动捕骨骼模板，无法生成四色动捕连环条。`)
+  }
+
+  const effectivePerspective = stylePack?.techSpecs.perspective || config.perspective
+  const guidePngBuf = renderMocapStripGuidePng({
+    clip: motionEntry.clip,
+    direction,
+    perspective: effectivePerspective,
+    frameCount,
+    cellSize: 256,
+    yawOffsetDeg: motionEntry.meta.yawOffsetDeg ?? 0,
+    loopMode: motionEntry.meta.loopMode,
+  })
+  if (!guidePngBuf) {
+    throw new Error('3D 四色人偶动捕连环条渲染失败：请检查 3D 骨架文件兼容性。')
+  }
+
+  const compactGuide = compactReferencePngBase64(guidePngBuf.toString('base64'), 'image/png', 1536)
+  const rawAnchor = parseDataUrl(anchorDataUrl)
+  const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
+
+  const renderMode: SourceRenderMode =
+    stylePack?.techSpecs.sourceRenderMode || config.sourceRenderMode || 'native_pixel'
+  const sheetNoun = getMediumNoun(renderMode)
+  const aspectRatio: '4:1' | '21:9' = frameCount === 4 ? '4:1' : '21:9'
+  const stripImageSize: GeminiImageSize = settings.batchImageSize === '4K' ? '4K' : '2K'
+  const actionHint = motionEntry.meta.promptHint || `character performing "${actionType}"`
+
+  const prompt = `Create ONE single-row horizontal ${frameCount}-frame ${sheetNoun} animation sprite sheet (${actionHint}) facing strictly ${DIRECTION_ANGLES_EN[direction]} on a 100% pure native transparent RGBA background.
+
+INPUT IMAGES:
+- Image 1 (4-COLOR 3D MOCAP POSE STRIP — ${frameCount} FRAMES LEFT TO RIGHT): Exact 3D body pose, limb angles, stride rhythm, vertical bob, and foot height for each of the ${frameCount} frames from left to right.
+  * ANATOMICAL COLOR KEY IN IMAGE 1 (CRITICAL — FOLLOW EXACTLY, NEVER PAINT THESE GUIDE COLORS!):
+    - BRIGHT GREEN limb = character's OWN LEFT LEG
+    - VIBRANT PURPLE limb = character's OWN RIGHT LEG
+    - BRIGHT BLUE limb = character's OWN LEFT ARM
+    - VIBRANT RED limb = character's OWN RIGHT ARM
+    - NEUTRAL GREY = head, neck, chest, torso, and pelvis
+- Image 2 (APPROVED STANDING DIRECTION ANCHOR — ${direction}): Lock the EXACT character identity, face, hairstyle, armor/outfit (${bible.outfitDetails}), weapon/gear (${bible.accessoriesAndWeapons}), locked palette (${bible.colorPalette.join(', ')}), rendering style, and viewing angle (${DIRECTION_ANGLES_EN[direction]})!${
+    stylePack
+      ? `\n- Locked Game Style ("${stylePack.name}"): ${stylePack.bible.renderingCraft} | Linework: ${stylePack.bible.lineworkRules}`
+      : ''
+  }
+
+SPRITE SHEET LAYOUT RULES:
+1. Draw EXACTLY ${frameCount} separate character sprites arranged in ONE single clean horizontal row from left to right matching Frame 1 through Frame ${frameCount} of Image 1 in exact order.
+2. Leave generous empty transparent vertical gap between every adjacent sprite so NO two frames ever touch or overlap (critical for automatic slicing!).
+3. Keep the EXACT same character height, head scale, weapon proportions, and viewing angle (${DIRECTION_ANGLES_EN[direction]}) across all ${frameCount} frames.
+4. ${buildTransparentBackgroundRules(renderMode)}
+5. STRICTLY ZERO grid lines, ZERO dividing borders, ZERO frame boxes, ZERO numbers, ZERO text, ZERO cast ground shadows.
+
+FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
+- Verify that 100% of the 3D guide mannequin has been replaced by the finished character from Image 2: ZERO green/purple/blue/red guide limbs, ZERO grey clay body parts, ZERO studio backdrop rectangles, and ZERO frame numbers remain anywhere in the final transparent RGBA PNG!`
+
+  const ai = createGeminiClient()
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: compactGuide.data, mime_type: compactGuide.mime_type },
+        { type: 'image', data: compactAnchor.data, mime_type: compactAnchor.mime_type },
+        { type: 'text', text: prompt },
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
+      response_format: transparentImageResponseFormat(stripImageSize, aspectRatio),
+    },
+    { label: `character:nb3-mocap:${actionType}:${direction}` }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`${direction} 方向 NB3 四色动捕连环条生成失败：模型未返回图像。`)
+  }
+
+  // Re-slice by Alpha connected components ($0) and stitch onto a perfectly uniform N×1 grid
+  // so uneven AI horizontal spacing NEVER causes frame jitter in-engine!
+  const rawStripBuf = Buffer.from(img.data, 'base64')
+  let finalStripDataUrl = toDataUrl(img.data, img.mimeType)
+  let resolvedCount = frameCount
+  try {
+    const sliced = sliceAlphaConnectedComponentsPng(rawStripBuf, {
+      expectedCount: frameCount,
+      maxComponents: frameCount,
+      readingOrder: 'horizontal',
+      squareOutput: true,
+      paddingRatio: 0.1,
+    })
+    if (sliced.length >= Math.max(2, frameCount - 1)) {
+      const cellSize =
+        renderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
+      const tiles = sliced.map((c) => toDataUrl(c.pngBuffer.toString('base64'), 'image/png'))
+      while (tiles.length < frameCount) {
+        tiles.push(anchorDataUrl)
+      }
+      finalStripDataUrl = stitchHorizontalPngsToDataUrl(tiles.slice(0, frameCount), cellSize)
+      resolvedCount = frameCount
+    }
+  } catch {
+    // Non-fatal fallback: keep raw strip as-is
+  }
+
+  return {
+    direction,
+    actionType,
+    interactionId: (interaction as { id?: string }).id || '',
+    stripDataUrl: finalStripDataUrl,
+    cols: resolvedCount,
+    rows: 1,
+    frameCount: resolvedCount,
+    chromaHex,
+    usedMotionTemplate: true,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, stripImageSize),
+  }
+}
+
+/**
  * Generate a seamless walk-cycle sprite strip for ONE direction:
- * - 4 frames: Contrastive 1:1 Keyframe Synthesis (`Step A` -> explicit opposite `Step B` with
- *   anti-copy lower-body check, stitched with `Anchor` as `[Step A, Anchor, Step B, Anchor]`
- *   into a razor-sharp 4:1 strip — eliminates 4:1 blur and single-leg hopping!).
- * - 6 frames: `3:2` grid (3 columns x 2 rows)
+ * - `nb3_mocap_strip`: 4-color 3D skinned mocap strip -> 1 NB3 native RGBA call + connected-component uniform re-stitch!
+ * - `video_omni`: Gemini Omni 1.2 Flash 3D puppet video pipeline (all actions & 8-frame default)
+ * - `keyframe_image`: Contrastive 1:1 Keyframe Synthesis (4f) or 3:2 grid (6f)
  */
 export async function generateWalkStrip(params: {
   masterDataUrl: string
@@ -1079,6 +1234,20 @@ export async function generateWalkStrip(params: {
     settings,
     stylePack,
   } = params
+
+  // New NB3 4-Color 3D Mocap Strip Engine: works for ANY action & 4/6/8 frames with native transparent RGBA!
+  if (config.walkEngine === 'nb3_mocap_strip') {
+    return generateNb3MocapStrip({
+      anchorDataUrl,
+      direction,
+      actionType,
+      config,
+      bible,
+      chromaHex,
+      settings,
+      stylePack,
+    })
+  }
 
   // All non-walk actions (run / idle / attack / cast / roll / hit / death / custom 3D motions)
   // as well as 8-frame / explicit video_omni walk cycles use the Gemini Omni 1.2 Flash 3D puppet pipeline!

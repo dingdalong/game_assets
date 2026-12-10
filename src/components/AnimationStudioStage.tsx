@@ -514,8 +514,10 @@ export function AnimationStudioStage({
   const activeLoopMode =
     activeMotionMeta?.loopMode ?? (activeAction === 'death' ? 'oneshot_hold' : 'loop')
   const isActiveLooping = activeLoopMode === 'loop'
+  const isNb3MocapEngine = config.walkEngine === 'nb3_mocap_strip'
   const isOmniEngine =
-    config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction !== 'walk'
+    !isNb3MocapEngine &&
+    (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction !== 'walk')
   const canonicalDirs: Direction8[] =
     config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
   const actionLabelShort =
@@ -619,11 +621,17 @@ export function AnimationStudioStage({
   const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3, omniInputRefs))
   const perDirCostUsd = isOmniEngine
     ? estimateVideoUnitUsd(config.videoResolution || '720p', 3, omniInputRefs)
-    : config.walkFrameCount === 4
-      ? singleImageCostUsd * 2
-      : singleImageCostUsd
+    : isNb3MocapEngine
+      ? estimateImageUnitUsd(imageSize === '4K' ? '4K' : '2K')
+      : config.walkFrameCount === 4
+        ? singleImageCostUsd * 2
+        : singleImageCostUsd
   const perDirCostLabel = formatUsdApprox(perDirCostUsd)
-  const engineKindLabel = isOmniEngine ? 'AI 生视频' : 'AI 生图'
+  const engineKindLabel = isOmniEngine
+    ? 'AI 生视频'
+    : isNb3MocapEngine
+      ? 'NB3 四色3D动捕条'
+      : 'AI 生图'
   const omniRawCellPx =
     config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
 
@@ -2200,6 +2208,24 @@ export function AnimationStudioStage({
                   </span>
                   <span className="text-emerald-300">本地后期 {effectiveActionFrameSize}px ($0)</span>
                 </>
+              ) : isNb3MocapEngine ? (
+                <>
+                  <span>
+                    输入 方向 AI 锚点(512px) + 四色 3D 动捕连环条 (左腿绿/右腿紫/左臂蓝/右臂红)
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-cyan-300">
+                    1 次 NB3 原生透明条带 ({config.walkFrameCount === 4 ? '4:1' : '21:9'} · 2K) → 连通域自动等分切帧
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    →
+                  </span>
+                  <span className="text-emerald-300">
+                    零绿幕残边 · 本地后期 {effectiveActionFrameSize}px ($0)
+                  </span>
+                </>
               ) : (
                 <>
                   <span>输入 方向 AI 锚点(发模型 512px) + 步态蓝图</span>
@@ -2224,30 +2250,59 @@ export function AnimationStudioStage({
               {/* Frame Count & Engine */}
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-slate-400">动作生成引擎</span>
-                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5">
+                <div className="inline-flex flex-wrap items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5">
                   {(
                     [
-                      { count: 8 as WalkFrameCount, label: '8帧 · AI 生视频 (Omni)' },
-                      { count: 6 as WalkFrameCount, label: '6帧 · AI 生图 (NB3)' },
-                      { count: 4 as WalkFrameCount, label: '4帧 · AI 生图 (NB3)' },
+                      {
+                        key: 'omni_8',
+                        count: 8 as WalkFrameCount,
+                        engine: 'video_omni' as const,
+                        label: '8帧 · AI 生视频 (Omni)',
+                      },
+                      {
+                        key: 'mocap_6',
+                        count: 6 as WalkFrameCount,
+                        engine: 'nb3_mocap_strip' as const,
+                        label: '6帧 · NB3 四色3D动捕条 (原生透明·省4×)',
+                      },
+                      {
+                        key: 'mocap_8',
+                        count: 8 as WalkFrameCount,
+                        engine: 'nb3_mocap_strip' as const,
+                        label: '8帧 · NB3 四色3D动捕条 (原生透明·省4×)',
+                      },
+                      {
+                        key: 'kf_4',
+                        count: 4 as WalkFrameCount,
+                        engine: 'keyframe_image' as const,
+                        label: '4帧 · NB3 对比关键帧',
+                      },
                     ] as const
                   ).map((opt) => {
-                    const active = config.walkFrameCount === opt.count
+                    const active =
+                      config.walkFrameCount === opt.count &&
+                      (opt.engine === 'video_omni'
+                        ? isOmniEngine
+                        : opt.engine === 'nb3_mocap_strip'
+                          ? isNb3MocapEngine
+                          : !isOmniEngine && !isNb3MocapEngine)
                     return (
                       <button
-                        key={opt.count}
+                        key={opt.key}
                         type="button"
                         disabled={busy}
                         onClick={() =>
                           onConfigChange({
                             ...config,
                             walkFrameCount: opt.count,
-                            walkEngine: opt.count === 8 ? 'video_omni' : 'keyframe_image',
+                            walkEngine: opt.engine,
                           })
                         }
                         className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
                           active
-                            ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
+                            ? opt.engine === 'nb3_mocap_strip'
+                              ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
+                              : 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
                             : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
@@ -2256,9 +2311,9 @@ export function AnimationStudioStage({
                     )
                   })}
                 </div>
-                {activeAction !== 'walk' && config.walkFrameCount !== 8 && (
+                {activeAction !== 'walk' && !isNb3MocapEngine && config.walkFrameCount !== 8 && (
                   <span className="text-[11px] text-amber-300">
-                    「{actionLabelShort}」固定走 AI 生视频引擎并抽 {frameCount} 帧
+                    「{actionLabelShort}」当前走 AI 生视频引擎并抽 {frameCount} 帧（也可切换右侧「NB3 四色3D动捕条」原生透明直出）
                   </span>
                 )}
               </div>

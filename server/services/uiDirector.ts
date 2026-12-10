@@ -534,7 +534,7 @@ export async function generateUiAsset(params: {
   svgText?: string
   svgGroupCount?: number
   outputMode: UiOutputMode
-  aspectRatio: '1:1' | '4:3' | '16:9'
+  aspectRatio: '1:1' | '4:3' | '16:9' | '4:1'
   estimatedCostUsd: number
 }> {
   const outputMode: UiOutputMode =

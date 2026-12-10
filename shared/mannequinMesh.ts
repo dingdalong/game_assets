@@ -299,9 +299,56 @@ const HALF_X = KEY_LX / HALF_LEN
 const HALF_Y = KEY_LY / HALF_LEN
 const HALF_Z = (KEY_LZ + 1) / HALF_LEN
 
+export type MannequinColorMode = 'clay' | 'anatomical_4color'
+
 /**
- * Evaluate 53-joint LBS skinning, studio camera projection, 3-point matte clay shading,
- * and airborne ground shadow parameters for one frame.
+ * Classify each rig joint into its 4-color anatomical coding channel used by NB3 Mocap Strip:
+ * - Left leg  -> Bright Green  (#22C55E)
+ * - Right leg -> Vibrant Purple (#A855F7)
+ * - Left arm  -> Bright Blue   (#3B82F6)
+ * - Right arm -> Vibrant Red   (#EF4444)
+ * - Head / torso / hips -> Neutral Clay (#D8E0EA)
+ */
+export function resolveJointAnatomicalColor(jointName: string): [number, number, number] | null {
+  const n = jointName.toLowerCase()
+  const isLeft = n.endsWith('.l') || n.includes('_l') || n.includes('left')
+  const isRight = n.endsWith('.r') || n.includes('_r') || n.includes('right')
+  if (!isLeft && !isRight) return null
+
+  const isLeg =
+    n.includes('thigh') ||
+    n.includes('shin') ||
+    n.includes('calf') ||
+    n.includes('foot') ||
+    n.includes('toe') ||
+    n.includes('leg') ||
+    n.includes('knee') ||
+    n.includes('ankle')
+  if (isLeg) {
+    return isLeft ? [34, 197, 94] : [168, 85, 247]
+  }
+
+  const isArm =
+    n.includes('shoulder') ||
+    n.includes('clavicle') ||
+    n.includes('upper_arm') ||
+    n.includes('forearm') ||
+    n.includes('hand') ||
+    n.includes('arm') ||
+    n.includes('thumb') ||
+    n.includes('f_') ||
+    n.includes('palm') ||
+    n.includes('finger')
+  if (isArm) {
+    return isLeft ? [59, 130, 246] : [239, 68, 68]
+  }
+
+  return null
+}
+
+/**
+ * Evaluate 53-joint LBS skinning, studio camera projection, 3-point matte clay (or 4-color anatomical)
+ * shading, and airborne ground shadow parameters for one frame.
  */
 export function skinMannequinFrame(params: {
   mesh: LoadedMannequinMesh
@@ -315,6 +362,7 @@ export function skinMannequinFrame(params: {
   yawOffsetDeg?: number
   lockRootXZ?: boolean
   heightFill?: number
+  colorMode?: MannequinColorMode
   scratch?: MannequinSkinScratch
 }): MannequinFrameResult {
   const {
@@ -329,6 +377,7 @@ export function skinMannequinFrame(params: {
     yawOffsetDeg = 0,
     lockRootXZ = true,
     heightFill = 0.68,
+    colorMode = 'clay',
     scratch,
   } = params
 
@@ -386,6 +435,11 @@ export function skinMannequinFrame(params: {
 
   let curMinVertY = Infinity
 
+  const jointColors: Array<[number, number, number] | null> | null =
+    colorMode === 'anatomical_4color'
+      ? mesh.jointNames.map((name) => resolveJointAnatomicalColor(name))
+      : null
+
   for (let pIdx = 0; pIdx < mesh.primitives.length; pIdx++) {
     const prim = mesh.primitives[pIdx]
     const out = buf.primitives[pIdx]
@@ -393,9 +447,9 @@ export function skinMannequinFrame(params: {
     const nV = prim.vertexCount
 
     // Neutral studio matte clay albedos (zero hue bleed into pixel sprites!)
-    const baseR = prim.materialKind === 'joints' ? 88 : 216
-    const baseG = prim.materialKind === 'joints' ? 100 : 224
-    const baseB = prim.materialKind === 'joints' ? 118 : 234
+    const defaultBaseR = prim.materialKind === 'joints' ? 88 : 216
+    const defaultBaseG = prim.materialKind === 'joints' ? 100 : 224
+    const defaultBaseB = prim.materialKind === 'joints' ? 118 : 234
 
     const posArr = prim.positions
     const normArr = prim.normals
@@ -418,11 +472,18 @@ export function skinMannequinFrame(params: {
       let wnx = 0
       let wny = 0
       let wnz = 0
+      let domJoint = jArr[i4]
+      let domWeight = -1
 
       for (let k = 0; k < 4; k++) {
         const w = wArr[i4 + k]
         if (w <= 1e-5) continue
-        const mOff = jArr[i4 + k] * 16
+        const jIdx = jArr[i4 + k]
+        if (w > domWeight) {
+          domWeight = w
+          domJoint = jIdx
+        }
+        const mOff = jIdx * 16
         wx +=
           w *
           (skinMats[mOff] * vx +
@@ -482,6 +543,22 @@ export function skinMannequinFrame(params: {
       const spec = Math.pow(ndoth, 16) * (prim.materialKind === 'joints' ? 0.18 : 0.1)
 
       const diffuse = Math.min(1.16, hemi + ndotlKey * 0.6 + ndotlFill * 0.2 + rim)
+      const limbRgb = jointColors ? jointColors[domJoint] : null
+      const baseR = limbRgb
+        ? prim.materialKind === 'joints'
+          ? Math.round(limbRgb[0] * 0.72)
+          : limbRgb[0]
+        : defaultBaseR
+      const baseG = limbRgb
+        ? prim.materialKind === 'joints'
+          ? Math.round(limbRgb[1] * 0.72)
+          : limbRgb[1]
+        : defaultBaseG
+      const baseB = limbRgb
+        ? prim.materialKind === 'joints'
+          ? Math.round(limbRgb[2] * 0.72)
+          : limbRgb[2]
+        : defaultBaseB
       vr[i] = Math.min(255, baseR * diffuse + spec * 255)
       vg[i] = Math.min(255, baseG * diffuse + spec * 255)
       vb[i] = Math.min(255, baseB * diffuse + spec * 255)

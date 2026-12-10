@@ -103,7 +103,7 @@ export const DIRECTION_MODE_LABELS_ZH: Record<DirectionMode, string> = {
 }
 
 export type WalkFrameCount = 4 | 6 | 8
-export type WalkEngineMode = 'video_omni' | 'keyframe_image'
+export type WalkEngineMode = 'video_omni' | 'nb3_mocap_strip' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel' | 'hd_2d_art'
 export type MotionRenderStyle = 'clay_mannequin' | 'openpose'
 export type VerticalAlignMode = 'auto' | 'lock_feet' | 'preserve_arc'
@@ -2309,7 +2309,7 @@ export const UI_CATEGORY_META: Record<
     id: UiAssetCategory
     label: string
     shortLabel: string
-    aspectRatio: '1:1' | '4:3' | '16:9'
+    aspectRatio: '1:1' | '4:3' | '16:9' | '4:1'
     defaultMargins: NineSliceMargins
     desc: string
   }
@@ -2334,9 +2334,9 @@ export const UI_CATEGORY_META: Record<
     id: 'bar_frame',
     label: '血条 / 蓝条外框',
     shortLabel: '血条外框',
-    aspectRatio: '16:9',
-    defaultMargins: { left: 0.16, right: 0.16, top: 0.28, bottom: 0.28 },
-    desc: '横向中空凹槽外框（不烘焙固定红蓝填充），引擎动态叠加血量条与受击白色尾迹',
+    aspectRatio: '4:1',
+    defaultMargins: { left: 0.14, right: 0.14, top: 0.24, bottom: 0.24 },
+    desc: '原生 4:1 超宽中空凹槽外框（不浪费纵向画幅、不烘焙红蓝填充），引擎动态叠加血量条与受击白色尾迹',
   },
   slot_frame: {
     id: 'slot_frame',
@@ -2434,7 +2434,7 @@ export interface UiAsset {
   name: string
   category: UiAssetCategory
   outputMode: UiOutputMode
-  aspectRatio: '1:1' | '4:3' | '16:9'
+  aspectRatio: '1:1' | '4:3' | '16:9' | '4:1'
   prompt: string
   paletteNote?: string
   stylePackId: string | null

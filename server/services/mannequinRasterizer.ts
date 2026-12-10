@@ -8,13 +8,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { PNG } from 'pngjs'
-import type { CharacterBible, Direction8, PerspectiveMode } from '../../shared/types.js'
+import type { CharacterBible, Direction8, MotionLoopMode, PerspectiveMode } from '../../shared/types.js'
 import { DIRECTION_YAW_DEG, PERSPECTIVE_PITCH_DEG, type SkeletonClip } from '../../shared/skeletonCore.js'
 import {
   matchClipToMannequinRig,
   parseMannequinMeshGlb,
   skinMannequinFrame,
   type LoadedMannequinMesh,
+  type MannequinColorMode,
 } from '../../shared/mannequinMesh.js'
 
 export const SHARED_MANNEQUIN_MESH_PATH = path.join(
@@ -109,6 +110,8 @@ export function renderSkinnedMannequinFrame(params: {
   yawOffsetDeg?: number
   lockRootXZ?: boolean
   heightFill?: number
+  colorMode?: MannequinColorMode
+  omitFloorGuide?: boolean
 }): PNG | null {
   const mesh = loadSharedMannequinMesh()
   if (!mesh) return null
@@ -129,6 +132,7 @@ export function renderSkinnedMannequinFrame(params: {
     yawOffsetDeg: params.yawOffsetDeg,
     lockRootXZ: params.lockRootXZ,
     heightFill: params.heightFill,
+    colorMode: params.colorMode ?? 'clay',
   })
 
   // 1. Studio vertical cyclorama gradient background (#EEF2F7 -> #D4DDE8)
@@ -150,36 +154,38 @@ export function renderSkinnedMannequinFrame(params: {
   }
 
   // 2. Studio turntable disc + dynamic altitude-responsive soft ground contact shadow
-  drawFloorEllipseAlpha(
-    png,
-    frame.centerX,
-    frame.groundY + 3,
-    frame.floorRx,
-    frame.floorRy,
-    148,
-    163,
-    184,
-    0.34,
-    true
-  )
-  const crossMinX = Math.max(0, Math.round(frame.centerX - frame.floorRx))
-  const crossMaxX = Math.min(width - 1, Math.round(frame.centerX + frame.floorRx))
-  const crossY = Math.round(frame.groundY + 3)
-  for (let x = crossMinX; x <= crossMaxX; x++) {
-    blendPx(png, x, crossY, 148, 163, 184, 0.24)
+  if (!params.omitFloorGuide) {
+    drawFloorEllipseAlpha(
+      png,
+      frame.centerX,
+      frame.groundY + 3,
+      frame.floorRx,
+      frame.floorRy,
+      148,
+      163,
+      184,
+      0.34,
+      true
+    )
+    const crossMinX = Math.max(0, Math.round(frame.centerX - frame.floorRx))
+    const crossMaxX = Math.min(width - 1, Math.round(frame.centerX + frame.floorRx))
+    const crossY = Math.round(frame.groundY + 3)
+    for (let x = crossMinX; x <= crossMaxX; x++) {
+      blendPx(png, x, crossY, 148, 163, 184, 0.24)
+    }
+    drawFloorEllipseAlpha(
+      png,
+      frame.centerX,
+      frame.groundY + 4,
+      frame.shadowRx,
+      frame.shadowRy,
+      58,
+      72,
+      92,
+      frame.shadowOpacity,
+      false
+    )
   }
-  drawFloorEllipseAlpha(
-    png,
-    frame.centerX,
-    frame.groundY + 4,
-    frame.shadowRx,
-    frame.shadowRy,
-    58,
-    72,
-    92,
-    frame.shadowOpacity,
-    false
-  )
 
   // 3. Z-Buffer Scanline Gouraud Triangle Rasterization
   const zBuf = new Float32Array(width * height)
@@ -1002,4 +1008,63 @@ export function renderTurnaroundMannequinProxyBase64(params: {
   const png = renderTurnaroundMannequinProxyPng(params)
   if (!png) return null
   return PNG.sync.write(png).toString('base64')
+}
+
+/**
+ * Render a horizontal N-frame 4-color anatomical 3D mocap strip (`left leg = GREEN`,
+ * `right leg = PURPLE`, `left arm = BLUE`, `right arm = RED`, head/torso = neutral clay)
+ * from any CC0 or user-uploaded 3D skeletal clip.
+ * Drives Nano Banana 3's single-shot `nb3_mocap_strip` animation engine at 1/4th the cost
+ * of video generation with native RGBA transparency and zero green-screen artifacts!
+ */
+export function renderMocapStripGuidePng(params: {
+  clip: SkeletonClip
+  direction: Direction8
+  perspective?: PerspectiveMode
+  frameCount: 4 | 6 | 8
+  cellSize?: number
+  yawOffsetDeg?: number
+  loopMode?: MotionLoopMode
+}): Buffer | null {
+  const cell = Math.max(128, Math.min(384, Math.round(params.cellSize ?? 256)))
+  const count = params.frameCount
+  const duration = Math.max(0.05, params.clip.durationSec)
+  const isLoop = (params.loopMode ?? 'loop') === 'loop'
+
+  const frames: PNG[] = []
+  for (let i = 0; i < count; i++) {
+    const t = isLoop
+      ? (i / count) * duration
+      : (i / Math.max(1, count - 1)) * duration
+    const f = renderSkinnedMannequinFrame({
+      clip: params.clip,
+      timeSec: t,
+      width: cell,
+      height: cell,
+      direction: params.direction,
+      perspective: params.perspective ?? 'topdown_34',
+      yawOffsetDeg: params.yawOffsetDeg ?? 0,
+      lockRootXZ: true,
+      heightFill: 0.72,
+      colorMode: 'anatomical_4color',
+      omitFloorGuide: true,
+    })
+    if (!f) return null
+    frames.push(f)
+  }
+
+  const strip = new PNG({ width: cell * count, height: cell })
+  for (let idx = 0; idx < count; idx++) {
+    const src = frames[idx]
+    const ox = idx * cell
+    for (let y = 0; y < cell; y++) {
+      const srcRow = y * cell * 4
+      const dstRow = (y * strip.width + ox) * 4
+      for (let x = 0; x < cell * 4; x++) {
+        strip.data[dstRow + x] = src.data[srcRow + x]
+      }
+    }
+  }
+
+  return PNG.sync.write(strip)
 }

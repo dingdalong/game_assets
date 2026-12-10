@@ -69,7 +69,7 @@ export interface CreateUiAssetInput {
   name: string
   category: UiAssetCategory
   outputMode?: UiOutputMode
-  aspectRatio?: '1:1' | '4:3' | '16:9'
+  aspectRatio?: '1:1' | '4:3' | '16:9' | '4:1'
   prompt: string
   paletteNote?: string
   stylePackId?: string | null
@@ -142,7 +142,10 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
         category,
         outputMode: parsed.outputMode === 'svg_layering' ? 'svg_layering' : 'png_rgba',
         aspectRatio:
-          parsed.aspectRatio === '1:1' || parsed.aspectRatio === '4:3' || parsed.aspectRatio === '16:9'
+          parsed.aspectRatio === '1:1' ||
+          parsed.aspectRatio === '4:3' ||
+          parsed.aspectRatio === '16:9' ||
+          parsed.aspectRatio === '4:1'
             ? parsed.aspectRatio
             : catMeta.aspectRatio,
         prompt: String(parsed.prompt || ''),
