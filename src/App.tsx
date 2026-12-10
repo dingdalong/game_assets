@@ -482,6 +482,7 @@ export default function App() {
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,
+    handleGenerateSceneRelightMaps,
     handleExtractSceneProp,
     handleDeleteSceneProp,
     handlePromoteSceneProp,
@@ -4907,6 +4908,7 @@ export default function App() {
               onDecomposeLayers={handleDecomposeSceneLayers}
               onRegenerateLayer={handleRegenerateSceneLayer}
               onRecomputeAudit={handleRecomputeSceneAudit}
+              onGenerateRelightMaps={handleGenerateSceneRelightMaps}
               onExtractProp={handleExtractSceneProp}
               onDeleteProp={handleDeleteSceneProp}
               onPromotePropToLibrary={handlePromoteSceneProp}

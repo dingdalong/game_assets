@@ -872,6 +872,16 @@ export async function apiRecomputeSceneAudit(
   return postJson(`/api/scenes/${encodeURIComponent(id)}/recompute-audit`, options || {})
 }
 
+export async function apiGenerateSceneRelightMaps(
+  id: string,
+  params?: { imageSize?: GeminiImageSize }
+): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
+  return postJson<{ scene: SceneProject; estimatedCostUsd: number }>(
+    `/api/scenes/${encodeURIComponent(id)}/generate-relight-maps`,
+    params || {}
+  )
+}
+
 export async function apiExtractSceneProp(
   id: string,
   params: {

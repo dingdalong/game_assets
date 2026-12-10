@@ -13,6 +13,7 @@ import {
   apiGeneratePropIcon,
   apiGeneratePropVariant,
   apiGenerateSceneMaster,
+  apiGenerateSceneRelightMaps,
   apiGenerateSceneTile,
   apiGenerateUiAsset,
   apiListProps,
@@ -487,6 +488,37 @@ export function useScenePropUiWorkshops({
     [activeScene.id, addCost, notify, setErrorBanner]
   )
 
+  const handleGenerateSceneRelightMaps = useCallback(
+    async (params?: { imageSize?: GeminiImageSize }) => {
+      if (!activeScene.id) return
+      setErrorBanner(null)
+      setBusy(true)
+      setBusyLabel('Nano Banana 3 正在并行生成法线 / 深度 / 金属度三通道并打包 2 张 PBR 贴图…')
+      const started = Date.now()
+      try {
+        const res = await apiGenerateSceneRelightMaps(activeScene.id, params)
+        setActiveScene(res.scene)
+        addCost({ imageCalls: 3, estimatedUsd: res.estimatedCostUsd })
+        void refreshScenes()
+        notify({
+          level: 'success',
+          title: 'HD-2D 重光照贴图（法线 + 深度/金属）已生成',
+          detail: '现在可在下方直接切换「暮光 / 烛火 / 月夜 + 提灯」体验真实 3D 光影，也可一键导出 Godot 4 / Unity 着色器。',
+          durationMs: Date.now() - started,
+          costUsd: res.estimatedCostUsd,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: '生成 HD-2D 重光照贴图失败', detail: msg })
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [activeScene.id, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+  )
+
   const handleExtractSceneProp = useCallback(
     async (params: { propName: string; propHint?: string; imageSize: GeminiImageSize }) => {
       if (!activeScene.id) return
@@ -951,6 +983,7 @@ export function useScenePropUiWorkshops({
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,
+    handleGenerateSceneRelightMaps,
     handleExtractSceneProp,
     handleDeleteSceneProp,
     handlePromoteSceneProp,

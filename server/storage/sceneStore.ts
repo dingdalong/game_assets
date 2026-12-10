@@ -111,6 +111,17 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         ? `${base}/${scene.diffHeatmapFile}?v=${ver}`
         : undefined,
       partSegUrl: scene.partSegFile ? `${base}/${scene.partSegFile}?v=${ver}` : undefined,
+      relightMaps: scene.relightMaps
+        ? {
+            ...scene.relightMaps,
+            normalUrl: scene.relightMaps.normalFile
+              ? `${base}/${scene.relightMaps.normalFile}?v=${ver}`
+              : undefined,
+            depthMetalUrl: scene.relightMaps.depthMetalFile
+              ? `${base}/${scene.relightMaps.depthMetalFile}?v=${ver}`
+              : undefined,
+          }
+        : scene.relightMaps,
       layers: (scene.layers || []).map((l) => ({
         ...l,
         imageUrl: `${base}/${l.file}?v=${ver}`,
@@ -133,6 +144,13 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     } = scene
     return {
       ...rest,
+      relightMaps: rest.relightMaps
+        ? {
+            normalFile: rest.relightMaps.normalFile,
+            depthMetalFile: rest.relightMaps.depthMetalFile,
+            updatedAt: rest.relightMaps.updatedAt,
+          }
+        : rest.relightMaps,
       layers: (rest.layers || []).map(({ imageUrl: _iu, ...l }) => l),
       props: (rest.props || []).map(({ imageUrl: _iu, ...p }) => p),
     }
@@ -167,6 +185,20 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
         diffHeatmapFile: parsed.diffHeatmapFile ? String(parsed.diffHeatmapFile) : undefined,
         partSegFile: parsed.partSegFile ? String(parsed.partSegFile) : undefined,
+        relightMaps:
+          parsed.relightMaps && typeof parsed.relightMaps === 'object'
+            ? {
+                normalFile: parsed.relightMaps.normalFile
+                  ? String(parsed.relightMaps.normalFile)
+                  : undefined,
+                depthMetalFile: parsed.relightMaps.depthMetalFile
+                  ? String(parsed.relightMaps.depthMetalFile)
+                  : undefined,
+                updatedAt: parsed.relightMaps.updatedAt
+                  ? String(parsed.relightMaps.updatedAt)
+                  : undefined,
+              }
+            : null,
         decompositionPlan: parsed.decompositionPlan ?? null,
         layers: Array.isArray(parsed.layers) ? parsed.layers : [],
         props: Array.isArray(parsed.props) ? parsed.props : [],
@@ -606,6 +638,29 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     return { scene: updated, remainingSnapshots: listAssetSnapshots(dir, targetRelFile).length }
   }
 
+  const saveSceneRelightMaps = (
+    id: string,
+    maps: { normalPngBuffer: Buffer; depthMetalPngBuffer: Buffer }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const relDir = path.join(dir, 'relight')
+    fs.mkdirSync(relDir, { recursive: true })
+    const normalFile = 'relight/normals.png'
+    const depthMetalFile = 'relight/depth_metal.png'
+    atomicWriteFile(path.join(dir, normalFile), maps.normalPngBuffer)
+    atomicWriteFile(path.join(dir, depthMetalFile), maps.depthMetalPngBuffer)
+    return writeScene(dir, {
+      ...existing,
+      relightMaps: {
+        normalFile,
+        depthMetalFile,
+        updatedAt: new Date().toISOString(),
+      },
+    })
+  }
+
   const resolveSceneAssetPath = (id: string, relPath: string): string | null => {
     try {
       const { dir } = getSceneDir(id)
@@ -636,6 +691,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     saveSceneLayers,
     saveSingleSceneLayer,
     saveSceneRecomposited,
+    saveSceneRelightMaps,
     saveSceneProp,
     deleteSceneProp,
     renameSceneProp,
@@ -659,6 +715,7 @@ export const saveSceneTile = defaultStore.saveSceneTile
 export const saveSceneLayers = defaultStore.saveSceneLayers
 export const saveSingleSceneLayer = defaultStore.saveSingleSceneLayer
 export const saveSceneRecomposited = defaultStore.saveSceneRecomposited
+export const saveSceneRelightMaps = defaultStore.saveSceneRelightMaps
 export const saveSceneProp = defaultStore.saveSceneProp
 export const deleteSceneProp = defaultStore.deleteSceneProp
 export const renameSceneProp = defaultStore.renameSceneProp

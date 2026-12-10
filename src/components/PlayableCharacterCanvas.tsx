@@ -11,9 +11,11 @@ import {
   DIRECTIONS_8,
   resolveWorldMetrics,
   type Direction8,
+  type RelightMoodId,
   type SceneLayerAsset,
   type WorldMetricsSpec,
 } from '@shared/types'
+import { Relight2DRenderer } from '@/lib/relight2d'
 import {
   compileRuntimeCanvases,
   DIR_TO_VEC,
@@ -44,6 +46,14 @@ interface PlayableCharacterCanvasProps {
   showShadow?: boolean
   showHitbox?: boolean
   showRulerOverlay?: boolean
+  /** Real-time HD-2D WebGL2 PBR relighting mood ('off' | 'golden' | 'candle' | 'moon') */
+  relightMood?: RelightMoodId
+  /** Interactive pointer-following lantern point light */
+  lanternOn?: boolean
+  /** Optional NB3 tangent-space normal map URL */
+  relightNormalUrl?: string | null
+  /** Optional packed depth(R)+metal(G)+skinFlag(B) map URL */
+  relightDepthMetalUrl?: string | null
   /** Disable keyboard listeners when not visible */
   active?: boolean
 }
@@ -124,10 +134,28 @@ export function PlayableCharacterCanvas({
   showShadow = true,
   showHitbox = false,
   showRulerOverlay = false,
+  relightMood = 'off',
+  lanternOn = false,
+  relightNormalUrl = null,
+  relightDepthMetalUrl = null,
   active = true,
 }: PlayableCharacterCanvasProps) {
   const stageBoxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const glCanvasRef = useRef<HTMLCanvasElement>(null)
+  const relightRendererRef = useRef<Relight2DRenderer | null>(null)
+  const relightMoodRef = useRef<RelightMoodId>(relightMood)
+  relightMoodRef.current = relightMood
+  const lanternOnRef = useRef<boolean>(lanternOn)
+  lanternOnRef.current = lanternOn
+  const hasPbrMapsRef = useRef<boolean>(false)
+  const lanternTargetRef = useRef<{ x: number; y: number; inside: boolean }>({
+    x: 0.45,
+    y: 0.42,
+    inside: false,
+  })
+  const lanternSmoothRef = useRef<{ x: number; y: number }>({ x: 0.45, y: 0.42 })
+  const [relightFailed, setRelightFailed] = useState(false)
   const dpr = useMemo(() => Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1))), [])
   const resolvedMetrics = useMemo(
     () => worldMetrics ?? runtime.worldMetrics ?? resolveWorldMetrics(null, !runtime.isHdSmooth),
@@ -616,8 +644,36 @@ export function PlayableCharacterCanvas({
         ctx.fillText(hudLabel, 20, 30)
       }
 
+      // 5. Optional WebGL2 Real-Time HD-2D PBR Relighting Pass (0 overhead when mood === 'off')
+      const curMood = relightMoodRef.current
+      if (curMood !== 'off' && relightRendererRef.current) {
+        const tSec = ts * 0.001
+        const tx = lanternTargetRef.current.inside
+          ? lanternTargetRef.current.x
+          : 0.5 + 0.22 * Math.cos(tSec * 0.72)
+        const ty = lanternTargetRef.current.inside
+          ? lanternTargetRef.current.y
+          : 0.36 + 0.14 * Math.sin(tSec * 0.72)
+        const smK = 1 - Math.exp(-dt * 11)
+        lanternSmoothRef.current.x += (tx - lanternSmoothRef.current.x) * smK
+        lanternSmoothRef.current.y += (ty - lanternSmoothRef.current.y) * smK
+        try {
+          relightRendererRef.current.render(canvas, STAGE_W * dpr, STAGE_H * dpr, {
+            mood: curMood,
+            lanternOn: lanternOnRef.current,
+            lanternX: lanternSmoothRef.current.x,
+            lanternY: lanternSmoothRef.current.y,
+            timeSec: tSec,
+            hasMaps: hasPbrMapsRef.current,
+          })
+        } catch {
+          // Graceful fallback to raw 2D canvas if GPU context lost
+        }
+      }
+
       // Sleep at 0% CPU when completely stationary on a static frame; any input wakes immediately!
       const isStaticIdleSleep =
+        curMood === 'off' &&
         mode === 'idle' &&
         stepped.isStaticFallback &&
         !stepped.shouldTranslate &&
@@ -727,11 +783,67 @@ export function PlayableCharacterCanvas({
     wakeLoopRef.current?.()
   }
 
-  const faceDirection = (dir: Direction8) => {
+    const faceDirection = (dir: Direction8) => {
     ctrlRef.current = { ...ctrlRef.current, direction: dir }
     setCurrentDir(dir)
     wakeLoopRef.current?.()
   }
+
+  // Lazy-init WebGL2 Relight2DRenderer when user activates a lighting mood
+  useEffect(() => {
+    if (relightMood === 'off') {
+      return
+    }
+    const glCanvas = glCanvasRef.current
+    if (!glCanvas) return
+    if (!relightRendererRef.current) {
+      try {
+        relightRendererRef.current = new Relight2DRenderer(glCanvas)
+        setRelightFailed(false)
+      } catch {
+        setRelightFailed(true)
+        return
+      }
+    }
+    wakeLoopRef.current?.()
+  }, [relightMood, lanternOn])
+
+  useEffect(() => {
+    return () => {
+      relightRendererRef.current?.dispose()
+      relightRendererRef.current = null
+    }
+  }, [])
+
+  // Upload optional NB3 PBR maps (normals.png + depth_metal.png) into WebGL2 textures when available
+  useEffect(() => {
+    if (!relightNormalUrl || !relightDepthMetalUrl) {
+      hasPbrMapsRef.current = false
+      return
+    }
+    let cancelled = false
+    const loadImg = (url: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const im = new Image()
+        im.crossOrigin = 'anonymous'
+        im.onload = () => resolve(im)
+        im.onerror = () => reject(new Error('load failed'))
+        im.src = url
+      })
+    Promise.all([loadImg(relightNormalUrl), loadImg(relightDepthMetalUrl)])
+      .then(([nImg, dmImg]) => {
+        if (cancelled) return
+        relightRendererRef.current?.uploadMaps(nImg, dmImg)
+        hasPbrMapsRef.current = true
+        wakeLoopRef.current?.()
+      })
+      .catch(() => {
+        if (!cancelled) hasPbrMapsRef.current = false
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [relightNormalUrl, relightDepthMetalUrl, relightMood])
 
   return (
     <div className="space-y-2.5">
@@ -851,6 +963,18 @@ export function PlayableCharacterCanvas({
       {/* Unified 16:9 Playable Canvas */}
       <div
         ref={stageBoxRef}
+        onPointerMove={(e) => {
+          const r = e.currentTarget.getBoundingClientRect()
+          if (!r.width || !r.height) return
+          lanternTargetRef.current = {
+            x: Math.max(0.02, Math.min(0.98, (e.clientX - r.left) / r.width)),
+            y: Math.max(0.02, Math.min(0.98, (e.clientY - r.top) / r.height)),
+            inside: true,
+          }
+        }}
+        onPointerLeave={() => {
+          lanternTargetRef.current.inside = false
+        }}
         className="pf-contain-widget relative mx-auto aspect-video w-full max-w-[854px] overflow-hidden rounded-lg border border-slate-800 bg-[#090C12]"
       >
         <canvas
@@ -859,8 +983,19 @@ export function PlayableCharacterCanvas({
           height={STAGE_H * dpr}
           className="h-full w-full object-contain"
         />
+        <canvas
+          ref={glCanvasRef}
+          width={STAGE_W * dpr}
+          height={STAGE_H * dpr}
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
+            relightMood !== 'off' && !relightFailed ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
         <div className="pointer-events-none absolute right-3 bottom-3 rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300 backdrop-blur-xs">
-          WASD / 方向键 8 向跑动 · J 攻击 · 与角色工坊共用同一动画引擎
+          {relightMood !== 'off' && lanternOn
+            ? '移动鼠标引导提灯实时打光 · WASD 走动 · J 攻击'
+            : 'WASD / 方向键 8 向跑动 · J 攻击 · 与角色工坊共用同一动画引擎'}
         </div>
       </div>
     </div>

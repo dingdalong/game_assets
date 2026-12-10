@@ -2,6 +2,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import {
+  buildGodot4Relight2DShader,
+  buildUnityUrpRelight2DShader,
+  RELIGHT_MOOD_ORDER,
+  RELIGHT_MOOD_PRESETS,
+} from '../relight2d'
 import { PNG } from 'pngjs'
 import {
   applyPixelOutline,
@@ -4408,5 +4414,23 @@ Frame Time: 0.1
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
+  })
+
+  it('Step 4: exports 4 HD-2D relighting mood presets and valid Godot 4 / Unity URP 2D relighting shaders', () => {
+    expect(RELIGHT_MOOD_ORDER).toEqual(['off', 'golden', 'candle', 'moon'])
+    expect(RELIGHT_MOOD_PRESETS.golden.rayStrength).toBeGreaterThan(0.5)
+    expect(RELIGHT_MOOD_PRESETS.candle.flicker).toBe(1)
+
+    const godot = buildGodot4Relight2DShader()
+    expect(godot).toContain('shader_type canvas_item;')
+    expect(godot).toContain('march_self_shadow')
+    expect(godot).toContain('depth_metal_map')
+    expect(godot).toContain('lantern_enabled')
+
+    const unity = buildUnityUrpRelight2DShader()
+    expect(unity).toContain('Shader "PixelForge/HD2DRelight2D"')
+    expect(unity).toContain('MarchSelfShadow')
+    expect(unity).toContain('_DepthMetalMap')
+    expect(unity).toContain('_LanternPos')
   })
 })

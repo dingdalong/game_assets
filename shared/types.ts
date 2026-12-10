@@ -1894,6 +1894,18 @@ export interface SceneDecomposeResult {
   quotaWarning?: string
 }
 
+export type RelightMoodId = 'off' | 'golden' | 'candle' | 'moon'
+
+export interface RelightMapsInfo {
+  /** Relative path to tangent-space normal map PNG (e.g. `relight/normals.png`) */
+  normalFile?: string
+  normalUrl?: string
+  /** Relative path to packed 2-channel+flag PNG (`R=depth, G=metalness, B=skinFlag 0/255`) */
+  depthMetalFile?: string
+  depthMetalUrl?: string
+  updatedAt?: string
+}
+
 export interface SceneProject {
   version: 1
   id: string
@@ -1920,6 +1932,8 @@ export interface SceneProject {
   /** Saved Stage 0 flat-color semantic partition map (`part_seg.png`) guiding & gating layer splits */
   partSegFile?: string
   partSegUrl?: string
+  /** Optional HD-2D PBR relighting map pair (`normals.png` + packed `depth_metal.png`) */
+  relightMaps?: RelightMapsInfo | null
   /** Saved mutually-exclusive depth plan produced before per-layer extraction */
   decompositionPlan?: SceneDecompositionPlan | null
   layers: SceneLayerAsset[]

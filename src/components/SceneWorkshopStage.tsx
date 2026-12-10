@@ -30,6 +30,7 @@ import {
   SCENE_BIOME_PRESETS,
   SCENE_LAYER_ROLE_LABELS_ZH,
   type GeminiImageSize,
+  type RelightMoodId,
   type SavedProjectSummary,
   type SceneAspectRatio,
   type SceneLayerAsset,
@@ -44,6 +45,12 @@ import {
   loadSavedCharacterRuntime,
   type PlayableCharacterRuntime,
 } from '@/lib/characterRuntime'
+import {
+  buildGodot4Relight2DShader,
+  buildUnityUrpRelight2DShader,
+  RELIGHT_MOOD_ORDER,
+  RELIGHT_MOOD_PRESETS,
+} from '@/lib/relight2d'
 import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
@@ -81,6 +88,7 @@ interface SceneWorkshopStageProps {
     applyOpticalAnchoring?: boolean
     runVisionAudit?: boolean
   }) => Promise<void>
+  onGenerateRelightMaps?: (params?: { imageSize?: GeminiImageSize }) => Promise<void>
   onExtractProp: (params: {
     propName: string
     propHint?: string
@@ -136,6 +144,7 @@ export function SceneWorkshopStage({
   onDecomposeLayers,
   onRegenerateLayer,
   onRecomputeAudit,
+  onGenerateRelightMaps,
   onExtractProp,
   onDeleteProp,
   onPromotePropToLibrary,
@@ -180,6 +189,8 @@ export function SceneWorkshopStage({
   const [playtestCharId, setPlaytestCharId] = useState<string>('')
   const [charScale, setCharScale] = useState(1.0)
   const [showRulerOverlay, setShowRulerOverlay] = useState(false)
+  const [relightMood, setRelightMood] = useState<RelightMoodId>('off')
+  const [lanternOn, setLanternOn] = useState(false)
   const [loadedOtherRuntime, setLoadedOtherRuntime] = useState<PlayableCharacterRuntime | null>(
     null
   )
@@ -1873,8 +1884,144 @@ export function SceneWorkshopStage({
               sceneHeightHeroes={scene.sceneHeightHeroes}
               tileSpanUnits={scene.tileSpanUnits}
               showRulerOverlay={showRulerOverlay}
+              relightMood={relightMood}
+              lanternOn={lanternOn}
+              relightNormalUrl={scene.relightMaps?.normalUrl ?? null}
+              relightDepthMetalUrl={scene.relightMaps?.depthMetalUrl ?? null}
               active={activeStep === 'playtest'}
             />
+
+            {/* Zero-Slider HD-2D Real-Time PBR Relighting Mood Bar + Lantern + Map Generator */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/25 bg-[#0D111A] px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold text-amber-200">
+                  HD-2D 实时打光
+                </span>
+                <div
+                  role="group"
+                  aria-label="实时光照氛围预设"
+                  className="inline-flex items-center gap-0.5 rounded-full border border-slate-700/80 bg-[#111622] p-0.5 text-[11px]"
+                >
+                  {RELIGHT_MOOD_ORDER.map((mId) => {
+                    const m = RELIGHT_MOOD_PRESETS[mId]
+                    const activeMood = relightMood === mId
+                    return (
+                      <button
+                        key={mId}
+                        type="button"
+                        aria-pressed={activeMood}
+                        title={m.shortDesc}
+                        onClick={() => setRelightMood(mId)}
+                        className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                          activeMood
+                            ? 'bg-amber-500/25 text-amber-100 ring-1 ring-amber-400/60'
+                            : 'text-slate-400 hover:text-slate-100'
+                        }`}
+                      >
+                        {m.labelZh}
+                      </button>
+                    )
+                  })}
+                  <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-slate-700" />
+                  <button
+                    type="button"
+                    aria-pressed={lanternOn}
+                    title="开启跟随鼠标的暖色提灯点光源（开启后自动切入打光模式）"
+                    onClick={() => {
+                      const next = !lanternOn
+                      setLanternOn(next)
+                      if (next && relightMood === 'off') setRelightMood('candle')
+                    }}
+                    className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                      lanternOn
+                        ? 'bg-orange-500/25 text-orange-100 ring-1 ring-orange-400/65'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    🏮 提灯
+                  </button>
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  {scene.relightMaps?.normalUrl && scene.relightMaps?.depthMetalUrl
+                    ? '已挂载真实 PBR 法线 + 深度/金属贴图'
+                    : '当前为 $0 程序化浮雕预览（可生成真实 PBR 贴图获得精确 3D 阴影）'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onGenerateRelightMaps && scene.id && (
+                  <button
+                    type="button"
+                    disabled={busy || demoMode || !scene.masterUrl}
+                    title={
+                      demoMode
+                        ? '演示模式已提供 $0 程序化浮雕预览；切至 AI 实时模式可生成 NB3 真实法线/深度/金属贴图'
+                        : '并行生成法线 + 深度 + 金属度 3 通道并压缩为 2 张 PBR 贴图（约 $0.10）'
+                    }
+                    onClick={() => void onGenerateRelightMaps({ imageSize: '1K' })}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/22 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    <span>
+                      {scene.relightMaps?.normalUrl ? '重生成 PBR 贴图 (~$0.10)' : '生成 PBR 光照贴图 (~$0.10)'}
+                    </span>
+                  </button>
+                )}
+                {scene.relightMaps?.normalUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerUrlDownload(scene.relightMaps!.normalUrl!, `${scene.id}_normals.png`)
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-1 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    <span>法线图</span>
+                  </button>
+                )}
+                {scene.relightMaps?.depthMetalUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerUrlDownload(
+                        scene.relightMaps!.depthMetalUrl!,
+                        `${scene.id}_depth_metal.png`
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-1 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    <span>深度/金属</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([buildGodot4Relight2DShader()], { type: 'text/plain' })
+                    const url = URL.createObjectURL(blob)
+                    triggerUrlDownload(url, 'pixelforge_relight2d.gdshader')
+                    setTimeout(() => URL.revokeObjectURL(url), 1000)
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-1 text-[10px] text-slate-300 hover:border-emerald-400/50 hover:text-emerald-200"
+                >
+                  <Download className="h-3 w-3" aria-hidden="true" />
+                  <span>Godot 着色器</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([buildUnityUrpRelight2DShader()], { type: 'text/plain' })
+                    const url = URL.createObjectURL(blob)
+                    triggerUrlDownload(url, 'PixelForgeRelight2D.shader')
+                    setTimeout(() => URL.revokeObjectURL(url), 1000)
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-1 text-[10px] text-slate-300 hover:border-violet-400/50 hover:text-violet-200"
+                >
+                  <Download className="h-3 w-3" aria-hidden="true" />
+                  <span>Unity 着色器</span>
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Export Bar */}

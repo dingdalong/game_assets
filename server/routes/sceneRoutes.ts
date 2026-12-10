@@ -10,6 +10,7 @@ import {
   generateSeamlessGroundTile,
 } from '../services/sceneDirector.js'
 import { applyOpticalAnchoringToSceneLayers } from '../services/sceneLayerMetrics.js'
+import { generateRelightMaps } from '../services/relightDirector.js'
 import { parseDataUrl, toDataUrl } from '../services/geminiClient.js'
 import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
 import { propStore } from '../storage/propStore.js'
@@ -25,6 +26,7 @@ import {
   saveSceneMaster,
   saveSceneProp,
   saveSceneRecomposited,
+  saveSceneRelightMaps,
   saveSceneTile,
   saveSingleSceneLayer,
   updateScene,
@@ -478,6 +480,46 @@ export function createSceneRouter(): Router {
       res.json({ scene: updated, audit: updated.lastAudit ?? null })
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/scenes/:id/generate-relight-maps', async (req, res) => {
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/generate-relight-maps',
+      `id=${req.params.id}`
+    )
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      if (!masterDataUrl) {
+        res.status(400).json({ error: '请先生成整张场景定调图，再生成 HD-2D 法线/深度/金属度贴图。' })
+        return
+      }
+      const { imageSize } = (req.body || {}) as { imageSize?: GeminiImageSize }
+      const size = imageSize || '1K'
+      const maps = await generateRelightMaps({
+        sourceImageDataUrl: masterDataUrl,
+        aspectRatio: scene.aspectRatio,
+        subjectKind: 'scene',
+        imageSize: size,
+      })
+      const updated = saveSceneRelightMaps(scene.id, {
+        normalPngBuffer: maps.normalPngBuffer,
+        depthMetalPngBuffer: maps.depthMetalPngBuffer,
+      })
+      logApiDone(
+        'POST /api/scenes/:id/generate-relight-maps',
+        startedAt,
+        `cost=$${maps.estimatedCostUsd}`
+      )
+      res.json({ scene: updated, estimatedCostUsd: maps.estimatedCostUsd })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/generate-relight-maps', startedAt, err)
+      res.status(500).json({ error })
     }
   })
 

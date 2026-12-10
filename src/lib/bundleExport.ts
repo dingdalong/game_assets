@@ -18,6 +18,10 @@ import {
   type PaperDollExportPartRef,
 } from './paperDollRig'
 import {
+  buildGodot4Relight2DShader,
+  buildUnityUrpRelight2DShader,
+} from './relight2d'
+import {
   buildGodot4StyleBoxTextureTres,
   buildUnityNineSliceManifest,
   getCroppedUiCanvas,
@@ -606,6 +610,7 @@ export async function buildFullGameBundleFiles(params: {
 
   // 4. Scenes (Master + Seamless Tile + Parallax Layers + Extracted Props + Godot .tscn)
   let exportedSceneCount = 0
+  let addedRelightShaders = false
   if (selection.includeScenes && params.scenes.length > 0) {
     params.onProgress?.(`正在打包 ${params.scenes.length} 个场景与多图层视差配置…`)
     for (const scene of params.scenes) {
@@ -668,6 +673,26 @@ export async function buildFullGameBundleFiles(params: {
           content: b64,
         })
       }
+      if (scene.relightMaps?.normalUrl) {
+        const b64 = await fetchImageUrlToPngBase64(scene.relightMaps.normalUrl)
+        if (b64) {
+          files.push({
+            relativePath: `scenes/${slug}/relight/normals.png`,
+            encoding: 'base64',
+            content: b64,
+          })
+        }
+      }
+      if (scene.relightMaps?.depthMetalUrl) {
+        const b64 = await fetchImageUrlToPngBase64(scene.relightMaps.depthMetalUrl)
+        if (b64) {
+          files.push({
+            relativePath: `scenes/${slug}/relight/depth_metal.png`,
+            encoding: 'base64',
+            content: b64,
+          })
+        }
+      }
       if (selection.targetEngine !== 'unity_phaser' && (exportedLayers.length > 0 || masterRel)) {
         files.push({
           relativePath: `scenes/${slug}/parallax_stage.tscn`,
@@ -679,6 +704,23 @@ export async function buildFullGameBundleFiles(params: {
             layers: exportedLayers,
           }),
         })
+      }
+      if (!addedRelightShaders && (scene.relightMaps?.normalUrl || scene.relightMaps?.depthMetalUrl)) {
+        addedRelightShaders = true
+        if (selection.targetEngine !== 'unity_phaser') {
+          files.push({
+            relativePath: 'shaders/pixelforge_relight2d.gdshader',
+            encoding: 'utf8',
+            content: buildGodot4Relight2DShader(),
+          })
+        }
+        if (selection.targetEngine !== 'godot4') {
+          files.push({
+            relativePath: 'shaders/PixelForgeRelight2D.shader',
+            encoding: 'utf8',
+            content: buildUnityUrpRelight2DShader(),
+          })
+        }
       }
       exportedSceneCount++
     }

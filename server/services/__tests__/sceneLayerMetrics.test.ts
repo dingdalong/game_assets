@@ -20,6 +20,11 @@ import {
   buildSingleLayerExtractionPrompt,
   normalizeSceneDecompositionPlan,
 } from '../sceneDirector.js'
+import {
+  buildRelightMapPrompt,
+  packRelightDepthMetalPng,
+  sanitizeNormalMapPng,
+} from '../relightDirector.js'
 
 function makeRectPng(
   w: number,
@@ -520,5 +525,69 @@ describe('Step 3: Stage 0 part_seg prompt & bbox-clamped safe semantic gate', ()
     expect(gatedL2.data[(60 * w + 118) * 4 + 3]).toBe(255)
     expect(gatedL2.data[(25 * w + 40) * 4 + 3]).toBe(0)
     expect(gatedL2.data[(65 * w + 15) * 4 + 3]).toBe(0)
+  })
+})
+
+describe('Step 4: HD-2D PBR relight map packing & Godot/Unity shader exporters', () => {
+  it('sanitizes tangent normals to unit length with positive +Z and packs depth(R) + metal(G) + binary skinFlag(B)', () => {
+    const w = 32
+    const h = 32
+    // Normal map containing an invalid black pixel block + neutral lavender background
+    const rawNorm = makeRectPng(w, h, [128, 128, 255, 255], {
+      x0: 0,
+      y0: 0,
+      x1: 8,
+      y1: 8,
+      rgba: [0, 0, 0, 255],
+    })
+    const cleanNorm = PNG.sync.read(sanitizeNormalMapPng(rawNorm))
+    // Invalid black pixel must be sanitized to positive +Z > 128
+    expect(cleanNorm.data[2]).toBeGreaterThan(135)
+    // Neutral pixel stays ~[128, 128, 255]
+    const midO = (16 * w + 16) * 4
+    expect(Math.abs(cleanNorm.data[midO] - 128)).toBeLessThanOrEqual(2)
+    expect(cleanNorm.data[midO + 2]).toBeGreaterThan(250)
+
+    const depth = makeRectPng(w, h, [180, 180, 180, 255])
+    const metal = makeRectPng(w, h, [20, 20, 20, 255], {
+      x0: 16,
+      y0: 0,
+      x1: 32,
+      y1: 32,
+      rgba: [240, 240, 240, 255],
+    })
+    // Warm skin on left half, bright armor on right half
+    const albedo = makeRectPng(w, h, [235, 195, 165, 255], {
+      x0: 16,
+      y0: 0,
+      x1: 32,
+      y1: 32,
+      rgba: [210, 220, 235, 255],
+    })
+
+    const packed = PNG.sync.read(
+      packRelightDepthMetalPng({
+        depthPngBuf: depth,
+        metalnessPngBuf: metal,
+        sourceAlbedoPngBuf: albedo,
+        detectCharacterSkin: true,
+      })
+    )
+    // Skin pixel (x=4, y=4): R=180 depth, G=0 metal (zeroed on skin!), B=255 strictly binary skinFlag
+    const skinO = (4 * w + 4) * 4
+    expect(packed.data[skinO]).toBe(180)
+    expect(packed.data[skinO + 1]).toBe(0)
+    expect(packed.data[skinO + 2]).toBe(255)
+    // Metal pixel (x=24, y=4): R=180 depth, G=240 metal, B=0 strictly binary non-skin
+    const metalO = (4 * w + 24) * 4
+    expect(packed.data[metalO]).toBe(180)
+    expect(packed.data[metalO + 1]).toBe(240)
+    expect(packed.data[metalO + 2]).toBe(0)
+  })
+
+  it('builds pixel-locked PBR map prompts for normals, depth, and metalness', () => {
+    expect(buildRelightMapPrompt({ kind: 'normals', aspectRatio: '16:9', subjectKind: 'scene' })).toContain('#8080FF')
+    expect(buildRelightMapPrompt({ kind: 'depth', aspectRatio: '16:9', subjectKind: 'scene' })).toContain('DEPTH MAP')
+    expect(buildRelightMapPrompt({ kind: 'metalness', aspectRatio: '16:9', subjectKind: 'scene' })).toContain('METALLIC')
   })
 })
