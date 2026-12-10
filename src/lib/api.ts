@@ -5,10 +5,19 @@ import type {
   ChromaKeyColor,
   Direction8,
   FrameOffset,
+  GeminiImageSize,
   MasterConceptResult,
   ModelSettings,
+  ModularBaseBody,
+  ModularBodyType,
+  ModularComposeMode,
+  ModularComposeResult,
+  ModularEquipmentPart,
+  ModularPartSlot,
   MotionClipMeta,
   MotionLoopMode,
+  PerspectiveMode,
+  PixelArtStyle,
   PixelProcessConfig,
   ProjectManifest,
   QAFrameReport,
@@ -519,4 +528,132 @@ export async function apiRunStyleBenchmark(
     `/api/style-packs/${encodeURIComponent(id)}/benchmark`,
     params
   )
+}
+
+// --- Phase 2: Modular Character Workshop APIs (Base Bodies, Equipment Parts & Icons, AI Fusion) ---
+
+export async function apiListModularBodies(stylePackId?: string): Promise<ModularBaseBody[]> {
+  const qs = stylePackId ? `?stylePackId=${encodeURIComponent(stylePackId)}` : ''
+  const data = await requestJson<{ bodies: ModularBaseBody[] }>(`/api/modular/bodies${qs}`, 'GET')
+  return data.bodies
+}
+
+export async function apiGenerateModularBody(params: {
+  name?: string
+  bodyType: ModularBodyType
+  prompt?: string
+  skinTone?: string
+  hairStyle?: string
+  stylePackId?: string | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  imageSize?: GeminiImageSize
+}): Promise<{ body: ModularBaseBody; estimatedCostUsd: number }> {
+  return postJson<{ body: ModularBaseBody; estimatedCostUsd: number }>(
+    '/api/modular/bodies/generate',
+    params
+  )
+}
+
+export async function apiPromoteStyleAnchorToBody(params: {
+  stylePackId: string
+  name?: string
+  bodyType?: ModularBodyType
+}): Promise<{ body: ModularBaseBody; estimatedCostUsd: number }> {
+  return postJson<{ body: ModularBaseBody; estimatedCostUsd: number }>(
+    '/api/modular/bodies/from-style-anchor',
+    params
+  )
+}
+
+export async function apiUpdateModularBody(
+  id: string,
+  patch: Partial<Pick<ModularBaseBody, 'name' | 'stylePackId' | 'bodyType' | 'prompt' | 'skinTone' | 'hairStyle'>>
+): Promise<ModularBaseBody> {
+  const data = await requestJson<{ body: ModularBaseBody }>(
+    `/api/modular/bodies/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.body
+}
+
+export async function apiDeleteModularBody(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/modular/bodies/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiListModularParts(filter?: {
+  stylePackId?: string
+  slot?: ModularPartSlot
+}): Promise<ModularEquipmentPart[]> {
+  const sp = new URLSearchParams()
+  if (filter?.stylePackId) sp.set('stylePackId', filter.stylePackId)
+  if (filter?.slot) sp.set('slot', filter.slot)
+  const qs = sp.toString() ? `?${sp.toString()}` : ''
+  const data = await requestJson<{ parts: ModularEquipmentPart[] }>(`/api/modular/parts${qs}`, 'GET')
+  return data.parts
+}
+
+export async function apiGenerateModularPart(params: {
+  name?: string
+  slot: ModularPartSlot
+  prompt: string
+  paletteNote?: string
+  stylePackId?: string | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  imageSize?: GeminiImageSize
+}): Promise<{ part: ModularEquipmentPart; estimatedCostUsd: number }> {
+  return postJson<{ part: ModularEquipmentPart; estimatedCostUsd: number }>(
+    '/api/modular/parts/generate',
+    params
+  )
+}
+
+export async function apiExtractModularPart(params: {
+  name?: string
+  slot: ModularPartSlot
+  projectId?: string
+  sourceImageDataUrl?: string
+  extraHint?: string
+  stylePackId?: string | null
+  imageSize?: GeminiImageSize
+}): Promise<{ part: ModularEquipmentPart; estimatedCostUsd: number }> {
+  return postJson<{ part: ModularEquipmentPart; estimatedCostUsd: number }>(
+    '/api/modular/parts/extract',
+    params
+  )
+}
+
+export async function apiUpdateModularPart(
+  id: string,
+  patch: Partial<Pick<ModularEquipmentPart, 'name' | 'slot' | 'stylePackId' | 'prompt' | 'paletteNote'>>
+): Promise<ModularEquipmentPart> {
+  const data = await requestJson<{ part: ModularEquipmentPart }>(
+    `/api/modular/parts/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.part
+}
+
+export async function apiDeleteModularPart(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/modular/parts/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiComposeModularCharacter(params: {
+  mode: ModularComposeMode
+  baseBodyId: string
+  equippedPartIds: Partial<Record<ModularPartSlot, string>>
+  currentMasterDataUrl?: string | null
+  currentProjectId?: string | null
+  swapSlot?: ModularPartSlot | null
+  faceHairNote?: string
+  dressingNote?: string
+  stylePackId?: string | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  models?: Partial<ModelSettings>
+}): Promise<ModularComposeResult> {
+  return postJson<ModularComposeResult>('/api/modular/compose', params)
 }

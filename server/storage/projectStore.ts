@@ -236,6 +236,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       spriteSize: m.config?.spriteSize || 96,
       directionMode: m.config?.directionMode || 'mirror_5',
       stylePackId: m.config?.stylePackId ?? null,
+      hasModularRecipe: Boolean(m.config?.modularRecipe?.baseBodyId),
       actionCounts,
       historyCount: m.history.length,
       previewUrl: hasPreview
@@ -333,9 +334,14 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
           ...(parsed.defaultSyncExport || {}),
         },
         lastOpenedProjectId: parsed.lastOpenedProjectId ?? null,
+        lastOpenedStylePackId: parsed.lastOpenedStylePackId ?? null,
       }
     } catch {
-      return { defaultSyncExport: { ...DEFAULT_SYNC_EXPORT_CONFIG }, lastOpenedProjectId: null }
+      return {
+        defaultSyncExport: { ...DEFAULT_SYNC_EXPORT_CONFIG },
+        lastOpenedProjectId: null,
+        lastOpenedStylePackId: null,
+      }
     }
   }
 
@@ -354,6 +360,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         patch.lastOpenedProjectId !== undefined
           ? patch.lastOpenedProjectId
           : current.lastOpenedProjectId,
+      lastOpenedStylePackId:
+        patch.lastOpenedStylePackId !== undefined
+          ? patch.lastOpenedStylePackId
+          : current.lastOpenedStylePackId,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
     return next

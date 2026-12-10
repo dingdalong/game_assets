@@ -2214,4 +2214,147 @@ Frame Time: 0.1
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('builds modular base-body/part/extraction/fusion prompts, computes tight square icon bounds, and persists ModularStore safely', async () => {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const { PNG } = await import('pngjs')
+    const {
+      buildBaseBodyPrompt,
+      buildEquipmentPartPrompt,
+      buildExtractPartPrompt,
+      buildModularComposePrompt,
+    } = await import('../../../server/services/modularDirector')
+    const { createModularStore, sanitizeModularId } = await import(
+      '../../../server/storage/modularStore'
+    )
+    const { computeTightAlphaBounds, computeCenteredSquareIconRect } = await import('../iconExport')
+
+    // 1. Prompt builders across base body, all 4 equipment slots, extraction, full_dress & swap_slot
+    const bodyPrompt = buildBaseBodyPrompt({
+      bodyType: 'female_standard',
+      skinTone: '自然白皙',
+      hairStyle: '利落齐肩短发',
+    })
+    expect(bodyPrompt).toContain('BASE BODY')
+    expect(bodyPrompt).toContain('STRICTLY ZERO armor plates')
+    expect(bodyPrompt).toContain('BOTH hands completely empty')
+
+    const outfitPrompt = buildEquipmentPartPrompt({
+      slot: 'outfit',
+      prompt: '翡翠绿游侠皮甲套装',
+      paletteNote: '60% 森林绿，30% 深棕，10% 古铜',
+    })
+    expect(outfitPrompt).toContain('invisible ghost mannequin')
+    expect(outfitPrompt).toContain('ZERO human head')
+
+    const weaponPrompt = buildEquipmentPartPrompt({
+      slot: 'weapon_main',
+      prompt: '符文长剑',
+    })
+    expect(weaponPrompt).toContain('35-degree diagonal angle')
+    expect(weaponPrompt).toContain('32px–64px inventory icons')
+
+    const extractPrompt = buildExtractPartPrompt({
+      slot: 'weapon_main',
+      extraHint: '提取蓝晶长枪',
+    })
+    expect(extractPrompt).toContain('OBJECT EXTRACTION')
+    expect(extractPrompt).toContain('reconstruct the occluded handle grip')
+
+    const fullComposePrompt = buildModularComposePrompt({
+      mode: 'full_dress',
+      body: { name: '女素体', bodyType: 'female_standard', prompt: '' },
+      parts: [
+        { slot: 'outfit', name: '游侠皮甲', prompt: '绿皮甲', imageIndex: 2 },
+        { slot: 'weapon_main', name: '蓝晶长枪', prompt: '长枪', imageIndex: 3 },
+      ],
+      roleNotes: ['Image 1 is Base Body', 'Image 2 is Outfit', 'Image 3 is Weapon'],
+    })
+    expect(fullComposePrompt).toContain('AI SECONDARY MODULAR DRESSING')
+    expect(fullComposePrompt).toContain('ANATOMICAL RIGHT HAND')
+    expect(fullComposePrompt).toContain('NO paper-doll')
+
+    const swapPrompt = buildModularComposePrompt({
+      mode: 'swap_slot',
+      body: { name: '女素体', bodyType: 'female_standard', prompt: '' },
+      parts: [{ slot: 'weapon_main', name: '暗影法杖', prompt: '法杖', imageIndex: 2 }],
+      swapSlot: 'weapon_main',
+      roleNotes: ['Image 1 is Current Character', 'Image 2 is New Weapon'],
+    })
+    expect(swapPrompt).toContain('LOCALIZED MODULAR EQUIPMENT SWAP')
+    expect(swapPrompt).toContain('STRICT PRESERVATION LOCK')
+
+    // 2. Tight alpha bounding box & centered square icon rect calculation
+    const w = 20
+    const h = 20
+    const rgba = new Uint8ClampedArray(w * h * 4)
+    // Paint opaque 4x10 sword blade from x=8..11, y=5..14
+    for (let y = 5; y <= 14; y++) {
+      for (let x = 8; x <= 11; x++) {
+        const idx = (y * w + x) * 4
+        rgba[idx] = 200
+        rgba[idx + 1] = 220
+        rgba[idx + 2] = 255
+        rgba[idx + 3] = 255
+      }
+    }
+    const bounds = computeTightAlphaBounds(rgba, w, h)
+    expect(bounds).toEqual({ minX: 8, minY: 5, maxX: 11, maxY: 14, width: 4, height: 10 })
+    const rect = computeCenteredSquareIconRect(bounds, 100, 0.1)
+    expect(rect.dh).toBe(80)
+    expect(rect.dw).toBe(32)
+    expect(rect.dx).toBe(34)
+    expect(rect.dy).toBe(10)
+
+    // 3. Isolated ModularStore CRUD, style filtering, dataUrl reading & path traversal protection
+    expect(sanitizeModularId('  ../../Bad Body!! ', 'body')).toBe('bad_body')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-modular-test-'))
+    try {
+      const store = createModularStore(tmpDir)
+      const tinyPng = new PNG({ width: 4, height: 4 })
+      tinyPng.data.fill(210)
+      const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
+
+      const body = store.saveBaseBody(
+        {
+          name: '测试女素体',
+          bodyType: 'female_standard',
+          stylePackId: 'style_a',
+          prompt: 'neutral base',
+        },
+        tinyDataUrl
+      )
+      expect(body.imageUrl).toContain(`/api/modular/asset/bodies/${body.id}/body.png`)
+      expect(store.listBaseBodies('style_a')).toHaveLength(1)
+      expect(store.listBaseBodies('style_b')).toHaveLength(0)
+      expect(store.readBaseBodyDataUrl(body.id)).toMatch(/^data:image\/png;base64,/)
+
+      const part = store.saveEquipmentPart(
+        {
+          name: '测试蓝晶枪',
+          slot: 'weapon_main',
+          stylePackId: 'style_a',
+          prompt: 'crystal lance',
+          extractedFromProjectId: 'valkyrie_paladin',
+        },
+        tinyDataUrl
+      )
+      expect(part.imageUrl).toContain(`/api/modular/asset/parts/${part.id}/part.png`)
+      expect(store.listEquipmentParts({ stylePackId: 'style_a', slot: 'weapon_main' })).toHaveLength(1)
+      expect(store.listEquipmentParts({ slot: 'head' })).toHaveLength(0)
+      expect(store.readEquipmentPartDataUrl(part.id)).toMatch(/^data:image\/png;base64,/)
+
+      // Path traversal blocked
+      expect(store.resolveModularAssetPath('parts', part.id, '../../etc/passwd')).toBeNull()
+
+      expect(store.deleteBaseBody(body.id)).toBe(true)
+      expect(store.deleteEquipmentPart(part.id)).toBe(true)
+      expect(store.listBaseBodies()).toHaveLength(0)
+      expect(store.listEquipmentParts()).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

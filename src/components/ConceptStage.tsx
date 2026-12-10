@@ -3,12 +3,15 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Download,
   ImagePlus,
+  Layers,
   Loader2,
   Lock,
   MessageSquarePlus,
   Palette,
   RefreshCw,
+  Shirt,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -21,8 +24,10 @@ import {
   formatBytesApprox,
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
+  getModularPartSlotMeta,
   getStyleMediumMeta,
   HD_2D_ART_STYLES,
+  MODULAR_PART_SLOTS,
   normalizeHexColor,
   PERSPECTIVE_LABELS_ZH,
   PIXEL_ART_STYLES,
@@ -41,6 +46,7 @@ import {
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
+import { downloadEquipmentIconPng } from '@/lib/iconExport'
 import { PixelCanvas } from './PixelCanvas'
 
 interface ConceptStageProps {
@@ -71,6 +77,7 @@ interface ConceptStageProps {
   onBindStylePack?: (stylePackId: string | null) => void
   onExtractStyleFromCurrentMaster?: () => void
   onOpenStyleLab?: (stylePackId?: string | null) => void
+  onOpenModularWorkshop?: (preferSwap?: boolean) => void
   savedProjects?: SavedProjectSummary[]
   activeProjectId?: string | null
 }
@@ -124,6 +131,7 @@ export function ConceptStage({
   onBindStylePack,
   onExtractStyleFromCurrentMaster,
   onOpenStyleLab,
+  onOpenModularWorkshop,
   savedProjects = [],
   activeProjectId = null,
 }: ConceptStageProps) {
@@ -336,6 +344,88 @@ export function ConceptStage({
               </p>
             )}
           </div>
+        )}
+
+        {/* Phase 2: Modular Dressing Recipe Banner (or subtle shortcut to Modular Workshop) */}
+        {config.modularRecipe?.baseBodyId ? (
+          <div className="space-y-2 rounded-lg border border-violet-500/35 bg-violet-950/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-200">
+                <Layers className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                <span>模块化穿戴配方</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {Object.values(config.modularRecipe.equippedPartSummaries || {}).some((s) =>
+                  Boolean(s?.imageUrl)
+                ) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const summaries = config.modularRecipe?.equippedPartSummaries || {}
+                      for (const slot of MODULAR_PART_SLOTS) {
+                        const s = summaries[slot]
+                        if (s?.imageUrl) {
+                          void downloadEquipmentIconPng({
+                            imageUrl: s.imageUrl,
+                            filename: `${s.id}_icon_128px.png`,
+                            size: 128,
+                            rarity: 'none',
+                            pixelCrisp: !smooth,
+                          })
+                        }
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200"
+                  >
+                    <Download className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>下载配套图标</span>
+                  </button>
+                )}
+                {onOpenModularWorkshop && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenModularWorkshop(true)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-violet-400/50 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-100 hover:bg-violet-500/25"
+                  >
+                    <Shirt className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>去换装 / 换武器 →</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span className="inline-flex items-center gap-1 rounded border border-violet-500/30 bg-[#0D111A] px-2 py-0.5 text-violet-100">
+                体模：{config.modularRecipe.baseBodyName || config.modularRecipe.baseBodyId}
+              </span>
+              {MODULAR_PART_SLOTS.map((slot) => {
+                const summary = config.modularRecipe?.equippedPartSummaries?.[slot]
+                if (!summary) return null
+                return (
+                  <span
+                    key={slot}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2 py-0.5 text-slate-200"
+                  >
+                    <span className="text-slate-400">{getModularPartSlotMeta(slot).shortLabel}：</span>
+                    <span>{summary.name}</span>
+                  </span>
+                )
+              })}
+            </div>
+          </div>
+        ) : (
+          onOpenModularWorkshop && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0D111A] px-3 py-2 text-[11px] text-slate-400">
+              <span>想先定统一体模、拆分服饰/武器与背包图标后再融合？</span>
+              <button
+                type="button"
+                onClick={() => onOpenModularWorkshop(false)}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-violet-300 hover:text-violet-200"
+              >
+                <Shirt className="h-3 w-3" aria-hidden="true" />
+                <span>去体模与装扮 →</span>
+              </button>
+            </div>
+          )
         )}
 
         {/* Compact 2x2 Showcase Presets (replaces double nested tier blocks) */}

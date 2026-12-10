@@ -8,20 +8,24 @@ import {
   FolderKanban,
   Gamepad2,
   History,
+  Layers,
   Loader2,
   Lock,
   Palette,
+  PersonStanding,
   Plus,
   Settings,
+  Shirt,
   Sparkles,
   User,
   Wand2,
 } from 'lucide-react'
 import type { CostMetrics, StudioStatusResponse, StylePackSummary } from '@shared/types'
 
-export type StudioModule = 'style' | 'character'
+export type StudioModule = 'style' | 'modular' | 'character'
 export type StudioStep = 'concept' | 'turnaround' | 'studio'
 export type StyleLabStep = 'configure' | 'benchmark' | 'lock'
+export type ModularStep = 'bodies' | 'parts' | 'compose'
 export type SaveIndicatorState = 'demo' | 'saving' | 'saved' | 'error'
 
 interface HeaderBarProps {
@@ -33,6 +37,13 @@ interface HeaderBarProps {
   activeStyleStep: StyleLabStep
   onStyleStepChange: (step: StyleLabStep) => void
   completedStyleSteps: Record<StyleLabStep, boolean>
+  activeModularStep: ModularStep
+  onModularStepChange: (step: ModularStep) => void
+  completedModularSteps: Record<ModularStep, boolean>
+  modularBodyCount: number
+  modularPartCount: number
+  modularFilterStylePackId: string
+  onModularFilterStylePackChange: (stylePackId: string) => void
   stylePacks: StylePackSummary[]
   activeStylePackId: string | null
   activeStylePackName: string | null
@@ -83,7 +94,19 @@ const STYLE_STEPS: {
   { id: 'lock', num: 3, label: '锁定与合影', shortLabel: '锁定', icon: Lock },
 ]
 
-const MODULE_ORDER: readonly StudioModule[] = ['style', 'character'] as const
+const MODULAR_STEPS: {
+  id: ModularStep
+  num: number
+  label: string
+  shortLabel: string
+  icon: typeof PersonStanding
+}[] = [
+  { id: 'bodies', num: 1, label: '标准体模', shortLabel: '体模', icon: PersonStanding },
+  { id: 'parts', num: 2, label: '服饰与武器', shortLabel: '装备', icon: Shirt },
+  { id: 'compose', num: 3, label: '二次组合试穿', shortLabel: '试穿', icon: Layers },
+]
+
+const MODULE_ORDER: readonly StudioModule[] = ['style', 'modular', 'character'] as const
 
 function formatShortTime(iso?: string | null): string {
   if (!iso) return ''
@@ -107,6 +130,13 @@ export function HeaderBar({
   activeStyleStep,
   onStyleStepChange,
   completedStyleSteps,
+  activeModularStep,
+  onModularStepChange,
+  completedModularSteps,
+  modularBodyCount,
+  modularPartCount,
+  modularFilterStylePackId,
+  onModularFilterStylePackChange,
   stylePacks,
   activeStylePackId,
   activeStylePackStatus,
@@ -197,6 +227,23 @@ export function HeaderBar({
             <button
               type="button"
               role="tab"
+              data-tab-key="modular"
+              aria-selected={activeModule === 'modular'}
+              tabIndex={activeModule === 'modular' ? 0 : -1}
+              onClick={() => onModuleChange('modular')}
+              className="relative inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 font-semibold text-slate-400 transition-colors duration-150 hover:text-slate-200 aria-[selected=true]:bg-violet-500/18 aria-[selected=true]:text-violet-200 aria-[selected=true]:after:pointer-events-none aria-[selected=true]:after:absolute aria-[selected=true]:after:inset-x-2 aria-[selected=true]:after:bottom-0 aria-[selected=true]:after:border-b-2 aria-[selected=true]:after:border-violet-400"
+            >
+              <Shirt className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>体模与装扮</span>
+              {modularBodyCount + modularPartCount > 0 && (
+                <span className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[10px] leading-none text-slate-300 tabular-nums">
+                  {modularBodyCount + modularPartCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
               data-tab-key="character"
               aria-selected={activeModule === 'character'}
               tabIndex={activeModule === 'character' ? 0 : -1}
@@ -216,7 +263,13 @@ export function HeaderBar({
 
         {/* Center: Contextual 3-Step Pipeline Stepper for Active Module */}
         <nav
-          aria-label={activeModule === 'style' ? '风格实验室步骤' : '角色制作流程步骤'}
+          aria-label={
+            activeModule === 'style'
+              ? '风格实验室步骤'
+              : activeModule === 'modular'
+                ? '体模与装扮步骤'
+                : '角色制作流程步骤'
+          }
           className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-1"
         >
           {activeModule === 'style'
@@ -260,7 +313,48 @@ export function HeaderBar({
                   </div>
                 )
               })
-            : CHARACTER_STEPS.map((step, idx) => {
+            : activeModule === 'modular'
+              ? MODULAR_STEPS.map((step, idx) => {
+                  const Icon = step.icon
+                  const isActive = activeModularStep === step.id
+                  const isDone = completedModularSteps[step.id]
+                  return (
+                    <div key={step.id} className="flex items-center">
+                      <button
+                        type="button"
+                        aria-current={isActive ? 'step' : undefined}
+                        onClick={() => onModularStepChange(step.id)}
+                        className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 md:px-3 ${
+                          isActive
+                            ? 'bg-violet-500/18 text-violet-200 ring-1 ring-violet-400/45'
+                            : isDone
+                              ? 'text-slate-200 hover:bg-slate-800/70'
+                              : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
+                            isDone
+                              ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                              : isActive
+                                ? 'bg-violet-400 text-slate-950'
+                                : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {isDone ? <Check className="h-2.5 w-2.5" /> : step.num}
+                        </span>
+                        <Icon className="hidden h-3.5 w-3.5 shrink-0 lg:block" aria-hidden="true" />
+                        <span className="hidden sm:inline">{step.label}</span>
+                        <span className="sm:hidden">{step.shortLabel}</span>
+                      </button>
+                      {idx < MODULAR_STEPS.length - 1 && (
+                        <div className="mx-0.5 h-px w-2 bg-slate-800 md:mx-1 md:w-3" aria-hidden="true" />
+                      )}
+                    </div>
+                  )
+                })
+              : CHARACTER_STEPS.map((step, idx) => {
                 const Icon = step.icon
                 const isActive = activeStep === step.id
                 const isDone = completedSteps[step.id]
@@ -458,6 +552,33 @@ export function HeaderBar({
               </div>
               <p className="hidden text-[11px] text-slate-400 md:block">
                 锁「怎么画（画法/描边/打光/比例）」，放「画什么（各角色外貌与配色）」 · 本地编辑 $0
+              </p>
+            </>
+          ) : activeModule === 'modular' ? (
+            <>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <label htmlFor="header-modular-style-filter" className="text-[11px] text-slate-400">
+                  绑定画风包
+                </label>
+                <select
+                  id="header-modular-style-filter"
+                  value={modularFilterStylePackId}
+                  onChange={(e) => onModularFilterStylePackChange(e.target.value)}
+                  className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-violet-400"
+                >
+                  <option value="">全部风格（含自由画风资产）</option>
+                  {stylePacks.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
+                    </option>
+                  ))}
+                </select>
+                <span className="inline-flex items-center gap-1.5 rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-200 tabular-nums">
+                  {modularBodyCount} 个体模 · {modularPartCount} 件装备
+                </span>
+              </div>
+              <p className="hidden text-[11px] text-slate-400 md:block">
+                标准素体 + 独立透明服饰/武器（天然即背包图标）→ AI 二次融合穿戴送入 8 向与动画
               </p>
             </>
           ) : (

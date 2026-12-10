@@ -383,6 +383,8 @@ export interface CharacterConfig {
   stylePackId?: string | null
   /** Optional per-character signature palette preference (60-30-10) when bound to a shared Style Pack */
   palettePreference?: string
+  /** Optional Phase 2 modular dressing recipe (Base Body + equipped modular parts that produced this character) */
+  modularRecipe?: ModularRecipe | null
 }
 
 /** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
@@ -617,6 +619,7 @@ export interface SavedProjectSummary {
   spriteSize: SpriteSize
   directionMode: DirectionMode
   stylePackId?: string | null
+  hasModularRecipe?: boolean
   actionCounts: Record<string, number>
   historyCount: number
   previewUrl?: string
@@ -1110,4 +1113,199 @@ export interface SyncExportResult {
   outputDir: string
   writtenFiles: { relativePath: string; bytes: number }[]
   syncedAt: string
+}
+
+// --- Phase 2: Modular Character Workshop (Base Body -> Outfit/Weapon Parts & Icons -> AI Fusion Composition) ---
+
+export type ModularBodyType =
+  | 'female_standard'
+  | 'male_standard'
+  | 'heavy_warrior'
+  | 'agile_youth'
+
+export type ModularPartSlot = 'outfit' | 'weapon_main' | 'head' | 'back_or_offhand'
+
+export const MODULAR_PART_SLOTS: readonly ModularPartSlot[] = [
+  'outfit',
+  'weapon_main',
+  'head',
+  'back_or_offhand',
+] as const
+
+export interface ModularBodyTypeMeta {
+  id: ModularBodyType
+  label: string
+  desc: string
+  promptEn: string
+}
+
+export const MODULAR_BODY_TYPE_OPTIONS: readonly ModularBodyTypeMeta[] = [
+  {
+    id: 'female_standard',
+    label: '标准女性素体',
+    desc: '均衡修长身形，适配骑士/法师/游侠',
+    promptEn:
+      'balanced athletic adult female base character mannequin with clean natural shoulder-to-hip proportions',
+  },
+  {
+    id: 'male_standard',
+    label: '标准男性素体',
+    desc: '挺拔匀称身形，适配剑士/游侠/术士',
+    promptEn:
+      'balanced athletic adult male base character mannequin with structured shoulders and clean straight legs',
+  },
+  {
+    id: 'heavy_warrior',
+    label: '健壮重装素体',
+    desc: '宽肩厚背体格，适配重甲战士/矮人/兽人',
+    promptEn:
+      'broad-shouldered muscular heavyweight warrior base character mannequin with sturdy torso and strong planted stance',
+  },
+  {
+    id: 'agile_youth',
+    label: '娇小少年素体',
+    desc: '轻巧灵动身形，适配刺客/学徒/精灵少年',
+    promptEn:
+      'slender agile youthful base character mannequin with slightly more compact height and light nimble proportions',
+  },
+] as const
+
+export interface ModularPartSlotMeta {
+  id: ModularPartSlot
+  label: string
+  shortLabel: string
+  desc: string
+  placeholder: string
+  extractHint: string
+  promptDisplayEn: string
+  composeRuleEn: string
+}
+
+export const MODULAR_PART_SLOT_OPTIONS: readonly ModularPartSlotMeta[] = [
+  {
+    id: 'outfit',
+    label: '服饰 / 护甲整套',
+    shortLabel: '服饰',
+    desc: '上装、下装、腰带与战靴整套，立体悬空无头展示，兼作防具图标',
+    placeholder: '例：墨绿与深褐皮质游侠猎装，带黄铜搭扣腰带、护臂与深棕长靴',
+    extractHint: '护甲、长袍、衣裤与靴子整套服饰',
+    promptDisplayEn:
+      'standalone full character outfit / armor set presented cleanly front-facing on an invisible ghost mannequin (complete torso garment/armor, sleeves, waist belt, trousers/skirt, and boots aligned naturally in full front view, hollow open neck collar and cuffs, ZERO human head, ZERO face, ZERO skin, ZERO hands)',
+    composeRuleEn:
+      'dress the Base Body completely in this exact outfit/armor set — faithfully matching every color block, trim, emblem, belt, sleeve, and boot while wrapping fabric folds and armor plates naturally around the Base Body silhouette with authentic contact occlusion shadows',
+  },
+  {
+    id: 'weapon_main',
+    label: '主手武器',
+    shortLabel: '主手武器',
+    desc: '独立完整居中呈现，既可直接当背包武器图标，融合时自动转为右手自然握持',
+    placeholder: '例：银钢符文长剑，十字金护手镶嵌发光翡翠晶石，深蓝缠皮剑柄',
+    extractHint: '角色手持的主武器（长枪/长剑/法杖/长弓等）',
+    promptDisplayEn:
+      'standalone single game weapon presented cleanly in isolation at an iconic 35-degree diagonal angle (blade/tip pointing upper-right, handle/pommel lower-left) filling ~80% of the square frame with crisp iconic silhouette readable down to 32px–64px inventory icons, ZERO hands, ZERO character, ZERO stand or ground shadow',
+    composeRuleEn:
+      'equip this exact weapon naturally into the character’s OWN ANATOMICAL RIGHT HAND (on the VIEWER’S LEFT side of the image), re-orienting the weapon to a grounded upright or battle-ready heroic vertical grip with the character’s right-hand fingers curled realistically around the handle; preserve every blade shape, hilt guard, gem, and proportion faithfully',
+  },
+  {
+    id: 'head',
+    label: '头饰 / 头盔',
+    shortLabel: '头饰',
+    desc: '头盔、冠冕、法师帽或特色发饰，独立居中呈现兼作头部装备图标',
+    placeholder: '例：暗银飞翼骑士额冠，额心镶嵌菱形冰蓝水晶',
+    extractHint: '头盔、帽子、发冠或头饰',
+    promptDisplayEn:
+      'standalone headgear / helmet / hat / crown presented cleanly front-facing in isolation centered in the square frame (~72% fill), crisp readable silhouette suitable for RPG inventory icons, ZERO human face, ZERO hair mannequin, ZERO neck or body',
+    composeRuleEn:
+      'wear this exact headgear / helmet / crown naturally positioned on top of or over the Base Body’s head, matching head curvature, hair tucking, and subtle brow cast shadow without changing the Base Body’s head scale',
+  },
+  {
+    id: 'back_or_offhand',
+    label: '披风 / 副手 / 背饰',
+    shortLabel: '披风/副手',
+    desc: '披风、斗篷、纹章盾、箭袋或悬浮魔典，独立完整展示兼作装备图标',
+    placeholder: '例：绯红金边长披风配双肩金扣，或精钢鸢盾、精灵羽箭袋',
+    extractHint: '披风、斗篷、副手盾牌、法典或背饰',
+    promptDisplayEn:
+      'standalone cape / cloak / off-hand shield / quiver / grimoire / wings presented cleanly front-facing in isolation centered in the square frame (~76% fill), crisp unobstructed iconic silhouette ready for RPG inventory icons, ZERO character body or hands',
+    composeRuleEn:
+      'attach this exact cape/cloak/back-accessory cleanly behind the character’s shoulders and torso (flowing naturally behind the arms and legs with collar clasps resting over the shoulders), OR if it is an off-hand shield/grimoire/lantern, hold it cleanly in the character’s OWN ANATOMICAL LEFT HAND (on the VIEWER’S RIGHT side)',
+  },
+] as const
+
+export function getModularBodyTypeMeta(id: ModularBodyType): ModularBodyTypeMeta {
+  return MODULAR_BODY_TYPE_OPTIONS.find((b) => b.id === id) || MODULAR_BODY_TYPE_OPTIONS[0]
+}
+
+export function getModularPartSlotMeta(slot: ModularPartSlot): ModularPartSlotMeta {
+  return MODULAR_PART_SLOT_OPTIONS.find((s) => s.id === slot) || MODULAR_PART_SLOT_OPTIONS[0]
+}
+
+export interface ModularBaseBody {
+  version: 1
+  id: string
+  name: string
+  stylePackId: string | null
+  bodyType: ModularBodyType
+  prompt: string
+  skinTone?: string
+  hairStyle?: string
+  sourceSummary?: string
+  imageFile: string
+  imageUrl?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ModularEquipmentPart {
+  version: 1
+  id: string
+  name: string
+  slot: ModularPartSlot
+  stylePackId: string | null
+  prompt: string
+  paletteNote?: string
+  sourceSummary?: string
+  extractedFromProjectId?: string | null
+  imageFile: string
+  imageUrl?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ModularEquippedPartSummary {
+  id: string
+  name: string
+  imageUrl?: string
+}
+
+export interface ModularRecipe {
+  baseBodyId: string
+  baseBodyName?: string
+  baseBodyImageUrl?: string
+  equippedPartIds: Partial<Record<ModularPartSlot, string>>
+  equippedPartSummaries?: Partial<Record<ModularPartSlot, ModularEquippedPartSummary>>
+  faceHairNote?: string
+  dressingNote?: string
+}
+
+export type ModularComposeMode = 'full_dress' | 'swap_slot'
+
+export interface ModularFusionAudit {
+  proportionLockScore: number
+  fusionNaturalnessScore: number
+  partFidelityScore: number
+  passed: boolean
+  missingParts: string[]
+  summary: string
+  suggestions: string[]
+}
+
+export interface ModularComposeResult {
+  imageDataUrl: string
+  interactionId: string
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  recipe: ModularRecipe
+  audit: ModularFusionAudit | null
+  estimatedCostUsd: number
 }

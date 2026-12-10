@@ -25,6 +25,12 @@ import {
   type FrameOffset,
   type GeminiImageSize,
   type ModelSettings,
+  type ModularBaseBody,
+  type ModularBodyType,
+  type ModularComposeMode,
+  type ModularComposeResult,
+  type ModularEquipmentPart,
+  type ModularPartSlot,
   type MotionClipMeta,
   type PixelProcessConfig,
   type ProjectHistoryEntry,
@@ -41,9 +47,12 @@ import {
   type SyncExportResult,
 } from '@shared/types'
 import {
+  apiComposeModularCharacter,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
   apiCreateStylePack,
+  apiDeleteModularBody,
+  apiDeleteModularPart,
   apiDeleteProject,
   apiDeleteProjectHistory,
   apiDeleteStylePack,
@@ -51,14 +60,20 @@ import {
   apiEditMaster,
   apiEditSingleAnchor,
   apiEvaluateQA,
+  apiExtractModularPart,
   apiExtractStyle,
   apiGenerateMaster,
+  apiGenerateModularBody,
+  apiGenerateModularPart,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
+  apiListModularBodies,
+  apiListModularParts,
   apiListStylePacks,
   apiLoadProject,
   apiLoadStylePack,
+  apiPromoteStyleAnchorToBody,
   apiRefineStylePack,
   apiRegenerateBible,
   apiRestoreProjectHistory,
@@ -111,12 +126,17 @@ import {
 } from '@/lib/notifications'
 import {
   HeaderBar,
+  type ModularStep,
   type SaveIndicatorState,
   type StudioModule,
   type StudioStep,
   type StyleLabStep,
 } from '@/components/HeaderBar'
 import { StyleLabStage } from '@/components/StyleLabStage'
+import {
+  ModularWorkshopStage,
+  type ModularComposeSeed,
+} from '@/components/ModularWorkshopStage'
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
@@ -198,9 +218,14 @@ export default function App() {
   const [activeModule, setActiveModule] = useState<StudioModule>('character')
   const [activeStep, setActiveStep] = useState<StudioStep>('concept')
   const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>('configure')
+  const [activeModularStep, setActiveModularStep] = useState<ModularStep>('bodies')
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
+  const [modularBodies, setModularBodies] = useState<ModularBaseBody[]>([])
+  const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
+  const [modularFilterStylePackId, setModularFilterStylePackId] = useState<string>('')
+  const [modularComposeSeed, setModularComposeSeed] = useState<ModularComposeSeed | null>(null)
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
@@ -554,17 +579,22 @@ export default function App() {
 
     void (async () => {
       try {
-        const [wsCfg, projects, packs] = await Promise.all([
+        const [wsCfg, projects, packs, bodies, parts] = await Promise.all([
           fetchStudioWorkspaceConfig(),
           refreshSavedProjects(),
           apiListStylePacks().catch(() => [] as StylePackSummary[]),
+          apiListModularBodies().catch(() => [] as ModularBaseBody[]),
+          apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
         ])
         setStylePacks(packs)
+        setModularBodies(bodies)
+        setModularParts(parts)
         if (packs.length > 0) {
           const targetStyleId =
             wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
               ? wsCfg.lastOpenedStylePackId
               : packs[0].id
+          setModularFilterStylePackId(targetStyleId)
           apiLoadStylePack(targetStyleId)
             .then((loadedPack) => setActiveStylePack(loadedPack))
             .catch(() => {})
@@ -2985,6 +3015,362 @@ export default function App() {
     })
   }
 
+  // --- Phase 2: Modular Character Workshop Handlers ---
+  const refreshModularAssets = async () => {
+    try {
+      const [b, p] = await Promise.all([apiListModularBodies(), apiListModularParts()])
+      setModularBodies(b)
+      setModularParts(p)
+    } catch {
+      // keep existing state cleanly
+    }
+  }
+
+  const handleGenerateModularBody = async (params: {
+    name?: string
+    bodyType: ModularBodyType
+    prompt?: string
+    skinTone?: string
+    hairStyle?: string
+    stylePackId?: string | null
+    imageSize: GeminiImageSize
+  }): Promise<ModularBaseBody | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Nano Banana 3 正在生成标准可复用体模…')
+    const started = Date.now()
+    try {
+      const res = await apiGenerateModularBody({
+        ...params,
+        fallbackStyle: config.style,
+        fallbackPerspective: config.perspective,
+      })
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      await refreshModularAssets()
+      notify({
+        level: 'success',
+        title: `已生成标准体模「${res.body.name}」`,
+        detail: '已保存至本地体模库，可反复套用服饰与武器。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.body
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成标准体模失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handlePromoteStyleAnchorToBody = async (params: {
+    stylePackId: string
+    name?: string
+    bodyType: ModularBodyType
+  }): Promise<ModularBaseBody | null> => {
+    setErrorBanner(null)
+    try {
+      const res = await apiPromoteStyleAnchorToBody(params)
+      await refreshModularAssets()
+      notify({
+        level: 'success',
+        title: `已将风格中立标杆入库为体模「${res.body.name}」`,
+        detail: '本地零成本复用（$0），现在可以直接搭配服饰与武器。',
+      })
+      return res.body
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '复用风格标杆失败', detail: msg })
+      return null
+    }
+  }
+
+  const handleDeleteModularBody = async (id: string) => {
+    try {
+      await apiDeleteModularBody(id)
+      await refreshModularAssets()
+      notify({ level: 'info', title: '已删除标准体模' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleGenerateModularPart = async (params: {
+    name?: string
+    slot: ModularPartSlot
+    prompt: string
+    paletteNote?: string
+    stylePackId?: string | null
+    imageSize: GeminiImageSize
+  }): Promise<ModularEquipmentPart | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Nano Banana 3 正在生成原生透明装备件与图标…')
+    const started = Date.now()
+    try {
+      const res = await apiGenerateModularPart({
+        ...params,
+        fallbackStyle: config.style,
+        fallbackPerspective: config.perspective,
+      })
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      await refreshModularAssets()
+      notify({
+        level: 'success',
+        title: `已生成独立装备「${res.part.name}」`,
+        detail: '已同步解锁 32/64/128px 背包图标预览与下载，可直接用于二次试穿。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.part
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成装备部件失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleExtractModularPart = async (params: {
+    name?: string
+    slot: ModularPartSlot
+    projectId?: string
+    sourceImageDataUrl?: string
+    extraHint?: string
+    stylePackId?: string | null
+    imageSize: GeminiImageSize
+  }): Promise<ModularEquipmentPart | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Nano Banana 3 正在从已有角色提取独立装备件…')
+    const started = Date.now()
+    try {
+      const res = await apiExtractModularPart(params)
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      await refreshModularAssets()
+      notify({
+        level: 'success',
+        title: `已拆件入库「${res.part.name}」`,
+        detail: '已去除遮挡部位并居中成独立透明装备与背包图标。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res.part
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '从角色拆件提取失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleDeleteModularPart = async (id: string) => {
+    try {
+      await apiDeleteModularPart(id)
+      await refreshModularAssets()
+      notify({ level: 'info', title: '已删除装备部件' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleComposeModular = async (params: {
+    mode: ModularComposeMode
+    baseBodyId: string
+    equippedPartIds: Partial<Record<ModularPartSlot, string>>
+    currentMasterDataUrl?: string | null
+    currentProjectId?: string | null
+    swapSlot?: ModularPartSlot | null
+    faceHairNote?: string
+    dressingNote?: string
+    stylePackId?: string | null
+    imageSize: GeminiImageSize
+  }): Promise<ModularComposeResult | null> => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(
+      params.mode === 'swap_slot'
+        ? 'Nano Banana 3 正在锁体局部换件融合 + 自动体检…'
+        : 'Nano Banana 3 正在将所选服饰/武器无缝融合到体模 + 自动体检…'
+    )
+    const started = Date.now()
+    try {
+      const res = await apiComposeModularCharacter({
+        mode: params.mode,
+        baseBodyId: params.baseBodyId,
+        equippedPartIds: params.equippedPartIds,
+        currentMasterDataUrl: params.currentMasterDataUrl,
+        currentProjectId: params.currentProjectId,
+        swapSlot: params.swapSlot,
+        faceHairNote: params.faceHairNote,
+        dressingNote: params.dressingNote,
+        stylePackId: params.stylePackId,
+        fallbackStyle: config.style,
+        fallbackPerspective: config.perspective,
+        models: { ...models, imageSize: params.imageSize },
+      })
+      addCost({ imageCalls: 1, textCalls: 2, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: res.audit && !res.audit.passed ? 'warning' : 'success',
+        title:
+          params.mode === 'swap_slot' ? '局部换件融合完成' : 'AI 二次穿戴融合定妆完成',
+        detail: res.audit
+          ? `比例 ${res.audit.proportionLockScore} · 融合 ${res.audit.fusionNaturalnessScore} · 还原 ${res.audit.partFidelityScore}｜${res.audit.summary}`
+          : '满意后点击「保存为角色并进入 8 向与动画」即可继续量产。',
+        durationMs: Date.now() - started,
+        costUsd: res.estimatedCostUsd,
+      })
+      return res
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: 'AI 二次融合定妆失败', detail: msg })
+      return null
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleSendComposedToCharacter = async (params: {
+    mode: 'new' | 'update_existing'
+    targetProjectId?: string | null
+    characterName: string
+    stylePackId: string | null
+    result: ModularComposeResult
+  }) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('正在将融合定妆图与穿戴配方写入角色工坊…')
+    try {
+      const pack = params.stylePackId
+        ? await apiLoadStylePack(params.stylePackId).catch(() => null)
+        : null
+
+      if (params.mode === 'update_existing' && params.targetProjectId) {
+        const existing = await apiLoadProject(params.targetProjectId)
+        const nextCfg: CharacterConfig = {
+          ...existing.config,
+          stylePackId: pack ? pack.id : existing.config.stylePackId,
+          modularRecipe: params.result.recipe,
+        }
+        await apiUpdateProjectMeta(existing.id, {
+          name: params.characterName || existing.name,
+          config: nextCfg,
+          bible: params.result.bible,
+          chromaHex: params.result.chromaHex,
+          masterInteractionId: params.result.interactionId,
+        })
+        const updated = await apiSaveProjectMaster(existing.id, {
+          imageDataUrl: params.result.imageDataUrl,
+          label: '模块化二次融合更新前留档',
+        })
+        await hydrateProjectFromManifest(updated)
+        void refreshSavedProjects()
+        setActiveModule('character')
+        setActiveStep('concept')
+        notify({
+          level: 'success',
+          title: `已更新角色「${updated.name}」的融合定妆图`,
+          detail: '旧版定妆已自动留档，现在可直接刷新 8 向锚点与动画。',
+          shortcut: 'open_history',
+        })
+        return
+      }
+
+      const isPixel = pack ? pack.fusion.artRoute === 'pixel' : config.sourceRenderMode !== 'hd_2d_art'
+      const nextSpriteSize = pack ? pack.techSpecs.defaultSpriteSize : 256
+      const nextConfig: CharacterConfig = {
+        ...DEFAULT_CONFIG,
+        prompt: params.result.bible.silhouetteSummary || params.characterName,
+        style: pack ? stylePackToLegacyCharacterStyle(pack) : 'anime_cel',
+        perspective: pack ? pack.techSpecs.perspective : 'topdown_34',
+        spriteSize: nextSpriteSize,
+        directionMode: 'full_8',
+        sourceRenderMode: pack ? pack.techSpecs.sourceRenderMode : 'hd_2d_art',
+        stylePackId: pack?.id ?? null,
+        modularRecipe: params.result.recipe,
+      }
+      const nextProcess: PixelProcessConfig = {
+        ...DEFAULT_PROCESS_CONFIG,
+        outputMode: isPixel ? 'pixel' : 'hd_smooth',
+        quantizeToGrid: isPixel,
+        lockGlobalPalette: isPixel,
+        targetSize: nextSpriteSize,
+        alignFeetBaseline: true,
+        footMarginPx: isPixel ? 2 : 0,
+        addOutline: false,
+      }
+      const created = await apiCreateProject({
+        name: params.characterName || params.result.bible.name || '模块化组合角色',
+        config: nextConfig,
+        bible: params.result.bible,
+        chromaHex: params.result.chromaHex,
+        masterInteractionId: params.result.interactionId,
+        processConfig: nextProcess,
+        pinnedActions: [...CORE_STUDIO_ACTIONS],
+        actionFps: { ...CORE_STUDIO_ACTION_FPS },
+      })
+      const withMaster = await apiSaveProjectMaster(created.id, {
+        imageDataUrl: params.result.imageDataUrl,
+        skipHistory: true,
+      })
+      await hydrateProjectFromManifest(withMaster)
+      void refreshSavedProjects()
+      setActiveModule('character')
+      setActiveStep('concept')
+      notify({
+        level: 'success',
+        title: `已创建模块化角色「${withMaster.name}」`,
+        detail: '正面定妆与视觉设定已就绪，点「下一步：生成 8 向锚点」即可继续制作全套动画。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '写入角色工坊失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleOpenModularFromCharacter = (preferSwap = false) => {
+    if (config.stylePackId) setModularFilterStylePackId(config.stylePackId)
+    if (preferSwap && config.modularRecipe?.baseBodyId) {
+      setModularComposeSeed({
+        recipe: config.modularRecipe,
+        sourceProjectId: activeProjectId,
+        sourceProjectName: activeProjectName,
+        sourceMasterUrl: rawMasterDataUrl,
+        preferSwapMode: true,
+      })
+      setActiveModularStep('compose')
+    } else {
+      setActiveModularStep(
+        modularBodies.length === 0 ? 'bodies' : modularParts.length === 0 ? 'parts' : 'compose'
+      )
+    }
+    setActiveModule('modular')
+  }
+
+  const completedModularSteps: Record<ModularStep, boolean> = {
+    bodies: modularBodies.length > 0,
+    parts: modularParts.length > 0,
+    compose: savedProjects.some((p) => p.hasModularRecipe),
+  }
+
   const completedSteps: Record<StudioStep, boolean> = {
     concept: Boolean(rawMasterBuf && bible),
     turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
@@ -3028,6 +3414,16 @@ export default function App() {
           setActiveStyleStep(s)
         }}
         completedStyleSteps={completedStyleSteps}
+        activeModularStep={activeModularStep}
+        onModularStepChange={(s) => {
+          setActiveModule('modular')
+          setActiveModularStep(s)
+        }}
+        completedModularSteps={completedModularSteps}
+        modularBodyCount={modularBodies.length}
+        modularPartCount={modularParts.length}
+        modularFilterStylePackId={modularFilterStylePackId}
+        onModularFilterStylePackChange={setModularFilterStylePackId}
         stylePacks={stylePacks}
         activeStylePackId={activeStylePack.id || null}
         activeStylePackName={activeStylePack.name || null}
@@ -3090,7 +3486,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Studio Stage (Module A: Style Lab | Module B: Character 3-Step Pipeline) */}
+      {/* Main Studio Stage (Module A: Style Lab | Module B: Modular Workshop | Module C: Character 3-Step Pipeline) */}
       <main id="studio-main" className="mx-auto max-w-[1600px] px-4 py-5 lg:px-6">
         {activeModule === 'style' && (
           <StyleLabStage
@@ -3108,6 +3504,33 @@ export default function App() {
             demoMode={demoMode}
             busy={busy}
             busyLabel={busyLabel}
+          />
+        )}
+
+        {activeModule === 'modular' && (
+          <ModularWorkshopStage
+            activeStep={activeModularStep}
+            onStepChange={setActiveModularStep}
+            stylePacks={stylePacks}
+            filterStylePackId={modularFilterStylePackId}
+            bodies={modularBodies}
+            parts={modularParts}
+            savedProjects={savedProjects}
+            imageSize={models.imageSize}
+            onImageSizeChange={handleImageSizeChange}
+            demoMode={demoMode}
+            isBusy={busy}
+            busyLabel={busyLabel}
+            composeSeed={modularComposeSeed}
+            onConsumeComposeSeed={() => setModularComposeSeed(null)}
+            onGenerateBody={handleGenerateModularBody}
+            onPromoteStyleAnchorToBody={handlePromoteStyleAnchorToBody}
+            onDeleteBody={handleDeleteModularBody}
+            onGeneratePart={handleGenerateModularPart}
+            onExtractPart={handleExtractModularPart}
+            onDeletePart={handleDeleteModularPart}
+            onCompose={handleComposeModular}
+            onSendComposedToCharacter={handleSendComposedToCharacter}
           />
         )}
 
@@ -3135,6 +3558,7 @@ export default function App() {
               if (id) void handleSelectStylePack(id)
               setActiveModule('style')
             }}
+            onOpenModularWorkshop={handleOpenModularFromCharacter}
             savedProjects={savedProjects}
             activeProjectId={activeProjectId}
             chromaHex={chromaHex}
