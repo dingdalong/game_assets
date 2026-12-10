@@ -126,7 +126,7 @@ export function NineSliceBox({
     if (!ctx) return
 
     let cancelled = false
-    void getCroppedUiCanvas(imageUrl, 512, pixelCrisp)
+    void getCroppedUiCanvas(imageUrl, 1024, pixelCrisp)
       .then((cropped) => {
         if (cancelled) return
         const dpr = Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1)))

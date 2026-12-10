@@ -40,6 +40,7 @@ import {
   computeIconAtlasLayout,
   downloadEquipmentIconPng,
   exportIconPackZipBlob,
+  getRetinaPhysicalCssSize,
   ICON_RARITY_FRAMES,
   renderEquipmentIconDataUrl,
   type IconExportSize,
@@ -203,6 +204,7 @@ export function PropIconWorkshopStage({
   const [simulateCooldown, setSimulateCooldown] = useState(false)
   const [selectedInspectUid, setSelectedInspectUid] = useState<string | null>(null)
   const [renderedGridUrls, setRenderedGridUrls] = useState<Record<string, string>>({})
+  const [inspectedPreviewUrl, setInspectedPreviewUrl] = useState<string | null>(null)
 
   // Step 2B: World Prop In-Scene Scale Checker
   const [scaleBackdropUrl, setScaleBackdropUrl] = useState<string>('')
@@ -376,12 +378,16 @@ export function PropIconWorkshopStage({
       return
     }
     let cancelled = false
-    const renderSize: IconExportSize = gridSlotPx <= 32 ? 32 : 64
+    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1
+    const hdHiDpiSize: IconExportSize = gridSlotPx <= 32 ? 64 : 128
+    const baseRenderSize: IconExportSize = gridSlotPx <= 32 ? 32 : 64
     void Promise.all(
       unifiedIcons.slice(0, 30).map(async (item) => {
         try {
           const rarity: IconRarityFrame =
             gridRarityMode === 'per_item' ? item.rarity : gridRarityMode
+          const renderSize: IconExportSize =
+            !item.pixelCrisp && dpr > 1 ? hdHiDpiSize : baseRenderSize
           const url = await renderEquipmentIconDataUrl({
             imageUrl: item.imageUrl,
             size: renderSize,
@@ -761,8 +767,41 @@ export function PropIconWorkshopStage({
     }
   }
 
-  const inspectedItem =
-    unifiedIcons.find((i) => i.uid === selectedInspectUid) || unifiedIcons[0] || null
+  const inspectedItem = useMemo(
+    () => unifiedIcons.find((i) => i.uid === selectedInspectUid) || unifiedIcons[0] || null,
+    [unifiedIcons, selectedInspectUid]
+  )
+
+  // Step 2A right-panel focused preview: always render a Retina-sharp 128px (or 64px on 1x) icon
+  // so inspecting an item while the grid is set to 32px never stretches a 32/64px thumbnail 2-4x blurry!
+  useEffect(() => {
+    if (activeStep !== 'inspect' || inspectSubTab !== 'grid' || !inspectedItem?.imageUrl) {
+      setInspectedPreviewUrl(null)
+      return
+    }
+    let cancelled = false
+    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1
+    const rarity: IconRarityFrame =
+      gridRarityMode === 'per_item' ? inspectedItem.rarity : gridRarityMode
+    const size: IconExportSize = !inspectedItem.pixelCrisp && dpr > 1 ? 128 : 64
+    void renderEquipmentIconDataUrl({
+      imageUrl: inspectedItem.imageUrl,
+      size,
+      rarity,
+      pixelCrisp: inspectedItem.pixelCrisp,
+      fullBleed: inspectedItem.fullBleed,
+      silhouetteMode: silhouetteTest,
+    })
+      .then((url) => {
+        if (!cancelled) setInspectedPreviewUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setInspectedPreviewUrl(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeStep, inspectSubTab, inspectedItem, gridRarityMode, silhouetteTest])
 
   const skillHotbarEntries = useMemo(() => {
     const skills = unifiedIcons.filter((i) => i.category === 'skill_icon')
@@ -1175,56 +1214,79 @@ export function PropIconWorkshopStage({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-end gap-4 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
-                      <div className="flex flex-col items-center gap-1">
-                        {step1Previews.s128 && (
-                          <img
-                            src={step1Previews.s128}
-                            alt="128px 实寸图标"
-                            width={96}
-                            height={96}
-                            className="h-24 w-24 rounded border border-slate-800"
-                          />
-                        )}
-                        <span className="font-mono text-[10px] text-slate-400">128px</span>
-                      </div>
-                      <div className="flex flex-col items-center gap-1">
-                        {step1Previews.s64 && (
-                          <img
-                            src={step1Previews.s64}
-                            alt="64px 实寸图标"
-                            width={64}
-                            height={64}
-                            className="h-16 w-16 rounded border border-slate-800"
-                          />
-                        )}
-                        <span className="font-mono text-[10px] text-slate-400">64px</span>
-                      </div>
-                      <div className="flex flex-col items-center gap-1">
-                        {step1Previews.s32 && (
-                          <img
-                            src={step1Previews.s32}
-                            alt="32px 实寸图标"
-                            width={32}
-                            height={32}
-                            className="h-8 w-8 rounded border border-slate-800"
-                          />
-                        )}
-                        <span className="font-mono text-[10px] text-slate-400">32px</span>
-                      </div>
-                      <div className="flex flex-col items-center gap-1 border-l border-slate-800 pl-3">
-                        {step1Previews.sil64 && (
-                          <img
-                            src={step1Previews.sil64}
-                            alt="64px 纯黑剪影测试"
-                            width={64}
-                            height={64}
-                            className="h-16 w-16 rounded border border-slate-700"
-                          />
-                        )}
-                        <span className="font-mono text-[10px] text-amber-300">纯黑剪影</span>
-                      </div>
-                    </div>
+                    {(() => {
+                      const dpr =
+                        typeof window !== 'undefined'
+                          ? Math.max(1, window.devicePixelRatio || 1)
+                          : 1
+                      const css128 = getRetinaPhysicalCssSize(128, dpr)
+                      const css64 = getRetinaPhysicalCssSize(64, dpr)
+                      const css32 = getRetinaPhysicalCssSize(32, dpr)
+                      const crispCls = selectedProp.isPixelStyle ? 'pixel-crisp' : ''
+                      return (
+                        <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
+                          <div className="flex flex-wrap items-end gap-4">
+                            <div className="flex flex-col items-center gap-1">
+                              {step1Previews.s128 && (
+                                <img
+                                  src={step1Previews.s128}
+                                  alt="128px 实寸图标"
+                                  width={css128}
+                                  height={css128}
+                                  style={{ width: css128, height: css128 }}
+                                  className={`rounded border border-slate-800 ${crispCls}`}
+                                />
+                              )}
+                              <span className="font-mono text-[10px] text-slate-400">128px</span>
+                            </div>
+                            <div className="flex flex-col items-center gap-1">
+                              {step1Previews.s64 && (
+                                <img
+                                  src={step1Previews.s64}
+                                  alt="64px 实寸图标"
+                                  width={css64}
+                                  height={css64}
+                                  style={{ width: css64, height: css64 }}
+                                  className={`rounded border border-slate-800 ${crispCls}`}
+                                />
+                              )}
+                              <span className="font-mono text-[10px] text-slate-400">64px</span>
+                            </div>
+                            <div className="flex flex-col items-center gap-1">
+                              {step1Previews.s32 && (
+                                <img
+                                  src={step1Previews.s32}
+                                  alt="32px 实寸图标"
+                                  width={css32}
+                                  height={css32}
+                                  style={{ width: css32, height: css32 }}
+                                  className={`rounded border border-slate-800 ${crispCls}`}
+                                />
+                              )}
+                              <span className="font-mono text-[10px] text-slate-400">32px</span>
+                            </div>
+                            <div className="flex flex-col items-center gap-1 border-l border-slate-800 pl-3">
+                              {step1Previews.sil64 && (
+                                <img
+                                  src={step1Previews.sil64}
+                                  alt="64px 纯黑剪影测试"
+                                  width={css64}
+                                  height={css64}
+                                  style={{ width: css64, height: css64 }}
+                                  className={`rounded border border-slate-700 ${crispCls}`}
+                                />
+                              )}
+                              <span className="font-mono text-[10px] text-amber-300">纯黑剪影</span>
+                            </div>
+                          </div>
+                          {dpr > 1 && (
+                            <div className="text-[10px] text-slate-500">
+                              已按 {dpr}× 高分屏换算 1:1 真实物理像素（128/64/32px 零拉伸发糊）
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
 
                     {/* Quick Download Strip */}
                     {activeStep1ImageUrl && (
@@ -1685,11 +1747,13 @@ export function PropIconWorkshopStage({
                   <div className="space-y-3">
                     <div className="flex items-center gap-3 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
                       <img
-                        src={renderedGridUrls[inspectedItem.uid] || inspectedItem.imageUrl}
+                        src={inspectedPreviewUrl || inspectedItem.imageUrl}
                         alt={inspectedItem.name}
                         width={64}
                         height={64}
-                        className="h-16 w-16 shrink-0 rounded border border-slate-700"
+                        className={`h-16 w-16 shrink-0 rounded border border-slate-700 ${
+                          inspectedItem.pixelCrisp ? 'pixel-crisp' : ''
+                        }`}
                       />
                       <div className="min-w-0 space-y-1">
                         <div className="truncate text-xs font-semibold text-white">

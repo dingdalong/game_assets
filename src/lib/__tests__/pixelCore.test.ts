@@ -2669,7 +2669,27 @@ Frame Time: 0.1
     expect(variantPrompt).toContain('PIXEL-ALIGNED PROP / ICON STATE VARIANT')
     expect(variantPrompt).toContain('ZERO jumping or size drift')
 
-    // 2. Deterministic icon atlas layout packing (non-overlapping cells + 2px padding)
+    // 2. Deterministic icon atlas layout packing + Retina physical CSS size & alpha-safe unsharp mask
+    const { applyGentleIconUnsharpMask, getRetinaPhysicalCssSize } = await import('../iconExport')
+    expect(getRetinaPhysicalCssSize(128, 2)).toBe(64)
+    expect(getRetinaPhysicalCssSize(64, 2)).toBe(32)
+    expect(getRetinaPhysicalCssSize(32, 1)).toBe(32)
+
+    const sharpBuf = new Uint8ClampedArray(5 * 5 * 4)
+    for (let y = 1; y <= 3; y++) {
+      for (let x = 1; x <= 3; x++) {
+        const i = (y * 5 + x) * 4
+        const v = x === 2 && y === 2 ? 180 : 120
+        sharpBuf[i] = v
+        sharpBuf[i + 1] = v
+        sharpBuf[i + 2] = v
+        sharpBuf[i + 3] = 255
+      }
+    }
+    applyGentleIconUnsharpMask(sharpBuf, 5, 5, 0.35)
+    expect(sharpBuf[3]).toBe(0) // transparent outer border stays strictly untouched
+    expect(sharpBuf[(2 * 5 + 2) * 4]).toBeGreaterThan(180) // interior contrast boosted cleanly
+
     const layout = computeIconAtlasLayout(['potion', 'chest', 'key', 'shield', 'scroll'], 64, 2)
     expect(layout.cols).toBe(3)
     expect(layout.rows).toBe(2)

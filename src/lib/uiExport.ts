@@ -135,7 +135,7 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
  */
 export function getCroppedUiCanvas(
   imageUrl: string,
-  maxOutputDim = 512,
+  maxOutputDim = 1024,
   pixelCrisp = false
 ): Promise<CachedCroppedUi> {
   const key = `${imageUrl}|${maxOutputDim}|${pixelCrisp ? 1 : 0}`

@@ -39,6 +39,7 @@ import {
 import type { ModularStep } from './HeaderBar'
 import {
   downloadEquipmentIconPng,
+  getRetinaPhysicalCssSize,
   ICON_RARITY_FRAMES,
   renderEquipmentIconDataUrl,
   type IconExportSize,
@@ -189,6 +190,7 @@ export function ModularWorkshopStage({
   const [gallerySlotFilter, setGallerySlotFilter] = useState<ModularPartSlot | 'all'>('all')
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null)
   const [iconRarity, setIconRarity] = useState<IconRarityFrame>('rare')
+  const [iconZoomMode, setIconZoomMode] = useState<'physical_1x' | 'zoom_2x'>('physical_1x')
   const [iconPreviews, setIconPreviews] = useState<{
     s128: string | null
     s64: string | null
@@ -1224,16 +1226,54 @@ export function ModularWorkshopStage({
             )}
 
             {/* Real-Time Multi-Size RPG Inventory Icon Inspector ($0) */}
-            {selectedPart && (
+            {selectedPart && (() => {
+              const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1
+              const zoomMul = iconZoomMode === 'zoom_2x' ? 2 : 1
+              return (
               <div className="space-y-3 rounded-lg border border-cyan-500/25 bg-[#0D111A] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <PackageCheck className="h-4 w-4 text-cyan-300" aria-hidden="true" />
-                    <h3 className="text-xs font-semibold text-white">
-                      背包图标实寸体检 & 导出（本地 $0）— {selectedPart.name}
-                    </h3>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <PackageCheck className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+                      <h3 className="text-xs font-semibold text-white">
+                        背包图标实寸体检 & 导出（本地 $0）— {selectedPart.name}
+                      </h3>
+                    </div>
+                    {dpr > 1 && (
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        {iconZoomMode === 'physical_1x'
+                          ? `已按 ${dpr}× 高分屏换算 1:1 真实物理像素（零浏览器拉伸发糊），并启用渐进降采样锐化`
+                          : `当前为 2× 整数像素放大检视（近邻硬边无模糊），实际导出为标准 128/64/32 像素`}
+                      </p>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center rounded border border-slate-800 bg-[#111622] p-0.5">
+                      <button
+                        type="button"
+                        aria-pressed={iconZoomMode === 'physical_1x'}
+                        onClick={() => setIconZoomMode('physical_1x')}
+                        className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                          iconZoomMode === 'physical_1x'
+                            ? 'bg-emerald-500/20 text-emerald-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        1:1 物理实寸
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={iconZoomMode === 'zoom_2x'}
+                        onClick={() => setIconZoomMode('zoom_2x')}
+                        className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                          iconZoomMode === 'zoom_2x'
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        2× 像素检视
+                      </button>
+                    </div>
                     {ICON_RARITY_FRAMES.map((fr) => (
                       <button
                         key={fr.id}
@@ -1260,28 +1300,38 @@ export function ModularWorkshopStage({
                         { key: 's64', px: 64, label: '64×64 背包格' },
                         { key: 's32', px: 32, label: '32×32 快捷栏' },
                       ] as const
-                    ).map((item) => (
-                      <div key={item.key} className="flex flex-col items-center gap-1.5">
-                        <div
-                          className="flex items-center justify-center rounded-md border border-slate-800 p-1.5 pixel-checker-sm"
-                          title={`真实 1:1 CSS ${item.px}×${item.px} 像素`}
-                        >
-                          {iconPreviews[item.key] ? (
-                            <img
-                              src={iconPreviews[item.key]!}
-                              alt={`${selectedPart.name} ${item.px}px 图标`}
-                              width={item.px}
-                              height={item.px}
-                              style={{ width: item.px, height: item.px }}
-                              className={isPixelStyle ? 'pixel-crisp' : ''}
-                            />
-                          ) : (
-                            <div style={{ width: item.px, height: item.px }} className="bg-slate-900/50" />
-                          )}
+                    ).map((item) => {
+                      const cssPx = getRetinaPhysicalCssSize(item.px, dpr) * zoomMul
+                      const crispClass =
+                        isPixelStyle || iconZoomMode === 'zoom_2x' ? 'pixel-crisp' : ''
+                      return (
+                        <div key={item.key} className="flex flex-col items-center gap-1.5">
+                          <div
+                            className="flex items-center justify-center rounded-md border border-slate-800 p-1.5 pixel-checker-sm"
+                            title={`导出位图 ${item.px}×${item.px} 像素 · 屏幕渲染 ${cssPx}×${cssPx} CSS px（${
+                              iconZoomMode === 'physical_1x' ? '1:1 真实物理像素' : '2× 整数像素放大'
+                            }）`}
+                          >
+                            {iconPreviews[item.key] ? (
+                              <img
+                                src={iconPreviews[item.key]!}
+                                alt={`${selectedPart.name} ${item.px}px 图标`}
+                                width={cssPx}
+                                height={cssPx}
+                                style={{ width: cssPx, height: cssPx }}
+                                className={crispClass}
+                              />
+                            ) : (
+                              <div
+                                style={{ width: cssPx, height: cssPx }}
+                                className="bg-slate-900/50"
+                              />
+                            )}
+                          </div>
+                          <span className="font-mono text-[10px] text-slate-400">{item.label}</span>
                         </div>
-                        <span className="font-mono text-[10px] text-slate-400">{item.label}</span>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1299,7 +1349,8 @@ export function ModularWorkshopStage({
                   </div>
                 </div>
               </div>
-            )}
+              )
+            })()}
           </section>
         </div>
       )}

@@ -128,30 +128,159 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
+/**
+ * Pure helper: convert a target bitmap pixel dimension into exact 1:1 physical CSS pixels on HiDPI/Retina screens.
+ * Example: a 128x128 bitmap displayed at 64x64 CSS px on a 2x Retina display renders 1:1 physical pixels with zero blur.
+ */
+export function getRetinaPhysicalCssSize(pixelSize: number, dpr = 1): number {
+  const safeDpr = Math.max(1, Math.min(4, Number.isFinite(dpr) ? dpr : 1))
+  return Math.max(8, Math.round((pixelSize / safeDpr) * 100) / 100)
+}
+
+/**
+ * Pure helper: alpha-safe 3x3 unsharp mask (Photoshop "Bicubic Sharper" style) for downscaled HD-2D icons.
+ * Only blends opaque/semi-opaque neighbors (`alpha >= 32`) so transparent icon silhouettes never develop dark or bright halos.
+ */
+export function applyGentleIconUnsharpMask(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  amount: number
+): void {
+  if (amount <= 0.001 || width < 3 || height < 3) return
+  const src = new Uint8ClampedArray(rgba)
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4
+      const ca = src[idx + 3]
+      if (ca < 32) continue
+
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      let weightSum = 0
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nIdx = ((y + dy) * width + (x + dx)) * 4
+          const na = src[nIdx + 3]
+          if (na < 32) continue
+          const w = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1
+          sumR += src[nIdx] * w
+          sumG += src[nIdx + 1] * w
+          sumB += src[nIdx + 2] * w
+          weightSum += w
+        }
+      }
+      if (weightSum <= 0) continue
+      const blurR = sumR / weightSum
+      const blurG = sumG / weightSum
+      const blurB = sumB / weightSum
+
+      const r = Math.round(src[idx] + (src[idx] - blurR) * amount)
+      const g = Math.round(src[idx + 1] + (src[idx + 1] - blurG) * amount)
+      const b = Math.round(src[idx + 2] + (src[idx + 2] - blurB) * amount)
+      rgba[idx] = r < 0 ? 0 : r > 255 ? 255 : r
+      rgba[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+      rgba[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+    }
+  }
+}
+
+/**
+ * Progressive multi-step halving downscaler for crisp HD-2D icons.
+ * Avoids Canvas2D's muddy single-step 8x/16x reduction by halving iteratively until within 2x of target.
+ */
+function renderCroppedRegionHighQuality(params: {
+  source: HTMLImageElement | HTMLCanvasElement
+  sx: number
+  sy: number
+  sw: number
+  sh: number
+  dw: number
+  dh: number
+  pixelCrisp: boolean
+  sharpenAmount?: number
+}): HTMLCanvasElement {
+  const { source, sx, sy, sw, sh, dw, dh, pixelCrisp, sharpenAmount = 0 } = params
+  if (pixelCrisp) {
+    const out = document.createElement('canvas')
+    out.width = dw
+    out.height = dh
+    const ctx = out.getContext('2d')!
+    ctx.imageSmoothingEnabled = false
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh)
+    return out
+  }
+
+  // Step 1: Isolate exact tight crop region at native resolution (or at most 2x intermediate if huge)
+  let curW = Math.max(dw, Math.round(sw))
+  let curH = Math.max(dh, Math.round(sh))
+  let cur = document.createElement('canvas')
+  cur.width = curW
+  cur.height = curH
+  const initCtx = cur.getContext('2d')!
+  initCtx.imageSmoothingEnabled = true
+  initCtx.imageSmoothingQuality = 'high'
+  initCtx.drawImage(source, sx, sy, sw, sh, 0, 0, curW, curH)
+
+  // Step 2: Progressive halving whenever remaining ratio exceeds 2x
+  while (curW > dw * 2 || curH > dh * 2) {
+    const nextW = Math.max(dw, Math.round(curW / 2))
+    const nextH = Math.max(dh, Math.round(curH / 2))
+    const next = document.createElement('canvas')
+    next.width = nextW
+    next.height = nextH
+    const nCtx = next.getContext('2d')!
+    nCtx.imageSmoothingEnabled = true
+    nCtx.imageSmoothingQuality = 'high'
+    nCtx.drawImage(cur, 0, 0, curW, curH, 0, 0, nextW, nextH)
+    cur = next
+    curW = nextW
+    curH = nextH
+  }
+
+  // Step 3: Final exact pass to `(dw, dh)` + gentle alpha-safe micro-sharpen
+  if (curW !== dw || curH !== dh) {
+    const finalCanvas = document.createElement('canvas')
+    finalCanvas.width = dw
+    finalCanvas.height = dh
+    const fCtx = finalCanvas.getContext('2d', { willReadFrequently: sharpenAmount > 0 })!
+    fCtx.imageSmoothingEnabled = true
+    fCtx.imageSmoothingQuality = 'high'
+    fCtx.drawImage(cur, 0, 0, curW, curH, 0, 0, dw, dh)
+    cur = finalCanvas
+  }
+
+  if (sharpenAmount > 0 && dw >= 16 && dh >= 16) {
+    const ctx = cur.getContext('2d', { willReadFrequently: true })!
+    const imgData = ctx.getImageData(0, 0, dw, dh)
+    applyGentleIconUnsharpMask(imgData.data, dw, dh, sharpenAmount)
+    ctx.putImageData(imgData, 0, 0)
+  }
+
+  return cur
+}
+
 interface CachedIconSource {
-  canvas: HTMLCanvasElement
-  bounds: AlphaBounds
+  img: HTMLImageElement
+  nativeWidth: number
+  nativeHeight: number
+  nativeBounds: AlphaBounds
 }
 
 const MAX_ICON_SOURCE_CACHE = 48
 const iconSourceCache = new Map<string, Promise<CachedIconSource>>()
 
 /**
- * Decode & compute tight alpha bounds ONCE per `(imageUrl, maxScanDim)` and cache the cropped
- * working canvas. Concurrent `Promise.all([128, 64, 32])` calls share a single decode + scan,
- * and preview sizes (`<= 256px`) scan at `<= 256×256` (16× fewer pixels than 1024×1024).
+ * Decode ONCE per `imageUrl`, measure tight alpha bounds on a fast 256px scan, and map those bounds
+ * back onto the full native `HTMLImageElement` resolution so every size (`32/64/128/256/1024px`)
+ * downsamples directly from crisp native pixels with zero double-resampling blur!
  */
-function getCachedIconSource(
-  imageUrl: string,
-  maxScanDim: number,
-  pixelCrisp: boolean
-): Promise<CachedIconSource> {
-  const key = `${imageUrl}|${maxScanDim}|${pixelCrisp ? 1 : 0}`
-  const existing = iconSourceCache.get(key)
+function getCachedIconSource(imageUrl: string): Promise<CachedIconSource> {
+  const existing = iconSourceCache.get(imageUrl)
   if (existing) {
-    // Refresh LRU order
-    iconSourceCache.delete(key)
-    iconSourceCache.set(key, existing)
+    iconSourceCache.delete(imageUrl)
+    iconSourceCache.set(imageUrl, existing)
     return existing
   }
 
@@ -159,26 +288,48 @@ function getCachedIconSource(
     .then((img) => {
       const natW = img.naturalWidth || img.width
       const natH = img.naturalHeight || img.height
-      const scale = maxScanDim > 0 && Math.max(natW, natH) > maxScanDim ? maxScanDim / Math.max(natW, natH) : 1
-      const w = Math.max(1, Math.round(natW * scale))
-      const h = Math.max(1, Math.round(natH * scale))
-      const srcCanvas = document.createElement('canvas')
-      srcCanvas.width = w
-      srcCanvas.height = h
-      const sCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!
-      sCtx.imageSmoothingEnabled = !pixelCrisp
-      if (!pixelCrisp) sCtx.imageSmoothingQuality = 'high'
-      sCtx.drawImage(img, 0, 0, w, h)
-      const imgData = sCtx.getImageData(0, 0, w, h)
-      const bounds = computeTightAlphaBounds(imgData.data, w, h)
-      return { canvas: srcCanvas, bounds }
+      const maxDim = Math.max(natW, natH)
+      const scanScale = maxDim > 256 ? 256 / maxDim : 1
+      const sw = Math.max(1, Math.round(natW * scanScale))
+      const sh = Math.max(1, Math.round(natH * scanScale))
+      const scanCanvas = document.createElement('canvas')
+      scanCanvas.width = sw
+      scanCanvas.height = sh
+      const sCtx = scanCanvas.getContext('2d', { willReadFrequently: true })!
+      sCtx.imageSmoothingEnabled = true
+      sCtx.imageSmoothingQuality = 'medium'
+      sCtx.drawImage(img, 0, 0, sw, sh)
+      const imgData = sCtx.getImageData(0, 0, sw, sh)
+      const scanBounds = computeTightAlphaBounds(imgData.data, sw, sh)
+
+      const invX = natW / sw
+      const invY = natH / sh
+      const pad = scanScale < 1 ? Math.ceil(invX) : 0
+      const minX = Math.max(0, Math.floor(scanBounds.minX * invX) - pad)
+      const minY = Math.max(0, Math.floor(scanBounds.minY * invY) - pad)
+      const maxX = Math.min(natW - 1, Math.ceil((scanBounds.maxX + 1) * invX) - 1 + pad)
+      const maxY = Math.min(natH - 1, Math.ceil((scanBounds.maxY + 1) * invY) - 1 + pad)
+
+      return {
+        img,
+        nativeWidth: natW,
+        nativeHeight: natH,
+        nativeBounds: {
+          minX,
+          minY,
+          maxX,
+          maxY,
+          width: Math.max(1, maxX - minX + 1),
+          height: Math.max(1, maxY - minY + 1),
+        },
+      }
     })
     .catch((err) => {
-      iconSourceCache.delete(key)
+      iconSourceCache.delete(imageUrl)
       throw err
     })
 
-  iconSourceCache.set(key, task)
+  iconSourceCache.set(imageUrl, task)
   if (iconSourceCache.size > MAX_ICON_SOURCE_CACHE) {
     const oldestKey = iconSourceCache.keys().next().value
     if (oldestKey !== undefined) iconSourceCache.delete(oldestKey)
@@ -343,10 +494,10 @@ export async function renderEquipmentIconCanvas(params: RenderIconParams): Promi
     silhouetteMode = false,
   } = params
 
-  // Preview sizes (`32/64/128/256`) share a single cached 256px scan (16× fewer pixels than 1024px);
-  // full 1024px download exports preserve full native resolution.
-  const scanMaxDim = size <= 256 ? 256 : 0
-  const { canvas: srcCanvas, bounds } = await getCachedIconSource(imageUrl, scanMaxDim, pixelCrisp)
+  const { img, nativeWidth, nativeHeight, nativeBounds: bounds } = await getCachedIconSource(
+    imageUrl
+  )
+  const sharpenAmount = pixelCrisp ? 0 : size <= 64 ? 0.34 : size <= 128 ? 0.26 : size <= 256 ? 0.16 : 0
 
   const out = document.createElement('canvas')
   out.width = size
@@ -372,7 +523,17 @@ export async function renderEquipmentIconCanvas(params: RenderIconParams): Promi
 
     if (fullBleed) {
       // For opaque full-bleed skill icons, threshold luminance to inspect dominant bright focal shape
-      sctx.drawImage(srcCanvas, 0, 0, size, size)
+      const crispFull = renderCroppedRegionHighQuality({
+        source: img,
+        sx: 0,
+        sy: 0,
+        sw: nativeWidth,
+        sh: nativeHeight,
+        dw: size,
+        dh: size,
+        pixelCrisp,
+      })
+      sctx.drawImage(crispFull, 0, 0)
       const data = sctx.getImageData(0, 0, size, size)
       const px = data.data
       for (let i = 0; i < px.length; i += 4) {
@@ -392,17 +553,17 @@ export async function renderEquipmentIconCanvas(params: RenderIconParams): Promi
       ctx.restore()
     } else {
       const rect = computeCenteredSquareIconRect(bounds, size, paddingRatio)
-      sctx.drawImage(
-        srcCanvas,
-        bounds.minX,
-        bounds.minY,
-        bounds.width,
-        bounds.height,
-        rect.dx,
-        rect.dy,
-        rect.dw,
-        rect.dh
-      )
+      const crispCrop = renderCroppedRegionHighQuality({
+        source: img,
+        sx: bounds.minX,
+        sy: bounds.minY,
+        sw: bounds.width,
+        sh: bounds.height,
+        dw: rect.dw,
+        dh: rect.dh,
+        pixelCrisp,
+      })
+      sctx.drawImage(crispCrop, rect.dx, rect.dy)
       sctx.globalCompositeOperation = 'source-in'
       sctx.fillStyle = '#0B0E14'
       sctx.fillRect(0, 0, size, size)
@@ -425,26 +586,36 @@ export async function renderEquipmentIconCanvas(params: RenderIconParams): Promi
     ctx.beginPath()
     ctx.roundRect(1, 1, size - 2, size - 2, radius)
     ctx.clip()
-    const iw = srcCanvas.width
-    const ih = srcCanvas.height
-    const scale = Math.max(size / Math.max(1, iw), size / Math.max(1, ih))
-    const dw = Math.round(iw * scale)
-    const dh = Math.round(ih * scale)
-    ctx.drawImage(srcCanvas, Math.round((size - dw) / 2), Math.round((size - dh) / 2), dw, dh)
+    const scale = Math.max(size / Math.max(1, nativeWidth), size / Math.max(1, nativeHeight))
+    const dw = Math.max(1, Math.round(nativeWidth * scale))
+    const dh = Math.max(1, Math.round(nativeHeight * scale))
+    const crispFull = renderCroppedRegionHighQuality({
+      source: img,
+      sx: 0,
+      sy: 0,
+      sw: nativeWidth,
+      sh: nativeHeight,
+      dw,
+      dh,
+      pixelCrisp,
+      sharpenAmount,
+    })
+    ctx.drawImage(crispFull, Math.round((size - dw) / 2), Math.round((size - dh) / 2))
     ctx.restore()
   } else {
     const rect = computeCenteredSquareIconRect(bounds, size, paddingRatio)
-    ctx.drawImage(
-      srcCanvas,
-      bounds.minX,
-      bounds.minY,
-      bounds.width,
-      bounds.height,
-      rect.dx,
-      rect.dy,
-      rect.dw,
-      rect.dh
-    )
+    const crispCrop = renderCroppedRegionHighQuality({
+      source: img,
+      sx: bounds.minX,
+      sy: bounds.minY,
+      sw: bounds.width,
+      sh: bounds.height,
+      dw: rect.dw,
+      dh: rect.dh,
+      pixelCrisp,
+      sharpenAmount,
+    })
+    ctx.drawImage(crispCrop, rect.dx, rect.dy)
   }
 
   if (frameMeta && frameMeta.id !== 'none') {

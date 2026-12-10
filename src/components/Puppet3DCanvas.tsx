@@ -447,5 +447,17 @@ export function Puppet3DCanvas({
     return () => cancelAnimationFrame(rafId)
   }, [clip, direction, perspective, renderStyle, yawOffsetDeg, loopMode, playing, speed, autoTurntable])
 
-  return <canvas ref={canvasRef} width={width} height={height} className={className} />
+  const dpr =
+    typeof window !== 'undefined'
+      ? Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1)))
+      : 1
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={Math.round(width * dpr)}
+      height={Math.round(height * dpr)}
+      className={className}
+    />
+  )
 }

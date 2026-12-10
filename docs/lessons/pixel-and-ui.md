@@ -52,8 +52,12 @@ Verified · Seen: 1× (2026-12-08)
 
 <a id="l-013"></a>
 
-### L-013 高分屏（Retina）`<canvas>` 预览必须按 `devicePixelRatio` 同时换算画布物理分辨率与 `1:1` CSS 尺寸，像素风放大须吸附物理整数倍
+### L-013 高分屏（Retina）所有 `<canvas>` 与本地缩图 `<img>` 必须满足 `物理像素 >= CSS × dpr`（或按 `px / dpr` 显示 `1:1` 实寸），禁止小图直接被 CSS 拉大发糊
 
-在 macOS Retina（`devicePixelRatio = 2`）屏幕上，CSS `128px` 实际占 `256×256` 物理像素：若 `<canvas>` 未乘 `dpr` 建底图，高清 2D 图（甚至 `512px`）会先被压扁再放大发糊；反之若只给画布乘了 `dpr` 却仍用 CSS `targetSize` 当「1:1 实寸」，实际仍在暗中放大 `2×` 发虚；而像素风按小数倍缩放（如 `288/64=4.5`、`136/96=1.42`）会产生大小像素不均（mixels）。所有精灵预览 `<canvas>`（第 1 步定妆、第 2 步罗盘、第 3 步舞台与缩略图/总表）统一用 `Math.round(displayCss * dpr)` 建物理画布，高清 2D 默认按 `targetSize / dpr` 显示真实 1:1 物理像素（不超 1:1 拉伸），像素风放大时按 `Math.floor(rawScale)` 吸附物理整数倍并支持切 1:1，改动后需在 2× Retina 浏览器实测 `canvas.width === targetSize` 且 CSS 宽高为 `targetSize / dpr`。 [PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [ConceptStage.tsx](../../src/components/ConceptStage.tsx) · [TurnaroundStage.tsx](../../src/components/TurnaroundStage.tsx) · [AnimationStudioStage.tsx](../../src/components/AnimationStudioStage.tsx)
+在 macOS Retina（`devicePixelRatio = 2`）屏幕上，CSS `128px` 实际占 `256×256` 物理像素：只要 `<canvas>` 未乘 `dpr` 建底图（例如 3D 素模画布 `Puppet3DCanvas`），或直接把本地 Canvas 产出的 `32/64/128px` PNG Data URL 塞进同等 CSS 宽高的 `<img>`（例如「体模与装扮」背包图标体检、「道具与图标」实寸预览与聚焦卡片），或把 UI 9-Slice 缓存裁切上限压死在 `512px` 后拉宽到 `1120px` 物理宽，浏览器就会暗中双线性放大导致画面与矢量边框一起发虚；同时 `1024px` 缩至小图标必须由原图渐进折半降采样并配透明安全微锐化，避免二次有损缩放发闷。强制铁律：
+1. 所有 `<canvas>` 一律按 `Math.round(logicalSize * dpr)` 建物理画布；
+2. 所有展示固定导出分辨率位图（如 `128/64/32px` 图标）的 `<img>` 默认按 `getRetinaPhysicalCssSize(px, dpr)` 显示真实 `1:1` 物理像素，放大检视必须切 `pixel-crisp` 整数倍；
+3. 模拟固定 CSS 槽位（如 `64px` RPG 背包格/聚焦体检框）的高清 `<img>` 必须按 `slotCss * dpr`（如 `128px`）出图，严禁拿 `32px/64px` 缩略图拉伸填充更大预览框。
+[PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [ModularWorkshopStage.tsx](../../src/components/ModularWorkshopStage.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
 
-Verified · Seen: 1× (2026-12-10)
+Verified · Seen: 2× (2026-12-10)
