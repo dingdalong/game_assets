@@ -5,12 +5,14 @@ import {
   ChevronUp,
   ImagePlus,
   Loader2,
+  Lock,
   MessageSquarePlus,
   Palette,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Users,
   Wand2,
 } from 'lucide-react'
 import {
@@ -19,6 +21,7 @@ import {
   formatBytesApprox,
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
+  getStyleMediumMeta,
   HD_2D_ART_STYLES,
   normalizeHexColor,
   PERSPECTIVE_LABELS_ZH,
@@ -31,7 +34,10 @@ import {
   type PerspectiveMode,
   type PixelArtStyle,
   type PixelProcessConfig,
+  type SavedProjectSummary,
   type SpriteSize,
+  type StylePack,
+  type StylePackSummary,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
@@ -60,6 +66,13 @@ interface ConceptStageProps {
   onGenerateMaster: (presetId?: string) => Promise<void>
   onEditMaster: (instruction: string) => Promise<void>
   onNextStage: () => void
+  stylePacks?: StylePackSummary[]
+  boundStylePack?: StylePack | null
+  onBindStylePack?: (stylePackId: string | null) => void
+  onExtractStyleFromCurrentMaster?: () => void
+  onOpenStyleLab?: (stylePackId?: string | null) => void
+  savedProjects?: SavedProjectSummary[]
+  activeProjectId?: string | null
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -106,8 +119,16 @@ export function ConceptStage({
   onGenerateMaster,
   onEditMaster,
   onNextStage,
+  stylePacks = [],
+  boundStylePack = null,
+  onBindStylePack,
+  onExtractStyleFromCurrentMaster,
+  onOpenStyleLab,
+  savedProjects = [],
+  activeProjectId = null,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
+  const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
   const [previewZoom, setPreviewZoom] = useState<'actual' | 'fit'>(() =>
     smooth ? 'actual' : 'fit'
   )
@@ -146,6 +167,31 @@ export function ConceptStage({
   const previewPhysicalPx = Math.round(previewDisplaySize * deviceDpr)
   const previewScaleRatio =
     processedMaster && processedMaster.width > 0 ? previewPhysicalPx / processedMaster.width : 1
+
+  // Sibling characters / style neutral anchor for instant $0 side-by-side Lineup Check
+  const lineupPeers: { id: string; name: string; tag: string; imageUrl: string }[] = []
+  if (boundStylePack?.benchmarks.neutral_char?.imageUrl) {
+    lineupPeers.push({
+      id: '__style_neutral__',
+      name: '风格中立标杆',
+      tag: boundStylePack.name,
+      imageUrl: boundStylePack.benchmarks.neutral_char.imageUrl,
+    })
+  }
+  const sameStyleProjects = boundStylePack
+    ? savedProjects.filter((p) => p.id !== activeProjectId && p.stylePackId === boundStylePack.id)
+    : savedProjects.filter((p) => p.id !== activeProjectId).slice(0, 3)
+  for (const p of sameStyleProjects) {
+    const url = p.masterUrl || p.previewUrl
+    if (url) {
+      lineupPeers.push({
+        id: p.id,
+        name: p.name,
+        tag: boundStylePack ? '同风格角色' : '已有角色',
+        imageUrl: url,
+      })
+    }
+  }
 
   const handleUploadRef = (file: File | undefined) => {
     if (!file) return
@@ -212,6 +258,85 @@ export function ConceptStage({
               : '左侧参数只控制 AI 生图底片，仅在点击生成/微调时计费；右侧可随时 $0 实时调后期尺寸。'}
           </p>
         </div>
+
+        {/* Game-Wide Style Pack Binding Bar (Phase 1: Cross-Character Consistency) */}
+        {onBindStylePack && (
+          <div
+            className={`space-y-2 rounded-lg border p-3 ${
+              boundStylePack
+                ? 'border-amber-500/35 bg-amber-950/15'
+                : 'border-slate-800 bg-[#0D111A]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Palette
+                  className={`h-3.5 w-3.5 ${boundStylePack ? 'text-amber-300' : 'text-slate-400'}`}
+                  aria-hidden="true"
+                />
+                <label htmlFor="concept-style-pack" className={boundStylePack ? 'text-amber-200' : 'text-slate-300'}>
+                  游戏风格包
+                </label>
+                {boundStylePack && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                    画法已统一
+                  </span>
+                )}
+              </div>
+
+              {rawMasterDataUrl && onExtractStyleFromCurrentMaster && !demoMode && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onExtractStyleFromCurrentMaster}
+                  title="把当前正面定妆图送入风格实验室反推纯画法（自动剥离当前角色内容），设为全游戏标杆风格"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 disabled:opacity-45"
+                >
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  <span>从当前角色反推新建风格包</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                id="concept-style-pack"
+                disabled={busy}
+                value={config.stylePackId || ''}
+                onChange={(e) => onBindStylePack(e.target.value || null)}
+                className="min-w-[160px] flex-1 cursor-pointer rounded-md border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-amber-400 disabled:opacity-50"
+              >
+                <option value="">自由风格模式（单角色独立画风）</option>
+                {stylePacks.map((sp) => (
+                  <option key={sp.id} value={sp.id}>
+                    {sp.name} ({sp.status === 'locked' ? '已锁定' : '草稿'}
+                    {sp.hasNeutralAnchor ? ' · 含中立锚点' : ''})
+                  </option>
+                ))}
+              </select>
+
+              {onOpenStyleLab && (
+                <button
+                  type="button"
+                  onClick={() => onOpenStyleLab(config.stylePackId || null)}
+                  className="shrink-0 cursor-pointer rounded-md border border-slate-700 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-amber-400/50 hover:text-amber-200"
+                >
+                  {boundStylePack ? '查看规则 →' : '去风格实验室 →'}
+                </button>
+              )}
+            </div>
+
+            {boundStylePack && (
+              <p className="font-mono text-[10px] leading-relaxed text-slate-300">
+                继承：{getStyleMediumMeta(boundStylePack.fusion.primaryMedium).label} ·{' '}
+                {PERSPECTIVE_LABELS_ZH[boundStylePack.techSpecs.perspective].split(' ')[0]} ·{' '}
+                {boundStylePack.techSpecs.defaultSpriteSize}px
+                {boundStylePack.benchmarks.neutral_char ? ' · 自动附带中立画风锚点图' : ' · 建议先在风格实验室生成中立锚点'}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Compact 2x2 Showcase Presets (replaces double nested tier blocks) */}
         <div className="space-y-2">
@@ -286,6 +411,22 @@ export function ConceptStage({
             className="w-full resize-none rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-2.5 text-xs leading-relaxed text-slate-100 placeholder-slate-500 transition-colors duration-150 focus:border-cyan-400"
           />
 
+          {boundStylePack && (
+            <div className="space-y-1">
+              <label htmlFor="char-palette-pref" className="text-[11px] font-medium text-amber-200/90">
+                本角色专属配色倾向（选填 · 60-30-10，区别于其他角色）
+              </label>
+              <input
+                id="char-palette-pref"
+                type="text"
+                value={config.palettePreference || ''}
+                onChange={(e) => onConfigChange({ ...config, palettePreference: e.target.value })}
+                placeholder="例：墨黑长袍为主、深靛蓝护肩、亮翠绿法杖点缀（同画风下凸显本角色个性）"
+                className="w-full rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus-visible:border-amber-400"
+              />
+            </div>
+          )}
+
           {/* Compact Reference Image Row (only expands when an image is attached) */}
           <input
             ref={fileRef}
@@ -343,7 +484,41 @@ export function ConceptStage({
           )}
         </div>
 
-        {/* AI Generation Art Tier (Strictly 2 Modes: HD 2D vs Pixel Art) + Generation-Only Specs */}
+        {/* AI Generation Art Tier — Locked cleanly to StylePack when bound, or editable in Free Mode */}
+        {boundStylePack ? (
+          <div className="space-y-2 border-t border-slate-800/80 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
+                <Lock className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                <span>画质 / 画风 / 视角由风格包统一锁定</span>
+              </span>
+              {onImageSizeChange && (
+                <div
+                  role="group"
+                  aria-label="AI 出图分辨率"
+                  className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
+                >
+                  {(['1K', '2K', '4K'] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={imageSize === sz}
+                      onClick={() => onImageSizeChange(sz)}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-mono font-medium transition-colors ${
+                        imageSize === sz
+                          ? 'bg-cyan-500/20 text-cyan-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="space-y-2.5 border-t border-slate-800/80 pt-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -654,6 +829,7 @@ export function ConceptStage({
             )}
           </div>
         </div>
+        )}
 
         {/* Primary Generation CTA — always above the fold */}
         <button
@@ -708,6 +884,41 @@ export function ConceptStage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {hasMaster && lineupPeers.length > 0 && (
+                <div
+                  role="group"
+                  aria-label="定妆预览视图"
+                  className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={stageLayoutMode === 'single'}
+                    onClick={() => setStageLayoutMode('single')}
+                    className={`cursor-pointer rounded-md px-2 py-1 font-medium transition-colors ${
+                      stageLayoutMode === 'single'
+                        ? 'bg-cyan-500/18 text-cyan-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    单人
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={stageLayoutMode === 'lineup'}
+                    onClick={() => setStageLayoutMode('lineup')}
+                    title="把本角色与同风格其他角色/中立标杆并排摆在同一脚底基线上验收身高与画风 ($0)"
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
+                      stageLayoutMode === 'lineup'
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Users className="h-3 w-3" aria-hidden="true" />
+                    <span>合影 ({lineupPeers.length + 1})</span>
+                  </button>
+                </div>
+              )}
+
               {onOpenBibleModal && (
                 <button
                   type="button"
@@ -752,7 +963,49 @@ export function ConceptStage({
 
           {/* Canvas Preview Stage */}
           <div className="relative flex min-h-[320px] items-center justify-center rounded-lg border border-slate-800 pixel-checker p-6">
-            {hasMaster ? (
+            {hasMaster && stageLayoutMode === 'lineup' && lineupPeers.length > 0 ? (
+              <div className="relative flex w-full flex-col items-center gap-3">
+                <div className="relative flex w-full items-end justify-center gap-5 overflow-x-auto px-4 pt-6 pb-6">
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-6 border-b border-dashed border-cyan-400/50"
+                  />
+                  {/* Current Character Highlighted */}
+                  <div className="relative flex shrink-0 flex-col items-center">
+                    {rawMasterDataUrl && (
+                      <img
+                        src={rawMasterDataUrl}
+                        alt={bible?.name || '当前角色'}
+                        className={`h-44 w-44 object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] ${
+                          !smooth ? 'pixel-crisp' : ''
+                        }`}
+                      />
+                    )}
+                    <span className="mt-1.5 rounded border border-cyan-400/50 bg-cyan-950/85 px-2 py-0.5 text-[11px] font-semibold text-cyan-200">
+                      {bible?.name || '当前角色'}（本次）
+                    </span>
+                  </div>
+
+                  {lineupPeers.map((peer) => (
+                    <div key={peer.id} className="relative flex shrink-0 flex-col items-center">
+                      <img
+                        src={peer.imageUrl}
+                        alt={peer.name}
+                        className={`h-44 w-44 object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)] ${
+                          !smooth ? 'pixel-crisp' : ''
+                        }`}
+                      />
+                      <span className="mt-1.5 max-w-[120px] truncate rounded border border-slate-700 bg-slate-950/85 px-2 py-0.5 text-[11px] text-slate-300">
+                        {peer.name}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  同屏排队合影（本地 $0）：对比头身比例、外描边粗细、光影方向与对比度是否像同一款游戏
+                </p>
+              </div>
+            ) : hasMaster ? (
               <div className="flex flex-col items-center gap-3">
                 {viewMode === 'pixel' && processedMaster ? (
                   <>

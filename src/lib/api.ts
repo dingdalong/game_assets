@@ -15,6 +15,17 @@ import type {
   SavedProjectSummary,
   StudioStatusResponse,
   StudioWorkspaceConfig,
+  StyleArtRoute,
+  StyleBenchmarkMode,
+  StyleBenchmarkResult,
+  StyleBenchmarkSlot,
+  StyleBible,
+  StyleExtractResult,
+  StyleFusionSpec,
+  StylePack,
+  StylePackStatus,
+  StylePackSummary,
+  StyleTechSpecs,
   SyncExportFilePayload,
   SyncExportResult,
   TurnaroundResult,
@@ -422,4 +433,90 @@ export async function apiSyncExportToDisk(params: {
   files: SyncExportFilePayload[]
 }): Promise<SyncExportResult> {
   return postJson<SyncExportResult>('/api/sync-export', params)
+}
+
+// --- Game-Wide Art Style Pack APIs ---
+export async function apiListStylePacks(): Promise<StylePackSummary[]> {
+  const data = await requestJson<{ stylePacks: StylePackSummary[] }>('/api/style-packs', 'GET')
+  return data.stylePacks
+}
+
+export async function apiLoadStylePack(id: string): Promise<StylePack> {
+  const data = await requestJson<{ pack: StylePack }>(
+    `/api/style-packs/${encodeURIComponent(id)}`,
+    'GET'
+  )
+  return data.pack
+}
+
+export async function apiCreateStylePack(params: {
+  id?: string
+  name: string
+  status?: StylePackStatus
+  fusion?: StyleFusionSpec
+  techSpecs?: StyleTechSpecs
+  bible?: StyleBible
+  sourceSummary?: string
+}): Promise<StylePack> {
+  const data = await postJson<{ pack: StylePack }>('/api/style-packs', params)
+  return data.pack
+}
+
+export async function apiUpdateStylePack(
+  id: string,
+  patch: Partial<{
+    name: string
+    status: StylePackStatus
+    fusion: StyleFusionSpec
+    techSpecs: StyleTechSpecs
+    bible: StyleBible
+    sourceSummary: string
+  }>
+): Promise<StylePack> {
+  const data = await requestJson<{ pack: StylePack }>(
+    `/api/style-packs/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.pack
+}
+
+export async function apiDeleteStylePack(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/style-packs/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiExtractStyle(params: {
+  referenceImages?: string[]
+  projectId?: string
+  fusionNote?: string
+  preferredArtRoute?: StyleArtRoute
+  models?: Partial<ModelSettings>
+}): Promise<StyleExtractResult> {
+  return postJson<StyleExtractResult>('/api/style/extract', params)
+}
+
+export async function apiRefineStylePack(
+  id: string,
+  params: { instruction: string; models?: Partial<ModelSettings> }
+): Promise<{ pack: StylePack; estimatedCostUsd: number }> {
+  return postJson<{ pack: StylePack; estimatedCostUsd: number }>(
+    `/api/style-packs/${encodeURIComponent(id)}/refine`,
+    params
+  )
+}
+
+export async function apiRunStyleBenchmark(
+  id: string,
+  params: {
+    mode: StyleBenchmarkMode
+    customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
+    sourceRefDataUrl?: string | null
+    reuseExistingNeutral?: boolean
+    models?: Partial<ModelSettings>
+  }
+): Promise<StyleBenchmarkResult> {
+  return postJson<StyleBenchmarkResult>(
+    `/api/style-packs/${encodeURIComponent(id)}/benchmark`,
+    params
+  )
 }

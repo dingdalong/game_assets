@@ -5,7 +5,9 @@ import {
   type ChromaKeyColor,
   type ModelSettings,
   type QAFrameReport,
+  type StylePack,
 } from '../../shared/types.js'
+import { buildStyleGrammarPromptBlock } from './styleDirector.js'
 import {
   createGeminiClient,
   extractTextFromInteraction,
@@ -119,13 +121,14 @@ const CHARACTER_BIBLE_SCHEMA = {
 export async function buildCharacterBible(
   config: CharacterConfig,
   settings: ModelSettings,
-  masterImageDataUrl?: string | null
+  masterImageDataUrl?: string | null,
+  stylePack?: StylePack | null
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
 
-  const isHd2dArt = config.sourceRenderMode === 'hd_2d_art'
-  const isHdCel = config.sourceRenderMode === 'hd_cel'
-  const isHdPixel = config.spriteSize >= 64
+  const isHd2dArt = (stylePack?.techSpecs.sourceRenderMode ?? config.sourceRenderMode) === 'hd_2d_art'
+  const isHdCel = (stylePack?.techSpecs.sourceRenderMode ?? config.sourceRenderMode) === 'hd_cel'
+  const isHdPixel = (stylePack?.techSpecs.defaultSpriteSize ?? config.spriteSize) >= 64
   const densityNote = isHd2dArt
     ? `Source Render Mode: HIGH-RESOLUTION NON-PIXEL 2D GAME SPRITE ART (target ${config.spriteSize}x${config.spriteSize} smooth anti-aliased RGBA PNG — NO pixel art, NO pixel blocks, NO retro quantization!). Preserve rich expressive facial features, smooth crisp lineart or painterly brushwork matching the chosen theme, clean readable outer silhouette for transparent-background compositing, and ZERO ground shadows or background haze.`
     : isHdCel
@@ -140,12 +143,19 @@ export async function buildCharacterBible(
       ? 'Principal 2D Cel-Shaded Game Character Art Director designing a clean anime sprite optimized for crisp pixel downsampling'
       : 'Principal Pixel Art Director designing a game-ready 8-directional character sprite'
 
+  const styleSection = stylePack
+    ? `${buildStyleGrammarPromptBlock(stylePack, 'character')}${
+        config.palettePreference?.trim()
+          ? `\n- Character-Specific Local Color Identity (60-30-10): """${config.palettePreference.trim()}""" (use this distinct palette for this specific character while obeying the global shadow temperature & contrast discipline above!).`
+          : '\n- Character-Specific Local Color Identity: Design a distinctive, memorable 60-30-10 color palette unique to THIS character while obeying the global shadow temperature & contrast discipline above.'
+      }`
+    : `- Art Style Theme: ${STYLE_LABELS[config.style]}\n- Camera Perspective: ${PERSPECTIVE_LABELS[config.perspective]}`
+
   const directive = `You are a ${artRole}.
 Convert the user's request into a strict, locked Character Bible JSON so an image generation model can reproduce the EXACT same character across all 8 compass angles and walk animation frames without drift.
 
 Target specifications:
-- Art Style Theme: ${STYLE_LABELS[config.style]}
-- Camera Perspective: ${PERSPECTIVE_LABELS[config.perspective]}
+${styleSection}
 - ${densityNote}
 - User Description: """${config.prompt}"""
 

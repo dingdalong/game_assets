@@ -9,6 +9,7 @@ import {
   type MasterConceptResult,
   type ModelSettings,
   type SourceRenderMode,
+  type StylePack,
   type TurnaroundResult,
   type WalkStripResult,
 } from '../../shared/types.js'
@@ -18,6 +19,10 @@ import {
   getStylePromptText,
   syncBibleFromBackImage,
 } from './characterDirector.js'
+import {
+  buildStyleGrammarPromptBlock,
+  buildStyleOnlyReferenceInstruction,
+} from './styleDirector.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -94,81 +99,105 @@ function getMediumNoun(renderMode: SourceRenderMode): string {
   return 'pixel art game character sprite'
 }
 
+export interface StylePackGenerationContext {
+  pack: StylePack
+  /** Neutral style-only character anchor PNG from styles/<id>/benchmarks/neutral_char.png */
+  anchorDataUrl?: string | null
+}
+
 export async function generateMasterConcept(
   config: CharacterConfig,
   bible: CharacterBible,
-  settings: ModelSettings
+  settings: ModelSettings,
+  styleContext?: StylePackGenerationContext | null
 ): Promise<MasterConceptResult> {
   const ai = createGeminiClient()
   const chromaHex = bible.recommendedChromaHex
+  const activeStylePack = styleContext?.pack || null
   const styleDesc = getStylePromptText(config.style)
-  const perspDesc = getPerspectivePromptText(config.perspective)
-  const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
+  const effectivePerspective = activeStylePack?.techSpecs.perspective || config.perspective
+  const perspDesc = getPerspectivePromptText(effectivePerspective)
+  const renderMode: SourceRenderMode =
+    activeStylePack?.techSpecs.sourceRenderMode || config.sourceRenderMode || 'native_pixel'
   const mediumNoun = getMediumNoun(renderMode)
 
   const handProps = inferHandPropsFromBible(bible)
   const front3dPoseBase64 = renderTurnaroundMannequinProxyBase64({
     direction: 'S',
-    perspective: config.perspective,
+    perspective: effectivePerspective,
     size: 384,
     rightProp: handProps.rightProp,
     leftProp: handProps.leftProp,
   })
 
+  const styleBlock = activeStylePack
+    ? buildStyleGrammarPromptBlock(activeStylePack, 'character')
+    : `STYLE & CAMERA:\n- Visual Theme: ${styleDesc}\n- Perspective: ${perspDesc}\n- ${buildDensityRule(config.spriteSize, renderMode)}`
+
   const prompt = `Create ONE single full-body ${mediumNoun} standing in a strict 0-degree orthographic front-facing neutral turnaround idle pose, ${DIRECTION_ANGLES_EN.S}.
 
-CHARACTER DESIGN:
+CHARACTER DESIGN (UNIQUE SUBJECT & LOCAL PALETTE):
 - Character: ${bible.englishPrompt}
 - Outfit & Back/Side Details: ${bible.outfitDetails}
 - Accessories / Gear: ${bible.accessoriesAndWeapons}
 - Proportions: ${bible.proportionsNote}
-- Locked Palette Hex Reference: ${bible.colorPalette.join(', ')}
+- Locked Character Palette Hex Reference: ${bible.colorPalette.join(', ')}${
+    config.palettePreference?.trim()
+      ? `\n- Signature Character Color Emphasis: ${config.palettePreference.trim()}`
+      : ''
+  }
 
 STANDARD TURNAROUND MASTER POSE (CRITICAL — DO NOT DRAW AN ANGLED 3/4 STANCE!):
 - Match the EXACT dead-straight 0-degree front-facing body orientation, level horizontal shoulders, level front-facing chest/hips, and symmetrically planted forward-pointing feet shown in the 3D pose proxy mannequin — ZERO 3/4 body twist, ZERO angled hip stance! (So South front view is clearly distinct from SW/SE diagonal views.)
 - Keep arms slightly separated from the torso in a clean natural A-pose idle stance (holding any weapon/gear cleanly in the exact hand shown on the 3D proxy).
 - Replace the grey 3D clay mannequin, joints, and placeholder weapon rod 100% with the finished character and real detailed weapon/gear in the target art style — ZERO grey clay mannequin parts or dashed lines in the output!
 
-STYLE & CAMERA:
-- Visual Theme: ${styleDesc}
-- Perspective: ${perspDesc}
-- ${buildDensityRule(config.spriteSize, renderMode)}
+${styleBlock}
 - Framing: Centered horizontally, feet resting near 84% down from the top edge, head clear of top edge with comfortable padding (~14% margin all around). Full body visible from head to boots.
 
 ${buildTransparentBackgroundRules(renderMode)}
-- Avoid: ${bible.negativeConstraints}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
+- Avoid: ${bible.negativeConstraints}${activeStylePack?.bible.negativeStyleRules ? `, ${activeStylePack.bible.negativeStyleRules}` : ''}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
 
+  // Ordered multi-image role binding for Nano Banana 3 (supports up to 14 refs cleanly):
+  // [Optional Style-Only Anchor] -> [Optional User Character Inspiration] -> [3D Front Pose Proxy]
   const input: Array<Record<string, unknown>> = []
+  const imageRoleNotes: string[] = []
+
+  if (activeStylePack && styleContext?.anchorDataUrl) {
+    const rawStyleRef = parseDataUrl(styleContext.anchorDataUrl)
+    const styleRef = compactReferencePngBase64(rawStyleRef.data, rawStyleRef.mime_type, 512)
+    input.push({ type: 'image', data: styleRef.data, mime_type: styleRef.mime_type })
+    imageRoleNotes.push(buildStyleOnlyReferenceInstruction(input.length, activeStylePack, 'character'))
+  }
+
   if (config.referenceImageDataUrl) {
     const rawRef = parseDataUrl(config.referenceImageDataUrl)
     const ref = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
-    if (front3dPoseBase64) {
-      input.push({ type: 'image', data: front3dPoseBase64, mime_type: 'image/png' })
-      input.push({
-        type: 'text',
-        text: `Image 1 is the visual character inspiration (preserve colors, costume, hairstyle, identity). Image 2 is the strict 0-degree orthographic front turnaround 3D pose mannequin (copy ONLY its straight-on flat-shoulder symmetric facing angle, arm clearance, and framing — replace the grey mannequin 100% with the finished character!):\n\n${prompt}`,
-      })
-    } else {
-      input.push({
-        type: 'text',
-        text: `Use the attached image as visual character inspiration while strictly rendering a clean game-ready ${mediumNoun} according to these exact specifications:\n\n${prompt}`,
-      })
-    }
-  } else if (front3dPoseBase64) {
-    input.push({ type: 'image', data: front3dPoseBase64, mime_type: 'image/png' })
-    input.push({
-      type: 'text',
-      text: `Use the attached 3D clay mannequin image strictly as the 0-degree orthographic front turnaround pose, symmetric flat-shoulder alignment, hand-prop placement, and vertical framing template (replace the grey 3D mannequin and placeholder rod 100% with the finished character):\n\n${prompt}`,
-    })
-  } else {
-    input.push({ type: 'text', text: prompt })
+    imageRoleNotes.push(
+      `Image ${input.length} is the visual character inspiration (preserve this character's identity, costume, hairstyle, and local colors while rendering strictly in the locked game art style).`
+    )
   }
+
+  if (front3dPoseBase64) {
+    input.push({ type: 'image', data: front3dPoseBase64, mime_type: 'image/png' })
+    imageRoleNotes.push(
+      `Image ${input.length} is the strict 0-degree orthographic front turnaround 3D pose mannequin (copy ONLY its straight-on flat-shoulder symmetric facing angle, arm clearance, hand-prop placement, and vertical framing — replace the grey mannequin 100% with the finished character!).`
+    )
+  }
+
+  input.push({
+    type: 'text',
+    text: imageRoleNotes.length > 0 ? `${imageRoleNotes.join('\n')}\n\n${prompt}` : prompt,
+  })
 
   const interaction = await withGeminiRetry(() =>
     ai.interactions.create({
       model: IMAGE_MODEL,
       input: toUserInput(input) as never,
+      ...(activeStylePack
+        ? { generation_config: { thinking_level: 'high' } as never }
+        : {}),
       response_format: transparentImageResponseFormat(settings.imageSize, '1:1') as never,
     })
   )
@@ -344,8 +373,17 @@ export async function generateTurnaroundSheet(params: {
   settings: ModelSettings
   targetDirections?: Direction8[]
   existingAnchors?: Partial<Record<Direction8, string>>
+  stylePack?: StylePack | null
 }): Promise<TurnaroundResult> {
-  const { masterDataUrl, config, chromaHex, settings, targetDirections, existingAnchors } = params
+  const {
+    masterDataUrl,
+    config,
+    chromaHex,
+    settings,
+    targetDirections,
+    existingAnchors,
+    stylePack,
+  } = params
   let workingBible = params.bible
 
   const plan = planTurnaroundWaves({
@@ -374,6 +412,7 @@ export async function generateTurnaroundSheet(params: {
       bible: workingBible,
       chromaHex,
       settings,
+      stylePack,
     })
     tileByDir[dir] = res.imageDataUrl
     anchorsByDir[dir] = res.imageDataUrl
@@ -408,6 +447,7 @@ export async function generateTurnaroundSheet(params: {
         bible: workingBible,
         chromaHex,
         settings,
+        stylePack,
       })
       tileByDir[dir] = res.imageDataUrl
       anchorsByDir[dir] = res.imageDataUrl
@@ -514,9 +554,10 @@ export async function generateSingleDirectionAnchor(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
+  stylePack?: StylePack | null
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
-  const { masterDataUrl, backAnchorDataUrl, direction, config, bible, settings } = params
+  const { masterDataUrl, backAnchorDataUrl, direction, config, bible, settings, stylePack } = params
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const useBackRef = Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')
@@ -569,8 +610,12 @@ ANATOMICAL LEFT/RIGHT CONSISTENCY (STRICT 3D ROTATION):
 CRITICAL CONSISTENCY:
 - Draw STRICTLY ONE single character centered in the frame — ZERO duplicate silhouettes, ZERO ghost afterimages behind the body, ZERO split panels.
 - Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; back design: ${bible.backDesign || 'consistent with back view'}; gear: ${bible.accessoriesAndWeapons}).
-- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, garments, and boots (ZERO foggy/blurry color smudges!).
-- Perspective: ${getPerspectivePromptText(config.perspective)}.
+- Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, garments, and boots (ZERO foggy/blurry color smudges!).${
+    stylePack
+      ? `\n- Game Style Lock ("${stylePack.name}"): ${stylePack.bible.renderingCraft} | Linework: ${stylePack.bible.lineworkRules} | Lighting: ${stylePack.bible.lightingAndShading}`
+      : ''
+  }
+- Perspective: ${getPerspectivePromptText(stylePack?.techSpecs.perspective || config.perspective)}.
 - ${buildTransparentBackgroundRules(renderMode)}`
 
   const inputParts: Array<Record<string, unknown>> = [
@@ -881,6 +926,7 @@ export async function generateWalkStrip(params: {
   bible: CharacterBible
   chromaHex: ChromaKeyColor
   settings: ModelSettings
+  stylePack?: StylePack | null
 }): Promise<WalkStripResult> {
   const {
     masterDataUrl,
@@ -892,6 +938,7 @@ export async function generateWalkStrip(params: {
     bible,
     chromaHex,
     settings,
+    stylePack,
   } = params
 
   // All non-walk actions (run / idle / attack / cast / roll / hit / death / custom 3D motions)
@@ -906,9 +953,11 @@ export async function generateWalkStrip(params: {
       useMotionTemplate: config.useMotionTemplate ?? true,
       motionRenderStyle: config.motionRenderStyle || 'clay_mannequin',
       actionType,
-      perspective: config.perspective,
+      perspective: stylePack?.techSpecs.perspective || config.perspective,
       style: config.style,
-      sourceRenderMode: config.sourceRenderMode || 'native_pixel',
+      stylePack,
+      sourceRenderMode:
+        stylePack?.techSpecs.sourceRenderMode || config.sourceRenderMode || 'native_pixel',
       direction,
       bible,
       chromaHex,

@@ -235,12 +235,18 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       updatedAt: m.updatedAt,
       spriteSize: m.config?.spriteSize || 96,
       directionMode: m.config?.directionMode || 'mirror_5',
+      stylePackId: m.config?.stylePackId ?? null,
       actionCounts,
       historyCount: m.history.length,
       previewUrl: hasPreview
         ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?v=${ver}`
         : m.assets.hasMaster
           ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?v=${ver}`
+          : undefined,
+      masterUrl: m.assets.hasMaster
+        ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?v=${ver}`
+        : hasPreview
+          ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?v=${ver}`
           : undefined,
       lastSyncedAt: m.lastSyncedAt,
       lastSyncedDir: m.lastSyncedDir,

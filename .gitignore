@@ -4,6 +4,7 @@ dist/
 .env
 .env.local
 projects/
+styles/
 library/
 .cache/
 .agents/experience/

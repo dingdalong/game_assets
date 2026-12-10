@@ -379,6 +379,10 @@ export interface CharacterConfig {
   motionRenderStyle?: MotionRenderStyle
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
+  /** Optional game-wide Style Pack ID (locks medium/linework/lighting/perspective while freeing subject & palette) */
+  stylePackId?: string | null
+  /** Optional per-character signature palette preference (60-30-10) when bound to a shared Style Pack */
+  palettePreference?: string
 }
 
 /** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
@@ -546,6 +550,7 @@ export interface SyncExportConfig {
 export interface StudioWorkspaceConfig {
   defaultSyncExport: SyncExportConfig
   lastOpenedProjectId?: string | null
+  lastOpenedStylePackId?: string | null
 }
 
 export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
@@ -611,11 +616,487 @@ export interface SavedProjectSummary {
   updatedAt: string
   spriteSize: SpriteSize
   directionMode: DirectionMode
+  stylePackId?: string | null
   actionCounts: Record<string, number>
   historyCount: number
   previewUrl?: string
+  masterUrl?: string
   lastSyncedAt?: string
   lastSyncedDir?: string
+}
+
+// --- Game-Wide Art Style Pack (Phase 1: Style Lab & Cross-Asset Style Consistency) ---
+
+export type StylePackStatus = 'draft' | 'locked'
+export type StyleArtRoute = 'hd_2d' | 'pixel'
+
+export type StyleMediumId =
+  | 'anime_cel'
+  | 'hand_painted'
+  | 'ink_wuxia'
+  | 'realistic_stylized'
+  | 'chibi_vector'
+  | 'pixel_hd2d'
+  | 'pixel_16bit'
+  | 'pixel_retro'
+
+export type StyleMediumAccentId =
+  | 'none'
+  | 'ink_brush'
+  | 'painterly_texture'
+  | 'crisp_cel_lines'
+  | 'subtle_pixel_grain'
+  | 'metallic_luster'
+
+export type StyleGenreId =
+  | 'eastern_xianxia'
+  | 'ancient_historical'
+  | 'medieval_fantasy'
+  | 'modern_urban'
+  | 'cyberpunk_scifi'
+  | 'wasteland_scifi'
+  | 'cozy_pastoral'
+
+export type StyleLightingAngle = 'top_left_45' | 'top_down' | 'top_right_45'
+
+export type StyleMoodId =
+  | 'vibrant_heroic'
+  | 'grounded_realistic'
+  | 'dark_grim'
+  | 'mineral_elegant'
+  | 'neon_contrast'
+  | 'warm_cozy'
+
+export type StyleBenchmarkMode = 'character_pair' | 'full_4_panel'
+
+export type StyleBenchmarkSlot =
+  | 'neutral_char'
+  | 'contrast_char'
+  | 'scene_tile'
+  | 'prop_item'
+  | 'ui_frame'
+
+export interface StyleOptionMeta<T extends string> {
+  id: T
+  label: string
+  desc: string
+  promptEn: string
+}
+
+export const STYLE_MEDIUM_OPTIONS: readonly (StyleOptionMeta<StyleMediumId> & {
+  route: StyleArtRoute
+  legacyStyle: PixelArtStyle
+  defaultRenderMode: SourceRenderMode
+})[] = [
+  {
+    id: 'anime_cel',
+    route: 'hd_2d',
+    legacyStyle: 'anime_cel',
+    defaultRenderMode: 'hd_2d_art',
+    label: '日系赛璐璐',
+    desc: '利落墨线 + 2 阶硬边着色',
+    promptEn:
+      'crisp 2D hand-drawn Japanese anime cel-shaded game art with clean uniform dark tinted ink contours and vibrant 2-tone cel shading',
+  },
+  {
+    id: 'hand_painted',
+    route: 'hd_2d',
+    legacyStyle: 'hand_painted',
+    defaultRenderMode: 'hd_2d_art',
+    label: '厚涂手绘',
+    desc: '立体笔触 + 丰富材质光影',
+    promptEn:
+      'stylized hand-painted 2D fantasy game art with tactile painterly brushwork, rich volumetric shading, and clean readable outer silhouette',
+  },
+  {
+    id: 'ink_wuxia',
+    route: 'hd_2d',
+    legacyStyle: 'ink_wuxia',
+    defaultRenderMode: 'hd_2d_art',
+    label: '国风水墨设色',
+    desc: '毛笔顿挫勾线 + 矿石淡彩',
+    promptEn:
+      'refined Chinese ink-wash and mineral-pigment 2D game art with expressive calligraphic ink linework, layered washes, and crisp outer silhouette',
+  },
+  {
+    id: 'realistic_stylized',
+    route: 'hd_2d',
+    legacyStyle: 'hand_painted',
+    defaultRenderMode: 'hd_2d_art',
+    label: '半写实精绘',
+    desc: '写实比例 + 细腻材质与克制光影',
+    promptEn:
+      'semi-realistic stylized 2D RPG game illustration with grounded anatomical proportions, nuanced material speculars, restrained fine edge outlines, and crisp silhouette separation',
+  },
+  {
+    id: 'chibi_vector',
+    route: 'hd_2d',
+    legacyStyle: 'chibi_vector',
+    defaultRenderMode: 'hd_2d_art',
+    label: 'Q版圆润插画',
+    desc: '2.5~3 头身 + 饱满流畅曲线',
+    promptEn:
+      'polished 2.5-to-3-head cute chibi 2D game art with smooth bold curved outlines, clean glossy accents, and charming readable silhouette',
+  },
+  {
+    id: 'pixel_hd2d',
+    route: 'pixel',
+    legacyStyle: 'hd_2d',
+    defaultRenderMode: 'native_pixel',
+    label: 'HD-2D 高精像素',
+    desc: '细腻多阶色阶 + 清晰 1px 轮廓',
+    promptEn:
+      'high-definition HD-2D 32-bit pixel art (Octopath Traveler / Sea of Stars craft) with crisp 1px dark colored outlines, multi-tone hue-shifted ramps, and sharp pixel clusters',
+  },
+  {
+    id: 'pixel_16bit',
+    route: 'pixel',
+    legacyStyle: 'snes_16bit',
+    defaultRenderMode: 'native_pixel',
+    label: '16-bit 经典像素',
+    desc: '经典 RPG 明快色块与稳健轮廓',
+    promptEn:
+      'authentic 16-bit SNES/GBA RPG pixel art with clean selective-outline clusters, crisp readable pixel forms, and vibrant hue-shifted shading',
+  },
+  {
+    id: 'pixel_retro',
+    route: 'pixel',
+    legacyStyle: 'gameboy_retro',
+    defaultRenderMode: 'native_pixel',
+    label: '复古限色像素',
+    desc: '精炼色数 + 紧凑强剪影',
+    promptEn:
+      'compact retro handheld pixel art with tight limited color ramps, bold iconic silhouette, and crisp zero-blur hard pixel edges',
+  },
+] as const
+
+export const STYLE_ACCENT_OPTIONS: readonly StyleOptionMeta<StyleMediumAccentId>[] = [
+  { id: 'none', label: '无叠加', desc: '纯正单一画法', promptEn: '' },
+  {
+    id: 'ink_brush',
+    label: '轻水墨笔意',
+    desc: '线条带微微飞白与毛笔韵味',
+    promptEn: 'subtle tapered calligraphic brush inflection on outer ink strokes',
+  },
+  {
+    id: 'painterly_texture',
+    label: '轻厚涂颗粒',
+    desc: '色块内含细微画布笔触质感',
+    promptEn: 'subtle tactile painterly brush grain inside shadow transitions',
+  },
+  {
+    id: 'crisp_cel_lines',
+    label: '锐利赛璐璐切面',
+    desc: '暗部交界更干脆利落',
+    promptEn: 'crisp graphic cel-shaded shadow terminators with clean geometric folds',
+  },
+  {
+    id: 'subtle_pixel_grain',
+    label: '轻复古颗粒',
+    desc: '带克制的像素/网点复古质感',
+    promptEn: 'subtle restrained retro pixel/stipple texture nuance on highlights',
+  },
+  {
+    id: 'metallic_luster',
+    label: '高光工艺质感',
+    desc: '金属/玉石边缘更强阶梯高光',
+    promptEn: 'refined crisp stepped specular highlights on hard surfaces and trims',
+  },
+] as const
+
+export const STYLE_GENRE_OPTIONS: readonly StyleOptionMeta<StyleGenreId>[] = [
+  {
+    id: 'eastern_xianxia',
+    label: '东方仙侠',
+    desc: '云纹、玉佩、飘逸衣袂与灵气器物',
+    promptEn: 'Eastern xianxia martial-fantasy worldbuilding motifs (cloud scrollwork, jade/bronze fittings, layered flowing tailoring, carved stone and timber architecture)',
+  },
+  {
+    id: 'ancient_historical',
+    label: '古代历史',
+    desc: '考据甲胄、麻布织锦、古建木石',
+    promptEn: 'grounded ancient historical worldbuilding motifs (authentic lamellar/woven fabrics, forged iron and lacquered wood, weathered stone and tilework)',
+  },
+  {
+    id: 'medieval_fantasy',
+    label: '中世纪奇幻',
+    desc: '雕纹板甲、皮带纹章、石堡与符文',
+    promptEn: 'classic medieval high-fantasy worldbuilding motifs (engraved plate/leather craft, heraldic trim, carved stonework and arcane filigree)',
+  },
+  {
+    id: 'modern_urban',
+    label: '现代都市',
+    desc: '机能工装、街头服饰、柏油与玻璃金属',
+    promptEn: 'contemporary modern urban worldbuilding motifs (tailored everyday streetwear/tactical gear, matte synthetics, brushed alloy, concrete and signage details)',
+  },
+  {
+    id: 'cyberpunk_scifi',
+    label: '赛博朋克',
+    desc: '碳纤义体、光学接缝、全息细线',
+    promptEn: 'sleek cyberpunk sci-fi worldbuilding motifs (paneled carbon/polymer armor, micro-optics, recessed neon trim lines, modular industrial hardware)',
+  },
+  {
+    id: 'wasteland_scifi',
+    label: '废土末世',
+    desc: '拼接护具、风化锈迹、实用旧物',
+    promptEn: 'weathered post-apocalyptic wasteland motifs (salvaged stitched canvas, scuffed enameled metal, practical straps, desert-worn utilitarian craft)',
+  },
+  {
+    id: 'cozy_pastoral',
+    label: '治愈田园',
+    desc: '手工针织、原木藤编、温暖自然细节',
+    promptEn: 'cozy pastoral storybook motifs (soft woven knitwear, warm carved oak, botanical ornaments, handcrafted pottery and brass accents)',
+  },
+] as const
+
+export const STYLE_LIGHTING_OPTIONS: readonly StyleOptionMeta<StyleLightingAngle>[] = [
+  {
+    id: 'top_left_45',
+    label: '左上 45° 主光',
+    desc: '经典 RPG 立体光影，最稳妥',
+    promptEn: 'consistent top-left 45-degree primary key light with soft cool-tinted occlusion shadows on the lower right',
+  },
+  {
+    id: 'top_down',
+    label: '正顶均匀光',
+    desc: '左右对称光影，适合 5 向镜像',
+    promptEn: 'clean overhead top-down studio key light casting symmetrical subtle shadows under chin, hems, and overhangs',
+  },
+  {
+    id: 'top_right_45',
+    label: '右上 45° 主光',
+    desc: '右侧受光戏剧层次',
+    promptEn: 'consistent top-right 45-degree primary key light with soft occlusion shadows falling cleanly toward the lower left',
+  },
+] as const
+
+export const STYLE_MOOD_OPTIONS: readonly StyleOptionMeta<StyleMoodId>[] = [
+  {
+    id: 'vibrant_heroic',
+    label: '明快英雄',
+    desc: '高清晰度、亮部温暖、暗部微冷',
+    promptEn: 'vibrant heroic color harmony with warm sunlit highlights, crisp midtones, and cool indigo-slate tinted shadows (never muddy pure black)',
+  },
+  {
+    id: 'grounded_realistic',
+    label: '克制写实',
+    desc: '自然低饱和、高级电影级色阶',
+    promptEn: 'grounded restrained natural saturation with nuanced desaturated neutrals, realistic atmospheric value separation, and controlled accent pops',
+  },
+  {
+    id: 'dark_grim',
+    label: '暗黑史诗',
+    desc: '深沉暗部 + 锐利高光反差',
+    promptEn: 'moody dark-fantasy value contrast with deep cool obsidian-slate shadows, weathered desaturated bases, and sharp focal rim highlights',
+  },
+  {
+    id: 'mineral_elegant',
+    label: '青绿矿石淡雅',
+    desc: '古画岩彩感、温润留白与朱砂点缀',
+    promptEn: 'refined mineral-pigment harmony (celadon, indigo, warm ochre, ivory neutrals) with restrained vermilion/gold accents and gentle ink shadows',
+  },
+  {
+    id: 'neon_contrast',
+    label: '夜色霓虹对比',
+    desc: '冷暗基底 + 高纯度局部荧光点缀',
+    promptEn: 'high-contrast nocturnal dark-slate shadows punctuated by tightly controlled high-chroma neon cyan/amber focal accents',
+  },
+  {
+    id: 'warm_cozy',
+    label: '温暖治愈',
+    desc: '奶油暖光、柔和暗部、亲和通透',
+    promptEn: 'warm inviting daylight harmony with sunlit cream highlights, soft violet-brown tinted shadows, and gentle cohesive saturation',
+  },
+] as const
+
+export interface StyleFusionSpec {
+  artRoute: StyleArtRoute
+  primaryMedium: StyleMediumId
+  secondaryAccent: StyleMediumAccentId
+  mediumPrimaryWeight: number
+  primaryGenre: StyleGenreId
+  secondaryGenre: StyleGenreId | 'none'
+  genrePrimaryWeight: number
+  lightingAngle: StyleLightingAngle
+  mood: StyleMoodId
+  fusionNote?: string
+}
+
+export interface StyleBible {
+  renderingCraft: string
+  lineworkRules: string
+  lightingAndShading: string
+  proportionAndScale: string
+  materialLanguage: string
+  valueHierarchy: string
+  colorDiscipline: string
+  worldMotifs: string
+  negativeStyleRules: string
+  /** Concrete source-image content elements strictly banned from bleeding into newly generated assets */
+  excludedContentTags: string[]
+}
+
+export interface StyleTechSpecs {
+  perspective: PerspectiveMode
+  sourceRenderMode: SourceRenderMode
+  defaultSpriteSize: SpriteSize
+  tileUnitPx: number
+}
+
+export interface StyleBenchmarkSample {
+  slot: StyleBenchmarkSlot
+  labelZh: string
+  prompt: string
+  file: string
+  imageUrl?: string
+  updatedAt: string
+}
+
+export interface StyleBenchmarkQA {
+  styleConsistencyScore: number
+  antiBleedScore: number
+  passed: boolean
+  summary: string
+  leakedElements: string[]
+  suggestions: string[]
+}
+
+export interface StylePack {
+  version: 1
+  id: string
+  name: string
+  status: StylePackStatus
+  createdAt: string
+  updatedAt: string
+  fusion: StyleFusionSpec
+  techSpecs: StyleTechSpecs
+  bible: StyleBible
+  benchmarks: Partial<Record<StyleBenchmarkSlot, StyleBenchmarkSample>>
+  lastAudit?: StyleBenchmarkQA | null
+  sourceSummary?: string
+}
+
+export interface StylePackSummary {
+  id: string
+  name: string
+  status: StylePackStatus
+  artRoute: StyleArtRoute
+  primaryMedium: StyleMediumId
+  primaryGenre: StyleGenreId
+  perspective: PerspectiveMode
+  defaultSpriteSize: SpriteSize
+  updatedAt: string
+  hasNeutralAnchor: boolean
+  benchmarkCount: number
+  previewUrl?: string
+}
+
+export const DEFAULT_STYLE_FUSION: StyleFusionSpec = {
+  artRoute: 'hd_2d',
+  primaryMedium: 'anime_cel',
+  secondaryAccent: 'none',
+  mediumPrimaryWeight: 80,
+  primaryGenre: 'medieval_fantasy',
+  secondaryGenre: 'none',
+  genrePrimaryWeight: 75,
+  lightingAngle: 'top_left_45',
+  mood: 'vibrant_heroic',
+  fusionNote: '',
+}
+
+export const DEFAULT_STYLE_TECH_SPECS: StyleTechSpecs = {
+  perspective: 'topdown_34',
+  sourceRenderMode: 'hd_2d_art',
+  defaultSpriteSize: 256,
+  tileUnitPx: 64,
+}
+
+export function getStyleMediumMeta(id: StyleMediumId) {
+  return STYLE_MEDIUM_OPTIONS.find((m) => m.id === id) || STYLE_MEDIUM_OPTIONS[0]
+}
+
+/** Deterministic local compiler turning orthogonal 3-layer fusion selections into a baseline pure StyleBible */
+export function buildStyleBibleFromFusion(
+  fusion: StyleFusionSpec,
+  techSpecs: StyleTechSpecs,
+  existingExcludedTags: string[] = []
+): StyleBible {
+  const med = getStyleMediumMeta(fusion.primaryMedium)
+  const accent = STYLE_ACCENT_OPTIONS.find((a) => a.id === fusion.secondaryAccent)
+  const g1 = STYLE_GENRE_OPTIONS.find((g) => g.id === fusion.primaryGenre) || STYLE_GENRE_OPTIONS[0]
+  const g2 =
+    fusion.secondaryGenre !== 'none'
+      ? STYLE_GENRE_OPTIONS.find((g) => g.id === fusion.secondaryGenre)
+      : undefined
+  const light =
+    STYLE_LIGHTING_OPTIONS.find((l) => l.id === fusion.lightingAngle) || STYLE_LIGHTING_OPTIONS[0]
+  const mood = STYLE_MOOD_OPTIONS.find((m) => m.id === fusion.mood) || STYLE_MOOD_OPTIONS[0]
+
+  const isPixel = fusion.artRoute === 'pixel'
+  const wMed = Math.max(55, Math.min(100, Math.round(fusion.mediumPrimaryWeight || 80)))
+  const wGen = Math.max(55, Math.min(100, Math.round(fusion.genrePrimaryWeight || 75)))
+
+  const renderingCraft =
+    accent && accent.id !== 'none' && wMed < 100
+      ? `Primary (${wMed}%): ${med.promptEn}; Secondary nuance (${100 - wMed}%): ${accent.promptEn}.${fusion.fusionNote?.trim() ? ` Fusion note: ${fusion.fusionNote.trim()}.` : ''}`
+      : `${med.promptEn}.${fusion.fusionNote?.trim() ? ` Fusion note: ${fusion.fusionNote.trim()}.` : ''}`
+
+  const lineworkRules = isPixel
+    ? 'Crisp 1px selective dark-tinted pixel outlines around outer silhouettes; internal folds use hue-shifted shadow pixels rather than heavy black lines; zero soft anti-aliased blur.'
+    : fusion.primaryMedium === 'realistic_stylized' || fusion.primaryMedium === 'hand_painted'
+      ? 'Restrained fine dark-tinted outer edge definition for game readability; internal forms modeled primarily by painterly value and color-hold lines rather than heavy black outlines.'
+      : 'Clean dark-tinted outer contour (strongest on outer silhouette, thinner on internal anatomy/folds, color-hold on minor seams; avoid flat harsh pure #000000).'
+
+  const proportionAndScale =
+    fusion.primaryMedium === 'chibi_vector'
+      ? `Consistent 2.5-to-3 head chibi game proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with bold readable limbs and silhouette.`
+      : fusion.primaryMedium === 'realistic_stylized'
+        ? `Grounded 5.5-to-6.5 head semi-realistic RPG proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with crisp game-camera readability.`
+        : isPixel
+          ? `Consistent 3.5-to-4.5 head heroic pixel RPG proportions targeting ${techSpecs.defaultSpriteSize}px sprite grid (${techSpecs.tileUnitPx}px world tile unit) with identical texel density across all assets.`
+          : `Consistent 5-to-5.5 head heroic 2D game proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with crisp limb separation.`
+
+  const worldMotifs =
+    g2 && g2.id !== g1.id && wGen < 100
+      ? `Primary world flavor (${wGen}%): ${g1.promptEn}; Blended secondary world flavor (${100 - wGen}%): ${g2.promptEn}.`
+      : g1.promptEn
+
+  return {
+    renderingCraft,
+    lineworkRules,
+    lightingAndShading: light.promptEn,
+    proportionAndScale,
+    materialLanguage: isPixel
+      ? 'Distinct material read via pixel ramp spacing: tight bright specular pixels for metal/gems, soft 2-step hue-shifted bands for cloth/leather, matte textured clusters for stone/wood.'
+      : 'Clear material contrast through rendering craft only: crisp stepped specular highlights on metal/jade, layered fold planes on fabric/leather, matte organic grain on wood/stone — independent of specific costume colors.',
+    valueHierarchy:
+      'Strict gameplay readability hierarchy: characters & interactive pickups use full value contrast and crispest outer contours; environment tiles/backgrounds recede with 20-35% lower contrast/saturation and soft/no heavy outer outlines; UI elements stay flat orthographic and low-noise.',
+    colorDiscipline: `${mood.promptEn}. Each individual character or biome chooses its own distinct 60-30-10 local palette while sharing this universal shadow temperature and contrast envelope.`,
+    worldMotifs,
+    negativeStyleRules: isPixel
+      ? 'blurry painterly gradients, mixels of inconsistent pixel size, photographic noise, ground shadow, fake checkerboard, watermark, text labels'
+      : 'pixel blocks, retro pixelation, photorealistic photography, inconsistent brushwork, sketchy rough lines, ground shadow, fake checkerboard, watermark, text labels',
+    excludedContentTags: [...existingExcludedTags],
+  }
+}
+
+export function stylePackToLegacyCharacterStyle(pack: StylePack): PixelArtStyle {
+  return getStyleMediumMeta(pack.fusion.primaryMedium).legacyStyle
+}
+
+export interface StyleExtractResult {
+  suggestedName: string
+  fusion: StyleFusionSpec
+  techSpecs: StyleTechSpecs
+  bible: StyleBible
+  estimatedCostUsd: number
+}
+
+export interface StyleBenchmarkResult {
+  pack: StylePack
+  generatedSlots: StyleBenchmarkSlot[]
+  audit: StyleBenchmarkQA | null
+  estimatedCostUsd: number
 }
 
 export interface SyncExportFilePayload {

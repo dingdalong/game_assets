@@ -75,6 +75,11 @@ import {
 } from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
 import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
+import { createStylePackStore, sanitizeStylePackId } from '../../../server/storage/stylePackStore'
+import {
+  buildStyleGrammarPromptBlock,
+  buildStyleOnlyReferenceInstruction,
+} from '../../../server/services/styleDirector'
 import { estimateImageCostUsd, estimateVideoCostUsd } from '../../../server/config'
 import {
   parseBvhSkeleton,
@@ -82,7 +87,10 @@ import {
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
 import {
+  buildStyleBibleFromFusion,
   CORE_STUDIO_ACTIONS,
+  DEFAULT_STYLE_FUSION,
+  DEFAULT_STYLE_TECH_SPECS,
   DIRECTIONS_8,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
@@ -2116,6 +2124,94 @@ Frame Time: 0.1
     })
     for (const dir of DIRECTIONS_8) {
       expect(emptyAction.framesByDir[dir][0]).toBe(staticAnchors[dir])
+    }
+  })
+
+  it('compiles 3-layer orthogonal style fusion, builds anti-copy category rules, and persists StylePacks safely', () => {
+    // 1. Orthogonal 3-layer fusion (Medium × Genre × Mood) with secondary blend weights
+    const fusion = {
+      ...DEFAULT_STYLE_FUSION,
+      artRoute: 'hd_2d' as const,
+      primaryMedium: 'realistic_stylized' as const,
+      secondaryAccent: 'ink_brush' as const,
+      mediumPrimaryWeight: 75,
+      primaryGenre: 'eastern_xianxia' as const,
+      secondaryGenre: 'cyberpunk_scifi' as const,
+      genrePrimaryWeight: 70,
+      mood: 'mineral_elegant' as const,
+      fusionNote: '克制矿石青绿配微弱全息细纹',
+    }
+    const tech = {
+      ...DEFAULT_STYLE_TECH_SPECS,
+      perspective: 'topdown_34' as const,
+      defaultSpriteSize: 256 as const,
+      tileUnitPx: 64,
+    }
+    const bible = buildStyleBibleFromFusion(fusion, tech, ['金色高马尾', '绯红披风'])
+    expect(bible.renderingCraft).toContain('75%')
+    expect(bible.renderingCraft).toContain('25%')
+    expect(bible.worldMotifs).toContain('70%')
+    expect(bible.worldMotifs).toContain('30%')
+    expect(bible.excludedContentTags).toEqual(['金色高马尾', '绯红披风'])
+
+    // 2. Category-specific commercial art-direction sub-rules + Anti-Copy Content Firewall
+    const mockPack = { name: '青绿赛博仙侠', fusion, techSpecs: tech, bible }
+    const charBlock = buildStyleGrammarPromptBlock(mockPack, 'character')
+    expect(charBlock).toContain('PLAYABLE CHARACTER')
+    expect(charBlock).toContain('60-30-10')
+    expect(charBlock).toContain('ANTI-COPY CONTENT FIREWALL')
+    expect(charBlock).toContain('金色高马尾, 绯红披风')
+
+    const tileBlock = buildStyleGrammarPromptBlock(mockPack, 'scene_tile')
+    expect(tileBlock).toContain('SEAMLESS ENVIRONMENT GROUND TILE')
+    expect(tileBlock).toContain('20–35%')
+
+    const uiBlock = buildStyleGrammarPromptBlock(mockPack, 'ui_frame')
+    expect(uiBlock).toContain('9-slice')
+    expect(uiBlock).toContain('ZERO letters/numbers/text inside')
+
+    const refInstr = buildStyleOnlyReferenceInstruction(1, mockPack, 'character')
+    expect(refInstr).toContain('Image 1')
+    expect(refInstr).toContain('STYLE-ONLY ANCHOR')
+    expect(refInstr).toContain('金色高马尾')
+
+    // 3. Isolated local StylePack folder store (CRUD, benchmark PNGs, anchor read, path safety)
+    expect(sanitizeStylePackId('  ../Evil Style!! ')).toBe('evil_style')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-style-test-'))
+    try {
+      const store = createStylePackStore(tmpDir)
+      const created = store.createStylePack({
+        name: '青绿赛博仙侠',
+        fusion,
+        techSpecs: tech,
+        bible,
+      })
+      expect(created.status).toBe('draft')
+      expect(store.listStylePacks()).toHaveLength(1)
+
+      const tinyPng = new PNG({ width: 4, height: 4 })
+      tinyPng.data.fill(200)
+      const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
+      const withBench = store.saveStyleBenchmarkImage(created.id, 'neutral_char', tinyDataUrl, {
+        labelZh: '中立标杆角色',
+        prompt: 'neutral traveler',
+      })
+      expect(withBench.benchmarks.neutral_char?.imageUrl).toContain(`/api/style-packs/${created.id}/asset/benchmarks/neutral_char.png`)
+      expect(store.readStyleAnchorDataUrl(created.id, 'neutral_char')).toMatch(/^data:image\/png;base64,/)
+
+      const locked = store.updateStylePack(created.id, { status: 'locked' })
+      expect(locked.status).toBe('locked')
+      expect(store.listStylePacks()[0].hasNeutralAnchor).toBe(true)
+      expect(store.listStylePacks()[0].status).toBe('locked')
+
+      // Path traversal inside asset resolver is strictly neutralized
+      const escaped = store.resolveStyleAssetPath(created.id, '../../etc/passwd')
+      expect(escaped === null || escaped.startsWith(path.resolve(tmpDir, created.id))).toBe(true)
+
+      expect(store.deleteStylePack(created.id)).toBe(true)
+      expect(store.listStylePacks()).toHaveLength(0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

@@ -27,7 +27,24 @@ import {
   generateTurnaroundSheet,
   generateWalkBatch,
   generateWalkStrip,
+  type StylePackGenerationContext,
 } from './services/spriteGenerator.js'
+import {
+  extractStyleFromReferences,
+  generateStyleBenchmarkBoard,
+  refineStyleBibleWithInstruction,
+} from './services/styleDirector.js'
+import {
+  createStylePack,
+  deleteStylePack,
+  listStylePacks,
+  loadStylePack,
+  readStyleAnchorDataUrl,
+  resolveStyleAssetPath,
+  saveStyleBenchmarkImage,
+  updateStylePack,
+  type StylePackPatch,
+} from './storage/stylePackStore.js'
 import { SHARED_MANNEQUIN_MESH_PATH } from './services/mannequinRasterizer.js'
 import { ensureMotionTemplateMp4 } from './services/motionTemplates.js'
 import {
@@ -70,8 +87,26 @@ import type {
   PixelProcessConfig,
   StudioStatusResponse,
   StudioWorkspaceConfig,
+  StyleArtRoute,
+  StyleBenchmarkMode,
+  StyleBenchmarkSlot,
+  StyleBible,
+  StyleFusionSpec,
+  StylePackStatus,
+  StyleTechSpecs,
   SyncExportFilePayload,
 } from '../shared/types.js'
+
+function resolveStyleContext(config?: CharacterConfig | null): StylePackGenerationContext | null {
+  const id = config?.stylePackId
+  if (!id) return null
+  const pack = loadStylePack(id)
+  if (!pack) return null
+  return {
+    pack,
+    anchorDataUrl: readStyleAnchorDataUrl(pack.id, 'neutral_char'),
+  }
+}
 
 const app = express()
 const PORT = Number(process.env.PORT || 3001)
@@ -190,7 +225,8 @@ app.post('/api/generate/bible', async (req, res) => {
       return
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
-    const bible = await buildCharacterBible(config, settings, masterImageDataUrl)
+    const styleCtx = resolveStyleContext(config)
+    const bible = await buildCharacterBible(config, settings, masterImageDataUrl, styleCtx?.pack)
     logApiDone('POST /api/generate/bible', startedAt, `hasMaster=${Boolean(masterImageDataUrl)}`)
     res.json({ bible, estimatedCostUsd: 0.001 })
   } catch (err) {
@@ -215,8 +251,10 @@ app.post('/api/generate/master', async (req, res) => {
       res.status(400).json({ error: '请输入角色描述提示词。' })
       return
     }
-    const initialBible = existingBible || (await buildCharacterBible(config, settings))
-    const master = await generateMasterConcept(config, initialBible, settings)
+    const styleCtx = resolveStyleContext(config)
+    const initialBible =
+      existingBible || (await buildCharacterBible(config, settings, null, styleCtx?.pack))
+    const master = await generateMasterConcept(config, initialBible, settings, styleCtx)
     // Workflow-level visual ground-truth lock: inspect actual rendered master portrait to lock
     // true palette + anatomical right/left side details (non-fatal fallback to initialBible).
     let lockedBible = master.bible
@@ -325,6 +363,7 @@ app.post('/api/generate/turnaround', async (req, res) => {
       return
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
+    const styleCtx = resolveStyleContext(config)
     const result = await generateTurnaroundSheet({
       masterDataUrl,
       config,
@@ -333,6 +372,7 @@ app.post('/api/generate/turnaround', async (req, res) => {
       settings,
       targetDirections,
       existingAnchors,
+      stylePack: styleCtx?.pack,
     })
     logApiDone(
       'POST /api/generate/turnaround',
@@ -370,6 +410,7 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
   )
   try {
     const settings = { ...getModelSettings(), ...(models || {}) }
+    const styleCtx = resolveStyleContext(config)
     const result = await generateSingleDirectionAnchor({
       masterDataUrl,
       backAnchorDataUrl,
@@ -378,6 +419,7 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
       bible,
       chromaHex,
       settings,
+      stylePack: styleCtx?.pack,
     })
     let updatedBible: CharacterBible | undefined
     let totalCost = result.estimatedCostUsd
@@ -597,6 +639,7 @@ app.post('/api/generate/walk-strip', async (req, res) => {
   )
   try {
     const settings = { ...getModelSettings(), ...(models || {}) }
+    const styleCtx = resolveStyleContext(config)
     const result = await generateWalkStrip({
       masterDataUrl,
       anchorDataUrl,
@@ -607,6 +650,7 @@ app.post('/api/generate/walk-strip', async (req, res) => {
       bible,
       chromaHex,
       settings,
+      stylePack: styleCtx?.pack,
     })
     logApiDone(
       'POST /api/generate/walk-strip',
@@ -679,6 +723,204 @@ app.post('/api/generate/qa', async (req, res) => {
 // Studio Workspace Config (Default Sync Export Directory & Last Opened Character)
 app.get('/api/studio-config', (_req, res) => {
   res.json({ config: getStudioConfig() })
+})
+
+// --- Game-Wide Art Style Packs (Style Lab: Extract, Fuse, Benchmark & Lock) ---
+app.get('/api/style-packs', (_req, res) => {
+  res.json({ stylePacks: listStylePacks() })
+})
+
+app.post('/api/style-packs', (req, res) => {
+  try {
+    const body = req.body as {
+      id?: string
+      name: string
+      status?: StylePackStatus
+      fusion?: StyleFusionSpec
+      techSpecs?: StyleTechSpecs
+      bible?: StyleBible
+      sourceSummary?: string
+    }
+    const pack = createStylePack(body)
+    updateStudioConfig({ lastOpenedStylePackId: pack.id })
+    res.json({ pack })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.get('/api/style-packs/:id', (req, res) => {
+  const pack = loadStylePack(req.params.id)
+  if (!pack) {
+    res.status(404).json({ error: '风格包不存在' })
+    return
+  }
+  updateStudioConfig({ lastOpenedStylePackId: pack.id })
+  res.json({ pack })
+})
+
+app.patch('/api/style-packs/:id', (req, res) => {
+  try {
+    const pack = updateStylePack(req.params.id, req.body as StylePackPatch)
+    res.json({ pack })
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
+app.delete('/api/style-packs/:id', (req, res) => {
+  const ok = deleteStylePack(req.params.id)
+  if (!ok) {
+    res.status(404).json({ error: '风格包不存在' })
+    return
+  }
+  const ws = getStudioConfig()
+  if (ws.lastOpenedStylePackId === req.params.id) {
+    updateStudioConfig({ lastOpenedStylePackId: null })
+  }
+  res.json({ ok: true })
+})
+
+app.get('/api/style-packs/:id/asset/{*relPath}', (req, res) => {
+  const rawRel = req.params.relPath
+  const relPath = Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel || '')
+  const filePath = resolveStyleAssetPath(req.params.id, relPath)
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: '风格样本文件不存在' })
+    return
+  }
+  res.sendFile(filePath, {
+    dotfiles: 'allow',
+    maxAge: '1h',
+    headers: { 'Content-Type': 'image/png' },
+  })
+})
+
+app.post('/api/style/extract', async (req, res) => {
+  const startedAt = logApiStart('POST /api/style/extract')
+  try {
+    const { referenceImages, projectId, fusionNote, preferredArtRoute, models } = req.body as {
+      referenceImages?: string[]
+      projectId?: string
+      fusionNote?: string
+      preferredArtRoute?: StyleArtRoute
+      models?: Partial<ModelSettings>
+    }
+    const imgs: string[] = Array.isArray(referenceImages) ? [...referenceImages] : []
+    if (projectId && imgs.length === 0) {
+      const masterFile = resolveProjectAssetFile(projectId, 'master.png')
+      if (masterFile && fs.existsSync(masterFile.absPath)) {
+        const buf = fs.readFileSync(masterFile.absPath)
+        imgs.push(`data:image/png;base64,${buf.toString('base64')}`)
+      }
+    }
+    if (imgs.length === 0) {
+      res.status(400).json({ error: '请先上传 1~3 张参考图，或选择一个已有定妆图的角色。' })
+      return
+    }
+    const settings = { ...getModelSettings(), ...(models || {}) }
+    const result = await extractStyleFromReferences({
+      referenceImages: imgs,
+      fusionNote,
+      preferredArtRoute,
+      settings,
+    })
+    logApiDone(
+      'POST /api/style/extract',
+      startedAt,
+      `name=${result.suggestedName}, excluded=${result.bible.excludedContentTags.length}`
+    )
+    res.json(result)
+  } catch (err) {
+    const error = logApiError('POST /api/style/extract', startedAt, err)
+    res.status(500).json({ error })
+  }
+})
+
+app.post('/api/style-packs/:id/refine', async (req, res) => {
+  const startedAt = logApiStart('POST /api/style-packs/:id/refine', `id=${req.params.id}`)
+  try {
+    const pack = loadStylePack(req.params.id)
+    if (!pack) {
+      res.status(404).json({ error: '风格包不存在' })
+      return
+    }
+    const { instruction, models } = req.body as {
+      instruction: string
+      models?: Partial<ModelSettings>
+    }
+    if (!instruction?.trim()) {
+      res.status(400).json({ error: '请输入风格微调指令。' })
+      return
+    }
+    const settings = { ...getModelSettings(), ...(models || {}) }
+    const refined = await refineStyleBibleWithInstruction({ pack, instruction, settings })
+    const updated = updateStylePack(pack.id, { bible: refined.bible, lastAudit: null })
+    logApiDone('POST /api/style-packs/:id/refine', startedAt, `id=${pack.id}`)
+    res.json({ pack: updated, estimatedCostUsd: refined.estimatedCostUsd })
+  } catch (err) {
+    const error = logApiError('POST /api/style-packs/:id/refine', startedAt, err)
+    res.status(500).json({ error })
+  }
+})
+
+app.post('/api/style-packs/:id/benchmark', async (req, res) => {
+  const { mode = 'character_pair', customPrompts, sourceRefDataUrl, reuseExistingNeutral, models } =
+    req.body as {
+      mode?: StyleBenchmarkMode
+      customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
+      sourceRefDataUrl?: string | null
+      reuseExistingNeutral?: boolean
+      models?: Partial<ModelSettings>
+    }
+  const startedAt = logApiStart(
+    'POST /api/style-packs/:id/benchmark',
+    `id=${req.params.id}, mode=${mode}`
+  )
+  try {
+    const pack = loadStylePack(req.params.id)
+    if (!pack) {
+      res.status(404).json({ error: '风格包不存在' })
+      return
+    }
+    const settings = { ...getModelSettings(), ...(models || {}) }
+    const existingNeutralAnchorDataUrl = reuseExistingNeutral
+      ? readStyleAnchorDataUrl(pack.id, 'neutral_char')
+      : null
+    const board = await generateStyleBenchmarkBoard({
+      pack,
+      mode,
+      customPrompts,
+      sourceRefDataUrl,
+      existingNeutralAnchorDataUrl,
+      imageSize: '1K',
+      settings,
+    })
+
+    let latest = pack
+    for (const item of board.images) {
+      latest = saveStyleBenchmarkImage(pack.id, item.slot, item.imageDataUrl, {
+        labelZh: item.labelZh,
+        prompt: item.prompt,
+      })
+    }
+    latest = updateStylePack(pack.id, { lastAudit: board.audit })
+
+    logApiDone(
+      'POST /api/style-packs/:id/benchmark',
+      startedAt,
+      `slots=${board.images.map((i) => i.slot).join('/')}, cost=$${board.estimatedCostUsd}`
+    )
+    res.json({
+      pack: latest,
+      generatedSlots: board.images.map((i) => i.slot),
+      audit: board.audit,
+      estimatedCostUsd: board.estimatedCostUsd,
+    })
+  } catch (err) {
+    const error = logApiError('POST /api/style-packs/:id/benchmark', startedAt, err)
+    res.status(500).json({ error })
+  }
 })
 
 app.put('/api/studio-config', (req, res) => {

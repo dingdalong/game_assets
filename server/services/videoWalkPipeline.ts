@@ -16,6 +16,7 @@ import {
   type PerspectiveMode,
   type PixelArtStyle,
   type SourceRenderMode,
+  type StylePack,
   type WalkFrameCount,
   type WalkStripResult,
 } from '../../shared/types.js'
@@ -787,6 +788,7 @@ export function buildOmniWalkPrompt(params: {
   motionPromptHint?: string
   identityRefDirs?: Direction8[]
   style?: PixelArtStyle
+  stylePack?: StylePack | null
   sourceRenderMode?: SourceRenderMode
   hasMotionTemplateVideo?: boolean
   motionRenderStyle?: MotionRenderStyle
@@ -807,6 +809,7 @@ export function buildOmniWalkPrompt(params: {
     motionPromptHint,
     identityRefDirs = [],
     style,
+    stylePack,
     sourceRenderMode = 'native_pixel',
     hasMotionTemplateVideo = false,
     motionRenderStyle = 'clay_mannequin',
@@ -854,7 +857,11 @@ export function buildOmniWalkPrompt(params: {
           ? `${actionType} seamless loop`
           : `${actionType} one-shot action`
   const loopPrefix = isLoop ? 'seamless looping' : 'crisp one-shot'
-  const styleDesc = style ? getStylePromptText(style) : ''
+  const styleDesc = stylePack
+    ? `${stylePack.bible.renderingCraft}; ${stylePack.bible.lineworkRules}; ${stylePack.bible.lightingAndShading}`
+    : style
+      ? getStylePromptText(style)
+      : ''
   const styleHeader = isHd2dArt
     ? `${loopPrefix} high-resolution non-pixel 2D game character ${actionNoun} animation (${styleDesc || 'crisp hand-drawn 2D game art with smooth clean contours and rich shading'})`
     : isHdCel
@@ -966,6 +973,7 @@ export async function generateOmniWalkStrip(params: {
   actionType?: ActionType
   perspective?: PerspectiveMode
   style?: PixelArtStyle
+  stylePack?: StylePack | null
   sourceRenderMode?: SourceRenderMode
   direction: Direction8
   bible: CharacterBible
@@ -987,6 +995,7 @@ export async function generateOmniWalkStrip(params: {
     actionType = 'walk',
     perspective = 'topdown_34',
     style,
+    stylePack,
     sourceRenderMode = 'native_pixel',
     direction,
     bible,
@@ -1036,6 +1045,7 @@ export async function generateOmniWalkStrip(params: {
       motionPromptHint: motionEntry?.meta.promptHint,
       identityRefDirs: identityRef?.directionsIncluded ?? [],
       style,
+      stylePack,
       sourceRenderMode,
       hasMotionTemplateVideo: Boolean(templateUri),
       motionRenderStyle,

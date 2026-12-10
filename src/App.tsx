@@ -2,16 +2,20 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import {
   ACTION_LABELS_ZH,
+  buildStyleBibleFromFusion,
   CANONICAL_5,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
   DEFAULT_STUDIO_ACTIONS,
+  DEFAULT_STYLE_FUSION,
+  DEFAULT_STYLE_TECH_SPECS,
   DIRECTIONS_8,
   isCoreStudioAction,
   MIRROR_SOURCE,
   normalizeHexColor,
   normalizePinnedActions,
   pickHydratedProjectView,
+  stylePackToLegacyCharacterStyle,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -28,25 +32,37 @@ import {
   type QAFrameReport,
   type SavedProjectSummary,
   type StudioStatusResponse,
+  type StyleArtRoute,
+  type StyleBenchmarkMode,
+  type StyleBenchmarkSlot,
+  type StylePack,
+  type StylePackSummary,
   type SyncExportConfig,
   type SyncExportResult,
 } from '@shared/types'
 import {
   apiCreateManualMasterSnapshot,
   apiCreateProject,
+  apiCreateStylePack,
   apiDeleteProject,
   apiDeleteProjectHistory,
+  apiDeleteStylePack,
   apiDuplicateProject,
   apiEditMaster,
   apiEditSingleAnchor,
   apiEvaluateQA,
+  apiExtractStyle,
   apiGenerateMaster,
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
+  apiListStylePacks,
   apiLoadProject,
+  apiLoadStylePack,
+  apiRefineStylePack,
   apiRegenerateBible,
   apiRestoreProjectHistory,
+  apiRunStyleBenchmark,
   apiSaveProjectActionDir,
   apiSaveProjectAnchor,
   apiSaveProjectMaster,
@@ -54,6 +70,7 @@ import {
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
   apiUpdateProjectMeta,
+  apiUpdateStylePack,
   fetchMotionLibrary,
   fetchSavedProjects,
   fetchStudioStatus,
@@ -92,7 +109,14 @@ import {
   type NotifyInput,
   type ToastItem,
 } from '@/lib/notifications'
-import { HeaderBar, type SaveIndicatorState, type StudioStep } from '@/components/HeaderBar'
+import {
+  HeaderBar,
+  type SaveIndicatorState,
+  type StudioModule,
+  type StudioStep,
+  type StyleLabStep,
+} from '@/components/HeaderBar'
+import { StyleLabStage } from '@/components/StyleLabStage'
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
@@ -153,8 +177,30 @@ const DEFAULT_PROCESS_CONFIG: PixelProcessConfig = {
   outlineColor: '#1A1528',
 }
 
+function createDraftStylePack(name = '新建游戏风格包'): StylePack {
+  const now = new Date().toISOString()
+  return {
+    version: 1,
+    id: '',
+    name,
+    status: 'draft',
+    createdAt: now,
+    updatedAt: now,
+    fusion: { ...DEFAULT_STYLE_FUSION },
+    techSpecs: { ...DEFAULT_STYLE_TECH_SPECS },
+    bible: buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
+    benchmarks: {},
+    lastAudit: null,
+  }
+}
+
 export default function App() {
+  const [activeModule, setActiveModule] = useState<StudioModule>('character')
   const [activeStep, setActiveStep] = useState<StudioStep>('concept')
+  const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>('configure')
+  const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
+  const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
+  const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
@@ -508,10 +554,21 @@ export default function App() {
 
     void (async () => {
       try {
-        const [wsCfg, projects] = await Promise.all([
+        const [wsCfg, projects, packs] = await Promise.all([
           fetchStudioWorkspaceConfig(),
           refreshSavedProjects(),
+          apiListStylePacks().catch(() => [] as StylePackSummary[]),
         ])
+        setStylePacks(packs)
+        if (packs.length > 0) {
+          const targetStyleId =
+            wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
+              ? wsCfg.lastOpenedStylePackId
+              : packs[0].id
+          apiLoadStylePack(targetStyleId)
+            .then((loadedPack) => setActiveStylePack(loadedPack))
+            .catch(() => {})
+        }
         setSyncExportConfig(wsCfg.defaultSyncExport)
         if (
           wsCfg.lastOpenedProjectId &&
@@ -532,6 +589,30 @@ export default function App() {
       )
     })()
   }, [])
+
+  // Keep boundStylePack hydrated whenever current character's `config.stylePackId` changes
+  useEffect(() => {
+    const id = config.stylePackId
+    if (!id) {
+      setBoundStylePack(null)
+      return
+    }
+    if (activeStylePack.id === id) {
+      setBoundStylePack(activeStylePack)
+      return
+    }
+    let cancelled = false
+    void apiLoadStylePack(id)
+      .then((loaded) => {
+        if (!cancelled) setBoundStylePack(loaded)
+      })
+      .catch(() => {
+        if (!cancelled) setBoundStylePack(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [config.stylePackId, activeStylePack])
 
   // Debounced lightweight metadata auto-save (600ms) whenever editing a saved character folder.
   // Paused during active AI generation or binary asset writes so PATCH never races with history snapshots.
@@ -2524,6 +2605,386 @@ export default function App() {
     }
   }
 
+  // --- Style Lab Handlers (Phase 1: Game-Wide Style Pack & Multi-Character Consistency) ---
+  const refreshStylePacks = async (): Promise<StylePackSummary[]> => {
+    try {
+      const list = await apiListStylePacks()
+      setStylePacks(list)
+      return list
+    } catch {
+      return []
+    }
+  }
+
+  const handleSelectStylePack = async (id: string) => {
+    try {
+      const loaded = await apiLoadStylePack(id)
+      setActiveStylePack(loaded)
+      if (loaded.benchmarks.neutral_char) {
+        setActiveStyleStep(loaded.status === 'locked' ? 'lock' : 'benchmark')
+      } else {
+        setActiveStyleStep('configure')
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify({ level: 'error', title: '加载风格包失败', detail: msg })
+    }
+  }
+
+  const handleCreateNewStylePack = () => {
+    setActiveStylePack(createDraftStylePack(`游戏风格包 ${stylePacks.length + 1}`))
+    setActiveStyleStep('configure')
+    setActiveModule('style')
+  }
+
+  const handlePersistStylePack = async (packToSave: StylePack): Promise<StylePack | null> => {
+    try {
+      const saved = packToSave.id
+        ? await apiUpdateStylePack(packToSave.id, {
+            name: packToSave.name,
+            status: packToSave.status,
+            fusion: packToSave.fusion,
+            techSpecs: packToSave.techSpecs,
+            bible: packToSave.bible,
+            sourceSummary: packToSave.sourceSummary,
+          })
+        : await apiCreateStylePack({
+            name: packToSave.name || `游戏风格包 ${stylePacks.length + 1}`,
+            status: packToSave.status,
+            fusion: packToSave.fusion,
+            techSpecs: packToSave.techSpecs,
+            bible: packToSave.bible,
+            sourceSummary: packToSave.sourceSummary,
+          })
+      setActiveStylePack(saved)
+      if (config.stylePackId === saved.id) setBoundStylePack(saved)
+      await refreshStylePacks()
+      notify({
+        level: 'success',
+        title: `风格包「${saved.name}」已保存`,
+        detail: saved.status === 'locked' ? '状态已锁定，可供角色工坊统一挂载。' : '本地保存完成（$0）。',
+      })
+      return saved
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '保存风格包失败', detail: msg })
+      return null
+    }
+  }
+
+  const handleDeleteStylePack = async (id: string) => {
+    try {
+      await apiDeleteStylePack(id)
+      if (config.stylePackId === id) {
+        setConfig((prev) => ({ ...prev, stylePackId: null }))
+        setBoundStylePack(null)
+      }
+      const nextList = await refreshStylePacks()
+      if (nextList.length > 0) {
+        const loaded = await apiLoadStylePack(nextList[0].id)
+        setActiveStylePack(loaded)
+      } else {
+        setActiveStylePack(createDraftStylePack())
+      }
+      setActiveStyleStep('configure')
+      notify({ level: 'info', title: '已删除风格包', detail: '原有角色资产不会受到影响。' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify({ level: 'error', title: '删除风格包失败', detail: msg })
+    }
+  }
+
+  const handleExtractStyle = async (params: {
+    referenceImages?: string[]
+    projectId?: string
+    fusionNote?: string
+    preferredArtRoute?: StyleArtRoute
+    basePackOverride?: StylePack
+  }) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('Gemini 4 正在反推纯画法并剥离原图内容…')
+    const startedAt = Date.now()
+    const basePack = params.basePackOverride ?? activeStylePack
+    try {
+      const res = await apiExtractStyle({
+        referenceImages: params.referenceImages,
+        projectId: params.projectId,
+        fusionNote: params.fusionNote,
+        preferredArtRoute: params.preferredArtRoute,
+        models,
+      })
+      const nextPack: StylePack = {
+        ...basePack,
+        name: basePack.id ? basePack.name : res.suggestedName,
+        fusion: res.fusion,
+        techSpecs: res.techSpecs,
+        bible: res.bible,
+        sourceSummary: params.projectId
+          ? `反推自角色「${savedProjects.find((p) => p.id === params.projectId)?.name || params.projectId}」`
+          : `反推自 ${params.referenceImages?.length || 1} 张参考图`,
+      }
+      const saved = await handlePersistStylePack(nextPack)
+      if (saved) setActiveStylePack(saved)
+      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: 'success',
+        title: `纯画风反推完成（已隔离 ${res.bible.excludedContentTags.length} 个防抄词）`,
+        detail: '右侧已拆分「视觉语法」与「防抄内容黑名单」，核对后可进入第 2 步生成试样体检。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '参考图风格反推失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleRefineStyle = async (instruction: string) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('正在按微调指令更新风格圣经…')
+    const startedAt = Date.now()
+    try {
+      let targetPack = activeStylePack
+      if (!targetPack.id) {
+        const created = await handlePersistStylePack(targetPack)
+        if (!created) return
+        targetPack = created
+      }
+      const res = await apiRefineStylePack(targetPack.id, { instruction, models })
+      setActiveStylePack(res.pack)
+      if (config.stylePackId === res.pack.id) setBoundStylePack(res.pack)
+      await refreshStylePacks()
+      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: 'success',
+        title: '风格圣经已微调',
+        detail: '可直接重新生成试样板验收微调后的画风变化。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '风格微调失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleRunStyleBenchmark = async (params: {
+    mode: StyleBenchmarkMode
+    customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
+    sourceRefDataUrl?: string | null
+    reuseExistingNeutral?: boolean
+  }) => {
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(
+      params.mode === 'full_4_panel'
+        ? 'Nano Banana 3 正在生成 4 品类风格切片并自动体检…'
+        : 'Nano Banana 3 正在生成中立标杆与反差检验角色并自动体检…'
+    )
+    const startedAt = Date.now()
+    try {
+      let targetPack = activeStylePack
+      if (!targetPack.id) {
+        const created = await handlePersistStylePack(targetPack)
+        if (!created) return
+        targetPack = created
+      } else {
+        const saved = await apiUpdateStylePack(targetPack.id, {
+          name: targetPack.name,
+          fusion: targetPack.fusion,
+          techSpecs: targetPack.techSpecs,
+          bible: targetPack.bible,
+        })
+        targetPack = saved
+      }
+      const res = await apiRunStyleBenchmark(targetPack.id, { ...params, models })
+      setActiveStylePack(res.pack)
+      if (config.stylePackId === res.pack.id) setBoundStylePack(res.pack)
+      await refreshStylePacks()
+      addCost({
+        imageCalls: res.generatedSlots.length,
+        textCalls: res.audit ? 1 : 0,
+        estimatedUsd: res.estimatedCostUsd,
+      })
+      notify({
+        level: res.audit && !res.audit.passed ? 'warning' : 'success',
+        title: `试样体检完成（生成 ${res.generatedSlots.length} 张样本）`,
+        detail: res.audit
+          ? `画风统一 ${res.audit.styleConsistencyScore}/100 · 防抄纯净 ${res.audit.antiBleedScore}/100 — ${res.audit.summary}`
+          : '已生成中立标杆锚点与验证样本，满意后可进入第 3 步锁定风格包。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '风格试样生成失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const applyStylePackToCharacterState = (pack: StylePack) => {
+    const isHd2d = pack.techSpecs.sourceRenderMode === 'hd_2d_art'
+    setConfig((prev) => ({
+      ...prev,
+      stylePackId: pack.id,
+      style: stylePackToLegacyCharacterStyle(pack),
+      perspective: pack.techSpecs.perspective,
+      sourceRenderMode: pack.techSpecs.sourceRenderMode,
+      spriteSize: pack.techSpecs.defaultSpriteSize,
+      videoResolution: isHd2d ? '720p' : prev.videoResolution,
+    }))
+    setProcessConfig((p) =>
+      isHd2d
+        ? {
+            ...p,
+            outputMode: 'hd_smooth',
+            quantizeToGrid: false,
+            lockGlobalPalette: false,
+            addOutline: false,
+            targetSize: pack.techSpecs.defaultSpriteSize,
+            footMarginPx: 4,
+          }
+        : {
+            ...p,
+            outputMode: 'pixel',
+            quantizeToGrid: true,
+            lockGlobalPalette: true,
+            targetSize: pack.techSpecs.defaultSpriteSize,
+            footMarginPx: 2,
+          }
+    )
+    setBoundStylePack(pack)
+  }
+
+  const handleBindStylePackToCharacter = async (stylePackId: string | null) => {
+    if (!stylePackId) {
+      setConfig((prev) => ({ ...prev, stylePackId: null }))
+      setBoundStylePack(null)
+      return
+    }
+    try {
+      const loaded = activeStylePack.id === stylePackId ? activeStylePack : await apiLoadStylePack(stylePackId)
+      applyStylePackToCharacterState(loaded)
+      notify({
+        level: 'info',
+        title: `已挂载游戏风格包「${loaded.name}」`,
+        detail: '画法、视角与比例尺已自动统一，填写本角色描述与配色倾向即可生成。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify({ level: 'error', title: '挂载风格包失败', detail: msg })
+    }
+  }
+
+  const handleCreateCharacterWithStylePack = async (pack: StylePack) => {
+    setErrorBanner(null)
+    try {
+      let persisted = pack
+      if (!persisted.id) {
+        const saved = await handlePersistStylePack(persisted)
+        if (!saved) return
+        persisted = saved
+      }
+      const isHd2d = persisted.techSpecs.sourceRenderMode === 'hd_2d_art'
+      const blankConfig: CharacterConfig = {
+        ...DEFAULT_CONFIG,
+        prompt: '',
+        style: stylePackToLegacyCharacterStyle(persisted),
+        perspective: persisted.techSpecs.perspective,
+        sourceRenderMode: persisted.techSpecs.sourceRenderMode,
+        spriteSize: persisted.techSpecs.defaultSpriteSize,
+        directionMode: 'full_8',
+        stylePackId: persisted.id,
+        palettePreference: '',
+        referenceImageDataUrl: null,
+      }
+      const nextProcess: PixelProcessConfig = isHd2d
+        ? {
+            ...DEFAULT_PROCESS_CONFIG,
+            outputMode: 'hd_smooth',
+            quantizeToGrid: false,
+            lockGlobalPalette: false,
+            addOutline: false,
+            targetSize: persisted.techSpecs.defaultSpriteSize,
+            footMarginPx: 4,
+          }
+        : {
+            ...DEFAULT_PROCESS_CONFIG,
+            outputMode: 'pixel',
+            quantizeToGrid: true,
+            lockGlobalPalette: true,
+            targetSize: persisted.techSpecs.defaultSpriteSize,
+            footMarginPx: 2,
+          }
+      const created = await apiCreateProject({
+        name: `${persisted.name} · 新角色 ${savedProjects.length + 1}`,
+        config: blankConfig,
+        bible: null,
+        chromaHex: '#00FF00',
+        processConfig: nextProcess,
+        pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
+        actionFps: { ...CORE_STUDIO_ACTION_FPS },
+      })
+      await hydrateProjectFromManifest(created)
+      setBoundStylePack(persisted)
+      setActiveModule('character')
+      setActiveStep('concept')
+      void refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已用风格包「${persisted.name}」新建角色`,
+        detail: '直接填写这个新角色的外貌、职业与配色倾向，即可生成同画风定妆图。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '新建角色失败', detail: msg })
+    }
+  }
+
+  const handleExtractStyleFromCurrentMaster = () => {
+    if (!rawMasterDataUrl) return
+    const draft = createDraftStylePack(`${activeProjectName || '游戏'}画风基准`)
+    setActiveStylePack(draft)
+    setActiveStyleStep('configure')
+    setActiveModule('style')
+    void handleExtractStyle({
+      projectId: activeProjectId || undefined,
+      referenceImages: activeProjectId ? undefined : [rawMasterDataUrl],
+      preferredArtRoute: config.sourceRenderMode === 'hd_2d_art' ? 'hd_2d' : 'pixel',
+      basePackOverride: draft,
+    })
+  }
+
   const completedSteps: Record<StudioStep, boolean> = {
     concept: Boolean(rawMasterBuf && bible),
     turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
@@ -2531,6 +2992,17 @@ export default function App() {
       Object.values(actMap || {}).some((frames) => frames && frames.length > 0)
     ),
   }
+
+  const completedStyleSteps: Record<StyleLabStep, boolean> = {
+    configure: Boolean(activeStylePack.id || activeStylePack.bible.renderingCraft),
+    benchmark: Boolean(activeStylePack.benchmarks.neutral_char),
+    lock: activeStylePack.status === 'locked',
+  }
+
+  const boundCharacterStyleSummary = useMemo(
+    () => (config.stylePackId ? stylePacks.find((s) => s.id === config.stylePackId) || null : null),
+    [config.stylePackId, stylePacks]
+  )
 
   return (
     <div className="min-h-dvh bg-[#0B0E14] text-slate-100">
@@ -2542,9 +3014,27 @@ export default function App() {
       </a>
 
       <HeaderBar
+        activeModule={activeModule}
+        onModuleChange={setActiveModule}
         activeStep={activeStep}
-        onStepChange={setActiveStep}
+        onStepChange={(s) => {
+          setActiveModule('character')
+          setActiveStep(s)
+        }}
         completedSteps={completedSteps}
+        activeStyleStep={activeStyleStep}
+        onStyleStepChange={(s) => {
+          setActiveModule('style')
+          setActiveStyleStep(s)
+        }}
+        completedStyleSteps={completedStyleSteps}
+        stylePacks={stylePacks}
+        activeStylePackId={activeStylePack.id || null}
+        activeStylePackName={activeStylePack.name || null}
+        activeStylePackStatus={activeStylePack.id ? activeStylePack.status : null}
+        onSelectStylePack={(id) => void handleSelectStylePack(id)}
+        onCreateNewStylePack={handleCreateNewStylePack}
+        boundCharacterStylePack={boundCharacterStyleSummary}
         demoMode={demoMode}
         onToggleDemoMode={(isDemo) => {
           setDemoMode(isDemo)
@@ -2600,9 +3090,28 @@ export default function App() {
         </div>
       )}
 
-      {/* Main 3-Step Studio Stage */}
+      {/* Main Studio Stage (Module A: Style Lab | Module B: Character 3-Step Pipeline) */}
       <main id="studio-main" className="mx-auto max-w-[1600px] px-4 py-5 lg:px-6">
-        {activeStep === 'concept' && (
+        {activeModule === 'style' && (
+          <StyleLabStage
+            pack={activeStylePack}
+            activeStep={activeStyleStep}
+            onStepChange={setActiveStyleStep}
+            onUpdatePackLocal={setActiveStylePack}
+            onPersistPack={handlePersistStylePack}
+            onDeletePack={handleDeleteStylePack}
+            onExtractStyle={handleExtractStyle}
+            onRefineStyle={handleRefineStyle}
+            onRunBenchmark={handleRunStyleBenchmark}
+            onCreateCharacterWithPack={(p) => void handleCreateCharacterWithStylePack(p)}
+            savedProjects={savedProjects}
+            demoMode={demoMode}
+            busy={busy}
+            busyLabel={busyLabel}
+          />
+        )}
+
+        {activeModule === 'character' && activeStep === 'concept' && (
           <ConceptStage
             config={config}
             onConfigChange={handleConfigChange}
@@ -2618,6 +3127,16 @@ export default function App() {
             processedMaster={processedMaster}
             processConfig={processConfig}
             onProcessConfigChange={setProcessConfig}
+            stylePacks={stylePacks}
+            boundStylePack={boundStylePack}
+            onBindStylePack={(id) => void handleBindStylePackToCharacter(id)}
+            onExtractStyleFromCurrentMaster={handleExtractStyleFromCurrentMaster}
+            onOpenStyleLab={(id) => {
+              if (id) void handleSelectStylePack(id)
+              setActiveModule('style')
+            }}
+            savedProjects={savedProjects}
+            activeProjectId={activeProjectId}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
             onImageSizeChange={handleImageSizeChange}
@@ -2631,7 +3150,7 @@ export default function App() {
           />
         )}
 
-        {activeStep === 'turnaround' && (
+        {activeModule === 'character' && activeStep === 'turnaround' && (
           <TurnaroundStage
             directionMode={config.directionMode}
             onDirectionModeChange={(mode) => setConfig((c) => ({ ...c, directionMode: mode }))}
@@ -2667,7 +3186,7 @@ export default function App() {
           />
         )}
 
-        {activeStep === 'studio' && (
+        {activeModule === 'character' && activeStep === 'studio' && (
           <AnimationStudioStage
             config={config}
             onConfigChange={handleConfigChange}
