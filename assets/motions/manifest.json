@@ -366,7 +366,7 @@
       "preserveVerticalArc": false,
       "description": "蓄力、向前挥砍斩击并收招回防的单次连贯动作",
       "promptHint": "crisp melee weapon slash attack in place: brief wind-up, fast decisive forward strike swing with torso twist, and clean recovery back to standing stance",
-      "yawOffsetDeg": 0,
+      "yawOffsetDeg": -25,
       "amplitudeTier": "dynamic",
       "framingProfile": "wide_attack"
     },

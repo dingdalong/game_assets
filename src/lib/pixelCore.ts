@@ -2638,3 +2638,93 @@ export function extractUniquePalette(frames: PixelBuffer[], limit = 32): string[
     .slice(0, limit)
     .map(([hex]) => hex)
 }
+
+/**
+ * Automatically select the single peak action/VFX frame index inside a PixelBuffer sequence (`0..n-1`).
+ * Works identically on raw green/magenta-screen strips and already-matted transparent frames.
+ */
+export function pickActionPeakFrameIndexFromBuffers(
+  frames: readonly PixelBuffer[],
+  chromaHex?: string
+): number {
+  const n = frames.length
+  if (n <= 1) return 0
+  if (n === 2) return 1
+
+  const grid = 48
+  const fallbackBg = chromaHex ? hexToRgb(chromaHex) : null
+
+  const buildDesc = (buf: PixelBuffer) => {
+    const transparent = hasNativeTransparentBorder(buf)
+    const cw = buf.width
+    const ch = buf.height
+    const cIdx = (Math.min(4, ch - 1) * cw + Math.min(4, cw - 1)) * 4
+    const bgR = transparent ? 0 : buf.data[cIdx + 3] >= 128 ? buf.data[cIdx] : (fallbackBg?.r ?? 0)
+    const bgG = transparent ? 0 : buf.data[cIdx + 3] >= 128 ? buf.data[cIdx + 1] : (fallbackBg?.g ?? 255)
+    const bgB = transparent ? 0 : buf.data[cIdx + 3] >= 128 ? buf.data[cIdx + 2] : (fallbackBg?.b ?? 0)
+    const mask = new Uint8Array(grid * grid)
+    const rgb = new Uint8Array(grid * grid * 3)
+    let fgCount = 0
+
+    for (let y = 0; y < grid; y++) {
+      const sy = Math.min(ch - 1, Math.floor(((y + 0.5) * ch) / grid))
+      for (let x = 0; x < grid; x++) {
+        const sx = Math.min(cw - 1, Math.floor(((x + 0.5) * cw) / grid))
+        const sp = (sy * cw + sx) * 4
+        const a = buf.data[sp + 3]
+        if (a < 40) continue
+        const r = buf.data[sp]
+        const g = buf.data[sp + 1]
+        const b = buf.data[sp + 2]
+        if (!transparent && Math.hypot(r - bgR, g - bgG, b - bgB) <= 74) continue
+        const idx = y * grid + x
+        mask[idx] = 1
+        rgb[idx * 3] = r
+        rgb[idx * 3 + 1] = g
+        rgb[idx * 3 + 2] = b
+        fgCount++
+      }
+    }
+    return { mask, rgb, fgCount }
+  }
+
+  const descs = frames.map(buildDesc)
+  const base = descs[0]
+  const baseFg = Math.max(1, base.fgCount)
+  const start = 1
+  const end = n >= 4 ? n - 2 : n - 1
+  let bestIdx = Math.min(end, Math.floor(n / 2))
+  let bestScore = -Infinity
+
+  for (let i = start; i <= end; i++) {
+    const cur = descs[i]
+    let diff = 0
+    let union = 0
+    for (let k = 0; k < base.mask.length; k++) {
+      const ma = base.mask[k]
+      const mb = cur.mask[k]
+      if (!ma && !mb) continue
+      union++
+      if (ma !== mb) {
+        diff += 1
+      } else {
+        const p = k * 3
+        const cDiff =
+          (Math.abs(base.rgb[p] - cur.rgb[p]) +
+            Math.abs(base.rgb[p + 1] - cur.rgb[p + 1]) +
+            Math.abs(base.rgb[p + 2] - cur.rgb[p + 2])) /
+          765
+        diff += Math.min(1, cDiff * 1.4)
+      }
+    }
+    const poseDist = union > 0 ? diff / union : 0
+    const areaGrowth = Math.max(0, cur.fgCount / baseFg - 1)
+    const score = poseDist * 0.65 + Math.min(1.5, areaGrowth) * 0.35
+    if (score > bestScore) {
+      bestScore = score
+      bestIdx = i
+    }
+  }
+
+  return bestIdx
+}

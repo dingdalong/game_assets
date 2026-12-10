@@ -1273,9 +1273,9 @@ const OPENPOSE_18_KP_COLORS: readonly string[] = [
 ]
 
 /**
- * Project one timestamp of a 3D `SkeletonClip` into industry-standard 3D Shaded Clay Mannequin
- * (`clay_mannequin`, default for Gemini Omni) or OpenPose COCO-18 (`openpose`) draw commands,
- * automatically preserving full airborne headroom for jumping actions.
+ * Project one timestamp of a 3D `SkeletonClip` into industry-standard OpenPose COCO-18 (`openpose`,
+ * default for Gemini Omni with zero surface-texture bleed) or 3D Shaded Clay Mannequin (`clay_mannequin`)
+ * draw commands, automatically preserving full airborne headroom for jumping actions.
  */
 export function projectSkeletonFrame(
   clip: SkeletonClip,
@@ -1287,7 +1287,7 @@ export function projectSkeletonFrame(
     height,
     direction,
     perspective = 'topdown_34',
-    style = 'clay_mannequin',
+    style = 'openpose',
     yawOffsetDeg = 0,
     lockRootXZ = true,
     heightFill = 0.66,

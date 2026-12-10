@@ -6,6 +6,8 @@ import ffmpegPath from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import {
   DIRECTION_ANGLES_EN,
+  isCombatVfxAction,
+  type ActionChoreographySpec,
   type ActionFramingProfile,
   type ActionType,
   type CharacterBible,
@@ -334,7 +336,7 @@ export function composeIdentityRefSheetPngBuffer(params: {
   chromaHex: ChromaKeyColor
   cellSize?: number
 }): { buffer: Buffer; directionsIncluded: Direction8[] } | null {
-  const { referenceAnchors, masterDataUrl, currentDirection, chromaHex, cellSize = 256 } = params
+  const { referenceAnchors, masterDataUrl, currentDirection, chromaHex, cellSize = 512 } = params
 
   const candidateOrder: Direction8[] = ['S', 'E', 'N']
   const picked: Array<{ dir: Direction8; dataUrl: string }> = []
@@ -377,6 +379,227 @@ export function composeIdentityRefSheetPngBuffer(params: {
   return {
     buffer: PNG.sync.write(out),
     directionsIncluded: picked.map((p) => p.dir),
+  }
+}
+
+/**
+ * Normalize a single approved 1:1 hero-direction peak attack frame onto exact solid `chromaHex`
+ * at `size x size` (default 512x512) so Gemini Omni receives ONE crisp choreography + VFX reference
+ * without multi-panel strip confusion.
+ */
+export function normalizeHeroAttackKeyframePngBuffer(
+  frameDataUrl: string,
+  chromaHex: ChromaKeyColor,
+  size = 512
+): Buffer {
+  const rawPng = decodePngDataUrl(frameDataUrl)
+  const bg = getChromaRgb(chromaHex)
+  const out = new PNG({ width: size, height: size })
+  for (let i = 0; i < size * size; i++) {
+    const p = i * 4
+    out.data[p] = bg.r
+    out.data[p + 1] = bg.g
+    out.data[p + 2] = bg.b
+    out.data[p + 3] = 255
+  }
+  const innerSide = Math.round(size * 0.92)
+  const pad = Math.floor((size - innerSide) / 2)
+  compositeSquareOntoSolidChroma(rawPng, chromaHex, out, pad, pad, innerSide)
+  return PNG.sync.write(out)
+}
+
+/**
+ * Automatically pick the single peak action/VFX frame index inside an action strip (`0..n-1`).
+ * Scores each interior frame by pose/color divergence from frame 0 plus foreground silhouette expansion
+ * (wide weapon extension + slash VFX arc peak).
+ */
+export function pickActionPeakFrameIndex(frames: PNG[], chromaHex: string): number {
+  const n = frames.length
+  if (n <= 1) return 0
+  if (n === 2) return 1
+  const descs = frames.map((f) => buildCompactDescriptor(f, chromaHex, 64))
+  const countFg = (d: CompactFrameDesc) => {
+    let c = 0
+    for (let i = 0; i < d.mask.length; i++) c += d.mask[i]
+    return c
+  }
+  const baseFg = Math.max(1, countFg(descs[0]))
+  const start = 1
+  const end = n >= 4 ? n - 2 : n - 1
+  let bestIdx = Math.min(end, Math.floor(n / 2))
+  let bestScore = -Infinity
+  for (let i = start; i <= end; i++) {
+    const poseDist = framePoseDistance(descs[0], descs[i], 64, true)
+    const fgRatio = countFg(descs[i]) / baseFg
+    const areaGrowth = Math.max(0, fgRatio - 1)
+    const score = poseDist * 0.65 + Math.min(1.5, areaGrowth) * 0.35
+    if (score > bestScore) {
+      bestScore = score
+      bestIdx = i
+    }
+  }
+  return bestIdx
+}
+
+interface TightBboxDesc {
+  mask: Uint8Array
+  rgb: Uint8Array
+  fgCount: number
+}
+
+function buildTightForegroundDescriptor(png: PNG, chromaHex: string, grid = 48): TightBboxDesc {
+  const isTransparent = hasNativeTransparentAlphaBorder(png)
+  const bg = getChromaRgb(chromaHex)
+  // Sample exact corner chroma color for MP4-compressed green screen frames
+  const cornerIdx = (Math.min(4, png.height - 1) * png.width + Math.min(4, png.width - 1)) * 4
+  const cR = png.data[cornerIdx]
+  const cG = png.data[cornerIdx + 1]
+  const cB = png.data[cornerIdx + 2]
+  const useCorner =
+    !isTransparent &&
+    png.data[cornerIdx + 3] >= 128 &&
+    Math.hypot(cR - bg.r, cG - bg.g, cB - bg.b) <= 96
+  const refR = useCorner ? cR : bg.r
+  const refG = useCorner ? cG : bg.g
+  const refB = useCorner ? cB : bg.b
+
+  const isFg = (p: number): boolean => {
+    const a = png.data[p + 3]
+    if (a < 40) return false
+    if (isTransparent) return true
+    return Math.hypot(png.data[p] - refR, png.data[p + 1] - refG, png.data[p + 2] - refB) > 74
+  }
+
+  let minX = png.width
+  let minY = png.height
+  let maxX = -1
+  let maxY = -1
+  const step = Math.max(1, Math.floor(Math.min(png.width, png.height) / 160))
+  for (let y = 0; y < png.height; y += step) {
+    const rowOff = y * png.width
+    for (let x = 0; x < png.width; x += step) {
+      if (isFg((rowOff + x) * 4)) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+
+  const mask = new Uint8Array(grid * grid)
+  const rgb = new Uint8Array(grid * grid * 3)
+  if (maxX <= minX || maxY <= minY) {
+    return { mask, rgb, fgCount: 0 }
+  }
+
+  const bw = maxX - minX + 1
+  const bh = maxY - minY + 1
+  const side = Math.max(bw, bh)
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  const x0 = cx - side / 2
+  const y0 = cy - side / 2
+  let fgCount = 0
+
+  for (let gy = 0; gy < grid; gy++) {
+    const sy = Math.round(y0 + ((gy + 0.5) / grid) * side)
+    if (sy < 0 || sy >= png.height) continue
+    const rowOff = sy * png.width
+    for (let gx = 0; gx < grid; gx++) {
+      const sx = Math.round(x0 + ((gx + 0.5) / grid) * side)
+      if (sx < 0 || sx >= png.width) continue
+      const sp = (rowOff + sx) * 4
+      if (!isFg(sp)) continue
+      const idx = gy * grid + gx
+      mask[idx] = 1
+      rgb[idx * 3] = png.data[sp]
+      rgb[idx * 3 + 1] = png.data[sp + 1]
+      rgb[idx * 3 + 2] = png.data[sp + 2]
+      fgCount++
+    }
+  }
+  return { mask, rgb, fgCount }
+}
+
+function tightDescriptorDistance(a: TightBboxDesc, b: TightBboxDesc): number {
+  let diff = 0
+  let union = 0
+  for (let i = 0; i < a.mask.length; i++) {
+    const ma = a.mask[i]
+    const mb = b.mask[i]
+    if (!ma && !mb) continue
+    union++
+    if (ma !== mb) {
+      diff += 1
+    } else {
+      const p = i * 3
+      const cDiff =
+        (Math.abs(a.rgb[p] - b.rgb[p]) +
+          Math.abs(a.rgb[p + 1] - b.rgb[p + 1]) +
+          Math.abs(a.rgb[p + 2] - b.rgb[p + 2])) /
+        765
+      diff += Math.min(1, cDiff * 1.65)
+    }
+  }
+  return union > 0 ? diff / union : 1
+}
+
+export interface FirstFrameAnchorDriftReport {
+  drifted: boolean
+  distToTarget: number
+  bestDecoyDir: Direction8 | null
+  bestDecoyDist: number | null
+}
+
+/**
+ * Zero-cost local first-frame orientation guard.
+ * Compares decoded video Frame 0 against the intended direction anchor (scale-invariant tight bbox)
+ * and optional decoy views (e.g. Front 'S' when generating back views NW/N/NE). Flags drift only
+ * when Frame 0 clearly matches a wrong compass angle far better than the intended start anchor.
+ */
+export function evaluateFirstFrameAnchorDrift(params: {
+  firstDecodedFrame: PNG
+  targetAnchorPng: PNG
+  decoyAnchors?: Partial<Record<Direction8, PNG>>
+  direction: Direction8
+  chromaHex: string
+}): FirstFrameAnchorDriftReport {
+  const { firstDecodedFrame, targetAnchorPng, decoyAnchors, direction, chromaHex } = params
+  const frameDesc = buildTightForegroundDescriptor(firstDecodedFrame, chromaHex, 48)
+  const targetDesc = buildTightForegroundDescriptor(targetAnchorPng, chromaHex, 48)
+  if (frameDesc.fgCount < 16 || targetDesc.fgCount < 16) {
+    return { drifted: false, distToTarget: 0, bestDecoyDir: null, bestDecoyDist: null }
+  }
+
+  const distToTarget = tightDescriptorDistance(frameDesc, targetDesc)
+  let bestDecoyDir: Direction8 | null = null
+  let bestDecoyDist: number | null = null
+
+  if (decoyAnchors) {
+    for (const [dirKey, decoyPng] of Object.entries(decoyAnchors) as Array<[Direction8, PNG | undefined]>) {
+      if (!decoyPng || dirKey === direction) continue
+      const decoyDesc = buildTightForegroundDescriptor(decoyPng, chromaHex, 48)
+      if (decoyDesc.fgCount < 16) continue
+      const d = tightDescriptorDistance(frameDesc, decoyDesc)
+      if (bestDecoyDist === null || d < bestDecoyDist) {
+        bestDecoyDist = d
+        bestDecoyDir = dirKey
+      }
+    }
+  }
+
+  // Flag drift if Frame 0 is clearly closer to a wrong view (e.g. 'S') than the intended anchor,
+  // or severely divorced from the intended anchor even without decoys.
+  const matchedWrongDecoy =
+    bestDecoyDist !== null && distToTarget > 0.34 && bestDecoyDist + 0.08 < distToTarget
+  const severelyDivergent = distToTarget > 0.62
+
+  return {
+    drifted: matchedWrongDecoy || severelyDivergent,
+    distToTarget: Number(distToTarget.toFixed(4)),
+    bestDecoyDir,
+    bestDecoyDist: bestDecoyDist !== null ? Number(bestDecoyDist.toFixed(4)) : null,
   }
 }
 
@@ -1005,6 +1228,10 @@ export function buildOmniWalkPrompt(params: {
   motionRenderStyle?: MotionRenderStyle
   preserveVerticalArc?: boolean
   clipDurationSec?: number
+  actionChoreography?: ActionChoreographySpec | null
+  hasHeroAttackFrameRef?: boolean
+  heroAttackDirection?: Direction8
+  extraStartFrameLock?: boolean
 }): string {
   const {
     direction,
@@ -1030,12 +1257,17 @@ export function buildOmniWalkPrompt(params: {
     stylePack,
     sourceRenderMode = 'native_pixel',
     hasMotionTemplateVideo = false,
-    motionRenderStyle = 'clay_mannequin',
+    motionRenderStyle = 'openpose',
     preserveVerticalArc = false,
     clipDurationSec,
+    actionChoreography,
+    hasHeroAttackFrameRef = false,
+    heroAttackDirection,
+    extraStartFrameLock = false,
   } = params
   const isFront = direction === 'S'
   const isBack = direction === 'N'
+  const isBackOrBackDiag = direction === 'N' || direction === 'NW' || direction === 'NE'
   const isSide = direction === 'E' || direction === 'W'
   const isHd2dArt = sourceRenderMode === 'hd_2d_art'
   const isHdCel = sourceRenderMode === 'hd_cel'
@@ -1043,6 +1275,14 @@ export function buildOmniWalkPrompt(params: {
   const isWalk = actionType === 'walk'
   const isMicro = amplitudeTier === 'micro'
   const isWideAttack = framingProfile === 'wide_attack'
+  const isCombatVfx = isCombatVfxAction(actionType, {
+    category: ['attack', 'cast', 'shoot', 'punch_jab', 'punch_cross'].includes(actionType)
+      ? 'combat'
+      : 'locomotion',
+    framingProfile,
+  })
+  const vfxMode = actionChoreography?.vfxMode || 'unified_baked_vfx'
+  const customVfxPrompt = actionChoreography?.vfxPrompt?.trim() || ''
   const isOneshotHold = loopMode === 'oneshot_hold'
   const isLoop = loopMode === 'loop'
 
@@ -1093,12 +1333,20 @@ export function buildOmniWalkPrompt(params: {
       ? `${loopPrefix} 2D hand-drawn cel-shaded anime game sprite ${actionNoun} animation (bold crisp dark ink lineart, flat solid color fills, hard cel-shading edges)`
       : `${loopPrefix} 2D HD-2D pixel art RPG ${actionNoun} sprite animation`
 
+  const identityImageIndex = isOneshotHold ? 2 : 3
+  const heroImageIndex = identityImageIndex + (identityRefDirs.length > 0 ? 1 : 0)
+
   const identityRefLine =
     identityRefDirs.length > 1
-      ? ` The multi-view turnaround reference strip (${identityRefDirs.join(' / ')}) shows this same character's front, side, and back details: use it STRICTLY as an appearance reference so face, outfit, cape, and weapon details stay 100% faithful during motion — NEVER render multiple characters, split screens, or turnaround sheets in the video!`
+      ? ` Image ${identityImageIndex} (multi-view turnaround reference strip: ${identityRefDirs.join(' / ')}) shows this same character's front, side, and back outfit details: use it STRICTLY as an appearance reference so face, outfit, cape, and weapon stay 100% faithful during motion — NEVER render multiple characters, split screens, or turnaround sheets, and NEVER use Image ${identityImageIndex} as the starting frame!`
       : identityRefDirs.length === 1
-        ? ` Use the extra character view (${identityRefDirs[0]} view) STRICTLY as an appearance reference for face, armor, and weapon continuity — NEVER rotate to face that view's angle and NEVER render a second character!`
+        ? ` Use Image ${identityImageIndex} (${identityRefDirs[0]} view) STRICTLY as an appearance reference for face, armor, and weapon continuity — NEVER rotate to face that view's angle, NEVER use it as the starting frame, and NEVER render a second character!`
         : ''
+
+  const heroAttackRefLine =
+    isCombatVfx && vfxMode === 'unified_baked_vfx' && hasHeroAttackFrameRef
+      ? ` Image ${heroImageIndex} (single peak strike reference from ${heroAttackDirection || 'E'} angle) shows this action's APPROVED attack choreography and VFX style${customVfxPrompt ? ` (${customVfxPrompt})` : ''}: use Image ${heroImageIndex} STRICTLY as a choreography & VFX visual style reference — NEVER copy Image ${heroImageIndex}'s viewing angle and NEVER use Image ${heroImageIndex} as the starting frame!`
+      : ''
 
   const isOpenPoseRef = motionRenderStyle === 'openpose'
   const refForbidden = isOpenPoseRef
@@ -1144,8 +1392,31 @@ export function buildOmniWalkPrompt(params: {
           : 'Perform ONE complete, well-timed action arc: brief starting stance -> clear wind-up -> decisive peak action -> clean recovery returning smoothly back to the final standing stance.'
 
   const opener = isOneshotHold
-    ? `Use the first image as the starting frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.`
-    : `Use the first image as the starting frame and the second image as the final frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.`
+    ? `Use Image 1 (${direction} standing view facing ${DIRECTION_ANGLES_EN[direction]}) as the exact starting frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.`
+    : `Use Image 1 (${direction} standing view facing ${DIRECTION_ANGLES_EN[direction]}) as the exact starting frame and Image 2 (identical ${direction} view) as the exact final frame to create a ${styleHeader} in a single unbroken locked-off static camera shot.`
+
+  const extraStartLockLine = extraStartFrameLock
+    ? `\n- CRITICAL FIRST-FRAME LOCK: Frame 0 MUST be visually identical to Image 1 (${direction}, facing ${DIRECTION_ANGLES_EN[direction]}) — NEVER start facing front/South or any angle from reference sheets!`
+    : ''
+
+  const disocclusionLockRule =
+    identityRefDirs.length > 0 && (isBackOrBackDiag || amplitudeTier === 'dynamic')
+      ? `\n- OCCLUDED BODY CONTINUITY LOCK (CRITICAL): Whenever a cape, cloak, coat, wings, or long hair swings aside or the torso twists to reveal body regions hidden in Image 1, EVERY newly visible area (torso, waist, hips, inner undersuit, thighs, arms, and boots) MUST strictly inherit the exact detailed outfit (${bible.outfitDetails}) shown in the Front/Side views of Image ${identityImageIndex} — STRICTLY FORBIDDEN to render blank gray skin/armor, smooth plastic limbs, featureless anatomy, or mannequin joint spheres anywhere!`
+      : ''
+
+  const strikeVectorRule = isCombatVfx
+    ? isBack
+      ? `\n- STRIKE VECTOR LOCK (NORTH / BACK VIEW): Keep the character's back predominantly toward the viewer while lunging and striking forward-away toward North (top of screen) — allow natural shoulder torque for power, but STRICTLY DO NOT turn 90 degrees sideways to attack West/East across the screen!`
+      : `\n- STRIKE VECTOR LOCK: Launch the decisive strike cleanly forward along the character's facing vector (${direction}: ${DIRECTION_ANGLES_EN[direction]}), then recover smoothly back into the exact Image 2 standing stance.`
+    : ''
+
+  const combatVfxRule = !isCombatVfx
+    ? ''
+    : vfxMode === 'pure_no_vfx'
+      ? `\n- PURE PHYSICAL ACTION (STRICTLY ZERO VFX): Render ONLY the crisp physical character body, clothing/cape motion, and solid weapon swing — STRICTLY ZERO glowing slash arcs, ZERO magic trails, ZERO light streaks, ZERO energy beams, ZERO sparkles or particles anywhere on screen! Keep the ${chromaHex} backdrop 100% pure flat solid color around the weapon so an external game engine can layer separate VFX cleanly.`
+      : hasHeroAttackFrameRef
+        ? `\n- UNIFIED ATTACK CHOREOGRAPHY & VFX LOCK (MATCH IMAGE ${heroImageIndex}): Replicate the EXACT same weapon swing style and the EXACT same VFX shape, thickness, color palette, and particle density shown in Image ${heroImageIndex}${customVfxPrompt ? ` (${customVfxPrompt})` : ''}, projected naturally into the ${direction} (${DIRECTION_ANGLES_EN[direction]}) viewing angle — NEVER invent a different attack move, giant 360-degree halo, huge starburst, or mismatched VFX color!`
+        : `\n- UNIFIED SIGNATURE VFX SPEC: Accompany the decisive weapon strike with ONE crisp, restrained, repeatable signature attack VFX${customVfxPrompt ? `: ${customVfxPrompt}` : ` matching the character's weapon (${bible.accessoriesAndWeapons})`} — keep the slash/energy arc clean, crisp-edged, and well-proportioned (NO chaotic screen-filling 360-degree rings, NO diffuse background fog/bloom bleeding into ${chromaHex}) so every other compass direction can replicate this exact VFX identically.`
 
   const motionHeading = isRun
     ? 'FULL-BODY ATHLETIC RPG SPRINT / RUN CYCLE'
@@ -1172,17 +1443,17 @@ export function buildOmniWalkPrompt(params: {
       ? `\n- NEVER swap left and right hands/sides mid-animation! Character's RIGHT side: ${bible.characterRightSide || 'matches starting frame'}. Character's LEFT side: ${bible.characterLeftSide || 'matches starting frame'}.`
       : ''
 
-  return `${opener}${identityRefLine}${motionRefLine}
+  return `${opener}${identityRefLine}${heroAttackRefLine}${motionRefLine}
 
 CHARACTER & ANGLE LOCK:
-- Exact character: "${bible.name}" (${bible.englishPrompt}).${chiralityLockLine}
+- Exact character: "${bible.name}" (${bible.englishPrompt}).${chiralityLockLine}${extraStartLockLine}
 - Keep ONLY ONE single character in the center of the frame, STRICTLY facing ${DIRECTION_ANGLES_EN[direction]} for the entire clip — NEVER rotate to another angle, NEVER move across the screen!
-- The character stays centered at the exact same horizontal screen position (performing the action in place) at the exact same scale.
+- The character stays centered at the exact same horizontal screen position (performing the action in place) at the exact same scale.${disocclusionLockRule}
 
 MOTION (${motionHeading}):
 - ${cycleCountLine}
 - ${dirMotionCue}
-- ${qualityCue}${microRestraintRule}${wideAttackRule}${airborneRule}
+- ${qualityCue}${strikeVectorRule}${combatVfxRule}${microRestraintRule}${wideAttackRule}${airborneRule}
 
 STRICT TECHNICAL RULES:
 - Static locked-off orthographic camera: ZERO zoom, ZERO pan, ZERO camera shake, ZERO cuts.
@@ -1209,6 +1480,9 @@ export async function generateOmniWalkStrip(params: {
   motionRenderStyle?: MotionRenderStyle
   actionType?: ActionType
   idleMotionPreset?: IdleMotionPreset
+  actionChoreography?: ActionChoreographySpec | null
+  heroAttackFrameDataUrl?: string | null
+  heroAttackDirection?: Direction8 | null
   perspective?: PerspectiveMode
   style?: PixelArtStyle
   stylePack?: StylePack | null
@@ -1229,9 +1503,12 @@ export async function generateOmniWalkStrip(params: {
     referenceAnchors,
     useMultiViewRef = true,
     useMotionTemplate = true,
-    motionRenderStyle = 'clay_mannequin',
+    motionRenderStyle = 'openpose',
     actionType = 'walk',
     idleMotionPreset = 'micro_calm',
+    actionChoreography,
+    heroAttackFrameDataUrl,
+    heroAttackDirection,
     perspective = 'topdown_34',
     style,
     stylePack,
@@ -1284,11 +1561,33 @@ export async function generateOmniWalkStrip(params: {
         masterDataUrl,
         currentDirection: direction,
         chromaHex,
-        cellSize: 256,
+        cellSize: 512,
       })
     : null
 
-  const runOmniCall = async (templateUri: string | null) => {
+  const isCombatVfx = isCombatVfxAction(actionType, motionEntry?.meta)
+  const resolvedChoreography: ActionChoreographySpec | null = isCombatVfx
+    ? {
+        vfxMode: actionChoreography?.vfxMode || 'unified_baked_vfx',
+        vfxPrompt: actionChoreography?.vfxPrompt?.trim() || undefined,
+        heroDirection: actionChoreography?.heroDirection ?? heroAttackDirection ?? null,
+        heroPeakFrameIndex: actionChoreography?.heroPeakFrameIndex ?? null,
+      }
+    : null
+
+  const heroAttackRefBuf =
+    isCombatVfx &&
+    resolvedChoreography?.vfxMode === 'unified_baked_vfx' &&
+    heroAttackFrameDataUrl &&
+    heroAttackDirection !== direction
+      ? normalizeHeroAttackKeyframePngBuffer(heroAttackFrameDataUrl, chromaHex, 512)
+      : null
+
+  const runOmniCall = async (
+    templateUri: string | null,
+    options?: { skipHeroAttackRef?: boolean; extraStartFrameLock?: boolean }
+  ) => {
+    const attachHeroRef = Boolean(heroAttackRefBuf) && !options?.skipHeroAttackRef
     const prompt = buildOmniWalkPrompt({
       direction,
       bible,
@@ -1308,6 +1607,10 @@ export async function generateOmniWalkStrip(params: {
       motionRenderStyle,
       preserveVerticalArc,
       clipDurationSec: motionEntry?.clip.durationSec,
+      actionChoreography: resolvedChoreography,
+      hasHeroAttackFrameRef: attachHeroRef,
+      heroAttackDirection: heroAttackDirection || undefined,
+      extraStartFrameLock: Boolean(options?.extraStartFrameLock),
     })
 
     const inputParts: Array<Record<string, unknown>> = [
@@ -1321,6 +1624,13 @@ export async function generateOmniWalkStrip(params: {
       inputParts.push({
         type: 'image',
         data: identityRef.buffer.toString('base64'),
+        mime_type: 'image/png',
+      })
+    }
+    if (attachHeroRef && heroAttackRefBuf) {
+      inputParts.push({
+        type: 'image',
+        data: heroAttackRefBuf.toString('base64'),
         mime_type: 'image/png',
       })
     }
@@ -1349,7 +1659,11 @@ export async function generateOmniWalkStrip(params: {
 
   let interaction: unknown
   let video: { data: string; mimeType: string } | null = null
+  let activeTemplateUri: string | null = null
   let usedMotionTemplate = false
+  let usedHeroAttackRef = Boolean(heroAttackRefBuf)
+  let firstFrameGuardRetried = false
+  let extraRetryCostUsd = 0
   let motionTemplateFallbackNote: string | undefined
 
   if (useMotionTemplate && motionEntry) {
@@ -1382,6 +1696,7 @@ export async function generateOmniWalkStrip(params: {
       }
       video = extractVideoFromInteraction(interaction)
       if (video) {
+        activeTemplateUri = uploaded.uri
         usedMotionTemplate = true
       } else {
         motionTemplateFallbackNote =
@@ -1402,8 +1717,8 @@ export async function generateOmniWalkStrip(params: {
     throw new Error(`Gemini Omni 1.2 Flash 未返回 ${direction} 方向（${actionType}）视频数据。`)
   }
 
-  const mp4Buffer = Buffer.from(video.data, 'base64')
-  const decodedFrames = decodeVideoToSquareFrames(mp4Buffer, {
+  let mp4Buffer = Buffer.from(video.data, 'base64')
+  let decodedFrames = decodeVideoToSquareFrames(mp4Buffer, {
     fps: 24,
     outSize: cellSize,
     chromaHex,
@@ -1411,6 +1726,72 @@ export async function generateOmniWalkStrip(params: {
   })
   if (decodedFrames.length < 2) {
     throw new Error(`解码 ${direction} 方向视频失败：有效帧数不足（${decodedFrames.length}）。`)
+  }
+
+  // Zero-cost local first-frame orientation guard: catches rare multi-image start-frame misbinding
+  // (e.g. NW accidentally starting as front 'S') and automatically rescues once without regressing.
+  if (identityRef || heroAttackRefBuf) {
+    const targetAnchorPng = decodePngDataUrl(anchorDataUrl)
+    const decoyAnchors: Partial<Record<Direction8, PNG>> = {}
+    const frontUrl = referenceAnchors?.S || masterDataUrl
+    if (frontUrl && direction !== 'S') decoyAnchors.S = decodePngDataUrl(frontUrl)
+    if (referenceAnchors?.N && direction !== 'N') decoyAnchors.N = decodePngDataUrl(referenceAnchors.N)
+    if (referenceAnchors?.E && direction !== 'E') decoyAnchors.E = decodePngDataUrl(referenceAnchors.E)
+
+    const drift = evaluateFirstFrameAnchorDrift({
+      firstDecodedFrame: decodedFrames[0],
+      targetAnchorPng,
+      decoyAnchors,
+      direction,
+      chromaHex,
+    })
+    if (drift.drifted) {
+      console.warn(
+        `[videoWalkPipeline] First-frame drift on ${actionType}/${direction} (distToTarget=${drift.distToTarget}, bestDecoy=${drift.bestDecoyDir}:${drift.bestDecoyDist}); auto-retrying once with reinforced start-frame lock.`
+      )
+      firstFrameGuardRetried = true
+      try {
+        const retryInteraction = await runOmniCall(activeTemplateUri, {
+          skipHeroAttackRef: Boolean(heroAttackRefBuf),
+          extraStartFrameLock: true,
+        })
+        const retryVideo = extractVideoFromInteraction(retryInteraction)
+        extraRetryCostUsd = estimateVideoCostUsd(resolution, clampedDuration, {
+          multiViewRef: Boolean(identityRef),
+          motionTemplate: usedMotionTemplate,
+          heroAttackRef: false,
+        })
+        if (retryVideo) {
+          const retryBuf = Buffer.from(retryVideo.data, 'base64')
+          const retryFrames = decodeVideoToSquareFrames(retryBuf, {
+            fps: 24,
+            outSize: cellSize,
+            chromaHex,
+            preferWide: framingProfile === 'wide_attack',
+          })
+          if (retryFrames.length >= 2) {
+            const retryDrift = evaluateFirstFrameAnchorDrift({
+              firstDecodedFrame: retryFrames[0],
+              targetAnchorPng,
+              decoyAnchors,
+              direction,
+              chromaHex,
+            })
+            if (retryDrift.distToTarget < drift.distToTarget) {
+              interaction = retryInteraction
+              video = retryVideo
+              mp4Buffer = retryBuf
+              decodedFrames = retryFrames
+              usedHeroAttackRef = false
+            }
+          }
+        }
+      } catch (retryErr) {
+        console.warn(
+          `[videoWalkPipeline] First-frame guard retry failed (keeping original): ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+        )
+      }
+    }
   }
 
   const cycleMeta =
@@ -1428,6 +1809,12 @@ export async function generateOmniWalkStrip(params: {
   const effectiveCellSize = Math.max(cellSize, chosenFrames[0]?.width ?? cellSize)
   const stripBuf = stitchPngFramesHorizontal(chosenFrames, effectiveCellSize)
 
+  const baseCostUsd = estimateVideoCostUsd(resolution, clampedDuration, {
+    multiViewRef: Boolean(identityRef),
+    motionTemplate: usedMotionTemplate,
+    heroAttackRef: Boolean(heroAttackRefBuf),
+  })
+
   return {
     direction,
     actionType,
@@ -1442,10 +1829,9 @@ export async function generateOmniWalkStrip(params: {
     framingProfile,
     usedIdentityRef: Boolean(identityRef),
     usedMotionTemplate,
+    usedHeroAttackRef,
+    firstFrameGuardRetried: firstFrameGuardRetried || undefined,
     motionTemplateFallbackNote,
-    estimatedCostUsd: estimateVideoCostUsd(resolution, clampedDuration, {
-      multiViewRef: Boolean(identityRef),
-      motionTemplate: usedMotionTemplate,
-    }),
+    estimatedCostUsd: Number((baseCostUsd + extraRetryCostUsd).toFixed(4)),
   }
 }

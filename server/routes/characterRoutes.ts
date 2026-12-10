@@ -403,8 +403,8 @@ export function createCharacterRouter(): Router {
       const perspective = (['topdown_34', 'isometric', 'rpg_classic'].includes(rawPersp)
         ? rawPersp
         : 'topdown_34') as PerspectiveMode
-      const rawStyle = String(req.query.style || 'clay_mannequin')
-      const style: MotionRenderStyle = rawStyle === 'openpose' ? 'openpose' : 'clay_mannequin'
+      const rawStyle = String(req.query.style || 'openpose')
+      const style: MotionRenderStyle = rawStyle === 'clay_mannequin' ? 'clay_mannequin' : 'openpose'
       const wantsDownload = req.query.download === '1' || req.query.download === 'true'
       const { mp4Path, fromCache } = ensureMotionTemplateMp4(req.params.id, direction, {
         perspective,
@@ -464,6 +464,8 @@ export function createCharacterRouter(): Router {
       masterDataUrl,
       anchorDataUrl,
       referenceAnchors,
+      heroAttackFrameDataUrl,
+      heroAttackDirection,
       direction,
       actionType,
       config,
@@ -474,6 +476,8 @@ export function createCharacterRouter(): Router {
       masterDataUrl: string
       anchorDataUrl: string
       referenceAnchors?: Partial<Record<Direction8, string>>
+      heroAttackFrameDataUrl?: string | null
+      heroAttackDirection?: Direction8 | null
       direction: Direction8
       actionType?: ActionType
       config: CharacterConfig
@@ -483,7 +487,7 @@ export function createCharacterRouter(): Router {
     }
     const startedAt = logApiStart(
       'POST /api/generate/walk-strip',
-      `action=${actionType || 'walk'}, dir=${direction || '?'}`
+      `action=${actionType || 'walk'}, dir=${direction || '?'}, style=${config?.motionRenderStyle || 'openpose'}, heroRef=${heroAttackFrameDataUrl ? heroAttackDirection || 'yes' : 'none'}`
     )
     try {
       const settings = { ...getModelSettings(), ...(models || {}) }
@@ -492,6 +496,8 @@ export function createCharacterRouter(): Router {
         masterDataUrl,
         anchorDataUrl,
         referenceAnchors,
+        heroAttackFrameDataUrl,
+        heroAttackDirection,
         direction,
         actionType: actionType || 'walk',
         config,
@@ -503,7 +509,7 @@ export function createCharacterRouter(): Router {
       logApiDone(
         'POST /api/generate/walk-strip',
         startedAt,
-        `action=${actionType || 'walk'}, dir=${direction}, cost=$${result.estimatedCostUsd}`
+        `action=${actionType || 'walk'}, dir=${direction}, heroRef=${Boolean(result.usedHeroAttackRef)}, guardRetry=${Boolean(result.firstFrameGuardRetried)}, cost=$${result.estimatedCostUsd}`
       )
       res.json(result)
     } catch (err) {

@@ -12,6 +12,7 @@ import {
   matchGroupFramesToAnchorColor,
   measureCoreBodySpan,
   mirrorHorizontal,
+  pickActionPeakFrameIndexFromBuffers,
   pickCalibrationBaselineFrameIndex,
   processSpriteBatch,
   quantizeGlobalPalette,
@@ -60,8 +61,11 @@ import {
   buildOmniWalkPrompt,
   composeIdentityRefSheetPngBuffer,
   computeAdaptiveVideoSquareCrop,
+  evaluateFirstFrameAnchorDrift,
+  normalizeHeroAttackKeyframePngBuffer,
   normalizeOuterChromaDataUrl,
   padSquareAnchorTo16x9PngBuffer,
+  pickActionPeakFrameIndex,
   selectBestWalkCycleIndices,
   selectOneshotActionIndices,
 } from '../../../server/services/videoWalkPipeline'
@@ -573,7 +577,7 @@ describe('engine exporters & server template renderer', () => {
       identityRefDirs: ['S', 'E', 'N'],
       sourceRenderMode: 'native_pixel',
     })
-    expect(promptMulti).toContain('multi-view turnaround reference strip (S / E / N)')
+    expect(promptMulti).toContain('multi-view turnaround reference strip: S / E / N')
     expect(promptMulti).toContain('NEVER render multiple characters')
     expect(promptMulti).toContain('HD-2D pixel art')
 
@@ -586,7 +590,7 @@ describe('engine exporters & server template renderer', () => {
     })
     expect(promptCel).toContain('cel-shaded anime')
     expect(promptCel).toContain('ZERO motion blur')
-    expect(promptCel).toContain('extra character view (S view) STRICTLY as an appearance reference')
+    expect(promptCel).toContain('Image 3 (S view) STRICTLY as an appearance reference')
 
     // 5. Pastel-drifted magenta backdrop (#FF9BF8) must be normalized to exact #FF00FF before 16:9 padding
     //    AND cleanly stripped by removeChromaBackground without harming the character body
@@ -704,17 +708,19 @@ describe('engine exporters & server template renderer', () => {
       expect(rf.height).toBe(720)
     }
 
-    // 2. Real ffmpeg-static 720p 3D CC0 MP4 encoding & local disk cache hit
+    // 2. Real ffmpeg-static 720p 3D CC0 MP4 encoding & local disk cache hit (default style is now OpenPose)
     const first = ensureMotionTemplateMp4('run', 'E')
     expect(fs.existsSync(first.mp4Path)).toBe(true)
     expect(fs.statSync(first.mp4Path).size).toBeGreaterThan(10000)
-    expect(first.cacheKey).toContain('run_E_topdown_34_clay_mannequin_y0_v5_mesh')
+    expect(first.cacheKey).toContain('run_E_topdown_34_openpose_y0_v5_mesh')
     const second = ensureMotionTemplateMp4('run', 'E')
     expect(second.fromCache).toBe(true)
-    const catalogIds = listMotionLibrary().map((m) => m.id)
+    const catalog = listMotionLibrary()
+    const catalogIds = catalog.map((m) => m.id)
     expect(catalogIds).toEqual(
       expect.arrayContaining(['idle', 'walk', 'run', 'jump', 'attack', 'cast', 'roll', 'hit', 'death'])
     )
+    expect(catalog.find((m) => m.id === 'attack')?.yawOffsetDeg).toBe(-25)
 
     // 3. Run prompt with puppet video reference forbids mannequin color/backdrop bleed & matches integer cycles
     const mockBible: CharacterBible = {
@@ -1497,10 +1503,17 @@ Frame Time: 0.1
     expect(estimateVideoUnitUsd('1080p', 3)).toBeCloseTo(0.312, 4)
     expect(
       estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true })
-    ).toBeCloseTo(0.3155, 4)
+    ).toBeCloseTo(0.3159, 4)
     expect(
       estimateVideoCostUsd('720p', 3, { multiViewRef: true, motionTemplate: true })
-    ).toBeCloseTo(0.2135, 4)
+    ).toBeCloseTo(0.2139, 4)
+    expect(
+      estimateVideoCostUsd('720p', 3, {
+        multiViewRef: true,
+        motionTemplate: true,
+        heroAttackRef: true,
+      })
+    ).toBeCloseTo(0.2147, 4)
     expect(formatUsdApprox(estimateVideoUnitUsd('1080p', 3))).toBe('~$0.31')
     expect(
       formatUsdApprox(estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true }))
@@ -4205,6 +4218,192 @@ Frame Time: 0.1
       const afterAtkE = store.loadProject(proj.id)!
       expect(afterAtkE.calibrations?.actions.attack?.E).toBeUndefined()
       expect(afterAtkE.calibrations?.actions.attack?.W).toBeDefined()
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('defaults to OpenPose, locks 512px identity + combat VFX dual modes, and catches first-frame orientation drift', () => {
+    const mockBible: CharacterBible = {
+      name: 'Crimson Valkyrie',
+      englishPrompt: '2D anime paladin in silver-white engraved armor and red cape holding a blue crystal lance',
+      silhouetteSummary: 'High blonde ponytail, red cape, blue crystal lance',
+      colorPalette: ['#E6ECF5', '#C81D32', '#F2C14E', '#38D6FF'],
+      outfitDetails: 'Silver-white engraved chestplate with gold filigree, dark charcoal tights, silver greaves',
+      accessoriesAndWeapons: 'Glowing sky-blue crystal holy lance',
+      backDesign: 'Full red cape covering torso down to mid-calf',
+      proportionsNote: '256px smooth 2D anime sprite',
+      isAsymmetrical: true,
+      recommendedChromaHex: '#00FF00',
+      negativeConstraints: '3d mannequin',
+    }
+
+    // 1. Default buildOmniWalkPrompt uses OpenPose + universal back-view disocclusion & North strike vector lock
+    const unifiedBackPrompt = buildOmniWalkPrompt({
+      direction: 'N',
+      bible: mockBible,
+      chromaHex: '#00FF00',
+      actionType: 'attack',
+      framingProfile: 'wide_attack',
+      identityRefDirs: ['S', 'E', 'N'],
+      hasMotionTemplateVideo: true,
+      actionChoreography: {
+        vfxMode: 'unified_baked_vfx',
+        vfxPrompt: '冰蓝月牙斩弧与细碎微粒',
+        heroDirection: 'E',
+      },
+      hasHeroAttackFrameRef: true,
+      heroAttackDirection: 'E',
+    })
+    expect(unifiedBackPrompt).toContain('OpenPose skeleton')
+    expect(unifiedBackPrompt).toContain('OCCLUDED BODY CONTINUITY LOCK')
+    expect(unifiedBackPrompt).toContain('STRIKE VECTOR LOCK (NORTH / BACK VIEW)')
+    expect(unifiedBackPrompt).toContain('UNIFIED ATTACK CHOREOGRAPHY & VFX LOCK (MATCH IMAGE 4)')
+    expect(unifiedBackPrompt).toContain('冰蓝月牙斩弧与细碎微粒')
+    expect(unifiedBackPrompt).toContain('NEVER use Image 4 as the starting frame')
+
+    // 2. Pure physical mode forbids all slash arcs / glow / sparkles cleanly
+    const pureNoVfxPrompt = buildOmniWalkPrompt({
+      direction: 'NW',
+      bible: mockBible,
+      chromaHex: '#00FF00',
+      actionType: 'attack',
+      framingProfile: 'wide_attack',
+      identityRefDirs: ['S', 'E', 'N'],
+      hasMotionTemplateVideo: true,
+      actionChoreography: { vfxMode: 'pure_no_vfx' },
+    })
+    expect(pureNoVfxPrompt).toContain('PURE PHYSICAL ACTION (STRICTLY ZERO VFX)')
+    expect(pureNoVfxPrompt).not.toContain('UNIFIED ATTACK CHOREOGRAPHY & VFX LOCK')
+
+    // 3. Default composeIdentityRefSheetPngBuffer upgrades to crisp 512px per cell & single peak keyframe normalizes to 512x512
+    const makeSolidCharPng = (r: number, g: number, b: number, x0: number, x1: number) => {
+      const png = new PNG({ width: 96, height: 96 })
+      for (let i = 0; i < 96 * 96; i++) {
+        const p = i * 4
+        png.data[p] = 0
+        png.data[p + 1] = 255
+        png.data[p + 2] = 0
+        png.data[p + 3] = 255
+      }
+      for (let y = 16; y < 84; y++) {
+        for (let x = x0; x < x1; x++) {
+          const p = (y * 96 + x) * 4
+          png.data[p] = r
+          png.data[p + 1] = g
+          png.data[p + 2] = b
+          png.data[p + 3] = 255
+        }
+      }
+      return png
+    }
+    const pngToDataUrl = (p: PNG) => `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+
+    // Distinct visual silhouettes/colors: S = silver-white front armor, NW = crimson red cape back view
+    const frontSPng = makeSolidCharPng(230, 236, 245, 30, 66)
+    const sideEPng = makeSolidCharPng(210, 170, 80, 34, 62)
+    const backNWPng = makeSolidCharPng(200, 28, 46, 28, 68)
+
+    const idSheet = composeIdentityRefSheetPngBuffer({
+      referenceAnchors: {
+        S: pngToDataUrl(frontSPng),
+        E: pngToDataUrl(sideEPng),
+        N: pngToDataUrl(backNWPng),
+      },
+      currentDirection: 'NW',
+      chromaHex: '#00FF00',
+    })
+    expect(idSheet).not.toBeNull()
+    const parsedSheet = PNG.sync.read(idSheet!.buffer)
+    expect(parsedSheet.width).toBe(1536)
+    expect(parsedSheet.height).toBe(512)
+
+    const normHero = PNG.sync.read(
+      normalizeHeroAttackKeyframePngBuffer(pngToDataUrl(sideEPng), '#00FF00')
+    )
+    expect(normHero.width).toBe(512)
+    expect(normHero.height).toBe(512)
+
+    // 4. Peak action frame picker selects the widest/most dynamic interior strike frame (index 3)
+    const calmPng = makeSolidCharPng(200, 28, 46, 36, 60)
+    const windupPng = makeSolidCharPng(200, 28, 46, 30, 64)
+    const peakSlashPng = makeSolidCharPng(60, 220, 255, 8, 88)
+    const seqPngs = [calmPng, calmPng, windupPng, peakSlashPng, windupPng, calmPng]
+    expect(pickActionPeakFrameIndex(seqPngs, '#00FF00')).toBe(3)
+
+    const seqBufs = seqPngs.map((p) => ({
+      width: p.width,
+      height: p.height,
+      data: new Uint8ClampedArray(p.data),
+    }))
+    expect(pickActionPeakFrameIndexFromBuffers(seqBufs, '#00FF00')).toBe(3)
+
+    // 5. Local $0 first-frame drift guard catches NW mistakenly starting as Front S, and passes true NW
+    const okDrift = evaluateFirstFrameAnchorDrift({
+      firstDecodedFrame: backNWPng,
+      targetAnchorPng: backNWPng,
+      decoyAnchors: { S: frontSPng, E: sideEPng },
+      direction: 'NW',
+      chromaHex: '#00FF00',
+    })
+    expect(okDrift.drifted).toBe(false)
+    expect(okDrift.distToTarget).toBeLessThan(0.05)
+
+    const badDrift = evaluateFirstFrameAnchorDrift({
+      firstDecodedFrame: frontSPng,
+      targetAnchorPng: backNWPng,
+      decoyAnchors: { S: frontSPng, E: sideEPng },
+      direction: 'NW',
+      chromaHex: '#00FF00',
+    })
+    expect(badDrift.drifted).toBe(true)
+    expect(badDrift.bestDecoyDir).toBe('S')
+
+    // 6. actionChoreographies persists cleanly in CharacterConfig via projectStore
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-choreo-test-'))
+    try {
+      const store = createProjectStore(tmpRoot)
+      const proj = store.createProject({
+        name: 'Choreo Test',
+        config: {
+          prompt: 'paladin',
+          style: 'anime_cel',
+          perspective: 'topdown_34',
+          spriteSize: 256,
+          directionMode: 'full_8',
+          walkFrameCount: 8,
+          motionRenderStyle: 'openpose',
+          actionChoreographies: {
+            attack: {
+              vfxMode: 'unified_baked_vfx',
+              vfxPrompt: '冰蓝月牙斩',
+              heroDirection: 'E',
+              heroPeakFrameIndex: 3,
+            },
+          },
+        },
+        processConfig: {
+          outputMode: 'hd_smooth',
+          removeBackground: true,
+          chromaHex: 'auto',
+          chromaTolerance: 72,
+          despillStrength: 65,
+          quantizeToGrid: false,
+          targetSize: 256,
+          sampleMethod: 'majority',
+          lockGlobalPalette: false,
+          maxColors: 32,
+          alignFeetBaseline: true,
+          footMarginPx: 4,
+          addOutline: false,
+          outlineColor: '#1A1528',
+        },
+      })
+      const loaded = store.loadProject(proj.id)!
+      expect(loaded.config.motionRenderStyle).toBe('openpose')
+      expect(loaded.config.actionChoreographies?.attack?.vfxMode).toBe('unified_baked_vfx')
+      expect(loaded.config.actionChoreographies?.attack?.heroDirection).toBe('E')
+      expect(loaded.config.actionChoreographies?.attack?.heroPeakFrameIndex).toBe(3)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }

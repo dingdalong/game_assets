@@ -146,6 +146,34 @@ export type MotionAmplitudeTier = 'micro' | 'moderate' | 'dynamic'
 export type ActionFramingProfile = 'standard' | 'airborne' | 'wide_attack'
 /** User-selectable micro-idle restraint preset */
 export type IdleMotionPreset = 'micro_calm' | 'gentle_breeze'
+/** Combat / special action VFX generation mode */
+export type ActionVfxMode = 'unified_baked_vfx' | 'pure_no_vfx'
+
+export const ACTION_VFX_MODE_LABELS_ZH: Record<ActionVfxMode, string> = {
+  unified_baked_vfx: '统一烘焙特效',
+  pure_no_vfx: '纯本体无特效',
+}
+
+/** Per-action choreography & VFX lock configuration for combat/special actions */
+export interface ActionChoreographySpec {
+  /** 'unified_baked_vfx' (default): lock hero direction + unified VFX; 'pure_no_vfx': clean physical motion for engine VFX layering */
+  vfxMode: ActionVfxMode
+  /** Optional concise choreography & VFX style description (empty = inferred from character weapon/bible) */
+  vfxPrompt?: string
+  /** Approved hero direction whose peak strike frame guides all remaining directions (default prefers 'E') */
+  heroDirection?: Direction8 | null
+  /** Optional 0-based frame index inside the hero strip selected as the single peak keyframe (null = auto-detect peak) */
+  heroPeakFrameIndex?: number | null
+}
+
+/** Returns true when an action supports combat/special VFX dual-mode & hero-direction template locking */
+export function isCombatVfxAction(action: ActionType, meta?: Pick<MotionClipMeta, 'category' | 'framingProfile'> | null): boolean {
+  if (meta?.category === 'combat' || meta?.framingProfile === 'wide_attack') {
+    return action !== 'roll'
+  }
+  return ['attack', 'cast', 'shoot', 'punch_jab', 'punch_cross'].includes(action)
+}
+
 /** Global studio production quality tier: fast 1K+720p iteration vs 2K+1080p final delivery */
 export type StudioQualityTier = 'preview_1k' | 'production_2k'
 
@@ -296,12 +324,14 @@ export function estimateImageUnitUsd(imageSize: GeminiImageSize): number {
 export function estimateVideoUnitUsd(
   resolution: GeminiVideoResolution,
   durationSec = 3,
-  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean }
+  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean; heroAttackRef?: boolean }
 ): number {
   const perSec = resolution === '360p' ? 0.023 : resolution === '1080p' ? 0.104 : 0.07
-  // Official Omni 1.2 Flash input price: $1.50/1M tokens (multi-view 768x256 ≈ 560 tok, 3s template ≈ 1800 tok)
+  // Official Omni 1.2 Flash input price: $1.50/1M tokens (multi-view 1536x512 ≈ 800 tok, 3s template ≈ 1800 tok, single 512px hero peak ≈ 500 tok)
   const inputExtra =
-    (inputRefs?.multiViewRef ? 0.0008 : 0) + (inputRefs?.motionTemplate ? 0.0027 : 0)
+    (inputRefs?.multiViewRef ? 0.0012 : 0) +
+    (inputRefs?.motionTemplate ? 0.0027 : 0) +
+    (inputRefs?.heroAttackRef ? 0.0008 : 0)
   return Number((perSec * durationSec + inputExtra).toFixed(4))
 }
 
@@ -406,7 +436,7 @@ export interface CharacterConfig {
   useMultiViewVideoRef?: boolean
   /** Attach built-in featureless 3s puppet motion template video as choreography reference (~$0.0027 input tokens) */
   useMotionTemplate?: boolean
-  /** Visual rendering standard for 3D motion reference videos: 3D shaded clay mannequin (recommended for Omni) vs industry OpenPose COCO-18 skeleton */
+  /** Visual rendering standard for 3D motion reference videos: industry OpenPose COCO-18 skeleton (default, zero texture bleed) vs 3D shaded clay mannequin */
   motionRenderStyle?: MotionRenderStyle
   /** Optional base64 PNG/JPG data URL uploaded as user visual reference */
   referenceImageDataUrl?: string | null
@@ -424,6 +454,8 @@ export interface CharacterConfig {
   idleMotionPreset?: IdleMotionPreset
   /** Optional per-action expanded square canvas multiplier (1 / 1.5 / 2 -> e.g. 256/384/512px cell while keeping body height locked!) */
   actionCanvasScales?: Record<string, ActionCanvasScale>
+  /** Optional per-action combat choreography & VFX mode configuration (default 'unified_baked_vfx') */
+  actionChoreographies?: Record<string, ActionChoreographySpec>
 }
 
 /** Structured character sheet locked by Gemini 4 Hydrogen before/after master image generation */
@@ -652,6 +684,10 @@ export interface WalkStripResult {
   usedIdentityRef?: boolean
   /** Whether a built-in motion reference video template was attached during Omni video generation */
   usedMotionTemplate?: boolean
+  /** Whether a single hero-direction peak strike keyframe was attached to lock cross-direction attack choreography & VFX */
+  usedHeroAttackRef?: boolean
+  /** Whether the local $0 first-frame orientation guard caught a drifted start frame and auto-retried once */
+  firstFrameGuardRetried?: boolean
   /** Optional diagnostic note if video-reference fell back to prompt-only mode (e.g. regional restriction) */
   motionTemplateFallbackNote?: string
 }

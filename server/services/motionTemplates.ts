@@ -482,7 +482,7 @@ export function renderPuppetMotionFrame(params: {
     frameIndex,
     totalFrames = 72,
     perspective = 'topdown_34',
-    style = 'clay_mannequin',
+    style = 'openpose',
     yawOffsetDeg,
     clipOverride,
     loopModeOverride,
@@ -547,7 +547,7 @@ export function ensureMotionTemplateMp4(
 ): { mp4Path: string; cacheKey: string; fromCache: boolean } {
   cleanupStaleTemplateCachesOnce()
   const perspective = options?.perspective || 'topdown_34'
-  const style: MotionRenderStyle = options?.style === 'openpose' ? 'openpose' : 'clay_mannequin'
+  const style: MotionRenderStyle = options?.style === 'clay_mannequin' ? 'clay_mannequin' : 'openpose'
   const entry = getMotionEntry(action)
   if (!entry) {
     throw new Error(`动作 "${action}" 不在动作库中，请先选择内置 CC0 动作或上传 .glb/.bvh 文件。`)

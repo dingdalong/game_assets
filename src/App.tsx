@@ -12,6 +12,7 @@ import {
   DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
   DIRECTIONS_8,
+  isCombatVfxAction,
   isCoreStudioAction,
   MIRROR_SOURCE,
   normalizeHexColor,
@@ -124,6 +125,7 @@ import {
   createPixelBuffer,
   hasNativeTransparentBorder,
   mirrorHorizontal,
+  pickActionPeakFrameIndexFromBuffers,
   pickCalibrationBaselineFrameIndex,
   processSpriteBatch,
   type PixelBuffer,
@@ -228,7 +230,7 @@ const DEFAULT_CONFIG: CharacterConfig = {
   sourceRenderMode: 'native_pixel',
   useMultiViewVideoRef: true,
   useMotionTemplate: true,
-  motionRenderStyle: 'clay_mannequin',
+  motionRenderStyle: 'openpose',
   referenceImageDataUrl: null,
 }
 
@@ -3121,132 +3123,258 @@ export default function App() {
 
     const succeededDirs: Direction8[] = []
     const succeededFramesByDir: Partial<Record<Direction8, PixelBuffer[]>> = {}
+    const guardRetriedDirs: Direction8[] = []
     let batchCostUsd = 0
     const errors: { dir: Direction8; msg: string }[] = []
     let fallbackNotice: string | null = null
-    const queue = [...targetDirs]
-    const concurrency = Math.min(3, queue.length)
 
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (queue.length > 0) {
-        const dir = queue.shift()
-        if (!dir) break
+    const isCombatUnified =
+      isOmni &&
+      isCombatVfxAction(action, activeMeta) &&
+      (config.actionChoreographies?.[action]?.vfxMode || 'unified_baked_vfx') === 'unified_baked_vfx'
+    const currentChoreo = config.actionChoreographies?.[action]
+    const existingActionFrames = rawActionFrames[action] || {}
 
+    // Determine the single approved Hero Direction & Peak Frame used to lock cross-direction VFX & choreography
+    let resolvedHeroDir: Direction8 | null = null
+    let resolvedHeroPeakDataUrl: string | null = null
+    let stage1HeroDir: Direction8 | null = null
+
+    if (isCombatUnified) {
+      const preferredHero: Direction8 =
+        currentChoreo?.heroDirection &&
+        (existingActionFrames[currentChoreo.heroDirection]?.length ||
+          targetDirs.includes(currentChoreo.heroDirection))
+          ? currentChoreo.heroDirection
+          : existingActionFrames.E?.length || targetDirs.includes('E')
+            ? 'E'
+            : (DIRECTIONS_8.find((d) => (existingActionFrames[d]?.length ?? 0) > 0) ??
+              targetDirs[0])
+
+      const heroBeingRegenerated = targetDirs.includes(preferredHero)
+      const existingHeroFrames = existingActionFrames[preferredHero]
+
+      if (!heroBeingRegenerated && existingHeroFrames && existingHeroFrames.length > 0) {
+        resolvedHeroDir = preferredHero
+        const manualIdx = currentChoreo?.heroPeakFrameIndex
+        const peakIdx =
+          typeof manualIdx === 'number' && manualIdx >= 0 && manualIdx < existingHeroFrames.length
+            ? manualIdx
+            : pickActionPeakFrameIndexFromBuffers(existingHeroFrames, chromaHex)
+        resolvedHeroPeakDataUrl = pixelBufferToDataUrl(existingHeroFrames[peakIdx])
+      } else if (heroBeingRegenerated && targetDirs.length > 1) {
+        // Two-stage automatic orchestration: generate hero direction FIRST to establish the unified peak VFX template,
+        // then fan out all remaining directions concurrently using that exact single peak frame!
+        stage1HeroDir = preferredHero
+      }
+    }
+
+    const runDirectionTask = async (
+      dir: Direction8,
+      heroFrameUrl: string | null,
+      heroDir: Direction8 | null
+    ) => {
+      setActionDirProgress((prev) => ({
+        ...prev,
+        [action]: {
+          ...(prev[action] || {}),
+          [dir]: {
+            status: 'running',
+            label: isOmni
+              ? heroFrameUrl && heroDir && heroDir !== dir
+                ? `Omni 按 ${heroDir} 样板生成${activeMeta?.labelZh || action}...`
+                : `Omni 生成${activeMeta?.labelZh || action}视频...`
+              : '生成行走帧...',
+          },
+        },
+      }))
+
+      try {
+        const referenceAnchors: Partial<Record<Direction8, string>> = {}
+        if (rawAnchorsDataUrl.S || rawMasterDataUrl) {
+          referenceAnchors.S = rawAnchorsDataUrl.S || rawMasterDataUrl
+        }
+        if (rawAnchorsDataUrl.E) referenceAnchors.E = rawAnchorsDataUrl.E
+        if (rawAnchorsDataUrl.N) referenceAnchors.N = rawAnchorsDataUrl.N
+
+        const res = await apiGenerateWalkStrip({
+          masterDataUrl: rawMasterDataUrl,
+          anchorDataUrl: rawAnchorsDataUrl[dir] || rawMasterDataUrl,
+          referenceAnchors,
+          heroAttackFrameDataUrl: heroFrameUrl && heroDir !== dir ? heroFrameUrl : null,
+          heroAttackDirection: heroFrameUrl && heroDir !== dir ? heroDir : null,
+          direction: dir,
+          actionType: action,
+          config,
+          bible,
+          chromaHex,
+          models,
+        })
+
+        if (res.motionTemplateFallbackNote) {
+          fallbackNotice = res.motionTemplateFallbackNote
+        }
+        if (res.firstFrameGuardRetried) {
+          guardRetriedDirs.push(dir)
+        }
+
+        const tiles = await sliceDataUrlToBuffers(res.stripDataUrl, res.cols, res.rows)
+        const slicedFrames = tiles.slice(0, res.frameCount)
+        succeededFramesByDir[dir] = slicedFrames
+        setRawActionFrames((prev) => ({
+          ...prev,
+          [action]: { ...(prev[action] || {}), [dir]: slicedFrames },
+        }))
+        setActionManualOverrides((prev) => {
+          const nextAct = { ...(prev[action] || {}) }
+          delete nextAct[dir]
+          return { ...prev, [action]: nextAct }
+        })
+
+        if (res.videoDataUrl) {
+          const cm = res.cycleMeta
+          setActionCachedVideos((prev) => ({
+            ...prev,
+            [action]: {
+              ...(prev[action] || {}),
+              [dir]: {
+                videoUrl: res.videoDataUrl!,
+                startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
+                periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+              },
+            },
+          }))
+          if (typeof cm?.maxSilhouetteDrift === 'number') {
+            setActionCycleDrift((prev) => ({
+              ...prev,
+              [action]: { ...(prev[action] || {}), [dir]: cm.maxSilhouetteDrift },
+            }))
+          }
+        }
+
+        succeededDirs.push(dir)
+        batchCostUsd += res.estimatedCostUsd
         setActionDirProgress((prev) => ({
           ...prev,
-          [action]: {
-            ...(prev[action] || {}),
-            [dir]: {
-              status: 'running',
-              label: isOmni
-                ? `Omni 生成${activeMeta?.labelZh || action}视频...`
-                : '生成行走帧...',
-            },
-          },
+          [action]: { ...(prev[action] || {}), [dir]: { status: 'done' } },
         }))
+        addCost(
+          isOmni
+            ? { videoCalls: 1, estimatedUsd: res.estimatedCostUsd }
+            : { imageCalls: 1, estimatedUsd: res.estimatedCostUsd }
+        )
 
-        try {
-          const referenceAnchors: Partial<Record<Direction8, string>> = {}
-          if (rawAnchorsDataUrl.S || rawMasterDataUrl) {
-            referenceAnchors.S = rawAnchorsDataUrl.S || rawMasterDataUrl
-          }
-          if (rawAnchorsDataUrl.E) referenceAnchors.E = rawAnchorsDataUrl.E
-          if (rawAnchorsDataUrl.N) referenceAnchors.N = rawAnchorsDataUrl.N
-
-          const res = await apiGenerateWalkStrip({
-            masterDataUrl: rawMasterDataUrl,
-            anchorDataUrl: rawAnchorsDataUrl[dir] || rawMasterDataUrl,
-            referenceAnchors,
-            direction: dir,
+        // Auto-save generated action strip + raw Omni MP4 into projects/<id>/actions/ (with rollback history!)
+        const projId = await ensurePersistentProject()
+        if (projId) {
+          const cm = res.cycleMeta
+          const updated = await apiSaveProjectActionDir(projId, {
             actionType: action,
-            config,
-            bible,
-            chromaHex,
-            models,
+            direction: dir,
+            stripDataUrl: res.stripDataUrl,
+            cols: res.cols,
+            rows: res.rows,
+            frameCount: res.frameCount,
+            videoDataUrl: res.videoDataUrl,
+            startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
+            periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+            label: `重新生成「${activeMeta?.labelZh || action} · ${dir}」前留档`,
           })
+          applySavedManifestMeta(updated)
+        }
+        return slicedFrames
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        errors.push({ dir, msg })
+        setActionDirProgress((prev) => ({
+          ...prev,
+          [action]: { ...(prev[action] || {}), [dir]: { status: 'error', error: msg } },
+        }))
+        return null
+      }
+    }
 
-          if (res.motionTemplateFallbackNote) {
-            fallbackNotice = res.motionTemplateFallbackNote
-          }
+    try {
+      let remainingQueue = [...targetDirs]
 
-          const tiles = await sliceDataUrlToBuffers(res.stripDataUrl, res.cols, res.rows)
-          const slicedFrames = tiles.slice(0, res.frameCount)
-          succeededFramesByDir[dir] = slicedFrames
-          setRawActionFrames((prev) => ({
+      // Stage 1 (when generating multi-dir unified combat action including its hero dir):
+      // run the hero direction first so all remaining directions inherit its exact single peak frame!
+      if (stage1HeroDir) {
+        setBusyLabel(`第 1/2 步：先生成「${actionNameZh}」主方向样板 (${stage1HeroDir})…`)
+        const heroFrames = await runDirectionTask(stage1HeroDir, null, null)
+        remainingQueue = targetDirs.filter((d) => d !== stage1HeroDir)
+        if (heroFrames && heroFrames.length > 0) {
+          const peakIdx = pickActionPeakFrameIndexFromBuffers(heroFrames, chromaHex)
+          resolvedHeroDir = stage1HeroDir
+          resolvedHeroPeakDataUrl = pixelBufferToDataUrl(heroFrames[peakIdx])
+          setConfig((prev) => ({
             ...prev,
-            [action]: { ...(prev[action] || {}), [dir]: slicedFrames },
-          }))
-          setActionManualOverrides((prev) => {
-            const nextAct = { ...(prev[action] || {}) }
-            delete nextAct[dir]
-            return { ...prev, [action]: nextAct }
-          })
-
-          if (res.videoDataUrl) {
-            const cm = res.cycleMeta
-            setActionCachedVideos((prev) => ({
-              ...prev,
+            actionChoreographies: {
+              ...(prev.actionChoreographies || {}),
               [action]: {
-                ...(prev[action] || {}),
-                [dir]: {
-                  videoUrl: res.videoDataUrl!,
-                  startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
-                  periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
-                },
+                vfxMode: prev.actionChoreographies?.[action]?.vfxMode || 'unified_baked_vfx',
+                vfxPrompt: prev.actionChoreographies?.[action]?.vfxPrompt,
+                heroDirection: stage1HeroDir,
+                heroPeakFrameIndex: peakIdx,
               },
-            }))
-            if (typeof cm?.maxSilhouetteDrift === 'number') {
-              setActionCycleDrift((prev) => ({
-                ...prev,
-                [action]: { ...(prev[action] || {}), [dir]: cm.maxSilhouetteDrift },
-              }))
-            }
-          }
-
-          succeededDirs.push(dir)
-          batchCostUsd += res.estimatedCostUsd
-          setActionDirProgress((prev) => ({
-            ...prev,
-            [action]: { ...(prev[action] || {}), [dir]: { status: 'done' } },
+            },
           }))
-          addCost(
-            isOmni
-              ? { videoCalls: 1, estimatedUsd: res.estimatedCostUsd }
-              : { imageCalls: 1, estimatedUsd: res.estimatedCostUsd }
+        }
+        if (remainingQueue.length > 0) {
+          setBusyLabel(
+            `第 2/2 步：按 ${resolvedHeroDir || stage1HeroDir} 样板并行生成其余 ${remainingQueue.length} 向 (${remainingQueue.join(' / ')})…`
           )
+        }
+      }
 
-          // Auto-save generated action strip + raw Omni MP4 into projects/<id>/actions/ (with rollback history!)
-          const projId = await ensurePersistentProject()
-          if (projId) {
-            const cm = res.cycleMeta
-            const updated = await apiSaveProjectActionDir(projId, {
-              actionType: action,
-              direction: dir,
-              stripDataUrl: res.stripDataUrl,
-              cols: res.cols,
-              rows: res.rows,
-              frameCount: res.frameCount,
-              videoDataUrl: res.videoDataUrl,
-              startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
-              periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
-              label: `重新生成「${activeMeta?.labelZh || action} · ${dir}」前留档`,
-            })
-            applySavedManifestMeta(updated)
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          errors.push({ dir, msg })
-          setActionDirProgress((prev) => ({
+      // Stage 2 (or direct single-stage batch when hero already locked / non-combat action)
+      const queue = [...remainingQueue]
+      const concurrency = Math.min(3, queue.length)
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (queue.length > 0) {
+          const dir = queue.shift()
+          if (!dir) break
+          await runDirectionTask(dir, resolvedHeroPeakDataUrl, resolvedHeroDir)
+        }
+      })
+
+      await Promise.all(workers)
+
+      // If user ran single-direction trial on the hero dir (e.g. 'E'), auto-lock its fresh peak frame for next 7 dirs
+      if (
+        isCombatUnified &&
+        !stage1HeroDir &&
+        targetDirs.length === 1 &&
+        succeededFramesByDir[targetDirs[0]]?.length
+      ) {
+        const trialDir = targetDirs[0]
+        const trialFrames = succeededFramesByDir[trialDir]!
+        const isCurrentHero =
+          !currentChoreo?.heroDirection ||
+          currentChoreo.heroDirection === trialDir ||
+          !(existingActionFrames[currentChoreo.heroDirection]?.length)
+        if (isCurrentHero) {
+          const peakIdx = pickActionPeakFrameIndexFromBuffers(trialFrames, chromaHex)
+          setConfig((prev) => ({
             ...prev,
-            [action]: { ...(prev[action] || {}), [dir]: { status: 'error', error: msg } },
+            actionChoreographies: {
+              ...(prev.actionChoreographies || {}),
+              [action]: {
+                vfxMode: prev.actionChoreographies?.[action]?.vfxMode || 'unified_baked_vfx',
+                vfxPrompt: prev.actionChoreographies?.[action]?.vfxPrompt,
+                heroDirection: trialDir,
+                heroPeakFrameIndex: peakIdx,
+              },
+            },
           }))
         }
       }
-    })
 
-    try {
-      await Promise.all(workers)
       const durationMs = Date.now() - startedAt
+      const guardSuffix =
+        guardRetriedDirs.length > 0
+          ? `（首帧防跑偏自检已自动纠偏 ${guardRetriedDirs.join('/')}）`
+          : ''
       if (errors.length > 0 && succeededDirs.length === 0) {
         const detail = errors.map((e) => `${e.dir}: ${e.msg}`).join('；')
         setErrorBanner(`「${actionNameZh}」生成失败：${detail}`)
@@ -3257,7 +3385,7 @@ export default function App() {
           durationMs,
         })
       } else if (errors.length > 0) {
-        const detail = `已成功 ${succeededDirs.join('/')}；失败：${errors.map((e) => `${e.dir}(${e.msg})`).join('；')}，可在顶部进度条或对应行一键重试。`
+        const detail = `已成功 ${succeededDirs.join('/')}${guardSuffix}；失败：${errors.map((e) => `${e.dir}(${e.msg})`).join('；')}，可在顶部进度条或对应行一键重试。`
         setErrorBanner(detail)
         notify({
           level: 'warning',
@@ -3275,8 +3403,8 @@ export default function App() {
           level: fallbackNotice ? 'warning' : 'success',
           title: `「${actionNameZh}」已生成 ${succeededDirs.length} 个方向`,
           detail: fallbackNotice
-            ? `方向 ${succeededDirs.join(' / ')} 已保存。降级提示：${fallbackNotice}`
-            : `方向 ${succeededDirs.join(' / ')} 已自动保存，被替换的旧序列已留档。`,
+            ? `方向 ${succeededDirs.join(' / ')} 已保存${guardSuffix}。降级提示：${fallbackNotice}`
+            : `方向 ${succeededDirs.join(' / ')} 已自动保存${guardSuffix}，被替换的旧序列已留档。`,
           durationMs,
           costUsd: batchCostUsd,
           shortcut: 'open_history',

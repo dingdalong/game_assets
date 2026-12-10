@@ -73,3 +73,11 @@ Verified · Seen: 1× (2026-12-10)
 单轮 `background: 'auto'` 让 `gemini-nano-banana-3` 一次连续吐出 4 张场景图时，模型容易把台阶、栏杆与碎石重复画进相邻层，并把同一棵树的树干与树冠拆散（实测重叠率高达 27–29%）；而若直接按纯 Alpha 交集判重，又会把「已干净补全在前景物件下方的 `ground_base` 可通行地面」误判为重影。场景拆层必须拆成两阶段：先由 Gemini 4 视觉输出互斥归属清单（整棵树锁同层、远景背景与基准地面解绑），再经 `runGeminiBatch`（≤3 路并发 + 429/503 熔断保本，内层 `maxRetries: 0` 防重试叠乘）分别按 `opaque` / `transparent` 逐层专抽；像素重叠体检须跳过 `ground_base` 连续地面层，仅对立面透明层按同色 RGB 相似度（`meanRgbDiff <= 28`）统计真实重影，改动后需用真实场景拆层与单层重拆核验重叠率与 0 偏移回叠图。 [sceneDirector.ts](../../server/services/sceneDirector.ts) · [sceneLayerMetrics.ts](../../server/services/sceneLayerMetrics.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
 
 Verified · Seen: 1× (2026-12-10)
+
+<a id="l-021"></a>
+
+### L-021 Gemini Omni 动作引导须默认用无材质 OpenPose 防背面素模夺舍，且招式样板仅传单帧并配首帧自检
+
+向 `gemini-omni-1.2-flash` 传入带体积光影的 3D 灰白素模（`clay_mannequin`）作为动作参考时，背面大披风/长袍角色在大幅度攻击转体瞬间暴露出首帧未画的躯干与腿部，模型会直接把灰白素模与关节球贴到角色身上；同时若在多图参考中并排传入 2 张多格横条图（三视图横条 + 多帧攻击横条），第 0 帧偶发会被三视图最左侧的 `S` 正面抢走。全动作参考模板默认统一使用无材质 `OpenPose` 骨架 + `512px` 三视图 + 遮挡显露一致性锁；战斗动作跨向统一特效时仅传 1 张 `512×512` 主方向峰值帧，并在解码后用本地 `evaluateFirstFrameAnchorDrift` 做 \$0 首帧朝向自检与至多 1 次自动纠偏重试，改动后须实机重刷背面 `NW / N / NE` 目检 0 素模与 0 首帧跑偏。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [motionTemplates.ts](../../server/services/motionTemplates.ts)
+
+Verified · Seen: 1× (2026-12-11)

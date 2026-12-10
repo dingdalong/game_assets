@@ -204,6 +204,8 @@ export async function apiGenerateWalkStrip(params: {
   masterDataUrl: string
   anchorDataUrl: string
   referenceAnchors?: Partial<Record<Direction8, string>>
+  heroAttackFrameDataUrl?: string | null
+  heroAttackDirection?: Direction8 | null
   direction: Direction8
   actionType?: ActionType
   config: CharacterConfig

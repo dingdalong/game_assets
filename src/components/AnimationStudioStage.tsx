@@ -15,6 +15,8 @@ import {
   ArrowLeft,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Compass,
   Download,
@@ -54,13 +56,16 @@ import {
   formatBytesApprox,
   formatUsdApprox,
   GEMINI_IMAGE_SIZE_PIXELS,
+  isCombatVfxAction,
   isCoreStudioAction,
   MIRROR_SOURCE,
   MOTION_LOOP_LABELS_ZH,
   MOTION_RENDER_STYLE_LABELS_ZH,
   resolveActionCanvasScale,
   SOURCE_RENDER_LABELS_ZH,
+  type ActionChoreographySpec,
   type ActionType,
+  type ActionVfxMode,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -79,7 +84,7 @@ import {
   type WalkFrameCount,
 } from '@shared/types'
 import type { SkeletonClip } from '@shared/skeletonCore'
-import { getOpaqueBBox, type PixelBuffer } from '@/lib/pixelCore'
+import { getOpaqueBBox, pickActionPeakFrameIndexFromBuffers, type PixelBuffer } from '@/lib/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
   compileRuntimeCanvases,
@@ -520,20 +525,29 @@ export function AnimationStudioStage({
 
   const useMultiView = config.useMultiViewVideoRef ?? true
   const useMotionTpl = config.useMotionTemplate ?? true
-  const omniInputRefs = { multiViewRef: useMultiView, motionTemplate: useMotionTpl }
-  const singleImageCostUsd = estimateImageUnitUsd(imageSize)
-  const video1080CostLabel = formatUsdApprox(estimateVideoUnitUsd('1080p', 3, omniInputRefs))
-  const video720CostLabel = formatUsdApprox(estimateVideoUnitUsd('720p', 3, omniInputRefs))
-  const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3, omniInputRefs))
-  const perDirCostUsd = isOmniEngine
-    ? estimateVideoUnitUsd(config.videoResolution || '720p', 3, omniInputRefs)
-    : config.walkFrameCount === 4
-      ? singleImageCostUsd * 2
-      : singleImageCostUsd
-  const perDirCostLabel = formatUsdApprox(perDirCostUsd)
-  const engineKindLabel = isOmniEngine ? 'AI 生视频' : 'AI 生图'
-  const omniRawCellPx =
-    config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
+  const isCombatVfxCandidate = isCombatVfxAction(activeAction, activeMotionMeta)
+  const activeChoreography: ActionChoreographySpec = useMemo(
+    () => ({
+      vfxMode: config.actionChoreographies?.[activeAction]?.vfxMode || 'unified_baked_vfx',
+      vfxPrompt: config.actionChoreographies?.[activeAction]?.vfxPrompt || '',
+      heroDirection: config.actionChoreographies?.[activeAction]?.heroDirection ?? null,
+      heroPeakFrameIndex: config.actionChoreographies?.[activeAction]?.heroPeakFrameIndex ?? null,
+    }),
+    [config.actionChoreographies, activeAction]
+  )
+  const activeVfxMode: ActionVfxMode = activeChoreography.vfxMode
+  const updateActiveChoreography = (patch: Partial<ActionChoreographySpec>) => {
+    onConfigChange({
+      ...config,
+      actionChoreographies: {
+        ...(config.actionChoreographies || {}),
+        [activeAction]: {
+          ...activeChoreography,
+          ...patch,
+        },
+      },
+    })
+  }
 
   const readyCanonicalSet = useMemo(() => {
     const s = new Set<Direction8>()
@@ -556,6 +570,62 @@ export function AnimationStudioStage({
       ? `跳过 ${completedCanonicalDirs.join('/')}`
       : `跳过已生成 ${completedCanonicalDirs.length} 向`
   const isEastReady = readyCanonicalSet.has('E')
+
+  const effectiveHeroDir: Direction8 | null = useMemo(() => {
+    if (!isCombatVfxCandidate) return null
+    if (
+      activeChoreography.heroDirection &&
+      readyCanonicalSet.has(activeChoreography.heroDirection)
+    ) {
+      return activeChoreography.heroDirection
+    }
+    if (readyCanonicalSet.has('E')) return 'E'
+    return completedCanonicalDirs[0] ?? null
+  }, [
+    isCombatVfxCandidate,
+    activeChoreography.heroDirection,
+    readyCanonicalSet,
+    completedCanonicalDirs,
+  ])
+
+  const heroDirFrames = useMemo(
+    () => (effectiveHeroDir ? framesByDir[effectiveHeroDir] || [] : []),
+    [effectiveHeroDir, framesByDir]
+  )
+
+  const effectiveHeroPeakIdx = useMemo(() => {
+    if (heroDirFrames.length === 0) return 0
+    const manual = activeChoreography.heroPeakFrameIndex
+    if (typeof manual === 'number' && manual >= 0 && manual < heroDirFrames.length) {
+      return manual
+    }
+    return pickActionPeakFrameIndexFromBuffers(heroDirFrames, chromaHex)
+  }, [heroDirFrames, activeChoreography.heroPeakFrameIndex, chromaHex])
+
+  const hasLockedHeroVfxRef =
+    isOmniEngine &&
+    isCombatVfxCandidate &&
+    activeVfxMode === 'unified_baked_vfx' &&
+    Boolean(effectiveHeroDir && heroDirFrames.length > 0)
+
+  const omniInputRefs = {
+    multiViewRef: useMultiView,
+    motionTemplate: useMotionTpl,
+    heroAttackRef: hasLockedHeroVfxRef,
+  }
+  const singleImageCostUsd = estimateImageUnitUsd(imageSize)
+  const video1080CostLabel = formatUsdApprox(estimateVideoUnitUsd('1080p', 3, omniInputRefs))
+  const video720CostLabel = formatUsdApprox(estimateVideoUnitUsd('720p', 3, omniInputRefs))
+  const video360CostLabel = formatUsdApprox(estimateVideoUnitUsd('360p', 3, omniInputRefs))
+  const perDirCostUsd = isOmniEngine
+    ? estimateVideoUnitUsd(config.videoResolution || '720p', 3, omniInputRefs)
+    : config.walkFrameCount === 4
+      ? singleImageCostUsd * 2
+      : singleImageCostUsd
+  const perDirCostLabel = formatUsdApprox(perDirCostUsd)
+  const engineKindLabel = isOmniEngine ? 'AI 生视频' : 'AI 生图'
+  const omniRawCellPx =
+    config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
 
   const anyProgressVisible = canonicalDirs.some(
     (d) => dirProgress[d] && dirProgress[d]!.status !== 'idle'
@@ -1020,7 +1090,7 @@ export function AnimationStudioStage({
   }, [activeAction, characterName, populatedDirsKey])
 
   // Video viewer derived state
-  const motionRenderStyle: MotionRenderStyle = config.motionRenderStyle || 'clay_mannequin'
+  const motionRenderStyle: MotionRenderStyle = config.motionRenderStyle || 'openpose'
   const effectiveVideoDir: Direction8 =
     config.directionMode === 'mirror_5' && MIRROR_SOURCE[currentDir]
       ? MIRROR_SOURCE[currentDir]!
@@ -1740,18 +1810,178 @@ export function AnimationStudioStage({
                     {demoMode
                       ? '重新加载范例'
                       : hasPartialProgress
-                        ? `补齐剩余 ${remainingDirs.length} 向 (${skipSummaryLabel} · ${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
+                        ? hasLockedHeroVfxRef && effectiveHeroDir
+                          ? `按 ${effectiveHeroDir} 样板补齐剩余 ${remainingDirs.length} 向 (${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
+                          : `补齐剩余 ${remainingDirs.length} 向 (${skipSummaryLabel} · ${formatUsdApprox(remainingDirs.length * perDirCostUsd)})`
                         : allCanonicalReady
                           ? `重刷全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
-                          : config.directionMode === 'mirror_5'
-                            ? `生成 5 主向+镜像3向 (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
-                            : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`}
+                          : isOmniEngine &&
+                              isCombatVfxCandidate &&
+                              activeVfxMode === 'unified_baked_vfx'
+                            ? `两段生成 ${canonicalDirs.length} 向 (先定 E 样板 · ${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
+                            : config.directionMode === 'mirror_5'
+                              ? `生成 5 主向+镜像3向 (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`
+                              : `生成全部 ${canonicalDirs.length} 向${actionLabelShort} (${formatUsdApprox(canonicalDirs.length * perDirCostUsd)})`}
                   </span>
                 </>
               )}
             </button>
           </div>
         </div>
+
+        {/* Combat Choreography & VFX Dual-Mode Strip (combat/wide actions only) */}
+        {isCombatVfxCandidate && isOmniEngine && (
+          <div className="space-y-2 border-t border-slate-800/70 pt-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-300">
+                  <Swords className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>战斗特效模式</span>
+                </span>
+                <div
+                  role="group"
+                  aria-label="战斗特效模式"
+                  className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
+                >
+                  {(
+                    [
+                      {
+                        id: 'unified_baked_vfx' as ActionVfxMode,
+                        label: '统一烘焙特效（默认）',
+                        tip: '先定 1 个主方向招式与特效样板，再将其单一峰值帧锁死到其余方向，保证 8 向招式与特效一致',
+                      },
+                      {
+                        id: 'pure_no_vfx' as ActionVfxMode,
+                        label: '纯本体无特效',
+                        tip: '严格禁止生成任何光效/剑气/粒子，输出纯物理挥砍动作，方便游戏引擎分层叠加统一透明 VFX',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={activeVfxMode === opt.id}
+                      title={opt.tip}
+                      onClick={() => updateActiveChoreography({ vfxMode: opt.id })}
+                      className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors disabled:opacity-50 ${
+                        activeVfxMode === opt.id
+                          ? opt.id === 'unified_baked_vfx'
+                            ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/35'
+                            : 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {activeVfxMode === 'pure_no_vfx' ? (
+                <span className="text-[11px] text-emerald-300/90">
+                  已锁纯物理动作（$0 切换）· 严格禁光效粒子，零绿幕光晕污染，方便引擎分层叠统一 VFX
+                </span>
+              ) : effectiveHeroDir && heroDirFrames[effectiveHeroPeakIdx] ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/8 px-2.5 py-1">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded border border-cyan-400/35 bg-[#0A0E17]">
+                    <PixelCanvas
+                      buffer={heroDirFrames[effectiveHeroPeakIdx]}
+                      displaySize={36}
+                      smooth={isHdSmooth}
+                      className="h-9 w-9"
+                    />
+                  </div>
+                  <div className="flex flex-col">
+                    <span className="text-[11px] font-semibold text-cyan-200">
+                      已锁样板：{effectiveHeroDir} 向 · 第 {effectiveHeroPeakIdx + 1}/
+                      {heroDirFrames.length} 帧
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      补齐/重刷其他方向将自动复刻此招式与特效（单帧防跑偏）
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {completedCanonicalDirs.length > 1 && (
+                      <select
+                        aria-label="切换样板来源方向"
+                        value={effectiveHeroDir}
+                        disabled={busy}
+                        onChange={(e) =>
+                          updateActiveChoreography({
+                            heroDirection: e.target.value as Direction8,
+                            heroPeakFrameIndex: null,
+                          })
+                        }
+                        className="cursor-pointer rounded border border-slate-700 bg-[#0D111A] px-1.5 py-0.5 text-[11px] text-slate-200 focus:border-cyan-400 focus:outline-none"
+                      >
+                        {completedCanonicalDirs.map((d) => (
+                          <option key={d} value={d}>
+                            {d} 向
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy || heroDirFrames.length <= 1}
+                      title="切换上一帧作为招式特效样板（本地 $0）"
+                      onClick={() =>
+                        updateActiveChoreography({
+                          heroDirection: effectiveHeroDir,
+                          heroPeakFrameIndex:
+                            (effectiveHeroPeakIdx - 1 + heroDirFrames.length) %
+                            heroDirFrames.length,
+                        })
+                      }
+                      className="cursor-pointer rounded border border-slate-700 bg-[#0D111A] p-1 text-slate-300 hover:border-cyan-400/50 hover:text-white disabled:opacity-40"
+                    >
+                      <ChevronLeft className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || heroDirFrames.length <= 1}
+                      title="切换下一帧作为招式特效样板（本地 $0）"
+                      onClick={() =>
+                        updateActiveChoreography({
+                          heroDirection: effectiveHeroDir,
+                          heroPeakFrameIndex: (effectiveHeroPeakIdx + 1) % heroDirFrames.length,
+                        })
+                      }
+                      className="cursor-pointer rounded border border-slate-700 bg-[#0D111A] p-1 text-slate-300 hover:border-cyan-400/50 hover:text-white disabled:opacity-40"
+                    >
+                      <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <span className="text-[11px] text-amber-200/90">
+                  建议先「试跑侧面 E」确认招式与特效；若直接点全量生成，将自动先跑 E 定样板再推其余方向
+                </span>
+              )}
+            </div>
+
+            {activeVfxMode === 'unified_baked_vfx' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="combat-vfx-prompt"
+                  className="shrink-0 text-[11px] font-medium text-slate-400"
+                >
+                  招式/特效风格
+                </label>
+                <input
+                  id="combat-vfx-prompt"
+                  type="text"
+                  disabled={busy}
+                  value={activeChoreography.vfxPrompt || ''}
+                  onChange={(e) => updateActiveChoreography({ vfxPrompt: e.target.value })}
+                  placeholder="可选（留空按武器自动推导），例如：过顶挥枪 + 冰蓝月牙斩弧与细碎微粒"
+                  className="min-w-[240px] flex-1 rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none disabled:opacity-50"
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Action-Specific Fidelity, Canvas & Visual Calibration Controls */}
         {(activeAmplitudeTier === 'micro' || isWideAttackCandidate || activeActionHasFrames) && (
@@ -1946,9 +2176,17 @@ export function AnimationStudioStage({
                 <>
                   <span>
                     输入 方向 AI 锚点(扩 1280×720)
-                    {(config.useMultiViewVideoRef ?? true) ? ' + 三视图' : ''}
+                    {(config.useMultiViewVideoRef ?? true) ? ' + 512px三视图' : ''}
+                    {hasLockedHeroVfxRef && effectiveHeroDir
+                      ? ` + ${effectiveHeroDir}峰值样板`
+                      : ''}
                     {(config.useMotionTemplate ?? true)
-                      ? ` + 3D 模板(${motionRenderStyle === 'openpose' ? 'OpenPose' : '素模'})`
+                      ? ` + 骨架模板(${motionRenderStyle === 'openpose' ? 'OpenPose' : '3D素模'})`
+                      : ''}
+                    {isCombatVfxCandidate
+                      ? activeVfxMode === 'pure_no_vfx'
+                        ? ' · 纯本体无特效'
+                        : ' · 统一烘焙特效'
                       : ''}
                   </span>
                   <span aria-hidden="true" className="text-slate-600">
@@ -2117,8 +2355,16 @@ export function AnimationStudioStage({
                       <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]">
                         {(
                           [
-                            { id: 'clay_mannequin', label: '3D 素模' },
-                            { id: 'openpose', label: 'OpenPose' },
+                            {
+                              id: 'openpose',
+                              label: 'OpenPose（推荐）',
+                              tip: '纯黑底彩色无材质骨架：彻底杜绝背面/大披风角色在大幅转身时串入 3D 灰白素模质感',
+                            },
+                            {
+                              id: 'clay_mannequin',
+                              label: '3D 素模',
+                              tip: '传统灰白体积素模人偶（仅用于对比参考，背面大转身动作易串入素模纹理）',
+                            },
                           ] as const
                         ).map((st) => (
                           <button
@@ -2126,6 +2372,7 @@ export function AnimationStudioStage({
                             type="button"
                             disabled={busy}
                             aria-pressed={motionRenderStyle === st.id}
+                            title={st.tip}
                             onClick={() => onConfigChange({ ...config, motionRenderStyle: st.id })}
                             className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors duration-150 disabled:opacity-50 ${
                               motionRenderStyle === st.id
@@ -2840,8 +3087,8 @@ export function AnimationStudioStage({
                     <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
                       {(
                         [
+                          { id: 'openpose', label: 'OpenPose（推荐）' },
                           { id: 'clay_mannequin', label: '3D 素模' },
-                          { id: 'openpose', label: 'OpenPose' },
                         ] as const
                       ).map((st) => (
                         <button

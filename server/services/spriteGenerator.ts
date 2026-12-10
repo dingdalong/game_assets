@@ -936,6 +936,8 @@ export async function generateWalkStrip(params: {
   masterDataUrl: string
   anchorDataUrl: string
   referenceAnchors?: Partial<Record<Direction8, string>>
+  heroAttackFrameDataUrl?: string | null
+  heroAttackDirection?: Direction8 | null
   direction: Direction8
   actionType?: ActionType
   config: CharacterConfig
@@ -948,6 +950,8 @@ export async function generateWalkStrip(params: {
     masterDataUrl,
     anchorDataUrl,
     referenceAnchors,
+    heroAttackFrameDataUrl,
+    heroAttackDirection,
     direction,
     actionType = 'walk',
     config,
@@ -967,9 +971,12 @@ export async function generateWalkStrip(params: {
       referenceAnchors,
       useMultiViewRef: config.useMultiViewVideoRef ?? true,
       useMotionTemplate: config.useMotionTemplate ?? true,
-      motionRenderStyle: config.motionRenderStyle || 'clay_mannequin',
+      motionRenderStyle: config.motionRenderStyle || 'openpose',
       actionType,
       idleMotionPreset: config.idleMotionPreset || 'micro_calm',
+      actionChoreography: config.actionChoreographies?.[actionType] || null,
+      heroAttackFrameDataUrl: heroAttackFrameDataUrl || null,
+      heroAttackDirection: heroAttackDirection || null,
       perspective: stylePack?.techSpecs.perspective || config.perspective,
       style: config.style,
       stylePack,
@@ -994,6 +1001,8 @@ export async function generateWalkStrip(params: {
       framingProfile: omni.framingProfile,
       usedIdentityRef: omni.usedIdentityRef,
       usedMotionTemplate: omni.usedMotionTemplate,
+      usedHeroAttackRef: omni.usedHeroAttackRef,
+      firstFrameGuardRetried: omni.firstFrameGuardRetried,
       motionTemplateFallbackNote: omni.motionTemplateFallbackNote,
       cols: omni.cols,
       rows: omni.rows,

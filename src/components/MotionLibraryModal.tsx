@@ -120,7 +120,7 @@ export function MotionLibraryModal({
   const [selectedId, setSelectedId] = useState<string>(activeAction || 'walk')
   const [previewDir, setPreviewDir] = useState<Direction8>('E')
   const [localRenderStyle, setLocalRenderStyle] = useState<MotionRenderStyle>(
-    externalRenderStyle || 'clay_mannequin'
+    externalRenderStyle || 'openpose'
   )
   const [playing, setPlaying] = useState(true)
   const [speed, setSpeed] = useState(1)
@@ -584,8 +584,8 @@ export function MotionLibraryModal({
                     <div className="inline-flex rounded-lg border border-slate-800 bg-[#111622] p-0.5 text-[10px]">
                       {(
                         [
+                          { id: 'openpose', label: 'OpenPose（推荐）' },
                           { id: 'clay_mannequin', label: '3D 素模' },
-                          { id: 'openpose', label: 'OpenPose' },
                         ] as const
                       ).map((st) => (
                         <button

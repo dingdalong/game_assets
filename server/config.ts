@@ -142,7 +142,7 @@ export function estimateImageCostUsd(_model: GeminiImageModel, imageSize: Gemini
 export function estimateVideoCostUsd(
   resolution: GeminiVideoResolution,
   durationSec: number,
-  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean }
+  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean; heroAttackRef?: boolean }
 ): number {
   return estimateVideoUnitUsd(resolution, durationSec, inputRefs)
 }
