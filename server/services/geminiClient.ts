@@ -127,6 +127,17 @@ export function formatGeminiError(err: unknown): string {
   if (msg.includes('404') || msg.includes('not found')) {
     return `目标模型暂不可用或版本不匹配，请在设置中确认模型名。原始信息：${msg}`
   }
+  if (
+    msg.includes('fetch failed') ||
+    msg.includes('Unable to make request') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('ENOTFOUND') ||
+    msg.includes('UND_ERR_CONNECT_TIMEOUT')
+  ) {
+    return `无法连接 Gemini API（网络超时或代理未连通，请检查本机网络/代理设置后重试）。原始信息：${msg}`
+  }
   return msg
 }
 

@@ -1,4 +1,6 @@
+import type { RefObject } from 'react'
 import {
+  Bell,
   Check,
   ChevronDown,
   Compass,
@@ -31,6 +33,11 @@ interface HeaderBarProps {
   saveState: SaveIndicatorState
   lastSavedAt?: string | null
   onOpenLibrary: (initialTab?: 'library' | 'history') => void
+  unreadNotificationCount?: number
+  unreadErrorCount?: number
+  isTaskRunning?: boolean
+  onOpenNotifications: () => void
+  notificationButtonRef?: RefObject<HTMLButtonElement | null>
 }
 
 const STEPS: { id: StudioStep; num: number; label: string; shortLabel: string; icon: typeof Wand2 }[] = [
@@ -68,6 +75,11 @@ export function HeaderBar({
   saveState,
   lastSavedAt,
   onOpenLibrary,
+  unreadNotificationCount = 0,
+  unreadErrorCount = 0,
+  isTaskRunning = false,
+  onOpenNotifications,
+  notificationButtonRef,
 }: HeaderBarProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
@@ -268,6 +280,45 @@ export function HeaderBar({
               <span className="text-cyan-300">${cost.estimatedUsd.toFixed(3)}</span>
             </div>
           )}
+
+          <button
+            ref={notificationButtonRef}
+            type="button"
+            onClick={onOpenNotifications}
+            aria-label={
+              unreadErrorCount > 0
+                ? `打开通知中心（${unreadErrorCount} 条未读报错）`
+                : unreadNotificationCount > 0
+                  ? `打开通知中心（${unreadNotificationCount} 条未读通知）`
+                  : '打开通知中心'
+            }
+            title="打开通知中心：查看最近操作记录、耗时、费用与报错详情"
+            className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors duration-150 ${
+              unreadErrorCount > 0
+                ? 'border-rose-500/50 bg-rose-500/12 text-rose-100 hover:bg-rose-500/20'
+                : unreadNotificationCount > 0
+                  ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-100 hover:bg-cyan-500/20'
+                  : 'border-slate-700/80 bg-[#111622] text-slate-300 hover:border-slate-600 hover:bg-slate-900 hover:text-white'
+            }`}
+          >
+            {isTaskRunning ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" aria-hidden="true" />
+            ) : (
+              <Bell className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="hidden lg:inline">通知</span>
+            {unreadNotificationCount > 0 && (
+              <span
+                className={`rounded px-1 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums ${
+                  unreadErrorCount > 0
+                    ? 'bg-rose-500 text-white'
+                    : 'bg-cyan-400 text-slate-950'
+                }`}
+              >
+                {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"

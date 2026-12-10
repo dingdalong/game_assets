@@ -124,8 +124,6 @@ export function TurnaroundStage({
   const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
   const deviceDpr =
     typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
-  const tileDisplaySize =
-    tileZoom === 'actual' ? Math.max(16, Math.min(136, spriteSize / deviceDpr)) : 136
   const postSizeOptions: SpriteSize[] = postIsHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
   const singleImageCostUsd = estimateImageUnitUsd(imageSize)
   const singleCostLabel = formatUsdApprox(singleImageCostUsd)
@@ -629,9 +627,13 @@ export function TurnaroundStage({
                   {buf ? (
                     <PixelCanvas
                       buffer={buf}
-                      displaySize={tileDisplaySize}
+                      displaySize={
+                        tileZoom === 'actual'
+                          ? Math.max(16, Math.min(136, buf.width / deviceDpr))
+                          : 136
+                      }
                       showBaseline
-                      footMarginPx={smooth && spriteSize >= 256 ? 4 : 2}
+                      footMarginPx={smooth && buf.width >= 256 ? 4 : 2}
                       smooth={smooth}
                     />
                   ) : (

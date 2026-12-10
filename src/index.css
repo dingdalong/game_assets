@@ -180,6 +180,69 @@
   }
 }
 
+/* Native Top-Layer Toast Stack (popover="manual") */
+.pf-toast-stack {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+  max-width: calc(100vw - 2rem);
+}
+
+.pf-toast-stack[popover]:not(:popover-open) {
+  display: none;
+}
+
+.pf-toast-card {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 180ms ease-out,
+    transform 180ms ease-out;
+  transition-behavior: allow-discrete;
+}
+
+@starting-style {
+  .pf-toast-card {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* Native Modal Drawer Dialog (Notification Center) */
+dialog.pf-drawer-dialog {
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: min(28rem, 100vw);
+  max-width: 100vw;
+  overflow: visible;
+}
+
+dialog.pf-drawer-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.pf-drawer-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.pf-drawer-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.62);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 /* Respect user reduced-motion preference across studio controls */
 @media (prefers-reduced-motion: reduce) {
   *,

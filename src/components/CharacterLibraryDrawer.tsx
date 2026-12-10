@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
+  BookmarkPlus,
   Check,
   Copy,
   FolderKanban,
@@ -29,6 +30,8 @@ interface CharacterLibraryDrawerProps {
   projects: SavedProjectSummary[]
   activeProjectId: string | null
   activeProjectName: string
+  activeMasterPreviewUrl?: string | null
+  lastSavedAt?: string | null
   activeHistory: ProjectHistoryEntry[]
   syncTargetDir: string
   busy: boolean
@@ -38,6 +41,7 @@ interface CharacterLibraryDrawerProps {
   onRenameProject: (id: string, nextName: string) => Promise<void>
   onDuplicateProject: (id: string) => Promise<void>
   onDeleteProject: (id: string) => Promise<void>
+  onCreateManualSnapshot?: () => Promise<void>
   onRestoreHistory: (snapshotId: string) => Promise<void>
   onDeleteHistory: (snapshotId: string) => Promise<void>
   onSyncExportCurrent: () => Promise<void>
@@ -51,7 +55,8 @@ function formatDateTime(iso: string): string {
     const dd = String(d.getDate()).padStart(2, '0')
     const hh = String(d.getHours()).padStart(2, '0')
     const mi = String(d.getMinutes()).padStart(2, '0')
-    return `${mm}-${dd} ${hh}:${mi}`
+    const ss = String(d.getSeconds()).padStart(2, '0')
+    return `${mm}-${dd} ${hh}:${mi}:${ss}`
   } catch {
     return iso
   }
@@ -71,6 +76,8 @@ export function CharacterLibraryDrawer({
   projects,
   activeProjectId,
   activeProjectName,
+  activeMasterPreviewUrl,
+  lastSavedAt,
   activeHistory,
   syncTargetDir,
   busy,
@@ -80,6 +87,7 @@ export function CharacterLibraryDrawer({
   onRenameProject,
   onDuplicateProject,
   onDeleteProject,
+  onCreateManualSnapshot,
   onRestoreHistory,
   onDeleteHistory,
   onSyncExportCurrent,
@@ -471,8 +479,55 @@ export function CharacterLibraryDrawer({
           /* Tab 2: Version History & 1-Click Rollback */
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="space-y-2.5 border-b border-slate-800/80 p-3.5">
+              {activeProjectId && (
+                <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-2.5">
+                  {activeMasterPreviewUrl ? (
+                    <img
+                      src={activeMasterPreviewUrl}
+                      alt="当前生效正面定妆"
+                      className="h-12 w-12 shrink-0 rounded-lg border border-emerald-500/30 object-contain pixel-checker-sm"
+                    />
+                  ) : (
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-slate-700 bg-[#0B0E14] text-slate-500">
+                      <History className="h-4 w-4" aria-hidden="true" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
+                      <span className="truncate text-xs font-semibold text-emerald-100">
+                        当前生效正面定妆
+                      </span>
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+                      {lastSavedAt ? `最近保存 ${formatDateTime(lastSavedAt)}` : '已加载本地资产'}
+                    </div>
+                  </div>
+                  {onCreateManualSnapshot && (
+                    <button
+                      type="button"
+                      disabled={busy || Boolean(workingId) || !activeMasterPreviewUrl}
+                      onClick={() =>
+                        void runAction('manual_snap', async () => {
+                          await onCreateManualSnapshot()
+                        })
+                      }
+                      title="把当前正面定妆主动存一份快照到下方留档列表"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {workingId === 'manual_snap' ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <BookmarkPlus className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>手动留档</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-xl border border-indigo-500/25 bg-indigo-950/25 px-3 py-2 text-[11px] leading-relaxed text-indigo-200">
-                每次覆盖正面定妆、单向锚点或动作序列前，系统自动留档旧版（保留最新 20 条）。恢复旧版前也会把当前版本自动留档，随时可反悔。
+                下方列表存放<span className="font-semibold text-white">历史旧版</span>与<span className="font-semibold text-white">手动快照</span>：每次重新生成、微调或恢复覆盖前，系统会自动把被替换的旧版留档（最新 20 条）；若生成失败，当前图与留档均不会变动。
               </div>
 
               <div className="flex flex-wrap gap-1.5">

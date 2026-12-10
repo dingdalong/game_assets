@@ -359,6 +359,17 @@ export async function apiSaveProjectOverride(
   return data.project
 }
 
+export async function apiCreateManualMasterSnapshot(
+  id: string,
+  label?: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/snapshot`,
+    { label }
+  )
+  return data.project
+}
+
 export async function apiRestoreProjectHistory(
   id: string,
   snapshotId: string

@@ -28,6 +28,16 @@ import {
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
 import { buildAnatomicalSideProjectionRule } from '../../../server/services/spriteGenerator'
+import { formatGeminiError } from '../../../server/services/geminiClient'
+import {
+  appendNotification,
+  countUnreadNotifications,
+  createNotificationRecord,
+  createToastFromNotification,
+  filterNotifications,
+  formatDurationSec,
+  markAllNotificationsRead,
+} from '../notifications'
 import {
   buildOmniWalkPrompt,
   composeIdentityRefSheetPngBuffer,
@@ -1575,5 +1585,129 @@ Frame Time: 0.1
     }
     expect(meanWarmPropX(proxyS!)).toBeLessThan(128)
     expect(meanWarmPropX(proxyN!)).toBeGreaterThan(128)
+  })
+
+  it('supports manual master snapshots, syncs anchors/S on master restore, translates network errors, and manages notification records cleanly', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-notif-hist-test-'))
+    try {
+      const store = createProjectStore(tmpRoot)
+      const makePngDataUrl = (r: number, g: number, b: number) => {
+        const p = new PNG({ width: 8, height: 8 })
+        for (let i = 0; i < 8 * 8 * 4; i += 4) {
+          p.data[i] = r
+          p.data[i + 1] = g
+          p.data[i + 2] = b
+          p.data[i + 3] = 255
+        }
+        return `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+      }
+
+      const created = store.createProject({
+        name: 'Valkyrie',
+        config: {
+          prompt: 'valkyrie paladin',
+          style: 'anime_cel',
+          perspective: 'topdown_34',
+          spriteSize: 256,
+          directionMode: 'full_8',
+          walkFrameCount: 8,
+          walkEngine: 'video_omni',
+          videoResolution: '720p',
+          sourceRenderMode: 'hd_2d_art',
+          useMultiViewVideoRef: true,
+          useMotionTemplate: true,
+        },
+        bible: null,
+        chromaHex: '#FF00FF',
+        processConfig: {
+          outputMode: 'hd_smooth',
+          removeBackground: true,
+          chromaHex: 'auto',
+          chromaTolerance: 72,
+          despillStrength: 65,
+          quantizeToGrid: false,
+          targetSize: 256,
+          sampleMethod: 'majority',
+          lockGlobalPalette: false,
+          maxColors: 40,
+          alignFeetBaseline: true,
+          footMarginPx: 4,
+          addOutline: false,
+          outlineColor: '#1A1528',
+        },
+      })
+
+      // Manual snapshot before any master exists throws a clear error
+      expect(() => store.createManualMasterSnapshot(created.id)).toThrow(/尚未生成正面定妆图/)
+
+      // Save master v1 (red) + anchor S (red), take manual snapshot, then overwrite with v2 (blue)
+      const redUrl = makePngDataUrl(210, 30, 30)
+      const blueUrl = makePngDataUrl(30, 70, 210)
+      store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
+      store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: redUrl, skipHistory: true })
+      const afterManual = store.createManualMasterSnapshot(created.id, '满意版手动留档')
+      expect(afterManual.history).toHaveLength(1)
+      expect(afterManual.history[0].kind).toBe('master')
+      expect(afterManual.history[0].label).toBe('满意版手动留档')
+
+      const afterV2 = store.saveProjectMaster(created.id, {
+        imageDataUrl: blueUrl,
+        label: '重新生成正面定妆图前留档',
+      })
+      store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: blueUrl, skipHistory: true })
+      // Subsequent metadata update must preserve history entries untouched
+      const afterMeta = store.updateProjectMetadata(created.id, { name: 'Valkyrie Renamed' })
+      expect(afterMeta.history).toHaveLength(2)
+
+      // Restoring master snapshot v1 (red) must sync BOTH master.png AND anchors/S.png to red!
+      const restored = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
+      expect(restored.history).toHaveLength(3)
+      const masterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
+      const southAnchorPath = store.resolveProjectAssetFile(created.id, 'anchors/S.png')!.absPath
+      expect(PNG.sync.read(fs.readFileSync(masterPath)).data[0]).toBe(210)
+      expect(PNG.sync.read(fs.readFileSync(southAnchorPath)).data[0]).toBe(210)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+
+    // Network/timeout Gemini errors translate to clear Chinese diagnostics
+    const netMsg = formatGeminiError(new Error('Unable to make request: TypeError: fetch failed'))
+    expect(netMsg).toContain('无法连接 Gemini API')
+    expect(netMsg).toContain('fetch failed')
+
+    // Notification helpers: persistence defaults, unread counting, filtering, capping, read marking
+    const okRec = createNotificationRecord({
+      level: 'success',
+      title: '正面定妆已重新生成',
+      durationMs: 42300,
+      costUsd: 0.031,
+      shortcut: 'open_history',
+    })
+    const errRec = createNotificationRecord({
+      level: 'error',
+      title: '重新生成正面定妆失败',
+      detail: '无法连接 Gemini API',
+      durationMs: 59400,
+    })
+    const infoRec = createNotificationRecord({
+      level: 'info',
+      title: '已切换角色',
+    })
+    expect(createToastFromNotification(okRec).persistent).toBe(false)
+    expect(createToastFromNotification(errRec).persistent).toBe(true)
+    expect(formatDurationSec(42300)).toBe('42.3s')
+    expect(formatDurationSec(380)).toBe('380ms')
+
+    let list = appendNotification([], infoRec, 2)
+    list = appendNotification(list, okRec, 2)
+    list = appendNotification(list, errRec, 2)
+    expect(list).toHaveLength(2)
+    expect(list[0].id).toBe(errRec.id)
+    expect(countUnreadNotifications(list)).toEqual({ total: 2, errors: 1 })
+    expect(filterNotifications(list, 'error')).toHaveLength(1)
+    expect(filterNotifications(list, 'success')).toHaveLength(1)
+
+    const readList = markAllNotificationsRead(list)
+    expect(countUnreadNotifications(readList)).toEqual({ total: 0, errors: 0 })
   })
 })

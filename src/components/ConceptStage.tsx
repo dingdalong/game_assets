@@ -136,9 +136,12 @@ export function ConceptStage({
   const rawMasterSizeText = rawMasterSize ? `${rawMasterSize.width}×${rawMasterSize.height}px` : null
   const deviceDpr =
     typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  // Bind 1:1 display size to the actual rendered buffer width so switching 256px -> 512px
+  // while `useDeferredValue` computes never flashes a stretched old buffer + bogus "物理放大 2.0×"
+  const renderedMasterSize = processedMaster?.width || processConfig.targetSize
   const previewDisplaySize =
     previewZoom === 'actual'
-      ? Math.max(16, Math.min(360, processConfig.targetSize / deviceDpr))
+      ? Math.max(16, Math.min(360, renderedMasterSize / deviceDpr))
       : 288
   const previewPhysicalPx = Math.round(previewDisplaySize * deviceDpr)
   const previewScaleRatio =

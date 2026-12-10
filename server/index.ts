@@ -34,6 +34,7 @@ import {
   registerCustomMotion,
 } from './services/motionLibrary.js'
 import {
+  createManualMasterSnapshot,
   createProject,
   deleteHistorySnapshot,
   deleteProject,
@@ -74,6 +75,24 @@ const PORT = Number(process.env.PORT || 3001)
 
 app.use(cors())
 app.use(express.json({ limit: '80mb' }))
+
+function logApiStart(route: string, meta?: string): number {
+  const startedAt = Date.now()
+  console.log(`[PixelForge API] -> ${route}${meta ? ` (${meta})` : ''}`)
+  return startedAt
+}
+
+function logApiDone(route: string, startedAt: number, meta?: string): void {
+  const sec = ((Date.now() - startedAt) / 1000).toFixed(1)
+  console.log(`[PixelForge API] <- ${route} OK in ${sec}s${meta ? ` (${meta})` : ''}`)
+}
+
+function logApiError(route: string, startedAt: number, err: unknown): string {
+  const sec = ((Date.now() - startedAt) / 1000).toFixed(1)
+  const formatted = formatGeminiError(err)
+  console.error(`[PixelForge API] !! ${route} FAILED in ${sec}s: ${formatted}`)
+  return formatted
+}
 
 function getSdkVersion(): string {
   try {
@@ -125,18 +144,22 @@ app.post('/api/settings', (req, res) => {
 })
 
 app.post('/api/test-connection', async (req, res) => {
+  const startedAt = logApiStart('POST /api/test-connection')
   try {
     const { apiKey } = req.body as { apiKey?: string }
     const keyToTest = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : getApiKey()
     const settings = getModelSettings()
     const result = await testGeminiConnection(keyToTest, settings.textModel)
+    logApiDone('POST /api/test-connection', startedAt, `model=${settings.textModel}`)
     res.json(result)
   } catch (err) {
-    res.status(400).json({ ok: false, error: formatGeminiError(err) })
+    const error = logApiError('POST /api/test-connection', startedAt, err)
+    res.status(400).json({ ok: false, error })
   }
 })
 
 app.post('/api/generate/bible', async (req, res) => {
+  const startedAt = logApiStart('POST /api/generate/bible')
   try {
     const { config, masterImageDataUrl, models } = req.body as {
       config: CharacterConfig
@@ -149,24 +172,30 @@ app.post('/api/generate/bible', async (req, res) => {
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const bible = await buildCharacterBible(config, settings, masterImageDataUrl)
+    logApiDone('POST /api/generate/bible', startedAt, `hasMaster=${Boolean(masterImageDataUrl)}`)
     res.json({ bible, estimatedCostUsd: 0.001 })
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/bible', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/master', async (req, res) => {
+  const { config, existingBible, models } = req.body as {
+    config: CharacterConfig
+    existingBible?: CharacterBible | null
+    models?: Partial<ModelSettings>
+  }
+  const settings = { ...getModelSettings(), ...(models || {}) }
+  const startedAt = logApiStart(
+    'POST /api/generate/master',
+    `mode=${config?.sourceRenderMode || 'native_pixel'}, style=${config?.style || 'unknown'}, size=${settings.imageSize}`
+  )
   try {
-    const { config, existingBible, models } = req.body as {
-      config: CharacterConfig
-      existingBible?: CharacterBible | null
-      models?: Partial<ModelSettings>
-    }
     if (!config?.prompt?.trim()) {
       res.status(400).json({ error: '请输入角色描述提示词。' })
       return
     }
-    const settings = { ...getModelSettings(), ...(models || {}) }
     const initialBible = existingBible || (await buildCharacterBible(config, settings))
     const master = await generateMasterConcept(config, initialBible, settings)
     // Workflow-level visual ground-truth lock: inspect actual rendered master portrait to lock
@@ -174,20 +203,26 @@ app.post('/api/generate/master', async (req, res) => {
     let lockedBible = master.bible
     try {
       lockedBible = await syncBibleFromMasterImage(master.bible, master.imageDataUrl, settings)
-    } catch {
-      // Non-fatal: keep initialBible if vision sync hits transient latency
+    } catch (syncErr) {
+      console.warn(
+        `[PixelForge API] syncBibleFromMasterImage skipped (non-fatal): ${formatGeminiError(syncErr)}`
+      )
     }
+    const totalCost = Number((master.estimatedCostUsd + 0.001).toFixed(4))
+    logApiDone('POST /api/generate/master', startedAt, `cost=$${totalCost}`)
     res.json({
       ...master,
       bible: lockedBible,
-      estimatedCostUsd: Number((master.estimatedCostUsd + 0.001).toFixed(4)),
+      estimatedCostUsd: totalCost,
     })
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/master', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/edit-master', async (req, res) => {
+  const startedAt = logApiStart('POST /api/generate/edit-master')
   try {
     const {
       previousInteractionId,
@@ -225,20 +260,26 @@ app.post('/api/generate/edit-master', async (req, res) => {
         settings,
         editInstruction
       )
-    } catch {
-      // Non-fatal: keep existing bible if vision sync fails
+    } catch (syncErr) {
+      console.warn(
+        `[PixelForge API] syncBibleFromMasterImage after edit skipped (non-fatal): ${formatGeminiError(syncErr)}`
+      )
     }
+    const totalCost = Number((result.estimatedCostUsd + 0.001).toFixed(4))
+    logApiDone('POST /api/generate/edit-master', startedAt, `cost=$${totalCost}`)
     res.json({
       ...result,
       bible: lockedBible,
-      estimatedCostUsd: Number((result.estimatedCostUsd + 0.001).toFixed(4)),
+      estimatedCostUsd: totalCost,
     })
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/edit-master', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/turnaround', async (req, res) => {
+  const startedAt = logApiStart('POST /api/generate/turnaround')
   try {
     const { masterDataUrl, config, bible, chromaHex, models } = req.body as {
       masterDataUrl: string
@@ -259,22 +300,29 @@ app.post('/api/generate/turnaround', async (req, res) => {
       chromaHex,
       settings,
     })
+    logApiDone(
+      'POST /api/generate/turnaround',
+      startedAt,
+      `mode=${config?.directionMode || 'mirror_5'}, cost=$${result.estimatedCostUsd}`
+    )
     res.json(result)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/turnaround', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/direction-anchor', async (req, res) => {
+  const { masterDataUrl, direction, config, bible, chromaHex, models } = req.body as {
+    masterDataUrl: string
+    direction: Direction8
+    config: CharacterConfig
+    bible: CharacterBible
+    chromaHex: ChromaKeyColor
+    models?: Partial<ModelSettings>
+  }
+  const startedAt = logApiStart('POST /api/generate/direction-anchor', `dir=${direction || '?'}`)
   try {
-    const { masterDataUrl, direction, config, bible, chromaHex, models } = req.body as {
-      masterDataUrl: string
-      direction: Direction8
-      config: CharacterConfig
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      models?: Partial<ModelSettings>
-    }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const result = await generateSingleDirectionAnchor({
       masterDataUrl,
@@ -284,33 +332,36 @@ app.post('/api/generate/direction-anchor', async (req, res) => {
       chromaHex,
       settings,
     })
+    logApiDone('POST /api/generate/direction-anchor', startedAt, `dir=${direction}`)
     res.json(result)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/direction-anchor', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/edit-anchor', async (req, res) => {
+  const {
+    currentAnchorDataUrl,
+    masterDataUrl,
+    direction,
+    editInstruction,
+    config,
+    bible,
+    chromaHex,
+    models,
+  } = req.body as {
+    currentAnchorDataUrl: string
+    masterDataUrl: string
+    direction: Direction8
+    editInstruction: string
+    config: CharacterConfig
+    bible: CharacterBible
+    chromaHex: ChromaKeyColor
+    models?: Partial<ModelSettings>
+  }
+  const startedAt = logApiStart('POST /api/generate/edit-anchor', `dir=${direction || '?'}`)
   try {
-    const {
-      currentAnchorDataUrl,
-      masterDataUrl,
-      direction,
-      editInstruction,
-      config,
-      bible,
-      chromaHex,
-      models,
-    } = req.body as {
-      currentAnchorDataUrl: string
-      masterDataUrl: string
-      direction: Direction8
-      editInstruction: string
-      config: CharacterConfig
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      models?: Partial<ModelSettings>
-    }
     if (!currentAnchorDataUrl || !masterDataUrl || !editInstruction?.trim()) {
       res.status(400).json({ error: '缺少当前方向锚点图或微调指令。' })
       return
@@ -326,9 +377,11 @@ app.post('/api/generate/edit-anchor', async (req, res) => {
       chromaHex,
       settings,
     })
+    logApiDone('POST /api/generate/edit-anchor', startedAt, `dir=${direction}`)
     res.json(result)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/edit-anchor', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
@@ -427,28 +480,32 @@ app.delete('/api/motions/:id', (req, res) => {
 })
 
 app.post('/api/generate/walk-strip', async (req, res) => {
+  const {
+    masterDataUrl,
+    anchorDataUrl,
+    referenceAnchors,
+    direction,
+    actionType,
+    config,
+    bible,
+    chromaHex,
+    models,
+  } = req.body as {
+    masterDataUrl: string
+    anchorDataUrl: string
+    referenceAnchors?: Partial<Record<Direction8, string>>
+    direction: Direction8
+    actionType?: ActionType
+    config: CharacterConfig
+    bible: CharacterBible
+    chromaHex: ChromaKeyColor
+    models?: Partial<ModelSettings>
+  }
+  const startedAt = logApiStart(
+    'POST /api/generate/walk-strip',
+    `action=${actionType || 'walk'}, dir=${direction || '?'}`
+  )
   try {
-    const {
-      masterDataUrl,
-      anchorDataUrl,
-      referenceAnchors,
-      direction,
-      actionType,
-      config,
-      bible,
-      chromaHex,
-      models,
-    } = req.body as {
-      masterDataUrl: string
-      anchorDataUrl: string
-      referenceAnchors?: Partial<Record<Direction8, string>>
-      direction: Direction8
-      actionType?: ActionType
-      config: CharacterConfig
-      bible: CharacterBible
-      chromaHex: ChromaKeyColor
-      models?: Partial<ModelSettings>
-    }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const result = await generateWalkStrip({
       masterDataUrl,
@@ -461,13 +518,20 @@ app.post('/api/generate/walk-strip', async (req, res) => {
       chromaHex,
       settings,
     })
+    logApiDone(
+      'POST /api/generate/walk-strip',
+      startedAt,
+      `action=${actionType || 'walk'}, dir=${direction}, cost=$${result.estimatedCostUsd}`
+    )
     res.json(result)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/walk-strip', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/walk-batch', async (req, res) => {
+  const startedAt = logApiStart('POST /api/generate/walk-batch')
   try {
     const { masterDataUrl, anchors, directions, actionType, config, bible, chromaHex, models } =
       req.body as {
@@ -492,13 +556,20 @@ app.post('/api/generate/walk-batch', async (req, res) => {
       settings,
       concurrency: 3,
     })
+    logApiDone(
+      'POST /api/generate/walk-batch',
+      startedAt,
+      `ok=${result.results.length}, err=${result.errors.length}`
+    )
     res.json(result)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/walk-batch', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
 app.post('/api/generate/qa', async (req, res) => {
+  const startedAt = logApiStart('POST /api/generate/qa')
   try {
     const { sheetDataUrl, bible, models } = req.body as {
       sheetDataUrl: string
@@ -507,9 +578,11 @@ app.post('/api/generate/qa', async (req, res) => {
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
     const report = await evaluateSpriteSheetQA(sheetDataUrl, bible, settings)
+    logApiDone('POST /api/generate/qa', startedAt, `score=${report.overallScore}`)
     res.json(report)
   } catch (err) {
-    res.status(500).json({ error: formatGeminiError(err) })
+    const error = logApiError('POST /api/generate/qa', startedAt, err)
+    res.status(500).json({ error })
   }
 })
 
@@ -675,7 +748,18 @@ app.post('/api/projects/:id/override', (req, res) => {
   }
 })
 
-// Version History Restore & Delete
+// Version History Manual Snapshot, Restore & Delete
+app.post('/api/projects/:id/history/snapshot', (req, res) => {
+  try {
+    const { label } = (req.body || {}) as { label?: string }
+    const project = createManualMasterSnapshot(req.params.id, label)
+    res.json({ project })
+  } catch (err) {
+    console.error(`[PixelForge API] !! POST /api/projects/${req.params.id}/history/snapshot:`, err)
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+  }
+})
+
 app.post('/api/projects/:id/history/:snapshotId/restore', (req, res) => {
   try {
     const project = restoreHistorySnapshot(req.params.id, req.params.snapshotId)
@@ -734,9 +818,11 @@ if (fs.existsSync(DIST_DIR)) {
   })
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[PixelForge API] Listening on http://localhost:${PORT}`)
   console.log(
     `[PixelForge API] Gemini Key: ${getApiKey() ? `${getMaskedApiKey()} (${getKeySource()})` : 'Not configured (Demo Mode ready)'}`
   )
 })
+server.requestTimeout = 300_000
+server.headersTimeout = 305_000

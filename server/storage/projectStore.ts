@@ -697,6 +697,12 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       }
       fs.copyFileSync(payloadPng, masterPath)
       fs.copyFileSync(payloadPng, path.join(dir, 'preview.png'))
+      // Keep Step 2 South anchor synchronized with restored master portrait
+      const southAnchorRel = 'anchors/S.png'
+      const southAnchorAbs = assertInsideDir(dir, path.join(dir, southAnchorRel))
+      fs.mkdirSync(path.dirname(southAnchorAbs), { recursive: true })
+      fs.copyFileSync(payloadPng, southAnchorAbs)
+      manifest.assets.anchors.S = southAnchorRel
       manifest.assets.hasMaster = true
     } else if (snap.kind === 'anchor' && snap.direction) {
       const dirCode = assertValidDirection(snap.direction)
@@ -757,6 +763,22 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       }
     }
 
+    return writeManifestToDir(dir, manifest)
+  }
+
+  const createManualMasterSnapshot = (id: string, label?: string): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    const masterPath = path.join(dir, 'master.png')
+    if (!fs.existsSync(masterPath)) {
+      throw new Error('当前角色尚未生成正面定妆图，无法创建手动留档。')
+    }
+    createHistorySnapshot(dir, manifest, {
+      kind: 'master',
+      label: label?.trim() || '手动留档当前正面定妆',
+      sourcePngPath: masterPath,
+    })
     return writeManifestToDir(dir, manifest)
   }
 
@@ -868,6 +890,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     saveProjectAnchor,
     saveProjectActionDir,
     saveProjectOverride,
+    createManualMasterSnapshot,
     restoreHistorySnapshot,
     deleteHistorySnapshot,
     resolveProjectAssetFile,
@@ -891,6 +914,7 @@ export const saveProjectTurnaround = defaultStore.saveProjectTurnaround
 export const saveProjectAnchor = defaultStore.saveProjectAnchor
 export const saveProjectActionDir = defaultStore.saveProjectActionDir
 export const saveProjectOverride = defaultStore.saveProjectOverride
+export const createManualMasterSnapshot = defaultStore.createManualMasterSnapshot
 export const restoreHistorySnapshot = defaultStore.restoreHistorySnapshot
 export const deleteHistorySnapshot = defaultStore.deleteHistorySnapshot
 export const resolveProjectAssetFile = defaultStore.resolveProjectAssetFile

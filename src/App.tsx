@@ -1,6 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import {
+  ACTION_LABELS_ZH,
   CANONICAL_5,
   DEFAULT_STUDIO_ACTIONS,
   DIRECTIONS_8,
@@ -27,6 +28,7 @@ import {
   type SyncExportResult,
 } from '@shared/types'
 import {
+  apiCreateManualMasterSnapshot,
   apiCreateProject,
   apiDeleteProject,
   apiDeleteProjectHistory,
@@ -72,7 +74,22 @@ import {
   pixelBufferToDataUrl,
   sliceDataUrlToBuffers,
 } from '@/lib/pixelEngine'
+import {
+  appendNotification,
+  countUnreadNotifications,
+  createNotificationRecord,
+  createToastFromNotification,
+  loadStoredNotifications,
+  markAllNotificationsRead,
+  MAX_VISIBLE_TOASTS,
+  saveStoredNotifications,
+  type ActivityNotification,
+  type NotificationShortcut,
+  type NotifyInput,
+  type ToastItem,
+} from '@/lib/notifications'
 import { HeaderBar, type SaveIndicatorState, type StudioStep } from '@/components/HeaderBar'
+import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
 import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
@@ -160,9 +177,18 @@ export default function App() {
   })
   const [lastSyncResult, setLastSyncResult] = useState<SyncExportResult | null>(null)
   const hydratingRef = useRef(false)
+  const savingBinaryRef = useRef(false)
   const activeProjectIdRef = useRef<string | null>(null)
   activeProjectIdRef.current = activeProjectId
   const creatingProjectPromiseRef = useRef<Promise<string | null> | null>(null)
+
+  const [notifications, setNotifications] = useState<ActivityNotification[]>(() =>
+    loadStoredNotifications()
+  )
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [notificationCenterOpen, setNotificationCenterOpen] = useState(false)
+  const notificationBellRef = useRef<HTMLButtonElement>(null)
+  const [activeTaskStartedAt, setActiveTaskStartedAt] = useState<number | null>(null)
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -215,6 +241,59 @@ export default function App() {
     videoCalls: 0,
     estimatedUsd: 0,
   })
+
+  useEffect(() => {
+    saveStoredNotifications(notifications)
+  }, [notifications])
+
+  const unreadCounts = useMemo(() => countUnreadNotifications(notifications), [notifications])
+
+  const activeTaskLabel = busy
+    ? busyLabel || '正在执行 AI 生成任务…'
+    : regeneratingDir
+      ? `正在处理 ${regeneratingDir} 方向锚点…`
+      : bibleRegenBusy
+        ? 'Gemini 4 正在看图重写一致性描述…'
+        : qaBusy
+          ? 'Gemini 4 正在执行 8 方向视觉质检…'
+          : null
+
+  useEffect(() => {
+    if (activeTaskLabel) {
+      setActiveTaskStartedAt((prev) => prev ?? Date.now())
+    } else {
+      setActiveTaskStartedAt(null)
+    }
+  }, [activeTaskLabel])
+
+  const notify = (input: NotifyInput) => {
+    const record = createNotificationRecord(input)
+    setNotifications((prev) => appendNotification(prev, record))
+    if (input.toast !== false) {
+      const toast = createToastFromNotification(record, input.persistent)
+      setToasts((prev) => [toast, ...prev].slice(0, MAX_VISIBLE_TOASTS))
+    }
+  }
+
+  const dismissToast = (id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }
+
+  const handleOpenNotifications = () => {
+    setNotificationCenterOpen(true)
+    setNotifications((prev) => markAllNotificationsRead(prev))
+  }
+
+  const handleNotificationShortcut = (shortcut: NotificationShortcut) => {
+    if (shortcut === 'open_history') {
+      setLibraryInitialTab('history')
+      setLibraryOpen(true)
+    } else if (shortcut === 'open_settings') {
+      setSettingsOpen(true)
+    } else if (shortcut === 'open_bible') {
+      setBibleModalOpen(true)
+    }
+  }
 
   const refreshMotionLibrary = async () => {
     try {
@@ -445,12 +524,16 @@ export default function App() {
     })()
   }, [])
 
-  // Debounced lightweight metadata auto-save (600ms) whenever editing a saved character folder
+  // Debounced lightweight metadata auto-save (600ms) whenever editing a saved character folder.
+  // Paused during active AI generation or binary asset writes so PATCH never races with history snapshots.
   useEffect(() => {
-    if (!activeProjectId || hydratingRef.current) return
+    if (!activeProjectId || hydratingRef.current || busy || regeneratingDir || savingBinaryRef.current) {
+      return
+    }
     const projId = activeProjectId
     setSaveState('saving')
     const timer = window.setTimeout(() => {
+      if (savingBinaryRef.current) return
       void (async () => {
         try {
           const updated = await apiUpdateProjectMeta(projId, {
@@ -476,6 +559,8 @@ export default function App() {
   }, [
     activeProjectId,
     activeProjectName,
+    busy,
+    regeneratingDir,
     config,
     bible,
     chromaHex,
@@ -1055,23 +1140,34 @@ export default function App() {
   // --- Character Library Actions ---
   const handleCreateBlankProject = async () => {
     setErrorBanner(null)
-    const blankConfig: CharacterConfig = {
-      ...DEFAULT_CONFIG,
-      prompt: '',
-      referenceImageDataUrl: null,
+    try {
+      const blankConfig: CharacterConfig = {
+        ...DEFAULT_CONFIG,
+        prompt: '',
+        referenceImageDataUrl: null,
+      }
+      const created = await apiCreateProject({
+        name: `新角色 ${savedProjects.length + 1}`,
+        config: blankConfig,
+        bible: null,
+        chromaHex: '#00FF00',
+        processConfig: DEFAULT_PROCESS_CONFIG,
+        pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
+        actionFps: { walk: 10, run: 14 },
+      })
+      await hydrateProjectFromManifest(created)
+      setActiveStep('concept')
+      void refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已新建角色「${created.name}」`,
+        detail: '已创建本地资产目录，可直接填写描述并生成正面定妆。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '新建角色失败', detail: msg })
     }
-    const created = await apiCreateProject({
-      name: `新角色 ${savedProjects.length + 1}`,
-      config: blankConfig,
-      bible: null,
-      chromaHex: '#00FF00',
-      processConfig: DEFAULT_PROCESS_CONFIG,
-      pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
-      actionFps: { walk: 10, run: 14 },
-    })
-    await hydrateProjectFromManifest(created)
-    setActiveStep('concept')
-    void refreshSavedProjects()
   }
 
   const handleSaveCurrentAsProject = async () => {
@@ -1155,9 +1251,16 @@ export default function App() {
       setSaveState('saved')
       setActivePresetId('')
       await refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已保存为本地角色「${latest.name}」`,
+        detail: '后续重新生成、微调或重刷锚点时都会自动保留历史留档。',
+      })
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
       setSaveState('error')
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '保存角色到本地资产失败', detail: msg })
     }
   }
 
@@ -1166,8 +1269,15 @@ export default function App() {
     try {
       const manifest = await apiLoadProject(id)
       await hydrateProjectFromManifest(manifest, { autoSelectStep: true })
+      notify({
+        level: 'info',
+        title: `已切换角色「${manifest.name}」`,
+        detail: `留档 ${manifest.history.length} 条 · 本地资产已载入。`,
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '加载角色资产失败', detail: msg })
     }
   }
 
@@ -1179,22 +1289,33 @@ export default function App() {
         setLastSavedAt(updated.updatedAt)
       }
       await refreshSavedProjects()
+      notify({ level: 'success', title: `已重命名为「${updated.name}」` })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '重命名角色失败', detail: msg })
     }
   }
 
   const handleDuplicateProject = async (id: string) => {
     try {
-      await apiDuplicateProject(id)
+      const cloned = await apiDuplicateProject(id)
       await refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已克隆角色副本「${cloned.name}」`,
+        detail: '可在角色库中随时切换编辑。',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '克隆角色失败', detail: msg })
     }
   }
 
   const handleDeleteProject = async (id: string) => {
     try {
+      const targetName = savedProjects.find((p) => p.id === id)?.name || id
       await apiDeleteProject(id)
       const remaining = await refreshSavedProjects()
       if (id === activeProjectId) {
@@ -1212,20 +1333,49 @@ export default function App() {
           )
         }
       }
+      notify({ level: 'info', title: `已删除角色「${targetName}」` })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '删除角色失败', detail: msg })
+    }
+  }
+
+  const handleCreateManualSnapshot = async () => {
+    if (!activeProjectId) return
+    setErrorBanner(null)
+    try {
+      const updated = await apiCreateManualMasterSnapshot(activeProjectId, '手动留档当前正面定妆')
+      applySavedManifestMeta(updated)
+      notify({
+        level: 'success',
+        title: '已手动留档当前正面定妆',
+        detail: `当前角色共有 ${updated.history.length} 条留档，随时可一键回滚。`,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '手动留档失败', detail: msg })
     }
   }
 
   const handleRestoreHistory = async (snapshotId: string) => {
     if (!activeProjectId) return
     setErrorBanner(null)
+    const snap = activeHistory.find((h) => h.id === snapshotId)
     try {
       const restored = await apiRestoreProjectHistory(activeProjectId, snapshotId)
       await hydrateProjectFromManifest(restored)
       await refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已恢复历史留档${snap ? `：${snap.label}` : ''}`,
+        detail: '恢复前的当前版本也已自动备份进「留档」，随时可反悔。',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '恢复历史留档失败', detail: msg })
     }
   }
 
@@ -1235,8 +1385,11 @@ export default function App() {
       const updated = await apiDeleteProjectHistory(activeProjectId, snapshotId)
       setActiveHistory(updated.history)
       await refreshSavedProjects()
+      notify({ level: 'info', title: '已删除该条历史留档' })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '删除历史留档失败', detail: msg })
     }
   }
 
@@ -1270,16 +1423,36 @@ export default function App() {
       extraActions: extraExportActions,
       preset: cfg.preset,
     })
-    const result = await apiSyncExportToDisk({
-      projectId: activeProjectId,
-      targetDir: cfg.targetDir,
-      createSubfolder: cfg.createSubfolder,
-      subfolderSlug: slug,
-      files,
-    })
-    setLastSyncResult(result)
-    void refreshSavedProjects()
-    return result
+    const startedAt = Date.now()
+    try {
+      const result = await apiSyncExportToDisk({
+        projectId: activeProjectId,
+        targetDir: cfg.targetDir,
+        createSubfolder: cfg.createSubfolder,
+        subfolderSlug: slug,
+        files,
+      })
+      setLastSyncResult(result)
+      void refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已同步导出 ${result.writtenFiles.length} 个文件到工程目录`,
+        detail: result.outputDir,
+        durationMs: Date.now() - startedAt,
+      })
+      return result
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '一键同步导出失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+        shortcut: 'open_settings',
+      })
+      throw err
+    }
   }
 
   // --- Step 1: Generate South Master ---
@@ -1287,21 +1460,38 @@ export default function App() {
     setErrorBanner(null)
     if (demoMode) {
       await loadDemoCharacter(presetId || DEMO_PRESETS[0].id, config.walkFrameCount, config.spriteSize)
+      notify({
+        level: 'info',
+        title: '已刷新当前演示范例',
+        detail: '当前处于免 Key 演示模式；切到顶部「AI 实时」即可真实调用 Gemini 重新生成。',
+      })
       return
     }
     if (!status?.configured) {
       setSettingsOpen(true)
-      setErrorBanner('请先在设置中配置你的 GEMINI_API_KEY（可使用 Google AI Ultra 月度赠送额度）。')
+      const msg = '请先在设置中配置你的 GEMINI_API_KEY（可使用 Google AI Ultra 月度赠送额度）。'
+      setErrorBanner(msg)
+      notify({
+        level: 'warning',
+        title: '尚未配置 Gemini API Key',
+        detail: msg,
+        shortcut: 'open_settings',
+      })
       return
     }
 
+    const hadExistingMaster = Boolean(rawMasterDataUrl)
+    const startedAt = Date.now()
     setBusy(true)
     setBusyLabel('Gemini 4 编排一致性描述 → Nano Banana 3 生成 0° 标准透明底定妆 → 看图锁定左右侧...')
     try {
       const res = await apiGenerateMaster({ config, models })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
+      const nextProjectName = activeProjectIdRef.current ? activeProjectName : res.bible.name
       setBible(res.bible)
-      setActiveProjectName(res.bible.name)
+      if (!activeProjectIdRef.current) {
+        setActiveProjectName(res.bible.name)
+      }
       setChromaHex(res.chromaHex)
       setMasterInteractionId(res.interactionId)
       setRawMasterBuf(buf)
@@ -1316,33 +1506,74 @@ export default function App() {
       setQaReport(null)
       addCost({ textCalls: 1, imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
 
-      // Auto-persist master image to local character folder (auto-snapshots previous master into history/)
-      const projId = await ensurePersistentProject({
-        suggestedName: res.bible.name,
-        nextBible: res.bible,
-        nextChroma: res.chromaHex,
-        nextInteractionId: res.interactionId,
-        seedExistingAssets: false,
-      })
-      if (projId) {
-        const previewPx = processSpriteBatch([buf], {
-          ...processConfig,
-          chromaHex: processConfig.chromaHex === 'auto' ? res.chromaHex : processConfig.chromaHex,
-        }).frames[0]
-        const updated = await apiSaveProjectMaster(projId, {
-          imageDataUrl: res.imageDataUrl,
-          previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
-          label: '重新生成正面定妆图前留档',
+      // Auto-persist master image & metadata deterministically (auto-snapshots previous master into history/)
+      let archivedPrevious = false
+      savingBinaryRef.current = true
+      try {
+        const projId = await ensurePersistentProject({
+          suggestedName: res.bible.name,
+          nextBible: res.bible,
+          nextChroma: res.chromaHex,
+          nextInteractionId: res.interactionId,
+          seedExistingAssets: false,
         })
-        await apiSaveProjectAnchor(projId, {
-          direction: 'S',
-          imageDataUrl: res.imageDataUrl,
-          skipHistory: true,
-        })
-        applySavedManifestMeta(updated)
+        if (projId) {
+          const prevHistoryCount = activeHistory.length
+          const previewPx = processSpriteBatch([buf], {
+            ...processConfig,
+            chromaHex: processConfig.chromaHex === 'auto' ? res.chromaHex : processConfig.chromaHex,
+          }).frames[0]
+          const afterMaster = await apiSaveProjectMaster(projId, {
+            imageDataUrl: res.imageDataUrl,
+            previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
+            label: '重新生成正面定妆图前留档',
+          })
+          archivedPrevious =
+            hadExistingMaster &&
+            (afterMaster.history.length > prevHistoryCount ||
+              afterMaster.history.some((h) => h.kind === 'master'))
+          await apiSaveProjectAnchor(projId, {
+            direction: 'S',
+            imageDataUrl: res.imageDataUrl,
+            skipHistory: true,
+          })
+          const finalManifest = await apiUpdateProjectMeta(projId, {
+            name: nextProjectName,
+            config,
+            bible: res.bible,
+            chromaHex: res.chromaHex,
+            masterInteractionId: res.interactionId,
+            processConfig,
+            pinnedActions,
+            actionFps,
+            actionOffsets: { walk: {}, run: {} },
+          })
+          applySavedManifestMeta(finalManifest)
+        }
+      } finally {
+        savingBinaryRef.current = false
       }
+
+      notify({
+        level: 'success',
+        title: hadExistingMaster ? '正面定妆已重新生成' : '正面定妆生成成功',
+        detail: archivedPrevious
+          ? `已输出 ${buf.width}×${buf.height}px 透明底定妆并同步锁定一致性描述；旧版定妆已自动留档，可在「留档」随时回滚。`
+          : `已输出 ${buf.width}×${buf.height}px 透明底定妆并自动保存到本地角色资产。`,
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+        shortcut: archivedPrevious ? 'open_history' : 'open_bible',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: hadExistingMaster ? '重新生成正面定妆失败（当前定妆未改动）' : '生成正面定妆失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+        shortcut: 'open_settings',
+      })
     } finally {
       setBusy(false)
       setBusyLabel('')
@@ -1363,6 +1594,7 @@ export default function App() {
     if (demoMode || busy || bibleRegenBusy) return
     setErrorBanner(null)
     setBibleRegenBusy(true)
+    const startedAt = Date.now()
     try {
       const res = await apiRegenerateBible({
         config,
@@ -1376,8 +1608,24 @@ export default function App() {
       setBible(normalized)
       setChromaHex(normalized.recommendedChromaHex)
       addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      notify({
+        level: 'success',
+        title: '一致性描述已更新',
+        detail: rawMasterDataUrl
+          ? '已根据当前正面定妆图重新锁定左右手装备、外观与色板。'
+          : '已根据角色提示词重新生成一致性描述。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '重写一致性描述失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setBibleRegenBusy(false)
     }
@@ -1389,6 +1637,7 @@ export default function App() {
     setErrorBanner(null)
     setBusy(true)
     setBusyLabel('Nano Banana 3 正在局部微调定妆图...')
+    const startedAt = Date.now()
     try {
       const res = await apiEditMaster({
         previousInteractionId: masterInteractionId,
@@ -1409,26 +1658,51 @@ export default function App() {
       setRawAnchorsDataUrl((prev) => ({ ...prev, S: res.imageDataUrl }))
       addCost({ imageCalls: 1, textCalls: res.bible ? 1 : 0, estimatedUsd: res.estimatedCostUsd })
 
-      const projId = await ensurePersistentProject({
-        nextInteractionId: res.interactionId,
-        nextBible: res.bible ?? bible,
-      })
-      if (projId) {
-        const previewPx = processSpriteBatch([buf], resolvedProcessConfig).frames[0]
-        const updated = await apiSaveProjectMaster(projId, {
-          imageDataUrl: res.imageDataUrl,
-          previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
-          label: `局部微调「${instruction.slice(0, 14)}」前留档`,
+      savingBinaryRef.current = true
+      try {
+        const projId = await ensurePersistentProject({
+          nextInteractionId: res.interactionId,
+          nextBible: res.bible ?? bible,
         })
-        await apiSaveProjectAnchor(projId, {
-          direction: 'S',
-          imageDataUrl: res.imageDataUrl,
-          skipHistory: true,
-        })
-        applySavedManifestMeta(updated)
+        if (projId) {
+          const previewPx = processSpriteBatch([buf], resolvedProcessConfig).frames[0]
+          await apiSaveProjectMaster(projId, {
+            imageDataUrl: res.imageDataUrl,
+            previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
+            label: `局部微调「${instruction.slice(0, 14)}」前留档`,
+          })
+          await apiSaveProjectAnchor(projId, {
+            direction: 'S',
+            imageDataUrl: res.imageDataUrl,
+            skipHistory: true,
+          })
+          const finalManifest = await apiUpdateProjectMeta(projId, {
+            bible: res.bible ?? bible,
+            masterInteractionId: res.interactionId,
+          })
+          applySavedManifestMeta(finalManifest)
+        }
+      } finally {
+        savingBinaryRef.current = false
       }
+
+      notify({
+        level: 'success',
+        title: `正面定妆微调完成`,
+        detail: `指令「${instruction.slice(0, 24)}」已生效；旧版已自动留档，可随时回滚。`,
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+        shortcut: 'open_history',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: '局部微调正面定妆失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setBusy(false)
       setBusyLabel('')
@@ -1441,12 +1715,17 @@ export default function App() {
     if (demoMode) {
       const currentPreset = DEMO_PRESETS.find((p) => p.bible.name === bible?.name) || DEMO_PRESETS[0]
       await loadDemoCharacter(currentPreset.id, config.walkFrameCount, config.spriteSize)
+      notify({ level: 'info', title: '已刷新演示范例转向锚点' })
       return
     }
     if (!rawMasterDataUrl || !bible) {
-      setErrorBanner('请先完成第 1 步正面定妆图生成。')
+      const msg = '请先完成第 1 步正面定妆图生成。'
+      setErrorBanner(msg)
+      notify({ level: 'warning', title: '无法生成转向锚点', detail: msg })
       return
     }
+    const generatedCount = config.directionMode === 'mirror_5' ? 4 : 7
+    const startedAt = Date.now()
     setBusy(true)
     setBusyLabel(
       config.directionMode === 'mirror_5'
@@ -1479,26 +1758,47 @@ export default function App() {
 
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextAnchorUrls)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      addCost({ imageCalls: generatedCount, estimatedUsd: res.estimatedCostUsd })
 
-      const projId = await ensurePersistentProject()
-      if (projId) {
-        await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
-        let latest: ProjectManifest | null = null
-        for (const dir of res.sheetDirections) {
-          const url = nextAnchorUrls[dir]
-          if (url) {
-            latest = await apiSaveProjectAnchor(projId, {
-              direction: dir,
-              imageDataUrl: url,
-              label: `重新生成转向表 (${dir}) 前留档`,
-            })
+      savingBinaryRef.current = true
+      try {
+        const projId = await ensurePersistentProject()
+        if (projId) {
+          await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
+          let latest: ProjectManifest | null = null
+          for (const dir of res.sheetDirections) {
+            const url = nextAnchorUrls[dir]
+            if (url) {
+              latest = await apiSaveProjectAnchor(projId, {
+                direction: dir,
+                imageDataUrl: url,
+                label: `重新生成转向表 (${dir}) 前留档`,
+              })
+            }
           }
+          if (latest) applySavedManifestMeta(latest)
         }
-        if (latest) applySavedManifestMeta(latest)
+      } finally {
+        savingBinaryRef.current = false
       }
+
+      notify({
+        level: 'success',
+        title: `其余 ${generatedCount} 向锚点已生成`,
+        detail: '南向 S 沿用正面定妆（$0），被替换的旧锚点已自动留档。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+        shortcut: 'open_history',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: `批量生成 ${generatedCount} 向锚点失败`,
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setBusy(false)
       setBusyLabel('')
@@ -1510,6 +1810,7 @@ export default function App() {
     if (!rawMasterDataUrl || !bible) return
     setErrorBanner(null)
     setRegeneratingDir(dir)
+    const startedAt = Date.now()
     try {
       const res = await apiGenerateSingleAnchor({
         masterDataUrl: rawMasterDataUrl,
@@ -1528,23 +1829,44 @@ export default function App() {
       }
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
 
-      const projId = await ensurePersistentProject()
-      if (projId) {
-        const updated = await apiSaveProjectAnchor(projId, {
-          direction: dir,
-          imageDataUrl: res.imageDataUrl,
-          label: `单向重刷 ${dir} 锚点前留档`,
-        })
-        if (dir === 'S') {
-          await apiSaveProjectMaster(projId, {
+      savingBinaryRef.current = true
+      try {
+        const projId = await ensurePersistentProject()
+        if (projId) {
+          let latest = await apiSaveProjectAnchor(projId, {
+            direction: dir,
             imageDataUrl: res.imageDataUrl,
-            label: '单向重刷南向 S 前留档',
+            label: `单向重刷 ${dir} 锚点前留档`,
           })
+          if (dir === 'S') {
+            latest = await apiSaveProjectMaster(projId, {
+              imageDataUrl: res.imageDataUrl,
+              label: '单向重刷南向 S 前留档',
+            })
+          }
+          applySavedManifestMeta(latest)
         }
-        applySavedManifestMeta(updated)
+      } finally {
+        savingBinaryRef.current = false
       }
+
+      notify({
+        level: 'success',
+        title: `已重刷 ${dir} 方向锚点`,
+        detail: '旧版锚点已自动留档，可在「留档」随时回滚。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+        shortcut: 'open_history',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: `单向重刷 ${dir} 锚点失败`,
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setRegeneratingDir(null)
     }
@@ -1556,6 +1878,7 @@ export default function App() {
     if (!currentUrl || !rawMasterDataUrl || !bible || !instruction.trim()) return
     setErrorBanner(null)
     setRegeneratingDir(dir)
+    const startedAt = Date.now()
     try {
       const res = await apiEditSingleAnchor({
         currentAnchorDataUrl: currentUrl,
@@ -1576,23 +1899,44 @@ export default function App() {
       }
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
 
-      const projId = await ensurePersistentProject()
-      if (projId) {
-        const updated = await apiSaveProjectAnchor(projId, {
-          direction: dir,
-          imageDataUrl: res.imageDataUrl,
-          label: `单向微调 ${dir}「${instruction.trim().slice(0, 12)}」前留档`,
-        })
-        if (dir === 'S') {
-          await apiSaveProjectMaster(projId, {
+      savingBinaryRef.current = true
+      try {
+        const projId = await ensurePersistentProject()
+        if (projId) {
+          let latest = await apiSaveProjectAnchor(projId, {
+            direction: dir,
             imageDataUrl: res.imageDataUrl,
-            label: `单向微调南向 S「${instruction.trim().slice(0, 12)}」前留档`,
+            label: `单向微调 ${dir}「${instruction.trim().slice(0, 12)}」前留档`,
           })
+          if (dir === 'S') {
+            latest = await apiSaveProjectMaster(projId, {
+              imageDataUrl: res.imageDataUrl,
+              label: `单向微调南向 S「${instruction.trim().slice(0, 12)}」前留档`,
+            })
+          }
+          applySavedManifestMeta(latest)
         }
-        applySavedManifestMeta(updated)
+      } finally {
+        savingBinaryRef.current = false
       }
+
+      notify({
+        level: 'success',
+        title: `${dir} 方向锚点微调完成`,
+        detail: `指令「${instruction.trim().slice(0, 22)}」已生效，旧版已自动留档。`,
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+        shortcut: 'open_history',
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: `单向微调 ${dir} 锚点失败`,
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setRegeneratingDir(null)
     }
@@ -1637,8 +1981,15 @@ export default function App() {
         }
         if (latest) applySavedManifestMeta(latest)
       }
+      notify({
+        level: 'success',
+        title: `已导入外部 ${cols} 向转向图`,
+        detail: `文件「${file.name}」已切片写入对应方位锚点。`,
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '导入外部转向图失败', detail: msg })
     }
   }
 
@@ -1665,9 +2016,13 @@ export default function App() {
 
     const action = activeAction
     const activeMeta = motionCatalog.find((m) => m.id === action)
+    const actionNameZh =
+      activeMeta?.labelZh || (ACTION_LABELS_ZH[action] || action).split(' ')[0]
     const isOmni =
       config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || action !== 'walk'
+    const startedAt = Date.now()
     setBusy(true)
+    setBusyLabel(`正在生成「${actionNameZh}」(${targetDirs.join(' / ')})…`)
     setActionDirProgress((prev) => {
       const nextAct = { ...(prev[action] || {}) }
       for (const d of targetDirs) {
@@ -1676,6 +2031,8 @@ export default function App() {
       return { ...prev, [action]: nextAct }
     })
 
+    const succeededDirs: Direction8[] = []
+    let batchCostUsd = 0
     const errors: { dir: Direction8; msg: string }[] = []
     let fallbackNotice: string | null = null
     const queue = [...targetDirs]
@@ -1749,6 +2106,8 @@ export default function App() {
             }))
           }
 
+          succeededDirs.push(dir)
+          batchCostUsd += res.estimatedCostUsd
           setActionDirProgress((prev) => ({
             ...prev,
             [action]: { ...(prev[action] || {}), [dir]: { status: 'done' } },
@@ -1790,12 +2149,41 @@ export default function App() {
 
     try {
       await Promise.all(workers)
-      if (errors.length > 0) {
-        setErrorBanner(
-          `部分方向生成失败：${errors.map((e) => `${e.dir}(${e.msg})`).join('；')}，可在顶部进度条或对应行一键重试。`
-        )
-      } else if (fallbackNotice) {
-        setErrorBanner(fallbackNotice)
+      const durationMs = Date.now() - startedAt
+      if (errors.length > 0 && succeededDirs.length === 0) {
+        const detail = errors.map((e) => `${e.dir}: ${e.msg}`).join('；')
+        setErrorBanner(`「${actionNameZh}」生成失败：${detail}`)
+        notify({
+          level: 'error',
+          title: `「${actionNameZh}」生成失败（${errors.length} 向）`,
+          detail,
+          durationMs,
+        })
+      } else if (errors.length > 0) {
+        const detail = `已成功 ${succeededDirs.join('/')}；失败：${errors.map((e) => `${e.dir}(${e.msg})`).join('；')}，可在顶部进度条或对应行一键重试。`
+        setErrorBanner(detail)
+        notify({
+          level: 'warning',
+          title: `「${actionNameZh}」部分完成（${succeededDirs.length}/${targetDirs.length}）`,
+          detail,
+          durationMs,
+          costUsd: batchCostUsd,
+          shortcut: 'open_history',
+        })
+      } else {
+        if (fallbackNotice) {
+          setErrorBanner(fallbackNotice)
+        }
+        notify({
+          level: fallbackNotice ? 'warning' : 'success',
+          title: `「${actionNameZh}」已生成 ${succeededDirs.length} 个方向`,
+          detail: fallbackNotice
+            ? `方向 ${succeededDirs.join(' / ')} 已保存。降级提示：${fallbackNotice}`
+            : `方向 ${succeededDirs.join(' / ')} 已自动保存，被替换的旧序列已留档。`,
+          durationMs,
+          costUsd: batchCostUsd,
+          shortcut: 'open_history',
+        })
       }
     } finally {
       setBusy(false)
@@ -1808,13 +2196,28 @@ export default function App() {
     if (!bible || !activeProcessed.masterSheet) return
     setQaBusy(true)
     setErrorBanner(null)
+    const startedAt = Date.now()
     try {
       const sheetDataUrl = pixelBufferToDataUrl(activeProcessed.masterSheet)
       const report = await apiEvaluateQA({ sheetDataUrl, bible, models })
       setQaReport(report)
       addCost({ textCalls: 1, estimatedUsd: 0.002 })
+      notify({
+        level: 'success',
+        title: `AI 视觉质检完成（综合 ${report.overallScore} 分）`,
+        detail: report.suggestion || '已在右侧面板展示各维度评分与建议。',
+        durationMs: Date.now() - startedAt,
+        costUsd: 0.002,
+      })
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({
+        level: 'error',
+        title: 'AI 视觉质检失败',
+        detail: msg,
+        durationMs: Date.now() - startedAt,
+      })
     } finally {
       setQaBusy(false)
     }
@@ -1891,6 +2294,11 @@ export default function App() {
         [dir]: { videoUrl: objUrl, startNorm: 0.1, periodNorm: 0.5 },
       },
     }))
+    notify({
+      level: 'info',
+      title: `已载入 ${dir} 方向本地视频`,
+      detail: `文件「${file.name}」已就绪，点击该方向行的剪刀按钮即可零费用重新抽帧。`,
+    })
   }
 
   const handleApplyVideoTrim = (
@@ -1948,8 +2356,24 @@ export default function App() {
         periodNorm: windowMeta.periodNorm,
         label: `视频重剪「${activeAction} · ${dir}」前留档`,
       })
-        .then(applySavedManifestMeta)
-        .catch(() => setSaveState('error'))
+        .then((updated) => {
+          applySavedManifestMeta(updated)
+          notify({
+            level: 'success',
+            title: `已应用 ${dir} 方向视频重剪（${rawFrames.length} 帧）`,
+            detail: '新序列已保存，旧版已自动留档。',
+            shortcut: 'open_history',
+          })
+        })
+        .catch(() => {
+          setSaveState('error')
+          notify({ level: 'error', title: `保存 ${dir} 方向视频重剪结果失败` })
+        })
+    } else {
+      notify({
+        level: 'success',
+        title: `已应用 ${dir} 方向视频重剪（${rawFrames.length} 帧）`,
+      })
     }
   }
 
@@ -1998,6 +2422,11 @@ export default function App() {
           setLibraryInitialTab(tab)
           setLibraryOpen(true)
         }}
+        unreadNotificationCount={unreadCounts.total}
+        unreadErrorCount={unreadCounts.errors}
+        isTaskRunning={Boolean(activeTaskLabel)}
+        onOpenNotifications={handleOpenNotifications}
+        notificationButtonRef={notificationBellRef}
       />
 
       {/* Global Error Alert */}
@@ -2162,6 +2591,8 @@ export default function App() {
         projects={savedProjects}
         activeProjectId={activeProjectId}
         activeProjectName={activeProjectName || bible?.name || '未命名角色'}
+        activeMasterPreviewUrl={rawMasterDataUrl}
+        lastSavedAt={lastSavedAt}
         activeHistory={activeHistory}
         syncTargetDir={syncExportConfig.targetDir}
         busy={busy}
@@ -2171,6 +2602,7 @@ export default function App() {
         onRenameProject={handleRenameProject}
         onDuplicateProject={handleDuplicateProject}
         onDeleteProject={handleDeleteProject}
+        onCreateManualSnapshot={handleCreateManualSnapshot}
         onRestoreHistory={handleRestoreHistory}
         onDeleteHistory={handleDeleteHistory}
         onSyncExportCurrent={async () => {
@@ -2210,7 +2642,39 @@ export default function App() {
         }}
         onModelsChange={setModels}
         syncExportConfig={syncExportConfig}
-        onSyncExportConfigSaved={setSyncExportConfig}
+        onSyncExportConfigSaved={(next) => {
+          setSyncExportConfig(next)
+          notify({
+            level: 'success',
+            title: '设置已保存',
+            detail: '模型偏好与同步导出目录已写入本地配置。',
+          })
+        }}
+      />
+
+      {/* Floating Toast Tips (Top-Layer popover="manual") */}
+      <ToastStack
+        toasts={toasts}
+        suppressed={notificationCenterOpen}
+        onDismiss={dismissToast}
+        onTriggerShortcut={handleNotificationShortcut}
+        onOpenCenter={handleOpenNotifications}
+        fallbackFocusRef={notificationBellRef}
+      />
+
+      {/* Notification Center Slide-Over Drawer (Native Modal <dialog>) */}
+      <NotificationCenterDrawer
+        open={notificationCenterOpen}
+        onClose={() => setNotificationCenterOpen(false)}
+        notifications={notifications}
+        activeTaskLabel={activeTaskLabel}
+        activeTaskStartedAt={activeTaskStartedAt}
+        onMarkAllRead={() => setNotifications((prev) => markAllNotificationsRead(prev))}
+        onClearAll={() => {
+          setNotifications([])
+          setToasts([])
+        }}
+        onTriggerShortcut={handleNotificationShortcut}
       />
     </div>
   )
