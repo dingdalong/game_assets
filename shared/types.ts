@@ -884,6 +884,91 @@ export interface ProjectAssetIndex {
   overrides: Record<ActionType, Partial<Record<Direction8, Record<number, string>>>>
 }
 
+export type CharacterVariantKind = 'expression' | 'palette_swap'
+
+export interface CharacterVariantPreset {
+  id: string
+  kind: CharacterVariantKind
+  label: string
+  prompt: string
+}
+
+export const CHARACTER_EXPRESSION_PRESETS: readonly CharacterVariantPreset[] = [
+  {
+    id: 'happy',
+    kind: 'expression',
+    label: '开心微笑',
+    prompt: 'warm joyful smile, bright cheerful eyes, gently raised eyebrows, upbeat heroic expression',
+  },
+  {
+    id: 'angry',
+    kind: 'expression',
+    label: '愤怒战意',
+    prompt: 'fierce determined scowl, furrowed eyebrows, intense battle-ready eyes, clenched jaw or shouting mouth',
+  },
+  {
+    id: 'sad',
+    kind: 'expression',
+    label: '悲伤失落',
+    prompt: 'sorrowful downcast eyes, upturned worried eyebrows, slight wistful frown, tender melancholic mood',
+  },
+  {
+    id: 'shocked',
+    kind: 'expression',
+    label: '震惊惊愕',
+    prompt: 'wide-open surprised eyes, sharply raised eyebrows, small open startled mouth',
+  },
+  {
+    id: 'smug',
+    kind: 'expression',
+    label: '自信狡黠',
+    prompt: 'confident half-lidded eyes, one slightly raised eyebrow, playful knowing smirk',
+  },
+  {
+    id: 'blush',
+    kind: 'expression',
+    label: '害羞脸红',
+    prompt: 'shy flustered expression, soft rosy cheek blush, slightly averted eyes, bashful small smile',
+  },
+] as const
+
+export const CHARACTER_PALETTE_SWAP_PRESETS: readonly CharacterVariantPreset[] = [
+  {
+    id: 'shadow_knight',
+    kind: 'palette_swap',
+    label: '暗影军团',
+    prompt: 'obsidian charcoal and deep midnight violet armor/garments, tarnished silver trim, eerie arcane violet accents',
+  },
+  {
+    id: 'crimson_flame',
+    kind: 'palette_swap',
+    label: '炽焰赤红',
+    prompt: 'imperial crimson and burnt ember armor/garments, warm antique gold trim, glowing amber-orange accents',
+  },
+  {
+    id: 'emerald_forest',
+    kind: 'palette_swap',
+    label: '翡翠游侠',
+    prompt: 'deep forest emerald and moss olive garments/armor, weathered bronze trim, luminous jade accents',
+  },
+  {
+    id: 'frost_royal',
+    kind: 'palette_swap',
+    label: '冰霜王室',
+    prompt: 'glacier ivory and royal sapphire garments/armor, frost-silver trim, crisp ice-cyan accents',
+  },
+] as const
+
+export interface CharacterVariantAsset {
+  id: string
+  kind: CharacterVariantKind
+  label: string
+  prompt: string
+  file: string
+  imageUrl?: string
+  createdAt: string
+}
+
 export interface ProjectManifest {
   version: 2
   id: string
@@ -902,6 +987,8 @@ export interface ProjectManifest {
   /** Persisted AI vision & manual ruler height/pivot calibrations (Single Source of Truth across workshops) */
   calibrations?: CharacterCalibrationMap
   assets: ProjectAssetIndex
+  /** Saved character master portrait variants: VN facial expressions & faction palette swaps */
+  variants?: CharacterVariantAsset[]
   history: ProjectHistoryEntry[]
   lastQaReport?: QAFrameReport | null
   lastSyncedAt?: string
@@ -1995,6 +2082,18 @@ export interface SeamlessTileSeamMetrics {
   measuredAt: string
 }
 
+export type SceneAutoTileMode = 'island_3x3' | 'platform_3tile'
+
+export interface SceneAutoTileAsset {
+  mode: SceneAutoTileMode
+  prompt: string
+  file: string
+  imageUrl?: string
+  cols: number
+  rows: number
+  updatedAt: string
+}
+
 export interface SceneProject {
   version: 1
   id: string
@@ -2014,6 +2113,8 @@ export interface SceneProject {
   tileUrl?: string
   /** Pure-Node ($0) wrap-boundary seam smoothness metrics for `tile.png` */
   tileSeamMetrics?: SeamlessTileSeamMetrics | null
+  /** Optional 3x3 island auto-tile or 3-tile side-scrolling platform kit */
+  autoTile?: SceneAutoTileAsset | null
   /** Saved 0-offset recomposited PNG of current layers for instant Master vs Re-Composite visual QA */
   recompositedFile?: string
   recompositedUrl?: string
@@ -2052,7 +2153,7 @@ export interface SceneProjectSummary {
 // Phase 4: Prop & Icon Workshop (World Pickups / Inventory Icons / Skill Icons)
 // ============================================================================
 
-export type PropIconCategory = 'world_prop' | 'inventory_icon' | 'skill_icon'
+export type PropIconCategory = 'world_prop' | 'inventory_icon' | 'skill_icon' | 'vfx_sheet'
 
 export type SkillIconFraming = 'full_bleed' | 'transparent_emblem'
 
@@ -2117,6 +2218,18 @@ export const PROP_ICON_CATEGORY_META: Record<
       '技能觉醒二阶形态：核心符文升级并增加更耀眼的爆发光效',
       '冷却/蓄力前兆形态：同构图但收敛为沉稳微光蓄势状态',
       '被动印记强化版：增加外圈菱形魔法结界纹饰',
+    ],
+  },
+  vfx_sheet: {
+    id: 'vfx_sheet',
+    label: '2D 软透明特效与动态小件',
+    shortLabel: '特效序列帧',
+    desc: '发挥 Nano Banana 3 原生柔边半透明 Alpha 优势，一次生成 6/8 帧烟雾、火焰、刀光、幽灵或旋转金币等单行序列帧，自动连通域切齐帧格',
+    defaultVariantHint: '切换元素配色变体（如烈焰改冰霜/暗影紫炎），保持相同爆发节奏与帧格位置',
+    variantExamples: [
+      '冰霜元素变体：火焰/能量改冷冽冰蓝与晶莹雪芒，节奏与帧位不变',
+      '暗影紫炎变体：能量主体改为深紫暗焰与苍白核心高光',
+      '圣光金色变体：改为温暖金白圣光粒子与柔和光晕',
     ],
   },
 } as const
@@ -2245,6 +2358,51 @@ export const PROP_ICON_PRESETS: readonly PropIconPreset[] = [
     rarityHint: 'rare',
     framing: 'full_bleed',
   },
+  // 2D Soft-Alpha VFX & Critter Sprite Sheets
+  {
+    id: 'vfx_fireball_burst',
+    category: 'vfx_sheet',
+    label: '炽焰火球爆裂',
+    desc: '蓄能→膨胀爆裂→柔边余烟消散（原生半透明）',
+    prompt:
+      '2D RPG 火球命中爆裂特效序列帧：从第 1 帧炽热橘金小火核聚能、中段炸开明亮金白核心与翻涌橙红火团、到尾帧化作柔和半透明浅灰青烟缓缓消散',
+    paletteNote: '耀眼金白核心、炽橙烈焰中调、柔和半透明深暖烟雾尾迹',
+    rarityHint: 'none',
+    framing: 'transparent_emblem',
+  },
+  {
+    id: 'vfx_sword_slash',
+    category: 'vfx_sheet',
+    label: '青莲弧光斩击',
+    desc: '起手微芒→高速半月斩弧→轻盈消散',
+    prompt:
+      '2D 动作游戏挥剑斩击特效序列帧：从起手纤细青白刃芒、急速拉出一道饱满锋利的半月形青蓝剑气弧光、再顺势衰减为碎裂半透明微光星屑',
+    paletteNote: '纯白锋利刃芯、清澈天青剑气主弧、半透明冰蓝光尾',
+    rarityHint: 'none',
+    framing: 'transparent_emblem',
+  },
+  {
+    id: 'vfx_ghost_smoke',
+    category: 'vfx_sheet',
+    label: '幽灵浮烟消散',
+    desc: '验证柔边半透明 Alpha 过渡的飘浮小幽灵/毒雾',
+    prompt:
+      '一只灵动可爱的半透明青蓝色魔法小幽灵轻盈上下浮游循环动画：边缘带柔和羽化半透明灵气雾气与尾巴波浪摆动，中间呈通透发光主体',
+    paletteNote: '通透幽蓝荧光主色、纯白核心微光、羽化半透明青雾边缘',
+    rarityHint: 'none',
+    framing: 'transparent_emblem',
+  },
+  {
+    id: 'vfx_gold_coin_spin',
+    category: 'vfx_sheet',
+    label: '旋转拾取金币',
+    desc: '经典 RPG 地面战利品 360° 顺滑旋转循环',
+    prompt:
+      '一枚厚实精美的奇幻大金币 360 度原地匀速自转无缝循环动画：正面星纹→45° 侧转→侧面亮金薄边→背面纹章→转回正面，伴随克制高光扫过',
+    paletteNote: '亮金硬币主体、暖琥珀暗面、清脆纯白高光闪点',
+    rarityHint: 'none',
+    framing: 'transparent_emblem',
+  },
 ] as const
 
 export interface PropIconReadabilityAudit {
@@ -2279,6 +2437,11 @@ export interface PropIconAsset {
   isPixelStyle: boolean
   /** For `world_prop`: persisted target height relative to standard adult hero (1.0H), e.g. 0.55 for chest, 2.2 for pillar */
   worldHeightRatio?: number
+  /** For `vfx_sheet`: single-row uniform sprite sheet grid metadata */
+  sheetCols?: number
+  sheetRows?: number
+  frameCount?: number
+  fps?: number
   file: string
   imageUrl?: string
   variants: PropIconVariant[]

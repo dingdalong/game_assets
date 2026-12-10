@@ -57,6 +57,10 @@ export interface CreatePropAssetInput {
   framing?: SkillIconFraming
   rarityHint?: PropRarityTier
   worldHeightRatio?: number
+  sheetCols?: number
+  sheetRows?: number
+  frameCount?: number
+  fps?: number
   prompt: string
   paletteNote?: string
   stylePackId?: string | null
@@ -122,7 +126,8 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
       const category: PropIconCategory =
         parsed.category === 'world_prop' ||
         parsed.category === 'inventory_icon' ||
-        parsed.category === 'skill_icon'
+        parsed.category === 'skill_icon' ||
+        parsed.category === 'vfx_sheet'
           ? parsed.category
           : 'inventory_icon'
       const framing: SkillIconFraming =
@@ -148,6 +153,22 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
             : category === 'world_prop'
               ? 0.55
               : undefined,
+        sheetCols:
+          category === 'vfx_sheet'
+            ? Math.max(2, Math.min(16, Math.round(Number(parsed.sheetCols) || 6)))
+            : undefined,
+        sheetRows:
+          category === 'vfx_sheet'
+            ? Math.max(1, Math.min(4, Math.round(Number(parsed.sheetRows) || 1)))
+            : undefined,
+        frameCount:
+          category === 'vfx_sheet'
+            ? Math.max(2, Math.min(16, Math.round(Number(parsed.frameCount) || 6)))
+            : undefined,
+        fps:
+          category === 'vfx_sheet'
+            ? Math.max(4, Math.min(24, Math.round(Number(parsed.fps) || 10)))
+            : undefined,
         prompt: String(parsed.prompt || ''),
         paletteNote: parsed.paletteNote ? String(parsed.paletteNote) : undefined,
         stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
@@ -225,6 +246,10 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
           : input.category === 'world_prop'
             ? 0.55
             : undefined,
+      sheetCols: input.category === 'vfx_sheet' ? input.sheetCols || input.frameCount || 6 : undefined,
+      sheetRows: input.category === 'vfx_sheet' ? input.sheetRows || 1 : undefined,
+      frameCount: input.category === 'vfx_sheet' ? input.frameCount || input.sheetCols || 6 : undefined,
+      fps: input.category === 'vfx_sheet' ? input.fps || 10 : undefined,
       prompt: input.prompt.trim(),
       paletteNote: input.paletteNote?.trim() || undefined,
       stylePackId: input.stylePackId ?? null,

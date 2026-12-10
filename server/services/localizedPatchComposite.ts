@@ -363,3 +363,61 @@ export function applyLocalizedEditPatch(options: LocalizedPatchOptions): Localiz
     borderGainApplied: borderGain,
   }
 }
+
+/**
+ * Pure Node ($0) Upper-Head Hard Mask generator for VN facial expression variants.
+ * Measures the character's actual opaque alpha bounding box (`alpha >= 24`) and marks ONLY the
+ * top `headRatio` band (default 0.44 = crown through chin/neck) as WHITE (editable), locking
+ * 100% of the torso, outfit, hands, weapon, and boots below `cutY` as BLACK (0-drift pixel lock).
+ */
+export function buildUpperHeadLockMaskPng(
+  sourcePngBuffer: Buffer,
+  headRatio = 0.44
+): {
+  maskPngBuffer: Buffer
+  cutY: number
+  bboxTop: number
+  bboxBottom: number
+} {
+  const src = decodePngBuffer(sourcePngBuffer)
+  const w = src.width
+  const h = src.height
+  const ratio = Math.max(0.2, Math.min(0.65, headRatio))
+
+  let minY = h
+  let maxY = -1
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    for (let x = 0; x < w; x++) {
+      if (src.data[(row + x) * 4 + 3] >= 24) {
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+
+  const bboxTop = maxY >= minY ? minY : 0
+  const bboxBottom = maxY >= minY ? maxY : Math.max(0, h - 1)
+  const bboxHeight = Math.max(1, bboxBottom - bboxTop + 1)
+  const cutY = Math.min(h - 1, Math.round(bboxTop + bboxHeight * ratio))
+
+  const mask = new PNG({ width: w, height: h })
+  for (let y = 0; y < h; y++) {
+    const v = y <= cutY ? 255 : 0
+    const row = y * w
+    for (let x = 0; x < w; x++) {
+      const o = (row + x) * 4
+      mask.data[o] = v
+      mask.data[o + 1] = v
+      mask.data[o + 2] = v
+      mask.data[o + 3] = 255
+    }
+  }
+
+  return {
+    maskPngBuffer: PNG.sync.write(mask),
+    cutY,
+    bboxTop,
+    bboxBottom,
+  }
+}

@@ -16,6 +16,7 @@ import {
   apiGenerateSceneMaster,
   apiGenerateSceneRelightMaps,
   apiGenerateSceneTile,
+  apiGenerateSceneAutoTile,
   apiGenerateUiAsset,
   apiListProps,
   apiListScenes,
@@ -42,6 +43,7 @@ import type {
   PropIconCategory,
   PropRarityTier,
   SceneAspectRatio,
+  SceneAutoTileMode,
   SceneProject,
   SceneProjectSummary,
   SkillIconFraming,
@@ -405,6 +407,66 @@ export function useScenePropUiWorkshops({
     ]
   )
 
+  const handleGenerateSceneAutoTile = useCallback(
+    async (params: {
+      mode: SceneAutoTileMode
+      prompt: string
+      stylePackId: string | null
+      imageSize: GeminiImageSize
+      matchMasterScene: boolean
+    }) => {
+      setErrorBanner(null)
+      setBusy(true)
+      setBusyLabel(
+        params.mode === 'platform_3tile'
+          ? 'Nano Banana 3 正在生成 3 格横版平台并自动连通域对齐…'
+          : 'Nano Banana 3 正在生成 3×3 透明岛屿自动砖套装…'
+      )
+      const started = Date.now()
+      try {
+        const persisted = await ensurePersistedScene({
+          ...activeScene,
+          stylePackId: params.stylePackId,
+        })
+        const res = await apiGenerateSceneAutoTile(persisted.id, {
+          ...params,
+          fallbackStyle: config.style,
+        })
+        setActiveScene(res.scene)
+        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+        void refreshScenes()
+        notify({
+          level: 'success',
+          title:
+            params.mode === 'platform_3tile'
+              ? `已生成 3 格横版平台「${res.scene.name}」`
+              : `已生成 3×3 岛屿自动砖「${res.scene.name}」`,
+          detail: '可在右侧免费交互试拼地图并导出 Godot 4 TileSet 片段。',
+          durationMs: Date.now() - started,
+          costUsd: res.estimatedCostUsd,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: '生成自动砖块套装失败', detail: msg })
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [
+      activeScene,
+      config.style,
+      ensurePersistedScene,
+      addCost,
+      refreshScenes,
+      notify,
+      setErrorBanner,
+      setBusy,
+      setBusyLabel,
+    ]
+  )
+
   const handleDecomposeSceneLayers = useCallback(
     async (params: { layerCount: number | 'auto'; imageSize: GeminiImageSize }) => {
       if (!activeScene.id) return
@@ -727,6 +789,7 @@ export function useScenePropUiWorkshops({
       framing?: SkillIconFraming
       rarityHint?: PropRarityTier
       worldHeightRatio?: number
+      frameCount?: number
       prompt: string
       paletteNote?: string
       stylePackId?: string | null
@@ -1090,6 +1153,7 @@ export function useScenePropUiWorkshops({
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
     handleMendSceneTileSeam,
+    handleGenerateSceneAutoTile,
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,

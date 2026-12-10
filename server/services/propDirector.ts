@@ -36,11 +36,13 @@ import {
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
+  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
   withGeminiRetry,
 } from './geminiClient.js'
-import { compactReferencePngBase64 } from './templateRenderer.js'
+import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
+import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
 import { getPerspectivePromptText } from './characterDirector.js'
 import {
   buildStyleGrammarPromptBlock,
@@ -187,10 +189,52 @@ ${framingRule}
 ${styleBlock}`
 }
 
+export function buildVfxSheetPrompt(params: {
+  prompt: string
+  frameCount?: number
+  paletteNote?: string
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const frameCount = params.frameCount === 8 ? 8 : 6
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    : buildFreePropStyleBlock(
+        params.fallbackStyle || 'anime_cel',
+        params.fallbackPerspective || 'topdown_34',
+        isPixel,
+        'vfx_sheet'
+      )
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+  const alphaRule = isPixel
+    ? '- Crisp hard-edged pixel clusters with clean transparent negative space between frames; zero muddy gray halo.'
+    : '- NATIVE SOFT-ALPHA TRANSPARENCY: Fully utilize genuine smooth semi-transparent RGBA alpha transitions for glowing energy, fire plumes, magic wisps, smoke puffs, and ethereal ghosts so the VFX layers seamlessly over any dark or bright game scene.'
+
+  return `${roles}Create a game-ready ${frameCount}-FRAME HORIZONTAL 2D VFX / ANIMATED SPRITE SHEET on a 100% pure native transparent RGBA background.
+
+VFX / ANIMATED OBJECT BRIEF:
+- Subject & Motion Progression: ${params.prompt.trim()}
+${params.paletteNote?.trim() ? `- Elemental / Object Palette: ${params.paletteNote.trim()}` : ''}
+
+STRICT ${frameCount}×1 HORIZONTAL SPRITE SHEET RULES:
+- Arrange EXACTLY ${frameCount} sequential animation frames left-to-right in ONE single horizontal row across the wide 21:9 transparent canvas.
+- Frame progression reads clearly from Frame 1 (leftmost: onset / startup) through mid peak energy / full expansion to Frame ${frameCount} (rightmost: dissipation or seamless loop return).
+- Keep EVERY frame aligned to a consistent center anchor and scale baseline so playing Frames 1..${frameCount} in place produces buttery-smooth zero-jitter animation.
+- Leave clean empty transparent margin between EVERY adjacent frame so NO two frames touch or overlap (enabling exact connected-component auto-slicing).
+${alphaRule}
+- STRICTLY ZERO boxes, ZERO grid lines, ZERO frame numbers, ZERO arrows, ZERO background floor or checkerboard, ZERO text labels.
+
+${styleBlock}`
+}
+
 export function buildPropIconPrompt(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
   worldHeightRatio?: number
+  frameCount?: number
   prompt: string
   paletteNote?: string
   stylePack?: StylePack | null
@@ -198,6 +242,7 @@ export function buildPropIconPrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
+  if (params.category === 'vfx_sheet') return buildVfxSheetPrompt(params)
   if (params.category === 'world_prop') return buildWorldPropPrompt(params)
   if (params.category === 'skill_icon') {
     return buildSkillIconPrompt({
@@ -206,6 +251,43 @@ export function buildPropIconPrompt(params: {
     })
   }
   return buildInventoryIconPrompt(params)
+}
+
+/**
+ * Pure Node ($0) VFX / Critter horizontal sprite sheet aligner:
+ * Uses 8-connected alpha component detection (with automatic nearby-spark merging down to `frameCount`)
+ * to re-pack unevenly spaced AI frames onto a pixel-exact `N×1` uniform sprite strip.
+ */
+export function alignVfxStripPngBuffer(
+  rawPngBuffer: Buffer,
+  frameCount: number,
+  cellSize = 256
+): { pngBuffer: Buffer; aligned: boolean; detectedCount: number; cols: number } {
+  const target = frameCount === 8 ? 8 : 6
+  const sliced = sliceAlphaConnectedComponentsPng(rawPngBuffer, {
+    expectedCount: target,
+    maxComponents: target,
+    readingOrder: 'horizontal',
+    squareOutput: true,
+    paddingRatio: 0.08,
+    alphaThreshold: 12,
+  })
+  if (sliced.length !== target) {
+    return {
+      pngBuffer: rawPngBuffer,
+      aligned: false,
+      detectedCount: sliced.length,
+      cols: target,
+    }
+  }
+  const tiles = sliced.map((c) => toDataUrl(c.pngBuffer.toString('base64'), 'image/png'))
+  const stitchedUrl = stitchHorizontalPngsToDataUrl(tiles, cellSize)
+  return {
+    pngBuffer: Buffer.from(parseDataUrl(stitchedUrl).data, 'base64'),
+    aligned: true,
+    detectedCount: sliced.length,
+    cols: target,
+  }
 }
 
 /**
@@ -240,11 +322,12 @@ ALIGNMENT & CONSISTENCY RULES:
   }`
 }
 
-/** Generate a standalone World Prop, Inventory Icon, or Skill Icon via Gemini Nano Banana 3 (`v1beta`). */
+/** Generate a standalone World Prop, Inventory Icon, Skill Icon, or 2D Soft-Alpha VFX Sheet via Gemini Nano Banana 3 (`v1beta`). */
 export async function generatePropIconAsset(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
   worldHeightRatio?: number
+  frameCount?: number
   prompt: string
   paletteNote?: string
   stylePack?: StylePack | null
@@ -254,9 +337,18 @@ export async function generatePropIconAsset(params: {
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
+}): Promise<{
+  imageDataUrl: string
+  sheetCols?: number
+  sheetRows?: number
+  frameCount?: number
+  aligned?: boolean
+  estimatedCostUsd: number
+}> {
   const ai = createGeminiClient()
-  const imageSize = params.imageSize || '1K'
+  const isVfx = params.category === 'vfx_sheet'
+  const vfxFrames = params.frameCount === 8 ? 8 : 6
+  const imageSize = params.imageSize || (isVfx ? '2K' : '1K')
   const effectiveFraming: SkillIconFraming =
     params.category === 'skill_icon' ? params.framing || 'full_bleed' : 'transparent_emblem'
   const background =
@@ -290,6 +382,7 @@ export async function generatePropIconAsset(params: {
     category: params.category,
     framing: effectiveFraming,
     worldHeightRatio: params.worldHeightRatio,
+    frameCount: isVfx ? vfxFrames : undefined,
     prompt: params.prompt,
     paletteNote: params.paletteNote,
     stylePack: params.stylePack,
@@ -299,27 +392,62 @@ export async function generatePropIconAsset(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
-      model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('prop_single') } as never,
-      response_format: {
-        type: 'image',
-        mime_type: 'image/png',
-        aspect_ratio: '1:1',
-        image_size: imageSize,
-        background,
-      } as never,
-      store: false,
-    })
-  )
+  const interaction = isVfx
+    ? await runBackgroundInteraction(
+        ai as never,
+        {
+          model: IMAGE_MODEL,
+          input: toUserInput(input),
+          response_modalities: ['text', 'image'],
+          generation_config: { thinking_level: getNb3ThinkingLevel('vfx_sheet') },
+          response_format: {
+            type: 'image',
+            mime_type: 'image/png',
+            aspect_ratio: '21:9',
+            image_size: imageSize,
+            background: 'transparent',
+          },
+        },
+        { label: `prop:vfx-sheet:${vfxFrames}f` }
+      )
+    : await withGeminiRetry(() =>
+        ai.interactions.create({
+          model: IMAGE_MODEL,
+          input: toUserInput(input) as never,
+          response_modalities: ['text', 'image'] as never,
+          generation_config: { thinking_level: getNb3ThinkingLevel('prop_single') } as never,
+          response_format: {
+            type: 'image',
+            mime_type: 'image/png',
+            aspect_ratio: '1:1',
+            image_size: imageSize,
+            background,
+          } as never,
+          store: false,
+        })
+      )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error('生成道具/图标失败：模型未返回图像。')
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  let aligned = false
+  if (isVfx && img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const cellSize = imageSize === '1K' ? 192 : 256
+      const res = alignVfxStripPngBuffer(Buffer.from(img.data, 'base64'), vfxFrames, cellSize)
+      if (res.aligned) {
+        finalDataUrl = toDataUrl(res.pngBuffer.toString('base64'), 'image/png')
+        aligned = true
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
   return {
-    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    imageDataUrl: finalDataUrl,
+    ...(isVfx ? { sheetCols: vfxFrames, sheetRows: 1, frameCount: vfxFrames, aligned } : {}),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }

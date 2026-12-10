@@ -13,6 +13,7 @@
  * - Supports targeted single-layer regeneration (`单层重拆/补抽`) and standalone transparent prop extraction.
  */
 
+import { PNG } from 'pngjs'
 import {
   resolveWorldMetrics,
   SCENE_PART_SEG_PALETTE,
@@ -22,6 +23,7 @@ import {
   type PixelArtStyle,
   type SceneAspectRatio,
   type SceneAuditAutoAction,
+  type SceneAutoTileMode,
   type SceneDecompositionPlan,
   type SceneLayerPlanItem,
   type SceneLayerRole,
@@ -53,13 +55,14 @@ import {
   DEFAULT_OVERLAP_FAIL_THRESHOLD,
   measurePngAlphaStats,
   measureSeamlessTileScore,
+  resizePngToMatch,
   rollPngHalfOffset,
   sliceAlphaConnectedComponentsPng,
   type TileRollAxis,
 } from './sceneLayerMetrics.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 import { peelOpaqueOuterBackdropPng } from './uiDirector.js'
-import { compactReferencePngBase64 } from './templateRenderer.js'
+import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
 import { getPerspectivePromptText } from './characterDirector.js'
 import {
   buildStyleGrammarPromptBlock,
@@ -1949,6 +1952,307 @@ MENDING RULES (CRITICAL):
     imageDataUrl: toDataUrl(unrolledBuf.toString('base64'), 'image/png'),
     beforeMetrics,
     afterMetrics,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/**
+ * Pure prompt builder for 3×3 Island Auto-Tile (`island_3x3`) and 3-Tile Side-Scrolling Platform
+ * (`platform_3tile`) tilesets generated via Nano Banana 3 native transparent RGBA.
+ */
+export function buildSceneAutoTilePrompt(params: {
+  prompt: string
+  mode: SceneAutoTileMode
+  stylePack?: StylePack | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  roleNotes?: string[]
+}): string {
+  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const styleBlock = params.stylePack
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene_tile')
+    : buildFreeSceneStyleBlock(
+        params.fallbackStyle || 'anime_cel',
+        params.fallbackPerspective || 'topdown_34',
+        isPixel
+      )
+  const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
+
+  if (params.mode === 'platform_3tile') {
+    return `${roles}Create a game-ready 3-PIECE SIDE-SCROLLING PLATFORM TILESET STRIP on a 100% pure native transparent RGBA background.
+
+PLATFORM TERRAIN BRIEF:
+- Material / Biome: ${params.prompt.trim()}
+
+STRICT 3-TILE HORIZONTAL LAYOUT (CRITICAL FOR AUTOMATIC ENGINE SLICING):
+- Draw EXACTLY THREE (3) equal-height modular platform tiles arranged cleanly left-to-right on ONE single horizontal row, separated by clear empty transparent gaps (~12% width gap between Piece 1, Piece 2, and Piece 3 so they NEVER touch!):
+  1. LEFT PIECE (Left End Cap): Rounded/weathered left edge tapering cleanly downward on its left side, while its RIGHT vertical cut edge is flat and flush to connect seamlessly into Piece 2.
+  2. MIDDLE PIECE (Seamless Repeating Center): Both LEFT and RIGHT vertical cut edges are flat, flush, and identical in top surface height and bottom rock/wood thickness so repeating Piece 2 endlessly creates a seamless horizontal bridge/platform!
+  3. RIGHT PIECE (Right End Cap): Flat flush LEFT vertical cut edge matching Piece 2, while its RIGHT side tapers cleanly into a rounded/weathered right end cap.
+- Orthogonal 2D side-view camera (flat top walkable surface at identical Y height across all 3 pieces).
+- Background discipline: Keep colors calm and 20–30% softer than foreground heroes so playable characters pop clearly on top of the platform.
+- STRICTLY ZERO characters, ZERO items, ZERO grid lines, ZERO boxes, ZERO numbers, ZERO text labels, ZERO background sky.
+
+${styleBlock}`
+  }
+
+  return `${roles}Create a game-ready 3×3 MODULAR ISLAND AUTO-TILE TILESET (9-patch terrain island) on a 100% pure native transparent RGBA background.
+
+ISLAND AUTO-TILE BRIEF:
+- Material / Biome: ${params.prompt.trim()}
+
+STRICT 3×3 GRID AUTO-TILE RULES (CRITICAL FOR GODOT / UNITY TILEMAP SLICING):
+- Fill the 1:1 square canvas as ONE unified, clean, perfectly aligned 3-columns × 3-rows (9 equal square cells) modular terrain island viewed strictly top-down / orthographic 3/4:
+  - Top Row: [Top-Left Outer Corner] | [Top Edge (repeats horizontally)] | [Top-Right Outer Corner]
+  - Middle Row: [Left Edge (repeats vertically)] | [Center Walkable Fill Tile (repeats seamlessly in all 4 directions)] | [Right Edge (repeats vertically)]
+  - Bottom Row: [Bottom-Left Outer Corner / Cliff Base] | [Bottom Edge / Cliff Front (repeats horizontally)] | [Bottom-Right Outer Corner / Cliff Base]
+- All 9 cells form ONE continuous, unbroken 3×3 island filling the 1:1 canvas edge-to-edge (ZERO transparent gaps, ZERO white/transparent gutter lines separating the 9 tiles; pure alpha=0 transparency appears ONLY outside the rounded outer silhouette edges of the island!).
+- Keep the outer island boundary aligned closely to the 3×3 cell grid so cutting the image into 3 equal columns × 3 equal rows produces 9 immediately usable auto-tile pieces with matching edge height, grass/stone overhang, and shading.
+- Background discipline: Keep the walkable top surface calm and 20–30% softer in contrast so characters walking on the tiles pop unmistakably.
+- STRICTLY ZERO characters, ZERO buildings/trees sticking outside cell edges, ZERO drawn grid lines, ZERO gutter gaps between tiles, ZERO borders, ZERO text or labels.
+
+${styleBlock}`
+}
+
+/**
+ * Pure Node ($0) 3-Tile Platform strip aligner:
+ * Detects the 3 separated transparent platform pieces via connected-component slicing
+ * and stitches them onto an exact uniform `3×1` horizontal sprite strip (`3*tileSize × tileSize`).
+ */
+export function alignPlatform3TileStripPngBuffer(
+  rawPngBuffer: Buffer,
+  tileSize = 256
+): { pngBuffer: Buffer; aligned: boolean; detectedCount: number } {
+  const sliced = sliceAlphaConnectedComponentsPng(rawPngBuffer, {
+    expectedCount: 3,
+    maxComponents: 3,
+    readingOrder: 'horizontal',
+    squareOutput: true,
+    paddingRatio: 0.02,
+  })
+  if (sliced.length !== 3) {
+    return {
+      pngBuffer: rawPngBuffer,
+      aligned: false,
+      detectedCount: sliced.length,
+    }
+  }
+  const tiles = sliced.map((c) => toDataUrl(c.pngBuffer.toString('base64'), 'image/png'))
+  const stitchedUrl = stitchHorizontalPngsToDataUrl(tiles, tileSize)
+  return {
+    pngBuffer: Buffer.from(parseDataUrl(stitchedUrl).data, 'base64'),
+    aligned: true,
+    detectedCount: 3,
+  }
+}
+
+/**
+ * Pure Node ($0) 3×3 Island Auto-Tile packer:
+ * - If NB3 drew 9 separated cells with transparent gutters between them, detects all 9 cells in
+ *   3×3 reading order and packs them flush edge-to-edge with ZERO internal gaps (`3*tileSize × 3*tileSize`).
+ * - If NB3 drew 1 continuous island with empty outer margin, tightly crops to its alpha bbox and
+ *   normalizes to `3*tileSize × 3*tileSize` so Godot/Unity 3×3 grid slicing fits flush with zero margin drift.
+ */
+export function packIsland3x3AutoTilePngBuffer(
+  rawPngBuffer: Buffer,
+  tileSize = 256
+): { pngBuffer: Buffer; packed: boolean; mode: 'packed_9_cells' | 'tight_crop_island' | 'raw' } {
+  const src = decodePngBuffer(rawPngBuffer)
+  const outSize = tileSize * 3
+  const comps = sliceAlphaConnectedComponentsPng(rawPngBuffer, {
+    maxComponents: 12,
+    readingOrder: 'grid',
+    squareOutput: false,
+    paddingRatio: 0,
+  })
+
+  if (comps.length === 9) {
+    const out = new PNG({ width: outSize, height: outSize })
+    out.data.fill(0)
+    for (let idx = 0; idx < 9; idx++) {
+      const col = idx % 3
+      const row = Math.floor(idx / 3)
+      const { x: bx, y: by, width: bw, height: bh } = comps[idx].bbox
+      // Trim 2px of semi-transparent AA feather ONLY on inner shared seam edges (never outer silhouette!)
+      const insetL = col > 0 ? Math.min(2, Math.floor(bw * 0.012)) : 0
+      const insetR = col < 2 ? Math.min(2, Math.floor(bw * 0.012)) : 0
+      const insetT = row > 0 ? Math.min(2, Math.floor(bh * 0.012)) : 0
+      const insetB = row < 2 ? Math.min(2, Math.floor(bh * 0.012)) : 0
+      const sx0 = bx + insetL
+      const sy0 = by + insetT
+      const cw = Math.max(1, bw - insetL - insetR)
+      const ch = Math.max(1, bh - insetT - insetB)
+      const rawCell = new PNG({ width: cw, height: ch })
+      for (let y = 0; y < ch; y++) {
+        const sRow = (sy0 + y) * src.width + sx0
+        const dRow = y * cw
+        for (let x = 0; x < cw; x++) {
+          const so = (sRow + x) * 4
+          const doff = (dRow + x) * 4
+          rawCell.data[doff] = src.data[so]
+          rawCell.data[doff + 1] = src.data[so + 1]
+          rawCell.data[doff + 2] = src.data[so + 2]
+          rawCell.data[doff + 3] = src.data[so + 3]
+        }
+      }
+      const resized = resizePngToMatch(rawCell, tileSize, tileSize)
+      const dx0 = col * tileSize
+      const dy0 = row * tileSize
+      for (let y = 0; y < tileSize; y++) {
+        const sRow = y * tileSize
+        const dRow = (dy0 + y) * outSize + dx0
+        for (let x = 0; x < tileSize; x++) {
+          const so = (sRow + x) * 4
+          const doff = (dRow + x) * 4
+          out.data[doff] = resized.data[so]
+          out.data[doff + 1] = resized.data[so + 1]
+          out.data[doff + 2] = resized.data[so + 2]
+          out.data[doff + 3] = resized.data[so + 3]
+        }
+      }
+    }
+    return { pngBuffer: PNG.sync.write(out), packed: true, mode: 'packed_9_cells' }
+  }
+
+  // Continuous island: tightly crop to opaque alpha bounding box so 3×3 edges sit flush
+  let minX = src.width
+  let minY = src.height
+  let maxX = -1
+  let maxY = -1
+  for (let y = 0; y < src.height; y++) {
+    const row = y * src.width
+    for (let x = 0; x < src.width; x++) {
+      if (src.data[(row + x) * 4 + 3] >= 24) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) {
+    return { pngBuffer: rawPngBuffer, packed: false, mode: 'raw' }
+  }
+  const cw = maxX - minX + 1
+  const ch = maxY - minY + 1
+  const cropped = new PNG({ width: cw, height: ch })
+  for (let y = 0; y < ch; y++) {
+    const sRow = (minY + y) * src.width + minX
+    const dRow = y * cw
+    for (let x = 0; x < cw; x++) {
+      const so = (sRow + x) * 4
+      const doff = (dRow + x) * 4
+      cropped.data[doff] = src.data[so]
+      cropped.data[doff + 1] = src.data[so + 1]
+      cropped.data[doff + 2] = src.data[so + 2]
+      cropped.data[doff + 3] = src.data[so + 3]
+    }
+  }
+  const normalized = resizePngToMatch(cropped, outSize, outSize)
+  return { pngBuffer: PNG.sync.write(normalized), packed: true, mode: 'tight_crop_island' }
+}
+
+/**
+ * Generate a 3×3 Island Auto-Tile (`1:1`, 3×3 grid) or 3-Tile Side-Scrolling Platform (`21:9` -> `3×1`
+ * aligned uniform strip) via Gemini Nano Banana 3 (`v1beta`).
+ */
+export async function generateSceneAutoTile(params: {
+  prompt: string
+  mode: SceneAutoTileMode
+  stylePack?: StylePack | null
+  styleAnchorDataUrl?: string | null
+  masterSceneDataUrl?: string | null
+  fallbackStyle?: PixelArtStyle
+  fallbackPerspective?: PerspectiveMode
+  imageSize?: GeminiImageSize
+}): Promise<{
+  imageDataUrl: string
+  cols: number
+  rows: number
+  aligned?: boolean
+  estimatedCostUsd: number
+}> {
+  const ai = createGeminiClient()
+  const imageSize: GeminiImageSize = params.imageSize || '1K'
+  const input: Array<Record<string, unknown>> = []
+  const roleNotes: string[] = []
+
+  if (params.masterSceneDataUrl) {
+    const raw = parseDataUrl(params.masterSceneDataUrl)
+    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(
+      `Image ${input.length} is the approved MASTER SCENE for this level — match ONLY its ground/cliff material palette, surface grain, and rendering craft.`
+    )
+  } else if (params.stylePack && params.styleAnchorDataUrl) {
+    const raw = parseDataUrl(params.styleAnchorDataUrl)
+    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
+  }
+
+  const prompt = buildSceneAutoTilePrompt({
+    prompt: params.prompt,
+    mode: params.mode,
+    stylePack: params.stylePack,
+    fallbackStyle: params.fallbackStyle,
+    fallbackPerspective: params.fallbackPerspective,
+    roleNotes,
+  })
+  input.push({ type: 'text', text: prompt })
+
+  const aspectRatio = params.mode === 'platform_3tile' ? '21:9' : '1:1'
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_tile') },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: aspectRatio,
+        image_size: imageSize,
+        background: 'transparent',
+      },
+    },
+    { label: `scene:auto-tile:${params.mode}` }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error('生成自动砖块套装失败：模型未返回图像。')
+  }
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  let aligned = false
+  if (img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const tileSz = imageSize === '1K' ? 256 : 384
+      if (params.mode === 'platform_3tile') {
+        const res = alignPlatform3TileStripPngBuffer(Buffer.from(img.data, 'base64'), tileSz)
+        if (res.aligned) {
+          finalDataUrl = toDataUrl(res.pngBuffer.toString('base64'), 'image/png')
+          aligned = true
+        }
+      } else {
+        const res = packIsland3x3AutoTilePngBuffer(Buffer.from(img.data, 'base64'), tileSz)
+        if (res.packed) {
+          finalDataUrl = toDataUrl(res.pngBuffer.toString('base64'), 'image/png')
+          aligned = true
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return {
+    imageDataUrl: finalDataUrl,
+    cols: 3,
+    rows: params.mode === 'platform_3tile' ? 1 : 3,
+    aligned,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }

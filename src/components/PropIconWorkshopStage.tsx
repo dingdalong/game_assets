@@ -13,7 +13,9 @@ import {
   Layers,
   Loader2,
   Package,
+  Pause,
   Pencil,
+  Play,
   Ruler,
   ShieldCheck,
   Sparkles,
@@ -80,6 +82,7 @@ interface PropIconWorkshopStageProps {
     framing?: SkillIconFraming
     rarityHint?: PropRarityTier
     worldHeightRatio?: number
+    frameCount?: number
     prompt: string
     paletteNote?: string
     stylePackId?: string | null
@@ -185,6 +188,11 @@ export function PropIconWorkshopStage({
   const [framing, setFraming] = useState<SkillIconFraming>('full_bleed')
   const [rarityHint, setRarityHint] = useState<PropRarityTier>('rare')
   const [worldHeightRatio, setWorldHeightRatio] = useState<number>(0.55)
+  const [vfxFrameCount, setVfxFrameCount] = useState<6 | 8>(6)
+  const [vfxPlaying, setVfxPlaying] = useState(true)
+  const [vfxFps, setVfxFps] = useState(10)
+  const [vfxBackdrop, setVfxBackdrop] = useState<'checker' | 'dark'>('dark')
+  const vfxCanvasRef = useRef<HTMLCanvasElement>(null)
   const [propName, setPropName] = useState('')
   const [propPrompt, setPropPrompt] = useState('')
   const [paletteNote, setPaletteNote] = useState('')
@@ -322,6 +330,9 @@ export function PropIconWorkshopStage({
     setActiveVariantId(null)
     if (selectedProp) {
       setStep1PreviewRarity(selectedProp.rarityHint)
+      if (selectedProp.category === 'vfx_sheet' && selectedProp.fps) {
+        setVfxFps(selectedProp.fps)
+      }
     }
   }, [selectedProp?.id])
 
@@ -334,9 +345,96 @@ export function PropIconWorkshopStage({
     return selectedProp.imageUrl || null
   }, [selectedProp, activeVariantId])
 
+  // Step 1 Retina-DPR animated VFX Sprite Sheet playback loop
+  useEffect(() => {
+    if (
+      activeStep !== 'create' ||
+      !selectedProp ||
+      selectedProp.category !== 'vfx_sheet' ||
+      !activeStep1ImageUrl
+    ) {
+      return
+    }
+    const canvas = vfxCanvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    let cancelled = false
+    let raf = 0
+    const cols = Math.max(2, selectedProp.sheetCols || selectedProp.frameCount || 6)
+    const rows = Math.max(1, selectedProp.sheetRows || 1)
+    const totalFrames = Math.max(2, selectedProp.frameCount || cols * rows)
+    const displaySize = 184
+    const dpr = Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1)))
+    canvas.width = displaySize * dpr
+    canvas.height = displaySize * dpr
+
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      if (cancelled) return
+      const fw = img.naturalWidth / cols
+      const fh = img.naturalHeight / rows
+      let frameIdx = 0
+      let lastStep = performance.now()
+
+      const drawFrame = (idx: number) => {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.clearRect(0, 0, displaySize, displaySize)
+        ctx.imageSmoothingEnabled = !selectedProp.isPixelStyle
+        if (!selectedProp.isPixelStyle) ctx.imageSmoothingQuality = 'high'
+        const c = idx % cols
+        const r = Math.floor(idx / cols)
+        const scale = Math.min((displaySize - 16) / Math.max(1, fw), (displaySize - 16) / Math.max(1, fh))
+        const dw = fw * scale
+        const dh = fh * scale
+        ctx.drawImage(
+          img,
+          c * fw,
+          r * fh,
+          fw,
+          fh,
+          (displaySize - dw) / 2,
+          (displaySize - dh) / 2,
+          dw,
+          dh
+        )
+      }
+
+      drawFrame(0)
+      if (!vfxPlaying) return
+
+      const stepMs = 1000 / Math.max(4, Math.min(24, vfxFps))
+      const loop = (now: number) => {
+        if (cancelled) return
+        if (now - lastStep >= stepMs) {
+          frameIdx = (frameIdx + 1) % totalFrames
+          lastStep = now
+          drawFrame(frameIdx)
+        }
+        raf = requestAnimationFrame(loop)
+      }
+      raf = requestAnimationFrame(loop)
+    }
+    img.src = activeStep1ImageUrl
+
+    return () => {
+      cancelled = true
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [activeStep, selectedProp, activeStep1ImageUrl, vfxPlaying, vfxFps])
+
   // Step 1 live multi-size & silhouette previews (strictly guarded to activeStep === 'create')
   useEffect(() => {
-    if (activeStep !== 'create' || !activeStep1ImageUrl || !selectedProp) return
+    if (
+      activeStep !== 'create' ||
+      !activeStep1ImageUrl ||
+      !selectedProp ||
+      selectedProp.category === 'vfx_sheet'
+    ) {
+      return
+    }
     let cancelled = false
     const fullBleed = selectedProp.category === 'skill_icon' && selectedProp.framing === 'full_bleed'
     const pixelCrisp = selectedProp.isPixelStyle
@@ -740,6 +838,7 @@ export function PropIconWorkshopStage({
       framing: category === 'skill_icon' ? framing : 'transparent_emblem',
       rarityHint,
       worldHeightRatio: category === 'world_prop' ? worldHeightRatio : undefined,
+      frameCount: category === 'vfx_sheet' ? vfxFrameCount : undefined,
       prompt: propPrompt.trim(),
       paletteNote: paletteNote.trim() || undefined,
       stylePackId: filterStylePackId || null,
@@ -880,9 +979,11 @@ export function PropIconWorkshopStage({
             <div
               role="tablist"
               aria-label="道具与图标品类"
-              className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-1"
+              className="grid grid-cols-2 gap-1 rounded-lg border border-slate-800 bg-[#0D111A] p-1 sm:grid-cols-4"
             >
-              {(['world_prop', 'inventory_icon', 'skill_icon'] as PropIconCategory[]).map((cat) => {
+              {(
+                ['world_prop', 'inventory_icon', 'skill_icon', 'vfx_sheet'] as PropIconCategory[]
+              ).map((cat) => {
                 const meta = PROP_ICON_CATEGORY_META[cat]
                 const active = category === cat
                 return (
@@ -907,6 +1008,30 @@ export function PropIconWorkshopStage({
             <p className="rounded-lg border border-slate-800/80 bg-[#0D111A] px-3 py-2 text-[11px] leading-relaxed text-slate-300">
               {PROP_ICON_CATEGORY_META[category].desc}
             </p>
+
+            {/* VFX Sheet Frame Count Selector */}
+            {category === 'vfx_sheet' && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-[#0D111A] px-3 py-2 text-xs">
+                <span className="text-slate-300">特效序列帧数（21:9 原生软透明）</span>
+                <div className="inline-flex gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
+                  {([6, 8] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      aria-pressed={vfxFrameCount === cnt}
+                      onClick={() => setVfxFrameCount(cnt)}
+                      className={`cursor-pointer rounded px-2.5 py-0.5 font-mono font-medium ${
+                        vfxFrameCount === cnt
+                          ? 'bg-cyan-500/20 text-cyan-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {cnt} 帧
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Skill Framing Toggle (Skill Icons only) */}
             {category === 'skill_icon' && (
@@ -1307,8 +1432,98 @@ export function PropIconWorkshopStage({
                     </div>
                   </div>
 
-                  {/* Multi-Size 1:1 Readability & Silhouette Preview ($0) */}
+                  {/* Multi-Size 1:1 Readability & Silhouette Preview ($0) OR Animated VFX Player */}
                   <div className="space-y-3 md:col-span-7">
+                    {selectedProp.category === 'vfx_sheet' ? (
+                      <div className="space-y-2.5 rounded-lg border border-cyan-500/30 bg-[#0D111A] p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-cyan-200">
+                            软透明特效序列帧播放（{selectedProp.frameCount || 6} 帧 · {vfxFps} FPS）
+                          </span>
+                          <div className="flex items-center gap-1.5 text-[10px]">
+                            <button
+                              type="button"
+                              onClick={() => setVfxPlaying((v) => !v)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-cyan-100 hover:bg-cyan-500/25"
+                            >
+                              {vfxPlaying ? (
+                                <Pause className="h-3 w-3" aria-hidden="true" />
+                              ) : (
+                                <Play className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              <span>{vfxPlaying ? '暂停' : '播放'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setVfxBackdrop((b) => (b === 'dark' ? 'checker' : 'dark'))
+                              }
+                              className="cursor-pointer rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-slate-300 hover:border-cyan-400/50"
+                            >
+                              {vfxBackdrop === 'dark' ? '暗底查辉光' : '棋盘查透明'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-4">
+                          <div
+                            className={`flex h-[184px] w-[184px] shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-800 ${
+                              vfxBackdrop === 'dark' ? 'bg-[#070A10]' : 'pixel-checker'
+                            }`}
+                          >
+                            <canvas
+                              ref={vfxCanvasRef}
+                              style={{ width: 184, height: 184 }}
+                              className={selectedProp.isPixelStyle ? 'pixel-crisp' : ''}
+                            />
+                          </div>
+                          <div className="min-w-[160px] flex-1 space-y-2.5">
+                            <label className="block space-y-1 text-[11px] text-slate-300">
+                              <div className="flex justify-between">
+                                <span>播放速率 (FPS)</span>
+                                <span className="font-mono text-cyan-300 tabular-nums">{vfxFps}</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={4}
+                                max={24}
+                                value={vfxFps}
+                                onChange={(e) => setVfxFps(Number(e.target.value))}
+                                className="w-full cursor-pointer accent-cyan-400"
+                              />
+                            </label>
+                            <div className="flex flex-wrap gap-1.5">
+                              {activeStep1ImageUrl && (
+                                <a
+                                  href={activeStep1ImageUrl}
+                                  download={`${selectedProp.id}_vfx_${selectedProp.frameCount || 6}f.png`}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-400/50"
+                                >
+                                  <Download className="h-3 w-3" aria-hidden="true" />
+                                  <span>下载序列帧 PNG</span>
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cols = selectedProp.sheetCols || selectedProp.frameCount || 6
+                                  const tres = `[gd_resource type="SpriteFrames" format=3]\n\n[ext_resource type="Texture2D" path="res://${selectedProp.id}_vfx_${cols}f.png" id="1"]\n; Horizontal ${cols}x1 soft-alpha VFX strip, recommended ${vfxFps} FPS\n`
+                                  triggerBlobDownload(
+                                    new Blob([tres], { type: 'text/plain;charset=utf-8' }),
+                                    `${selectedProp.id}_vfx.tres`
+                                  )
+                                }}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1 text-[11px] text-cyan-100 hover:bg-cyan-500/22"
+                              >
+                                <Download className="h-3 w-3" aria-hidden="true" />
+                                <span>Godot (.tres)</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-200">
                         多尺寸实寸 & 剪影速检（本地 $0）
@@ -1436,6 +1651,8 @@ export function PropIconWorkshopStage({
                         ))}
                       </div>
                     )}
+                      </>
+                    )}
 
                     {/* Pixel-Aligned State Variant Generator */}
                     <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0D111A] p-3">
@@ -1528,6 +1745,7 @@ export function PropIconWorkshopStage({
                       { id: 'world_prop', label: '地图物件' },
                       { id: 'inventory_icon', label: '背包图标' },
                       { id: 'skill_icon', label: '技能图标' },
+                      { id: 'vfx_sheet', label: '特效序列帧' },
                     ] as const
                   ).map((f) => (
                     <button

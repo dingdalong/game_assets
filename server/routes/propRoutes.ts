@@ -93,6 +93,7 @@ export function createPropRouter(): Router {
         framing = 'full_bleed',
         rarityHint = 'rare',
         worldHeightRatio,
+        frameCount,
         prompt,
         paletteNote,
         stylePackId,
@@ -107,6 +108,7 @@ export function createPropRouter(): Router {
         framing?: SkillIconFraming
         rarityHint?: PropRarityTier
         worldHeightRatio?: number
+        frameCount?: number
         prompt?: string
         paletteNote?: string
         stylePackId?: string | null
@@ -139,11 +141,13 @@ export function createPropRouter(): Router {
         }
       }
 
-      const size = imageSize || getModelSettings().imageSize || '1K'
+      const size =
+        imageSize || (category === 'vfx_sheet' ? '2K' : getModelSettings().imageSize || '1K')
       const result = await generatePropIconAsset({
         category,
         framing,
         worldHeightRatio,
+        frameCount,
         prompt: prompt.trim(),
         paletteNote,
         stylePack: pack,
@@ -161,6 +165,10 @@ export function createPropRouter(): Router {
         framing,
         rarityHint,
         worldHeightRatio,
+        sheetCols: result.sheetCols,
+        sheetRows: result.sheetRows,
+        frameCount: result.frameCount,
+        fps: category === 'vfx_sheet' ? 10 : undefined,
         prompt: prompt.trim(),
         paletteNote,
         stylePackId: pack ? pack.id : null,

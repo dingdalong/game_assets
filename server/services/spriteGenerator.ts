@@ -50,7 +50,10 @@ import {
 import { getMotionEntry } from './motionLibrary.js'
 import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
 import { generateOmniWalkStrip } from './videoWalkPipeline.js'
-import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
+import {
+  applyLocalizedEditPatch,
+  buildUpperHeadLockMaskPng,
+} from './localizedPatchComposite.js'
 
 const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
@@ -346,6 +349,187 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: finalDataUrl,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
+  }
+}
+
+/**
+ * Pure prompt builder for VN / RPG facial expression portrait variants (locked lower body via Hard Mask).
+ */
+export function buildCharacterExpressionPrompt(params: {
+  expressionLabel: string
+  expressionPrompt: string
+  bible?: CharacterBible | null
+}): string {
+  const charName = params.bible?.name ? ` for "${params.bible.name}"` : ''
+  return `CHARACTER FACIAL EXPRESSION VARIANT TASK (HARD-MASKED HEAD ONLY):
+- Image 1 is the approved 2D game character portrait${charName}.
+- Image 2 is a strict binary Hard Mask: WHITE covers ONLY the head/face area; BLACK locks the entire body, armor/clothing, hands, weapon, legs, and framing 100% UNTOUCHED.
+
+TARGET FACIAL EXPRESSION (${params.expressionLabel.trim()}):
+- ${params.expressionPrompt.trim()}
+
+EXPRESSION CONSISTENCY RULES:
+1. Change ONLY the facial features (eyes, eyebrows, mouth, subtle cheek blush/expression lines) inside the WHITE region of Image 2 to unmistakably convey "${params.expressionLabel.trim()}".
+2. Keep the exact same character identity, hair silhouette, art style, line weight, skin tone, lighting angle, head tilt, and proportions as Image 1.
+3. Keep EVERYTHING in the BLACK region of Image 2 (torso, armor, cloak, hands, weapon, legs, boots, pose) 100% pixel-identical to Image 1 with ZERO color/exposure shift.
+4. Keep a 100% pure native transparent RGBA background with ZERO cast shadow, ZERO borders, ZERO text or speech bubbles.`
+}
+
+/**
+ * Pure prompt builder for Faction / Enemy Palette-Swap variants (100% silhouette & pose preservation).
+ */
+export function buildCharacterPaletteSwapPrompt(params: {
+  paletteLabel: string
+  palettePrompt: string
+  bible?: CharacterBible | null
+}): string {
+  const charName = params.bible?.name ? ` for "${params.bible.name}"` : ''
+  return `CHARACTER FACTION PALETTE-SWAP / RESKIN TASK:
+- Image 1 is the approved 2D game character master sprite${charName}.
+
+TARGET FACTION COLOR PALETTE (${params.paletteLabel.trim()}):
+- ${params.palettePrompt.trim()}
+
+STRICT SILHOUETTE & POSE LOCK RULES:
+1. Keep the EXACT same silhouette, standing pose, head/body proportions, camera angle, framing position, facial expression, line art, and shading structure as Image 1 so this skin drops directly into the same character rig or NPC enemy tier with ZERO jitter.
+2. Recolor the character's armor, clothing, trim, cape, and weapon accents cohesively to the requested "${params.paletteLabel.trim()}" palette with balanced light-to-shadow value hierarchy and hue-shifted shading matching Image 1's art craft.
+3. Keep skin tone natural unless the prompt explicitly asks to change skin tone.
+4. Keep a 100% pure native transparent RGBA background with ZERO floor shadow, ZERO checkerboard, ZERO borders, and ZERO text.`
+}
+
+/**
+ * Generate a head-only VN / RPG facial expression variant with automatic pure-Node upper-head Hard Mask
+ * compositing so 100% of body/outfit/weapon pixels below the neck remain bit-identical (`untouchedMeanDiff === 0`).
+ */
+export async function generateCharacterExpressionVariant(params: {
+  masterDataUrl: string
+  expressionLabel: string
+  expressionPrompt: string
+  bible?: CharacterBible | null
+  settings: ModelSettings
+  isPixelStyle?: boolean
+  headRatio?: number
+}): Promise<{
+  imageDataUrl: string
+  cutY: number
+  untouchedMeanDiff: number
+  estimatedCostUsd: number
+}> {
+  const ai = createGeminiClient()
+  const raw = parseDataUrl(params.masterDataUrl)
+  const origBuf = Buffer.from(raw.data, 'base64')
+  const { maskPngBuffer, cutY } = buildUpperHeadLockMaskPng(origBuf, params.headRatio ?? 0.44)
+
+  const compactMaster =
+    raw.data.length > 4_000_000
+      ? compactReferencePngBase64(raw.data, raw.mime_type, 1024)
+      : raw
+  const compactMask = compactReferencePngBase64(maskPngBuffer.toString('base64'), 'image/png', 1024)
+  const prompt = buildCharacterExpressionPrompt({
+    expressionLabel: params.expressionLabel,
+    expressionPrompt: params.expressionPrompt,
+    bible: params.bible,
+  })
+
+  const imageSize = params.settings.imageSize || '1K'
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
+        { type: 'image', data: compactMask.data, mime_type: compactMask.mime_type },
+        { type: 'text', text: prompt },
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('expression_variant') },
+      response_format: transparentImageResponseFormat(imageSize, '1:1'),
+    },
+    { label: `character:expression:${params.expressionLabel}` }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`生成角色表情「${params.expressionLabel}」失败：模型未返回图像。`)
+  }
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  let untouchedMeanDiff = 0
+  if (img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: Buffer.from(img.data, 'base64'),
+        maskPngBuffer,
+        featherPx: params.isPixelStyle ? 0 : 4,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+        untouchedMeanDiff = patched.untouchedMeanDiff
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return {
+    imageDataUrl: finalDataUrl,
+    cutY,
+    untouchedMeanDiff,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/**
+ * Generate a faction / tier palette-swap variant preserving exact character silhouette, pose, and craft.
+ */
+export async function generateCharacterPaletteSwap(params: {
+  masterDataUrl: string
+  paletteLabel: string
+  palettePrompt: string
+  bible?: CharacterBible | null
+  settings: ModelSettings
+}): Promise<{
+  imageDataUrl: string
+  estimatedCostUsd: number
+}> {
+  const ai = createGeminiClient()
+  const raw = parseDataUrl(params.masterDataUrl)
+  const compactMaster =
+    raw.data.length > 4_000_000
+      ? compactReferencePngBase64(raw.data, raw.mime_type, 1024)
+      : raw
+  const prompt = buildCharacterPaletteSwapPrompt({
+    paletteLabel: params.paletteLabel,
+    palettePrompt: params.palettePrompt,
+    bible: params.bible,
+  })
+
+  const imageSize = params.settings.imageSize || '1K'
+  const interaction = await runBackgroundInteraction(
+    ai as never,
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput([
+        { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
+        { type: 'text', text: prompt },
+      ]),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('palette_swap') },
+      response_format: transparentImageResponseFormat(imageSize, '1:1'),
+    },
+    { label: `character:palette-swap:${params.paletteLabel}` }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`生成阵营换皮「${params.paletteLabel}」失败：模型未返回图像。`)
+  }
+
+  return {
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
 

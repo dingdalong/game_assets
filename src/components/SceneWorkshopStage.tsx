@@ -33,6 +33,7 @@ import {
   type RelightMoodId,
   type SavedProjectSummary,
   type SceneAspectRatio,
+  type SceneAutoTileMode,
   type SceneLayerAsset,
   type SceneProject,
   type StylePackSummary,
@@ -83,6 +84,13 @@ interface SceneWorkshopStageProps {
   onMendTileSeam?: (params?: {
     axis?: 'both' | 'x' | 'y'
     imageSize?: GeminiImageSize
+  }) => Promise<void>
+  onGenerateAutoTile?: (params: {
+    mode: SceneAutoTileMode
+    prompt: string
+    stylePackId: string | null
+    imageSize: GeminiImageSize
+    matchMasterScene: boolean
   }) => Promise<void>
   onDecomposeLayers: (params: {
     layerCount: number | 'auto'
@@ -162,6 +170,7 @@ export function SceneWorkshopStage({
   onGenerateMaster,
   onGenerateTile,
   onMendTileSeam,
+  onGenerateAutoTile,
   onDecomposeLayers,
   onRegenerateLayer,
   onRecomputeAudit,
@@ -182,9 +191,18 @@ export function SceneWorkshopStage({
   busyLabel,
 }: SceneWorkshopStageProps) {
   // Step 1 UI state
-  const [step1PreviewTab, setStep1PreviewTab] = useState<'master' | 'tile'>('master')
+  const [step1PreviewTab, setStep1PreviewTab] = useState<'master' | 'tile' | 'auto_tile'>('master')
   const [showTileSeamGrid, setShowTileSeamGrid] = useState(true)
   const [matchMasterForTile, setMatchMasterForTile] = useState(true)
+  const [autoTileMode, setAutoTileMode] = useState<SceneAutoTileMode>('island_3x3')
+  const [autoTilePrompt, setAutoTilePrompt] = useState('')
+  const [islandPreviewGrid, setIslandPreviewGrid] = useState<number[][]>([
+    [0, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 0],
+  ])
+  const [platformLength, setPlatformLength] = useState(5)
   const [confirmDeleteScene, setConfirmDeleteScene] = useState(false)
 
   // Step 2 UI state (camera pan driven directly via DOM refs — 0 React re-renders/sec during 60fps autoPan!)
@@ -539,6 +557,13 @@ export function SceneWorkshopStage({
         content: await fetchImageBase64(scene.tileUrl),
       })
     }
+    if (scene.autoTile?.imageUrl) {
+      files.push({
+        relativePath: 'auto_tile.png',
+        encoding: 'base64',
+        content: await fetchImageBase64(scene.autoTile.imageUrl),
+      })
+    }
     for (const l of scene.layers) {
       if (!l.imageUrl) continue
       files.push({
@@ -855,6 +880,90 @@ export function SceneWorkshopStage({
                 </button>
               </div>
             </div>
+
+            {/* Part C: 3x3 Island Auto-Tile / 3-Tile Side Platform */}
+            {onGenerateAutoTile && (
+              <div className="space-y-2.5 rounded-lg border border-violet-500/25 bg-[#0D111A] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-violet-200">
+                    ③ 自动砖块套装（3×3 岛屿 / 3 格横版平台）
+                  </span>
+                  <div className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#111622] p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      aria-pressed={autoTileMode === 'island_3x3'}
+                      onClick={() => setAutoTileMode('island_3x3')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
+                        autoTileMode === 'island_3x3'
+                          ? 'bg-violet-500/25 text-violet-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      3×3 岛屿
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={autoTileMode === 'platform_3tile'}
+                      onClick={() => setAutoTileMode('platform_3tile')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
+                        autoTileMode === 'platform_3tile'
+                          ? 'bg-violet-500/25 text-violet-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      3 格横版平台
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  aria-label="自动砖块或平台材质描述"
+                  value={autoTilePrompt}
+                  onChange={(e) => setAutoTilePrompt(e.target.value)}
+                  placeholder={
+                    scene.tilePrompt.trim()
+                      ? `留空默认沿用上方地砖描述（${scene.tilePrompt.trim().slice(0, 22)}…）`
+                      : autoTileMode === 'platform_3tile'
+                        ? '例：长满青苔的古遗迹石质浮空平台，边缘带垂藤与风化岩层'
+                        : '例：青绿草皮覆盖的崖岸石台岛屿，外缘带自然泥石峭壁边'
+                  }
+                  className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-violet-400"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] text-slate-500">
+                    {autoTileMode === 'platform_3tile'
+                      ? '左端帽 | 无缝中段 | 右端帽（自动连通域切齐 3×1）'
+                      : '原生透明外沿 9 宫格，支持右侧交互试拼与 Godot TileSet'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={
+                      busy ||
+                      demoMode ||
+                      !(autoTilePrompt.trim() || scene.tilePrompt.trim() || scene.masterPrompt.trim())
+                    }
+                    onClick={() =>
+                      void onGenerateAutoTile({
+                        mode: autoTileMode,
+                        prompt:
+                          autoTilePrompt.trim() ||
+                          scene.tilePrompt.trim() ||
+                          scene.masterPrompt.trim(),
+                        stylePackId: scene.stylePackId,
+                        imageSize,
+                        matchMasterScene: matchMasterForTile,
+                      }).then(() => setStep1PreviewTab('auto_tile'))
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-violet-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      生成{autoTileMode === 'platform_3tile' ? '3 格平台' : '3×3 自动砖'} ({unitCostLabel})
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
 
           {/* Right Column: Master Scene Preview & 3x3 Seamless Tile Seam Checker */}
@@ -883,7 +992,19 @@ export function SceneWorkshopStage({
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  无缝地砖 3×3 拼接验收 ($0) {scene.tileUrl ? '✓' : ''}
+                  无缝地砖 3×3 ($0) {scene.tileUrl ? '✓' : ''}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={step1PreviewTab === 'auto_tile'}
+                  onClick={() => setStep1PreviewTab('auto_tile')}
+                  className={`cursor-pointer rounded-md px-3 py-1 font-medium transition-colors ${
+                    step1PreviewTab === 'auto_tile'
+                      ? 'bg-violet-500/20 text-violet-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  自动砖试拼 ($0) {scene.autoTile?.imageUrl ? '✓' : ''}
                 </button>
               </div>
 
@@ -948,7 +1069,8 @@ export function SceneWorkshopStage({
                   </p>
                 </div>
               )
-            ) : scene.tileUrl ? (
+            ) : step1PreviewTab === 'tile' ? (
+              scene.tileUrl ? (
               <div className="space-y-3">
                 <div className="relative mx-auto aspect-square max-h-[430px] w-full max-w-[430px] overflow-hidden rounded-lg border border-slate-800">
                   <div
@@ -1031,6 +1153,169 @@ export function SceneWorkshopStage({
                 <p className="mt-2 text-xs font-medium text-slate-200">尚未生成无缝地砖</p>
                 <p className="mt-1 text-[11px] text-slate-500">
                   点击左侧「生成无缝地砖」后，这里会自动展示 3×3 无缝拼接效果并直接接入角色试玩预览。
+                </p>
+              </div>
+              )
+            ) : scene.autoTile?.imageUrl ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+                  {/* Raw Auto-Tile Sheet */}
+                  <div className="space-y-1.5 md:col-span-5">
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
+                      <span>
+                        原图切块 ({scene.autoTile.cols}×{scene.autoTile.rows})
+                      </span>
+                      <span className="font-mono text-[10px] text-violet-300">
+                        {scene.autoTile.mode === 'platform_3tile' ? '3 格横版平台' : '3×3 岛屿九宫'}
+                      </span>
+                    </div>
+                    <div className="relative flex aspect-square items-center justify-center overflow-hidden rounded-lg border border-slate-800 pixel-checker p-2">
+                      <img
+                        src={scene.autoTile.imageUrl}
+                        alt={`${scene.name} 自动砖套装`}
+                        className={`max-h-full max-w-full object-contain ${
+                          isPixelStyle ? 'pixel-crisp' : ''
+                        }`}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Interactive $0 Auto-Tile Map Preview */}
+                  <div className="space-y-2 md:col-span-7">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-violet-200">
+                        {scene.autoTile.mode === 'platform_3tile'
+                          ? `实时平台拼接试玩（${platformLength} 格）`
+                          : '点击任意格子绘制/擦除陆地，实时验 9 宫格自动拼合'}
+                      </span>
+                      {scene.autoTile.mode === 'platform_3tile' && (
+                        <div className="inline-flex items-center gap-1.5 text-[10px] text-slate-300">
+                          <span>长度</span>
+                          <input
+                            type="range"
+                            min={3}
+                            max={7}
+                            value={platformLength}
+                            onChange={(e) => setPlatformLength(Number(e.target.value))}
+                            className="w-20 cursor-pointer accent-violet-400"
+                          />
+                          <span className="font-mono tabular-nums">{platformLength}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex min-h-[260px] items-center justify-center rounded-lg border border-slate-800 bg-[#0B111C] p-3">
+                      {scene.autoTile.mode === 'platform_3tile' ? (
+                        <div className="flex items-center justify-center">
+                          {Array.from({ length: platformLength }).map((_, idx) => {
+                            const posX =
+                              idx === 0 ? '0%' : idx === platformLength - 1 ? '100%' : '50%'
+                            return (
+                              <div
+                                key={idx}
+                                className={`h-16 w-16 shrink-0 ${isPixelStyle ? 'pixel-crisp' : ''}`}
+                                style={{
+                                  backgroundImage: `url("${scene.autoTile!.imageUrl}")`,
+                                  backgroundSize: '300% 100%',
+                                  backgroundPosition: `${posX} 0%`,
+                                  backgroundRepeat: 'no-repeat',
+                                }}
+                              />
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-5 gap-0 rounded border border-slate-800/80 bg-[#071525] p-2">
+                          {islandPreviewGrid.map((row, r) =>
+                            row.map((cell, c) => {
+                              const hasT = r > 0 && islandPreviewGrid[r - 1][c] === 1
+                              const hasB =
+                                r < islandPreviewGrid.length - 1 &&
+                                islandPreviewGrid[r + 1][c] === 1
+                              const hasL = c > 0 && islandPreviewGrid[r][c - 1] === 1
+                              const hasR = c < row.length - 1 && islandPreviewGrid[r][c + 1] === 1
+                              const srcCol = !hasL ? 0 : !hasR ? 2 : 1
+                              const srcRow = !hasT ? 0 : !hasB ? 2 : 1
+                              return (
+                                <button
+                                  key={`${r}-${c}`}
+                                  type="button"
+                                  aria-label={`地图格 ${r + 1}-${c + 1} (${cell ? '陆地' : '水面'})`}
+                                  onClick={() =>
+                                    setIslandPreviewGrid((prev) =>
+                                      prev.map((gr, ri) =>
+                                        ri === r
+                                          ? gr.map((val, ci) => (ci === c ? (val ? 0 : 1) : val))
+                                          : gr
+                                      )
+                                    )
+                                  }
+                                  className={`h-12 w-12 cursor-pointer transition-opacity hover:opacity-90 ${
+                                    cell === 0 ? 'border border-cyan-500/10 bg-cyan-950/25' : ''
+                                  } ${isPixelStyle ? 'pixel-crisp' : ''}`}
+                                  style={
+                                    cell === 1
+                                      ? {
+                                          backgroundImage: `url("${scene.autoTile!.imageUrl}")`,
+                                          backgroundSize: '300% 300%',
+                                          backgroundPosition: `${srcCol * 50}% ${srcRow * 50}%`,
+                                          backgroundRepeat: 'no-repeat',
+                                        }
+                                      : undefined
+                                  }
+                                />
+                              )
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>
+                    提示：导入 Godot 4 `TileSetAtlasSource` 或 Unity Tile Palette 时按{' '}
+                    {scene.autoTile.cols}×{scene.autoTile.rows} 等分切格即可直接刷地图。
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cols = scene.autoTile!.cols
+                        const rows = scene.autoTile!.rows
+                        const tres = `[gd_resource type="TileSet" load_steps=3 format=3]\n\n[ext_resource type="Texture2D" path="res://${scene.id}_auto_tile.png" id="1"]\n\n[sub_resource type="TileSetAtlasSource" id="TileSetAtlasSource_1"]\ntexture = ExtResource("1")\ntexture_region_size = Vector2i(64, 64)\n; Grid: ${cols} columns x ${rows} rows (${scene.autoTile!.mode})\n\n[resource]\ntile_size = Vector2i(64, 64)\nsources/0 = SubResource("TileSetAtlasSource_1")\n`
+                        const blob = new Blob([tres], { type: 'text/plain;charset=utf-8' })
+                        const url = URL.createObjectURL(blob)
+                        triggerUrlDownload(url, `${scene.id}_tileset.tres`)
+                        setTimeout(() => URL.revokeObjectURL(url), 1000)
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-violet-500/45 bg-violet-500/15 px-2.5 py-1 text-[11px] font-medium text-violet-100 hover:bg-violet-500/25"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      <span>导出 Godot TileSet (.tres)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        triggerUrlDownload(scene.autoTile!.imageUrl!, `${scene.id}_auto_tile.png`)
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-200 hover:border-violet-400/50"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      <span>下载自动砖 PNG</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex min-h-[380px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-6 text-center">
+                <Layers className="h-10 w-10 text-slate-600" aria-hidden="true" />
+                <p className="mt-2 text-xs font-medium text-slate-200">
+                  尚未生成 3×3 岛屿自动砖或 3 格横版平台
+                </p>
+                <p className="mt-1 max-w-md text-[11px] text-slate-500">
+                  在左侧「③ 自动砖块套装」一键生成后，可在这里免费点击拼装 5×4 岛屿或试拉横版平台长度，并导出 Godot TileSet。
                 </p>
               </div>
             )}

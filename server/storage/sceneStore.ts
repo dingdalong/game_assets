@@ -12,6 +12,8 @@ import path from 'node:path'
 import type {
   PerspectiveMode,
   SceneAspectRatio,
+  SceneAutoTileAsset,
+  SceneAutoTileMode,
   SceneDecompositionPlan,
   SceneLayerAsset,
   SceneLayerRole,
@@ -106,6 +108,12 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       ...scene,
       masterUrl: scene.masterFile ? `${base}/${scene.masterFile}?v=${ver}` : undefined,
       tileUrl: scene.tileFile ? `${base}/${scene.tileFile}?v=${ver}` : undefined,
+      autoTile: scene.autoTile
+        ? {
+            ...scene.autoTile,
+            imageUrl: scene.autoTile.file ? `${base}/${scene.autoTile.file}?v=${ver}` : undefined,
+          }
+        : scene.autoTile,
       recompositedUrl: scene.recompositedFile
         ? `${base}/${scene.recompositedFile}?v=${ver}`
         : undefined,
@@ -146,6 +154,16 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     } = scene
     return {
       ...rest,
+      autoTile: rest.autoTile
+        ? {
+            mode: rest.autoTile.mode,
+            prompt: rest.autoTile.prompt,
+            file: rest.autoTile.file,
+            cols: rest.autoTile.cols,
+            rows: rest.autoTile.rows,
+            updatedAt: rest.autoTile.updatedAt,
+          }
+        : rest.autoTile,
       relightMaps: rest.relightMaps
         ? {
             normalFile: rest.relightMaps.normalFile,
@@ -185,6 +203,19 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
         masterFile: parsed.masterFile ? String(parsed.masterFile) : undefined,
         tileFile: parsed.tileFile ? String(parsed.tileFile) : undefined,
         tileSeamMetrics: parsed.tileSeamMetrics ?? null,
+        autoTile:
+          parsed.autoTile && typeof parsed.autoTile === 'object' && parsed.autoTile.file
+            ? {
+                mode: parsed.autoTile.mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3',
+                prompt: String(parsed.autoTile.prompt || ''),
+                file: String(parsed.autoTile.file),
+                cols: Number(parsed.autoTile.cols) || 3,
+                rows:
+                  Number(parsed.autoTile.rows) ||
+                  (parsed.autoTile.mode === 'platform_3tile' ? 1 : 3),
+                updatedAt: String(parsed.autoTile.updatedAt || new Date().toISOString()),
+              }
+            : null,
         recompositedFile: parsed.recompositedFile ? String(parsed.recompositedFile) : undefined,
         diffHeatmapFile: parsed.diffHeatmapFile ? String(parsed.diffHeatmapFile) : undefined,
         partSegFile: parsed.partSegFile ? String(parsed.partSegFile) : undefined,
@@ -368,6 +399,36 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
       tilePrompt: meta?.tilePrompt ?? existing.tilePrompt,
       tileSeamMetrics:
         meta?.tileSeamMetrics !== undefined ? meta.tileSeamMetrics : existing.tileSeamMetrics,
+    })
+  }
+
+  const saveSceneAutoTile = (
+    id: string,
+    input: {
+      mode: SceneAutoTileMode
+      prompt: string
+      cols: number
+      rows: number
+      imageDataUrl: string
+    }
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const { dir } = getSceneDir(existing.id)
+    const rel = 'auto_tile.png'
+    recordAssetFileSnapshot(dir, rel, '更新自动砖块套装前自动留档')
+    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(input.imageDataUrl))
+    const autoTile: SceneAutoTileAsset = {
+      mode: input.mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3',
+      prompt: input.prompt.trim(),
+      file: rel,
+      cols: input.cols || 3,
+      rows: input.rows || (input.mode === 'platform_3tile' ? 1 : 3),
+      updatedAt: new Date().toISOString(),
+    }
+    return writeScene(dir, {
+      ...existing,
+      autoTile,
     })
   }
 
@@ -695,6 +756,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     deleteScene,
     saveSceneMaster,
     saveSceneTile,
+    saveSceneAutoTile,
     saveSceneLayers,
     saveSingleSceneLayer,
     saveSceneRecomposited,
@@ -719,6 +781,7 @@ export const updateScene = defaultStore.updateScene
 export const deleteScene = defaultStore.deleteScene
 export const saveSceneMaster = defaultStore.saveSceneMaster
 export const saveSceneTile = defaultStore.saveSceneTile
+export const saveSceneAutoTile = defaultStore.saveSceneAutoTile
 export const saveSceneLayers = defaultStore.saveSceneLayers
 export const saveSingleSceneLayer = defaultStore.saveSingleSceneLayer
 export const saveSceneRecomposited = defaultStore.saveSceneRecomposited

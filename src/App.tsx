@@ -26,6 +26,8 @@ import {
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
+  type CharacterVariantAsset,
+  type CharacterVariantKind,
   type ChromaKeyColor,
   type CostMetrics,
   type Direction8,
@@ -71,6 +73,7 @@ import {
   apiDeleteModularBody,
   apiDeleteModularComposite,
   apiDeleteModularPart,
+  apiDeleteCharacterVariant,
   apiDeleteProject,
   apiDeleteProjectHistory,
   apiDeleteStylePack,
@@ -80,6 +83,8 @@ import {
   apiEvaluateQA,
   apiExtractModularPart,
   apiExtractStyle,
+  apiForkCharacterVariant,
+  apiGenerateCharacterVariant,
   apiGenerateMaster,
   apiGenerateModularBody,
   apiGenerateModularPart,
@@ -316,6 +321,7 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null)
   const [activeProjectName, setActiveProjectName] = useState<string>(DEMO_PRESETS[0].bible.name)
   const [activeHistory, setActiveHistory] = useState<ProjectHistoryEntry[]>([])
+  const [activeVariants, setActiveVariants] = useState<CharacterVariantAsset[]>([])
   const [saveState, setSaveState] = useState<SaveIndicatorState>('demo')
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
   const [syncExportConfig, setSyncExportConfig] = useState<SyncExportConfig>({
@@ -480,6 +486,7 @@ export default function App() {
     handleGenerateSceneMaster,
     handleGenerateSceneTile,
     handleMendSceneTileSeam,
+    handleGenerateSceneAutoTile,
     handleDecomposeSceneLayers,
     handleRegenerateSceneLayer,
     handleRecomputeSceneAudit,
@@ -751,6 +758,7 @@ export default function App() {
       setActiveProjectId(manifest.id)
       setActiveProjectName(manifest.name)
       setActiveHistory(manifest.history || [])
+      setActiveVariants(manifest.variants || [])
       setLastSavedAt(manifest.updatedAt)
       setSaveState('saved')
       setLastSyncResult(null)
@@ -1005,6 +1013,7 @@ export default function App() {
     setActiveProjectId(null)
     setActiveProjectName(preset.bible.name)
     setActiveHistory([])
+    setActiveVariants([])
     setSaveState('demo')
     setLastSavedAt(null)
     setLastSyncResult(null)
@@ -1748,6 +1757,7 @@ export default function App() {
         setActiveProjectId(latest.id)
         setActiveProjectName(latest.name)
         setActiveHistory(latest.history)
+        setActiveVariants(latest.variants || [])
         setLastSavedAt(latest.updatedAt)
         setSaveState('saved')
         setActivePresetId('')
@@ -1767,6 +1777,7 @@ export default function App() {
 
   const applySavedManifestMeta = (manifest: ProjectManifest) => {
     setActiveHistory(manifest.history || [])
+    if (manifest.variants) setActiveVariants(manifest.variants)
     setLastSavedAt(manifest.updatedAt)
     setSaveState('saved')
     void refreshSavedProjects()
@@ -1960,6 +1971,7 @@ export default function App() {
         } else {
           setActiveProjectId(null)
           setActiveHistory([])
+          setActiveVariants([])
           setSaveState('demo')
           await loadDemoCharacter(
             DEMO_PRESETS[0].id,
@@ -2650,6 +2662,98 @@ export default function App() {
         detail: msg,
         durationMs: Date.now() - startedAt,
       })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  // --- Step 1C: VN Facial Expressions (head-locked 0-drift) & Faction Palette Swaps ---
+  const handleGenerateCharacterVariant = async (params: {
+    kind: CharacterVariantKind
+    label: string
+    prompt: string
+  }) => {
+    if (!rawMasterDataUrl) return
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel(
+      params.kind === 'palette_swap'
+        ? `Nano Banana 3 正在生成阵营换皮「${params.label}」...`
+        : `Nano Banana 3 正在生成表情差分「${params.label}」（锁定身体 0 漂移）...`
+    )
+    const startedAt = Date.now()
+    try {
+      const projId = await ensurePersistentProject()
+      if (!projId) {
+        throw new Error('请先保存当前角色项目再生成表情或阵营换皮。')
+      }
+      const res = await apiGenerateCharacterVariant(projId, {
+        kind: params.kind,
+        label: params.label,
+        prompt: params.prompt,
+        masterDataUrl: rawMasterDataUrl,
+        models,
+      })
+      setActiveVariants(res.project.variants || [])
+      setLastSavedAt(res.project.updatedAt)
+      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
+      void refreshSavedProjects()
+      notify({
+        level: 'success',
+        title:
+          params.kind === 'palette_swap'
+            ? `已生成阵营换皮「${res.variant.label}」`
+            : `已生成表情差分「${res.variant.label}」`,
+        detail:
+          params.kind === 'palette_swap'
+            ? '可直接下载或点「一键派生为独立新角色」单独生成 8 向动画。'
+            : '上半部头脸已按硬遮罩精准替换，身体与武器像素 100% 锁定不变暗。',
+        durationMs: Date.now() - startedAt,
+        costUsd: res.estimatedCostUsd,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '生成角色变体失败', detail: msg })
+    } finally {
+      setBusy(false)
+      setBusyLabel('')
+    }
+  }
+
+  const handleDeleteCharacterVariant = async (variantId: string) => {
+    const projId = activeProjectIdRef.current
+    if (!projId) return
+    try {
+      const updated = await apiDeleteCharacterVariant(projId, variantId)
+      setActiveVariants(updated.variants || [])
+      setLastSavedAt(updated.updatedAt)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleForkCharacterVariant = async (variantId: string, newName?: string) => {
+    const projId = activeProjectIdRef.current
+    if (!projId) return
+    setErrorBanner(null)
+    setBusy(true)
+    setBusyLabel('正在从换皮变体派生独立新角色项目...')
+    try {
+      const forked = await apiForkCharacterVariant(projId, variantId, newName)
+      await hydrateProjectFromManifest(forked)
+      void refreshSavedProjects()
+      notify({
+        level: 'success',
+        title: `已派生新角色「${forked.name}」`,
+        detail: '已切换至新角色定妆页，可直接生成专属 8 向锚点与动作序列。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '派生新角色失败', detail: msg })
     } finally {
       setBusy(false)
       setBusyLabel('')
@@ -4927,6 +5031,7 @@ export default function App() {
               onGenerateMaster={handleGenerateSceneMaster}
               onGenerateTile={handleGenerateSceneTile}
               onMendTileSeam={handleMendSceneTileSeam}
+              onGenerateAutoTile={handleGenerateSceneAutoTile}
               onDecomposeLayers={handleDecomposeSceneLayers}
               onRegenerateLayer={handleRegenerateSceneLayer}
               onRecomputeAudit={handleRecomputeSceneAudit}
@@ -5086,6 +5191,10 @@ export default function App() {
             masterEntryAudit={masterEntryAudit}
             masterAuditBusy={masterAuditBusy}
             onAuditMasterEntry={handleAuditMasterEntry}
+            characterVariants={activeVariants}
+            onGenerateCharacterVariant={handleGenerateCharacterVariant}
+            onDeleteCharacterVariant={handleDeleteCharacterVariant}
+            onForkCharacterVariant={handleForkCharacterVariant}
             chromaHex={chromaHex}
             imageSize={models.imageSize}
             onImageSizeChange={handleImageSizeChange}

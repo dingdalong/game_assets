@@ -21,6 +21,8 @@ import {
   Wand2,
 } from 'lucide-react'
 import {
+  CHARACTER_EXPRESSION_PRESETS,
+  CHARACTER_PALETTE_SWAP_PRESETS,
   CHARACTER_SCALE_CLASS_OPTIONS,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
@@ -39,6 +41,8 @@ import {
   type CharacterBible,
   type CharacterConfig,
   type CharacterScaleClass,
+  type CharacterVariantAsset,
+  type CharacterVariantKind,
   type ChromaKeyColor,
   type GeminiImageSize,
   type MasterEntryAuditReport,
@@ -103,6 +107,14 @@ interface ConceptStageProps {
   masterEntryAudit?: MasterEntryAuditReport | null
   masterAuditBusy?: boolean
   onAuditMasterEntry?: () => Promise<void>
+  characterVariants?: CharacterVariantAsset[]
+  onGenerateCharacterVariant?: (params: {
+    kind: CharacterVariantKind
+    label: string
+    prompt: string
+  }) => Promise<void>
+  onDeleteCharacterVariant?: (variantId: string) => Promise<void>
+  onForkCharacterVariant?: (variantId: string, newName?: string) => Promise<void>
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -165,6 +177,10 @@ export function ConceptStage({
   masterEntryAudit = null,
   masterAuditBusy = false,
   onAuditMasterEntry,
+  characterVariants = [],
+  onGenerateCharacterVariant,
+  onDeleteCharacterVariant,
+  onForkCharacterVariant,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
@@ -175,6 +191,10 @@ export function ConceptStage({
   const [editPrompt, setEditPrompt] = useState('')
   const [overlayOpen, setOverlayOpen] = useState(false)
   const [overlayPayload, setOverlayPayload] = useState<CanvasOverlayExport | null>(null)
+  const [variantsOpen, setVariantsOpen] = useState(false)
+  const [variantTab, setVariantTab] = useState<CharacterVariantKind>('expression')
+  const [variantLabelInput, setVariantLabelInput] = useState('')
+  const [variantPromptInput, setVariantPromptInput] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const activeHeightScale =
@@ -1683,6 +1703,218 @@ export function ConceptStage({
                       maxHeightClass="max-h-[280px]"
                       onChange={setOverlayPayload}
                     />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Stage 5: Collapsible VN Facial Expressions (head-locked 0-drift) & Faction Palette Swaps */}
+          {rawMasterDataUrl && onGenerateCharacterVariant && (
+            <div className="mt-3 rounded-lg border border-slate-800/90 bg-[#0D111A]">
+              <button
+                type="button"
+                aria-expanded={variantsOpen}
+                onClick={() => setVariantsOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-900/70"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Palette className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                  <span>立绘表情差分 & 阵营换色换皮</span>
+                  {characterVariants.length > 0 && (
+                    <span className="rounded bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      {characterVariants.length}
+                    </span>
+                  )}
+                </span>
+                <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+                  <span>锁身体 0 漂移 · 一键派生 NPC 皮肤</span>
+                  {variantsOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+
+              {variantsOpen && (
+                <div className="space-y-3 border-t border-slate-800/80 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        aria-pressed={variantTab === 'expression'}
+                        onClick={() => setVariantTab('expression')}
+                        className={`cursor-pointer rounded px-2.5 py-1 font-medium ${
+                          variantTab === 'expression'
+                            ? 'bg-amber-500/20 text-amber-100'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        表情差分（锁身体）
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={variantTab === 'palette_swap'}
+                        onClick={() => setVariantTab('palette_swap')}
+                        className={`cursor-pointer rounded px-2.5 py-1 font-medium ${
+                          variantTab === 'palette_swap'
+                            ? 'bg-violet-500/20 text-violet-100'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        阵营换色换皮
+                      </button>
+                    </div>
+                    <span className="text-[10px] text-slate-500">
+                      {variantTab === 'expression'
+                        ? '自动上半部头脸硬遮罩，服装/武器像素 100% 锁定不变暗'
+                        : '保持 100% 相同剪影与姿势，仅换全套阵营配色'}
+                    </span>
+                  </div>
+
+                  {/* Quick Preset Pills */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {(variantTab === 'expression'
+                      ? CHARACTER_EXPRESSION_PRESETS
+                      : CHARACTER_PALETTE_SWAP_PRESETS
+                    ).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={busy || demoMode}
+                        onClick={() => {
+                          setVariantLabelInput(preset.label)
+                          setVariantPromptInput(preset.prompt)
+                          void onGenerateCharacterVariant({
+                            kind: preset.kind,
+                            label: preset.label,
+                            prompt: preset.prompt,
+                          })
+                        }}
+                        title={`一键生成「${preset.label}」(${singleImageCostLabel})`}
+                        className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          variantTab === 'expression'
+                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-100 hover:bg-amber-500/22'
+                            : 'border-violet-500/35 bg-violet-500/10 text-violet-100 hover:bg-violet-500/22'
+                        }`}
+                      >
+                        + {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Custom Variant Input Row */}
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      aria-label="自定义变体名称"
+                      value={variantLabelInput}
+                      onChange={(e) => setVariantLabelInput(e.target.value)}
+                      placeholder={variantTab === 'expression' ? '名称（如：冷笑）' : '名称（如：沙漠金）'}
+                      disabled={busy || demoMode}
+                      className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-400 sm:w-32"
+                    />
+                    <input
+                      type="text"
+                      aria-label="自定义变体描述"
+                      value={variantPromptInput}
+                      onChange={(e) => setVariantPromptInput(e.target.value)}
+                      placeholder={
+                        variantTab === 'expression'
+                          ? '自定义表情细节（如：嘴角微微上扬、眼神坚毅带泪光）'
+                          : '自定义阵营配色（如：圣洁白金铠甲配猩红披风与宝石蓝点缀）'
+                      }
+                      disabled={busy || demoMode}
+                      className="flex-1 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || demoMode || !variantPromptInput.trim()}
+                      onClick={() =>
+                        void onGenerateCharacterVariant({
+                          kind: variantTab,
+                          label:
+                            variantLabelInput.trim() ||
+                            (variantTab === 'expression' ? '自定义表情' : '自定义换皮'),
+                          prompt: variantPromptInput.trim(),
+                        })
+                      }
+                      className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>生成 ({singleImageCostLabel})</span>
+                    </button>
+                  </div>
+
+                  {/* Saved Variants Gallery */}
+                  {characterVariants.length > 0 && (
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                      {characterVariants.map((v) => (
+                        <div
+                          key={v.id}
+                          className="group flex flex-col gap-1.5 rounded-lg border border-slate-800 bg-[#111622] p-2"
+                        >
+                          <div className="relative flex aspect-square items-center justify-center overflow-hidden rounded border border-slate-800/80 pixel-checker p-1">
+                            {v.imageUrl && (
+                              <img
+                                src={v.imageUrl}
+                                alt={v.label}
+                                className={`max-h-full max-w-full object-contain ${
+                                  !smooth ? 'pixel-crisp' : ''
+                                }`}
+                              />
+                            )}
+                            <span
+                              className={`absolute top-1 left-1 rounded px-1 py-0.5 text-[9px] font-semibold ${
+                                v.kind === 'palette_swap'
+                                  ? 'bg-violet-500/85 text-white'
+                                  : 'bg-amber-500/85 text-slate-950'
+                              }`}
+                            >
+                              {v.kind === 'palette_swap' ? '换皮' : '表情'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate text-[11px] font-medium text-slate-200">
+                              {v.label}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {v.imageUrl && (
+                                <a
+                                  href={v.imageUrl}
+                                  download={`${activeProjectId || 'hero'}_${v.id}.png`}
+                                  title="下载此差分 PNG"
+                                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-cyan-200"
+                                >
+                                  <Download className="h-3 w-3" aria-hidden="true" />
+                                </a>
+                              )}
+                              {onDeleteCharacterVariant && (
+                                <button
+                                  type="button"
+                                  aria-label={`删除变体 ${v.label}`}
+                                  onClick={() => void onDeleteCharacterVariant(v.id)}
+                                  className="cursor-pointer rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                                >
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {v.kind === 'palette_swap' && onForkCharacterVariant && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void onForkCharacterVariant(v.id)}
+                              className="w-full cursor-pointer rounded border border-violet-500/40 bg-violet-500/12 px-2 py-1 text-[10px] font-medium text-violet-100 transition-colors hover:bg-violet-500/25 disabled:opacity-45"
+                            >
+                              一键派生为独立新角色 →
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}

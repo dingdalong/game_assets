@@ -13,6 +13,8 @@ import { calibrateSpritesWithGemini } from '../services/spriteCalibrator.js'
 import {
   editMasterConcept,
   editSingleDirectionAnchor,
+  generateCharacterExpressionVariant,
+  generateCharacterPaletteSwap,
   generateMasterConcept,
   generateSingleDirectionAnchor,
   generateTurnaroundSheet,
@@ -32,7 +34,9 @@ import {
   createProject,
   deleteHistorySnapshot,
   deleteProject,
+  deleteProjectVariant,
   duplicateProject,
+  forkVariantToProject,
   listProjects,
   loadProject,
   resolveProjectAssetFile,
@@ -42,6 +46,7 @@ import {
   saveProjectMaster,
   saveProjectOverride,
   saveProjectTurnaround,
+  saveProjectVariant,
   updateProjectMetadata,
   updateStudioConfig,
   type ProjectMetadataPatch,
@@ -51,6 +56,7 @@ import type {
   CalibrateSpritesRequest,
   CharacterBible,
   CharacterConfig,
+  CharacterVariantKind,
   ChromaKeyColor,
   Direction8,
   ModelSettings,
@@ -810,6 +816,118 @@ export function createCharacterRouter(): Router {
   router.delete('/api/projects/:id/history/:snapshotId', (req, res) => {
     try {
       const project = deleteHistorySnapshot(req.params.id, req.params.snapshotId)
+      res.json({ project })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  // Character Portrait Variants: VN Facial Expressions (head-locked 0-drift) & Faction Palette Swaps
+  router.post('/api/projects/:id/variants/generate', async (req, res) => {
+    const startedAt = logApiStart(
+      'POST /api/projects/:id/variants/generate',
+      `id=${req.params.id}, kind=${String(req.body?.kind || 'expression')}`
+    )
+    try {
+      const project = loadProject(req.params.id)
+      if (!project) {
+        res.status(404).json({ error: '角色资产不存在' })
+        return
+      }
+      const {
+        kind = 'expression',
+        label,
+        prompt,
+        masterDataUrl,
+        headRatio,
+        models,
+      } = (req.body || {}) as {
+        kind?: CharacterVariantKind
+        label?: string
+        prompt?: string
+        masterDataUrl?: string
+        headRatio?: number
+        models?: Partial<ModelSettings>
+      }
+      const cleanPrompt = (prompt || '').trim()
+      if (!cleanPrompt) {
+        res.status(400).json({ error: '请先选择或输入表情差分或阵营换色描述。' })
+        return
+      }
+      let resolvedMaster = masterDataUrl || ''
+      if (!resolvedMaster) {
+        const masterFile = resolveProjectAssetFile(project.id, 'master.png')
+        if (masterFile) {
+          resolvedMaster = `data:image/png;base64,${fs.readFileSync(masterFile.absPath).toString('base64')}`
+        }
+      }
+      if (!resolvedMaster) {
+        res.status(400).json({ error: '请先生成并保存正面定妆图，再生成表情或阵营换皮变体。' })
+        return
+      }
+
+      const safeKind: CharacterVariantKind =
+        kind === 'palette_swap' ? 'palette_swap' : 'expression'
+      const cleanLabel =
+        (label || '').trim() || (safeKind === 'palette_swap' ? '阵营换皮' : '表情差分')
+      const settings = { ...getModelSettings(), ...(models || {}) }
+      const isPixelStyle = project.config?.sourceRenderMode !== 'hd_2d_art'
+
+      const generated =
+        safeKind === 'palette_swap'
+          ? await generateCharacterPaletteSwap({
+              masterDataUrl: resolvedMaster,
+              paletteLabel: cleanLabel,
+              palettePrompt: cleanPrompt,
+              bible: project.bible,
+              settings,
+            })
+          : await generateCharacterExpressionVariant({
+              masterDataUrl: resolvedMaster,
+              expressionLabel: cleanLabel,
+              expressionPrompt: cleanPrompt,
+              bible: project.bible,
+              settings,
+              isPixelStyle,
+              headRatio,
+            })
+
+      const saved = saveProjectVariant(project.id, {
+        kind: safeKind,
+        label: cleanLabel,
+        prompt: cleanPrompt,
+        imageDataUrl: generated.imageDataUrl,
+      })
+
+      logApiDone(
+        'POST /api/projects/:id/variants/generate',
+        startedAt,
+        `variant=${saved.variant.id}, kind=${safeKind}, cost=$${generated.estimatedCostUsd}`
+      )
+      res.json({
+        project: saved.project,
+        variant: saved.variant,
+        estimatedCostUsd: generated.estimatedCostUsd,
+      })
+    } catch (err) {
+      const error = logApiError('POST /api/projects/:id/variants/generate', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.delete('/api/projects/:id/variants/:variantId', (req, res) => {
+    try {
+      const project = deleteProjectVariant(req.params.id, req.params.variantId)
+      res.json({ project })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/projects/:id/variants/:variantId/fork', (req, res) => {
+    try {
+      const { name } = (req.body || {}) as { name?: string }
+      const project = forkVariantToProject(req.params.id, req.params.variantId, name)
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })

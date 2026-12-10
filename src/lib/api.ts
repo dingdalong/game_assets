@@ -10,6 +10,8 @@ import type {
   CharacterBible,
   CharacterCalibrationMap,
   CharacterConfig,
+  CharacterVariantAsset,
+  CharacterVariantKind,
   ChromaKeyColor,
   CrossAssetStyleAudit,
   Direction8,
@@ -39,6 +41,7 @@ import type {
   QAFrameReport,
   SavedProjectSummary,
   SceneAspectRatio,
+  SceneAutoTileMode,
   SceneDecomposeResult,
   SceneLayerAsset,
   SceneProject,
@@ -378,6 +381,51 @@ export async function apiDuplicateProject(id: string, name?: string): Promise<Pr
 
 export async function apiDeleteProject(id: string): Promise<void> {
   await requestJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, 'DELETE')
+}
+
+export async function apiGenerateCharacterVariant(
+  projectId: string,
+  params: {
+    kind: CharacterVariantKind
+    label?: string
+    prompt: string
+    masterDataUrl?: string
+    headRatio?: number
+    models?: Partial<ModelSettings>
+  }
+): Promise<{
+  project: ProjectManifest
+  variant: CharacterVariantAsset
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    project: ProjectManifest
+    variant: CharacterVariantAsset
+    estimatedCostUsd: number
+  }>(`/api/projects/${encodeURIComponent(projectId)}/variants/generate`, params)
+}
+
+export async function apiDeleteCharacterVariant(
+  projectId: string,
+  variantId: string
+): Promise<ProjectManifest> {
+  const data = await requestJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(projectId)}/variants/${encodeURIComponent(variantId)}`,
+    'DELETE'
+  )
+  return data.project
+}
+
+export async function apiForkCharacterVariant(
+  projectId: string,
+  variantId: string,
+  name?: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(projectId)}/variants/${encodeURIComponent(variantId)}/fork`,
+    { name }
+  )
+  return data.project
 }
 
 export async function apiSaveProjectMaster(
@@ -863,6 +911,28 @@ export async function apiMendSceneTileSeam(
   }>(`/api/scenes/${encodeURIComponent(id)}/mend-tile-seam`, params || {})
 }
 
+export async function apiGenerateSceneAutoTile(
+  id: string,
+  params: {
+    mode: SceneAutoTileMode
+    prompt?: string
+    stylePackId?: string | null
+    fallbackStyle?: PixelArtStyle
+    imageSize?: GeminiImageSize
+    matchMasterScene?: boolean
+  }
+): Promise<{
+  scene: SceneProject
+  aligned?: boolean
+  estimatedCostUsd: number
+}> {
+  return postJson<{
+    scene: SceneProject
+    aligned?: boolean
+    estimatedCostUsd: number
+  }>(`/api/scenes/${encodeURIComponent(id)}/generate-auto-tile`, params)
+}
+
 export async function apiDecomposeSceneLayers(
   id: string,
   params: {
@@ -998,6 +1068,7 @@ export async function apiGeneratePropIcon(params: {
   framing?: SkillIconFraming
   rarityHint?: PropRarityTier
   worldHeightRatio?: number
+  frameCount?: number
   prompt: string
   paletteNote?: string
   stylePackId?: string | null

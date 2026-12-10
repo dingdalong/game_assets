@@ -8,6 +8,7 @@ import {
   extractScenePropsBatchSheet,
   extractSingleSceneLayer,
   generateMasterScene,
+  generateSceneAutoTile,
   generateSeamlessGroundTile,
   mendSeamlessTileSeam,
 } from '../services/sceneDirector.js'
@@ -34,6 +35,7 @@ import {
   saveSceneRecomposited,
   saveSceneRelightMaps,
   saveSceneTile,
+  saveSceneAutoTile,
   saveSingleSceneLayer,
   updateScene,
   type UpdateScenePatch,
@@ -45,6 +47,7 @@ import type {
   PerspectiveMode,
   PixelArtStyle,
   SceneAspectRatio,
+  SceneAutoTileMode,
   SceneLayerPlanItem,
   SceneProject,
 } from '../../shared/types.js'
@@ -384,6 +387,80 @@ export function createSceneRouter(): Router {
       })
     } catch (err) {
       const error = logApiError('POST /api/scenes/:id/mend-tile-seam', startedAt, err)
+      res.status(500).json({ error })
+    }
+  })
+
+  router.post('/api/scenes/:id/generate-auto-tile', async (req, res) => {
+    const startedAt = logApiStart('POST /api/scenes/:id/generate-auto-tile', `id=${req.params.id}`)
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const {
+        mode = 'island_3x3',
+        prompt,
+        stylePackId,
+        imageSize,
+        matchMasterScene = true,
+        fallbackStyle,
+      } = (req.body || {}) as {
+        mode?: SceneAutoTileMode
+        prompt?: string
+        stylePackId?: string | null
+        imageSize?: GeminiImageSize
+        matchMasterScene?: boolean
+        fallbackStyle?: PixelArtStyle
+      }
+      const safeMode: SceneAutoTileMode =
+        mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3'
+      const finalPrompt = (prompt ?? scene.tilePrompt ?? scene.masterPrompt ?? '').trim()
+      if (!finalPrompt) {
+        res.status(400).json({ error: '请输入自动砖块或横版平台的地形材质描述。' })
+        return
+      }
+      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
+      const pack = packId ? loadStylePack(packId) : null
+      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
+      const masterUrl =
+        matchMasterScene && scene.masterFile
+          ? readSceneAssetDataUrl(scene.id, scene.masterFile)
+          : null
+      const size = imageSize || getModelSettings().imageSize || '1K'
+
+      const result = await generateSceneAutoTile({
+        prompt: finalPrompt,
+        mode: safeMode,
+        stylePack: pack,
+        styleAnchorDataUrl: anchorUrl,
+        masterSceneDataUrl: masterUrl,
+        fallbackStyle,
+        fallbackPerspective: scene.perspective,
+        imageSize: size,
+      })
+
+      const updated = saveSceneAutoTile(scene.id, {
+        mode: safeMode,
+        prompt: finalPrompt,
+        cols: result.cols,
+        rows: result.rows,
+        imageDataUrl: result.imageDataUrl,
+      })
+
+      logApiDone(
+        'POST /api/scenes/:id/generate-auto-tile',
+        startedAt,
+        `mode=${safeMode}, grid=${result.cols}x${result.rows}, aligned=${Boolean(result.aligned)}, cost=$${result.estimatedCostUsd}`
+      )
+      res.json({
+        scene: updated,
+        aligned: result.aligned,
+        estimatedCostUsd: result.estimatedCostUsd,
+      })
+    } catch (err) {
+      const error = logApiError('POST /api/scenes/:id/generate-auto-tile', startedAt, err)
       res.status(500).json({ error })
     }
   })

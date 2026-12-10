@@ -16,6 +16,8 @@ import {
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
+  type CharacterVariantAsset,
+  type CharacterVariantKind,
   type ChromaKeyColor,
   type Direction8,
   type FrameOffset,
@@ -186,6 +188,15 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
   const manifestPathFor = (dir: string) => path.join(dir, 'character.json')
 
+  const hydrateManifestVariants = (manifest: ProjectManifest): ProjectManifest => {
+    const ver = encodeURIComponent(manifest.updatedAt)
+    const variants = (manifest.variants || []).map((v) => ({
+      ...v,
+      imageUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/${v.file}?v=${ver}`,
+    }))
+    return { ...manifest, variants }
+  }
+
   const readManifestFromDir = (dir: string): ProjectManifest | null => {
     const mPath = manifestPathFor(dir)
     if (!fs.existsSync(mPath)) return null
@@ -193,7 +204,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<ProjectManifest>
       if (!parsed || typeof parsed !== 'object') return null
       const id = sanitizeId(String(parsed.id || path.basename(dir)))
-      return {
+      const loaded: ProjectManifest = {
         version: 2,
         id,
         name: String(parsed.name || parsed.bible?.name || '未命名角色'),
@@ -216,11 +227,13 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
             }
           : createEmptyCalibrationMap(),
         assets: parsed.assets || emptyAssetIndex(),
+        variants: Array.isArray(parsed.variants) ? parsed.variants : [],
         history: Array.isArray(parsed.history) ? parsed.history : [],
         lastQaReport: parsed.lastQaReport ?? null,
         lastSyncedAt: parsed.lastSyncedAt,
         lastSyncedDir: parsed.lastSyncedDir,
       }
+      return hydrateManifestVariants(loaded)
     } catch (err) {
       console.error(`[projectStore] Failed to parse manifest at ${mPath}:`, err)
       return null
@@ -229,8 +242,12 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
   const writeManifestToDir = (dir: string, manifest: ProjectManifest): ProjectManifest => {
     manifest.updatedAt = new Date().toISOString()
-    atomicWriteFile(manifestPathFor(dir), `${JSON.stringify(manifest, null, 2)}\n`)
-    return manifest
+    const clean: ProjectManifest = {
+      ...manifest,
+      variants: (manifest.variants || []).map(({ imageUrl: _iu, ...rest }) => rest),
+    }
+    atomicWriteFile(manifestPathFor(dir), `${JSON.stringify(clean, null, 2)}\n`)
+    return hydrateManifestVariants(clean)
   }
 
   const toSummary = (dir: string, m: ProjectManifest): SavedProjectSummary => {
@@ -788,6 +805,112 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     return writeManifestToDir(dir, manifest)
   }
 
+  // --- Character Portrait Variants (VN Expressions & Faction Palette Swaps) ---
+
+  const saveProjectVariant = (
+    id: string,
+    params: {
+      kind: CharacterVariantKind
+      label: string
+      prompt: string
+      imageDataUrl: string
+    }
+  ): { project: ProjectManifest; variant: CharacterVariantAsset } => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+
+    const varId = sanitizeId(
+      `${params.kind === 'palette_swap' ? 'skin' : 'expr'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      'var'
+    )
+    const rel = `variants/${varId}.png`
+    const absPath = assertInsideDir(dir, path.join(dir, rel))
+    atomicWriteFile(absPath, decodeDataUrlOrBase64(params.imageDataUrl))
+
+    const entry: CharacterVariantAsset = {
+      id: varId,
+      kind: params.kind === 'palette_swap' ? 'palette_swap' : 'expression',
+      label: params.label.trim() || (params.kind === 'palette_swap' ? '阵营换皮' : '表情差分'),
+      prompt: params.prompt.trim(),
+      file: rel,
+      createdAt: new Date().toISOString(),
+    }
+    manifest.variants = [entry, ...(manifest.variants || [])]
+    const saved = writeManifestToDir(dir, manifest)
+    const hydrated = (saved.variants || []).find((v) => v.id === varId) || entry
+    return { project: saved, variant: hydrated }
+  }
+
+  const deleteProjectVariant = (id: string, variantId: string): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+
+    const target = (manifest.variants || []).find((v) => v.id === variantId)
+    if (target) {
+      try {
+        const absPath = assertInsideDir(dir, path.join(dir, target.file))
+        if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true })
+      } catch {
+        // ignore missing file
+      }
+    }
+    manifest.variants = (manifest.variants || []).filter((v) => v.id !== variantId)
+    return writeManifestToDir(dir, manifest)
+  }
+
+  const forkVariantToProject = (
+    id: string,
+    variantId: string,
+    newName?: string
+  ): ProjectManifest => {
+    const { dir: srcDir } = getProjectDir(id)
+    const srcManifest = readManifestFromDir(srcDir)
+    if (!srcManifest) throw new Error(`角色项目 "${id}" 不存在。`)
+
+    const target = (srcManifest.variants || []).find((v) => v.id === variantId)
+    if (!target) throw new Error(`未找到角色变体：${variantId}`)
+    const variantPath = assertInsideDir(srcDir, path.join(srcDir, target.file))
+    if (!fs.existsSync(variantPath)) {
+      throw new Error('角色变体图片文件缺失，无法派生新角色项目。')
+    }
+
+    const derivedName = newName?.trim() || `${srcManifest.name} · ${target.label}`
+    const created = createProject({
+      id: sanitizeId(`${srcManifest.id}_${target.id}`),
+      name: derivedName,
+      tags: Array.from(new Set([...(srcManifest.tags || []), target.label])),
+      config: {
+        ...srcManifest.config,
+        prompt: `${srcManifest.config.prompt} (${target.label}: ${target.prompt})`.trim(),
+      },
+      bible: srcManifest.bible
+        ? {
+            ...srcManifest.bible,
+            name: derivedName,
+          }
+        : null,
+      chromaHex: srcManifest.chromaHex,
+      processConfig: srcManifest.processConfig,
+      pinnedActions: srcManifest.pinnedActions,
+      actionFps: srcManifest.actionFps,
+    })
+
+    const variantDataUrl = `data:image/png;base64,${fs.readFileSync(variantPath).toString('base64')}`
+    saveProjectMaster(created.id, {
+      imageDataUrl: variantDataUrl,
+      previewDataUrl: variantDataUrl,
+      label: `派生自 ${srcManifest.name} (${target.label})`,
+      skipHistory: true,
+    })
+    return saveProjectAnchor(created.id, {
+      direction: 'S',
+      imageDataUrl: variantDataUrl,
+      skipHistory: true,
+    })
+  }
+
   // --- History Restore & Delete ---
 
   const restoreHistorySnapshot = (id: string, snapshotId: string): ProjectManifest => {
@@ -1020,6 +1143,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     saveProjectAnchor,
     saveProjectActionDir,
     saveProjectOverride,
+    saveProjectVariant,
+    deleteProjectVariant,
+    forkVariantToProject,
     createManualMasterSnapshot,
     restoreHistorySnapshot,
     deleteHistorySnapshot,
@@ -1046,6 +1172,9 @@ export const saveProjectTurnaround = defaultStore.saveProjectTurnaround
 export const saveProjectAnchor = defaultStore.saveProjectAnchor
 export const saveProjectActionDir = defaultStore.saveProjectActionDir
 export const saveProjectOverride = defaultStore.saveProjectOverride
+export const saveProjectVariant = defaultStore.saveProjectVariant
+export const deleteProjectVariant = defaultStore.deleteProjectVariant
+export const forkVariantToProject = defaultStore.forkVariantToProject
 export const createManualMasterSnapshot = defaultStore.createManualMasterSnapshot
 export const restoreHistorySnapshot = defaultStore.restoreHistorySnapshot
 export const deleteHistorySnapshot = defaultStore.deleteHistorySnapshot
