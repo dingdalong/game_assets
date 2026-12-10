@@ -20,6 +20,7 @@ import {
   type StylePackSummary,
   type StyleTechSpecs,
 } from '../../shared/types.js'
+import { recordAssetFileSnapshot } from './historyUtils.js'
 
 const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
 
@@ -293,6 +294,7 @@ export function createStylePackStore(rootDir = DEFAULT_STYLES_DIR) {
 
     const relFile = `benchmarks/${slot}.png`
     const absPath = path.join(dir, relFile)
+    recordAssetFileSnapshot(dir, relFile, '重刷风格试样前自动留档')
     atomicWriteFile(absPath, decodeDataUrlOrBase64(imageDataUrl))
     pack.benchmarks[slot] = {
       slot,

@@ -549,6 +549,21 @@ export interface SyncExportConfig {
   createSubfolder: boolean
 }
 
+export interface UiHudThemeBinding {
+  panelId: string | null
+  buttonId: string | null
+  barFrameId: string | null
+  slotFrameId: string | null
+}
+
+/** Per-StylePack isolated workspace profile so multi-game projects never overwrite each other's LUT, rig, HUD, or audit. */
+export interface StylePackWorkspaceProfile {
+  colorGrade?: ColorGradeConfig
+  paperDollRig?: PaperDollRigConfig
+  uiHudBinding?: UiHudThemeBinding
+  lastBundleAudit?: CrossAssetStyleAudit | null
+}
+
 export interface StudioWorkspaceConfig {
   defaultSyncExport: SyncExportConfig
   lastOpenedProjectId?: string | null
@@ -556,7 +571,10 @@ export interface StudioWorkspaceConfig {
   lastOpenedSceneId?: string | null
   globalColorGrade?: ColorGradeConfig
   paperDollRig?: PaperDollRigConfig
+  uiHudBinding?: UiHudThemeBinding
   lastBundleAudit?: CrossAssetStyleAudit | null
+  /** Keyed by StylePack ID (or `'__all__'` for mixed-style workspace) */
+  styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
 
 export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
@@ -610,6 +628,7 @@ export interface ProjectManifest {
   actionOffsets: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
   assets: ProjectAssetIndex
   history: ProjectHistoryEntry[]
+  lastQaReport?: QAFrameReport | null
   lastSyncedAt?: string
   lastSyncedDir?: string
 }
@@ -1304,6 +1323,31 @@ export interface ModularFusionAudit {
   suggestions: string[]
 }
 
+export interface AssetHistorySnapshot {
+  id: string
+  targetFile: string
+  label: string
+  createdAt: string
+}
+
+export interface ModularCompositeRecord {
+  version: 1
+  id: string
+  name: string
+  mode: ModularComposeMode
+  stylePackId: string | null
+  imageFile: string
+  imageUrl?: string
+  interactionId: string
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  recipe: ModularRecipe
+  audit: ModularFusionAudit | null
+  linkedProjectId?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
 export interface ModularComposeResult {
   imageDataUrl: string
   interactionId: string
@@ -1312,6 +1356,8 @@ export interface ModularComposeResult {
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
   estimatedCostUsd: number
+  /** Automatically persisted composite record in `modular/composites/<id>/` so paid fusions are never lost */
+  composite?: ModularCompositeRecord
 }
 
 // --- Phase 3: Scene Workshop (Master Scene -> Nano Banana 3 Layer Decomposition + Seamless Tiles + In-Scene Playtest) ---
@@ -2038,17 +2084,35 @@ export type UpscalableAssetKind =
   | 'character_master'
   | 'modular_body'
   | 'modular_part'
+  | 'modular_composite'
   | 'scene_master'
   | 'scene_tile'
+  | 'scene_prop'
   | 'prop'
+  | 'prop_variant'
   | 'ui'
 
 export type AssetUpscaleTargetSize = '2K' | '4K'
+
+export interface AssetLineageRef {
+  module: 'style' | 'character' | 'modular' | 'scene' | 'prop' | 'ui'
+  kind: string
+  id: string
+  name: string
+  relationLabel: string
+}
+
+export interface AssetLineageSummary {
+  parents: AssetLineageRef[]
+  children: AssetLineageRef[]
+}
 
 export interface BundleAssetInventoryItem {
   kind: UpscalableAssetKind
   module: 'character' | 'modular' | 'scene' | 'prop' | 'ui'
   id: string
+  /** Optional secondary ID (e.g. parent sceneId for `scene_prop` or parent propId for `prop_variant`) */
+  parentId?: string
   name: string
   categoryLabel: string
   stylePackId: string | null
@@ -2057,12 +2121,22 @@ export interface BundleAssetInventoryItem {
   height: number
   hasAlphaBorder: boolean
   hasSvg?: boolean
+  historyCount?: number
+  lineage?: AssetLineageSummary
+  updatedAt: string
+}
+
+export interface OrphanCharacterProjectInfo {
+  id: string
+  name: string
+  reason: string
   updatedAt: string
 }
 
 export interface BundleInventoryResponse {
   stylePackId: string | null
   items: BundleAssetInventoryItem[]
+  orphanProjects: OrphanCharacterProjectInfo[]
   counts: {
     character: number
     modular: number
@@ -2100,6 +2174,8 @@ export interface CrossAssetStyleAudit {
   recommendedPresetId: Exclude<ColorGradePresetId, 'custom'>
   recommendedReason: string
   contactSheetDataUrl?: string
+  /** Persisted server URL for the audit contact sheet so page reloads never lose it */
+  contactSheetUrl?: string
 }
 
 export interface AssetUpscaleResult {
@@ -2112,4 +2188,20 @@ export interface AssetUpscaleResult {
   targetSize: AssetUpscaleTargetSize
   imageUrl: string
   estimatedCostUsd: number
+}
+
+export type AssetManageAction =
+  | 'rename'
+  | 'rebind_style'
+  | 'restore_latest_snapshot'
+  | 'delete'
+  | 'cleanup_orphans'
+
+export interface AssetManageResult {
+  ok: boolean
+  action: AssetManageAction
+  message: string
+  /** When `delete` is blocked because downstream assets reference this item (`force !== true`) */
+  blockedByReferences?: AssetLineageRef[]
+  deletedCount?: number
 }

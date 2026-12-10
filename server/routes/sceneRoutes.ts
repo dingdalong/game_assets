@@ -8,6 +8,7 @@ import {
   generateSeamlessGroundTile,
 } from '../services/sceneDirector.js'
 import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
+import { propStore } from '../storage/propStore.js'
 import {
   createScene,
   deleteScene,
@@ -315,6 +316,42 @@ export function createSceneRouter(): Router {
     try {
       const updated = deleteSceneProp(req.params.id, req.params.propId)
       res.json({ scene: updated })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/scenes/:id/props/:propId/promote-to-prop', (req, res) => {
+    try {
+      const scene = loadScene(req.params.id)
+      if (!scene) {
+        res.status(404).json({ error: '场景不存在' })
+        return
+      }
+      const target = scene.props.find((p) => p.id === req.params.propId)
+      if (!target) {
+        res.status(404).json({ error: '场景提取物件不存在' })
+        return
+      }
+      const imageDataUrl = readSceneAssetDataUrl(scene.id, target.file)
+      if (!imageDataUrl) {
+        res.status(404).json({ error: '场景物件图片文件缺失，无法转入道具库。' })
+        return
+      }
+      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
+      const prop = propStore.createProp({
+        name: target.name,
+        category: 'world_prop',
+        framing: 'transparent_emblem',
+        rarityHint: 'none',
+        prompt: target.prompt || `从场景「${scene.name}」提取的世界摆件`,
+        paletteNote: `转入自场景「${scene.name}」`,
+        stylePackId: scene.stylePackId,
+        perspective: scene.perspective,
+        isPixelStyle: pack?.fusion.artRoute === 'pixel',
+        imageDataUrl,
+      })
+      res.json({ prop })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }

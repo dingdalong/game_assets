@@ -9,8 +9,10 @@ import {
 } from '../services/modularDirector.js'
 import {
   deleteBaseBody,
+  deleteComposite,
   deleteEquipmentPart,
   listBaseBodies,
+  listComposites,
   listEquipmentParts,
   loadBaseBody,
   loadEquipmentPart,
@@ -18,11 +20,14 @@ import {
   readEquipmentPartDataUrl,
   resolveModularAssetPath,
   saveBaseBody,
+  saveComposite,
   saveEquipmentPart,
   updateBaseBody,
+  updateComposite,
   updateEquipmentPart,
   type UpdateBaseBodyPatch,
   type UpdateEquipmentPartPatch,
+  type UpdateModularCompositePatch,
 } from '../storage/modularStore.js'
 import { loadProject, resolveProjectAssetFile } from '../storage/projectStore.js'
 import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
@@ -322,9 +327,41 @@ export function createModularRouter(): Router {
     res.json({ ok: true })
   })
 
+  router.get('/api/modular/composites', (req, res) => {
+    const stylePackId =
+      typeof req.query.stylePackId === 'string' && req.query.stylePackId.trim()
+        ? req.query.stylePackId.trim()
+        : undefined
+    res.json({ composites: listComposites(stylePackId) })
+  })
+
+  router.patch('/api/modular/composites/:id', (req, res) => {
+    try {
+      const composite = updateComposite(req.params.id, req.body as UpdateModularCompositePatch)
+      res.json({ composite })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.delete('/api/modular/composites/:id', (req, res) => {
+    const ok = deleteComposite(req.params.id)
+    if (!ok) {
+      res.status(404).json({ error: '融合定妆记录不存在' })
+      return
+    }
+    res.json({ ok: true })
+  })
+
   router.get('/api/modular/asset/:kind/:id/{*relPath}', (req, res) => {
     const kind =
-      req.params.kind === 'bodies' ? 'bodies' : req.params.kind === 'parts' ? 'parts' : null
+      req.params.kind === 'bodies'
+        ? 'bodies'
+        : req.params.kind === 'parts'
+          ? 'parts'
+          : req.params.kind === 'composites'
+            ? 'composites'
+            : null
     if (!kind) {
       res.status(400).json({ error: '非法资产类型' })
       return
@@ -428,12 +465,35 @@ export function createModularRouter(): Router {
         fallbackPerspective,
         settings,
       })
+
+      // Auto-persist every paid fusion immediately to `modular/composites/<id>/` so switching tabs or reloading NEVER loses work
+      const partLabel = loadedParts
+        .map((p) => p.part.name)
+        .slice(0, 2)
+        .join('+')
+      const compositeName =
+        result.bible?.name?.trim() || `${body.name} · ${partLabel || '融合定妆'}`
+      const savedComposite = saveComposite(
+        {
+          name: compositeName,
+          mode,
+          stylePackId: pack?.id ?? body.stylePackId ?? null,
+          interactionId: result.interactionId,
+          bible: result.bible,
+          chromaHex: result.chromaHex,
+          recipe: result.recipe,
+          audit: result.audit,
+          linkedProjectId: currentProjectId || null,
+        },
+        result.imageDataUrl
+      )
+
       logApiDone(
         'POST /api/modular/compose',
         startedAt,
-        `parts=${loadedParts.length}, audit=${result.audit ? `${result.audit.fusionNaturalnessScore}/100` : 'skip'}, cost=$${result.estimatedCostUsd}`
+        `id=${savedComposite.id}, parts=${loadedParts.length}, audit=${result.audit ? `${result.audit.fusionNaturalnessScore}/100` : 'skip'}, cost=$${result.estimatedCostUsd}`
       )
-      res.json(result)
+      res.json({ ...result, composite: savedComposite })
     } catch (err) {
       const error = logApiError('POST /api/modular/compose', startedAt, err)
       res.status(500).json({ error })

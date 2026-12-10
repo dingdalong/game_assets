@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
+  BookMarked,
+  Check,
   CheckCircle2,
   Download,
   ImagePlus,
   Layers,
   Loader2,
   PackageCheck,
+  Pencil,
   PersonStanding,
   RefreshCw,
   Scissors,
@@ -30,6 +33,7 @@ import {
   type ModularBodyType,
   type ModularComposeMode,
   type ModularComposeResult,
+  type ModularCompositeRecord,
   type ModularEquipmentPart,
   type ModularPartSlot,
   type ModularRecipe,
@@ -61,6 +65,7 @@ interface ModularWorkshopStageProps {
   filterStylePackId: string
   bodies: ModularBaseBody[]
   parts: ModularEquipmentPart[]
+  composites: ModularCompositeRecord[]
   savedProjects: SavedProjectSummary[]
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
@@ -83,6 +88,7 @@ interface ModularWorkshopStageProps {
     name?: string
     bodyType: ModularBodyType
   }) => Promise<ModularBaseBody | null>
+  onRenameBody: (id: string, name: string) => Promise<void>
   onDeleteBody: (id: string) => Promise<void>
   onGeneratePart: (params: {
     name?: string
@@ -101,7 +107,10 @@ interface ModularWorkshopStageProps {
     stylePackId?: string | null
     imageSize: GeminiImageSize
   }) => Promise<ModularEquipmentPart | null>
+  onRenamePart: (id: string, name: string) => Promise<void>
   onDeletePart: (id: string) => Promise<void>
+  onRenameComposite: (id: string, name: string) => Promise<void>
+  onDeleteComposite: (id: string) => Promise<void>
   onCompose: (params: {
     mode: ModularComposeMode
     baseBodyId: string
@@ -123,6 +132,19 @@ interface ModularWorkshopStageProps {
   }) => Promise<void>
 }
 
+async function ensureImageDataUrl(urlOrDataUrl: string): Promise<string> {
+  if (urlOrDataUrl.startsWith('data:')) return urlOrDataUrl
+  const resp = await fetch(urlOrDataUrl)
+  if (!resp.ok) throw new Error('读取留档图片失败')
+  const blob = await resp.blob()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('编码留档图片失败'))
+    reader.readAsDataURL(blob)
+  })
+}
+
 export function ModularWorkshopStage({
   activeStep,
   onStepChange,
@@ -130,6 +152,7 @@ export function ModularWorkshopStage({
   filterStylePackId,
   bodies,
   parts,
+  composites,
   savedProjects,
   imageSize,
   onImageSizeChange,
@@ -140,10 +163,14 @@ export function ModularWorkshopStage({
   onConsumeComposeSeed,
   onGenerateBody,
   onPromoteStyleAnchorToBody,
+  onRenameBody,
   onDeleteBody,
   onGeneratePart,
   onExtractPart,
+  onRenamePart,
   onDeletePart,
+  onRenameComposite,
+  onDeleteComposite,
   onCompose,
   onSendComposedToCharacter,
 }: ModularWorkshopStageProps) {
@@ -162,6 +189,17 @@ export function ModularWorkshopStage({
     () => (filterStylePackId ? parts.filter((p) => p.stylePackId === filterStylePackId) : parts),
     [parts, filterStylePackId]
   )
+  const visibleComposites = useMemo(
+    () =>
+      filterStylePackId
+        ? composites.filter((c) => c.stylePackId === filterStylePackId || !c.stylePackId)
+        : composites,
+    [composites, filterStylePackId]
+  )
+
+  const [editingKey, setEditingKey] = useState<string | null>(null)
+  const [editingName, setEditingName] = useState('')
+  const [activeCompositeId, setActiveCompositeId] = useState<string | null>(null)
 
   const stylePackNameById = useMemo(() => {
     const map = new Map<string, string>()
@@ -382,18 +420,90 @@ export function ModularWorkshopStage({
 
   const canSwapSlot = Boolean(composeResult?.imageDataUrl || linkedProject?.masterUrl)
 
+  const compositeRecordToResult = (comp: ModularCompositeRecord): ModularComposeResult => ({
+    imageDataUrl: comp.imageUrl || '',
+    interactionId: comp.interactionId,
+    bible: comp.bible,
+    chromaHex: comp.chromaHex,
+    recipe: comp.recipe,
+    audit: comp.audit,
+    estimatedCostUsd: 0,
+    composite: comp,
+  })
+
+  const handleInspectComposite = (comp: ModularCompositeRecord, opts?: { loadRecipe?: boolean; swapMode?: boolean }) => {
+    setActiveCompositeId(comp.id)
+    setComposeResult(compositeRecordToResult(comp))
+    setComposedCharName(comp.name || comp.bible.name || '')
+    setCompareWithBody(false)
+    if (opts?.loadRecipe !== false) {
+      if (comp.recipe.baseBodyId) setSelectedBodyId(comp.recipe.baseBodyId)
+      setEquippedPartIds({ ...(comp.recipe.equippedPartIds || {}) })
+      setFaceHairNote(comp.recipe.faceHairNote || '')
+      setDressingNote(comp.recipe.dressingNote || '')
+    }
+    if (opts?.swapMode) {
+      setComposeMode('swap_slot')
+    }
+  }
+
+  // Auto-display latest persisted fusion composite when opening Step 3 so work never looks "lost"
+  useEffect(() => {
+    if (activeStep !== 'compose') return
+    if (composeResult || linkedProject?.masterUrl) return
+    if (visibleComposites.length > 0) {
+      const latest = visibleComposites[0]
+      setActiveCompositeId(latest.id)
+      setComposeResult(compositeRecordToResult(latest))
+      setComposedCharName(latest.name || latest.bible.name || '')
+    }
+  }, [activeStep, composeResult, linkedProject?.masterUrl, visibleComposites])
+
+  const handleCommitInlineRename = async (kind: 'body' | 'part' | 'composite', id: string) => {
+    const trimmed = editingName.trim()
+    setEditingKey(null)
+    if (!trimmed) return
+    if (kind === 'body') await onRenameBody(id, trimmed)
+    else if (kind === 'part') await onRenamePart(id, trimmed)
+    else {
+      await onRenameComposite(id, trimmed)
+      if (activeCompositeId === id) {
+        setComposedCharName(trimmed)
+      }
+    }
+  }
+
+  const handleHandoffToCharacter = async (mode: 'new' | 'update_existing') => {
+    if (!composeResult) return
+    const resolvedDataUrl = await ensureImageDataUrl(composeResult.imageDataUrl)
+    await onSendComposedToCharacter({
+      mode,
+      targetProjectId: mode === 'update_existing' ? linkedProject?.id || null : null,
+      characterName:
+        composedCharName.trim() ||
+        (mode === 'update_existing' && linkedProject ? linkedProject.name : '') ||
+        composeResult.bible.name ||
+        '模块化穿戴角色',
+      stylePackId: filterStylePackId || selectedBody?.stylePackId || null,
+      result: { ...composeResult, imageDataUrl: resolvedDataUrl },
+    })
+  }
+
   const handleTriggerCompose = async () => {
     if (!selectedBody) return
     const effectiveMode: ModularComposeMode =
       composeMode === 'swap_slot' && canSwapSlot ? 'swap_slot' : 'full_dress'
+    const currentMasterForSwap =
+      effectiveMode === 'swap_slot' && composeResult?.imageDataUrl
+        ? await ensureImageDataUrl(composeResult.imageDataUrl).catch(() => null)
+        : null
     const res = await onCompose({
       mode: effectiveMode,
       baseBodyId: selectedBody.id,
       equippedPartIds,
-      currentMasterDataUrl:
-        effectiveMode === 'swap_slot' ? composeResult?.imageDataUrl || null : null,
+      currentMasterDataUrl: currentMasterForSwap,
       currentProjectId:
-        effectiveMode === 'swap_slot' && !composeResult?.imageDataUrl
+        effectiveMode === 'swap_slot' && !currentMasterForSwap
           ? linkedProject?.id || null
           : null,
       swapSlot: effectiveMode === 'swap_slot' ? swapSlot : null,
@@ -404,9 +514,10 @@ export function ModularWorkshopStage({
     })
     if (res) {
       setComposeResult(res)
+      if (res.composite?.id) setActiveCompositeId(res.composite.id)
       setCompareWithBody(false)
       if (!composedCharName.trim()) {
-        setComposedCharName(res.bible.name || `${selectedBody.name}·穿戴角色`)
+        setComposedCharName(res.composite?.name || res.bible.name || `${selectedBody.name}·穿戴角色`)
       }
     }
   }
@@ -749,10 +860,34 @@ export function ModularWorkshopStage({
                       </button>
 
                       <div className="mt-2 flex items-start justify-between gap-1.5">
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-slate-100">
-                            {b.name}
-                          </div>
+                        <div className="min-w-0 flex-1">
+                          {editingKey === `body:${b.id}` ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingName}
+                                onChange={(e) => setEditingName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void handleCommitInlineRename('body', b.id)
+                                  if (e.key === 'Escape') setEditingKey(null)
+                                }}
+                                className="w-full rounded border border-violet-400/70 bg-slate-950 px-1.5 py-0.5 text-xs text-white outline-none"
+                              />
+                              <button
+                                type="button"
+                                aria-label="保存体模名称"
+                                onClick={() => void handleCommitInlineRename('body', b.id)}
+                                className="cursor-pointer rounded bg-violet-500 p-0.5 text-white hover:bg-violet-400"
+                              >
+                                <Check className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="truncate text-xs font-semibold text-slate-100">
+                              {b.name}
+                            </div>
+                          )}
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-400">
                             <span>{getModularBodyTypeMeta(b.bodyType).label}</span>
                             {spName && (
@@ -762,30 +897,44 @@ export function ModularWorkshopStage({
                             )}
                           </div>
                         </div>
-                        {confirmDeleteId === `body:${b.id}` ? (
+                        <div className="flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
-                            aria-label={`确认删除体模 ${b.name}`}
+                            aria-label={`重命名体模 ${b.name}`}
+                            title="重命名体模"
                             onClick={() => {
-                              setConfirmDeleteId(null)
-                              void onDeleteBody(b.id)
+                              setEditingKey(`body:${b.id}`)
+                              setEditingName(b.name)
                             }}
-                            onBlur={() => setConfirmDeleteId(null)}
-                            className="shrink-0 cursor-pointer rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400"
+                            className="cursor-pointer rounded p-1 text-slate-500 transition-colors hover:bg-slate-800 hover:text-slate-200"
                           >
-                            确认删?
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
                           </button>
-                        ) : (
-                          <button
-                            type="button"
-                            aria-label={`删除体模 ${b.name}`}
-                            title="删除体模（点击一次确认）"
-                            onClick={() => setConfirmDeleteId(`body:${b.id}`)}
-                            className="cursor-pointer rounded p-1 text-slate-500 transition-colors hover:bg-rose-500/15 hover:text-rose-300"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        )}
+                          {confirmDeleteId === `body:${b.id}` ? (
+                            <button
+                              type="button"
+                              aria-label={`确认删除体模 ${b.name}`}
+                              onClick={() => {
+                                setConfirmDeleteId(null)
+                                void onDeleteBody(b.id)
+                              }}
+                              onBlur={() => setConfirmDeleteId(null)}
+                              className="shrink-0 cursor-pointer rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-400"
+                            >
+                              确认删?
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`删除体模 ${b.name}`}
+                              title="删除体模（点击一次确认）"
+                              onClick={() => setConfirmDeleteId(`body:${b.id}`)}
+                              className="cursor-pointer rounded p-1 text-slate-500 transition-colors hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <button
@@ -1174,33 +1323,71 @@ export function ModularWorkshopStage({
                       </button>
 
                       <div className="mt-1.5 flex items-center justify-between gap-1">
-                        <span className="truncate text-[11px] font-semibold text-slate-100">
-                          {part.name}
-                        </span>
-                        {confirmDeleteId === `part:${part.id}` ? (
-                          <button
-                            type="button"
-                            aria-label={`确认删除装备 ${part.name}`}
-                            onClick={() => {
-                              setConfirmDeleteId(null)
-                              void onDeletePart(part.id)
-                            }}
-                            onBlur={() => setConfirmDeleteId(null)}
-                            className="shrink-0 cursor-pointer rounded bg-rose-500 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-rose-400"
-                          >
-                            确认删?
-                          </button>
+                        {editingKey === `part:${part.id}` ? (
+                          <div className="flex min-w-0 flex-1 items-center gap-1">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingName}
+                              onChange={(e) => setEditingName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleCommitInlineRename('part', part.id)
+                                if (e.key === 'Escape') setEditingKey(null)
+                              }}
+                              className="w-full rounded border border-cyan-400/70 bg-slate-950 px-1 py-0.5 text-[10px] text-white outline-none"
+                            />
+                            <button
+                              type="button"
+                              aria-label="保存装备名称"
+                              onClick={() => void handleCommitInlineRename('part', part.id)}
+                              className="cursor-pointer rounded bg-cyan-500 p-0.5 text-slate-950"
+                            >
+                              <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                            </button>
+                          </div>
                         ) : (
+                          <span className="truncate text-[11px] font-semibold text-slate-100">
+                            {part.name}
+                          </span>
+                        )}
+                        <div className="flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
-                            aria-label={`删除装备 ${part.name}`}
-                            title="删除装备（点击一次确认）"
-                            onClick={() => setConfirmDeleteId(`part:${part.id}`)}
-                            className="shrink-0 cursor-pointer rounded p-0.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                            aria-label={`重命名装备 ${part.name}`}
+                            title="重命名装备"
+                            onClick={() => {
+                              setEditingKey(`part:${part.id}`)
+                              setEditingName(part.name)
+                            }}
+                            className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
                           >
-                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
                           </button>
-                        )}
+                          {confirmDeleteId === `part:${part.id}` ? (
+                            <button
+                              type="button"
+                              aria-label={`确认删除装备 ${part.name}`}
+                              onClick={() => {
+                                setConfirmDeleteId(null)
+                                void onDeletePart(part.id)
+                              }}
+                              onBlur={() => setConfirmDeleteId(null)}
+                              className="shrink-0 cursor-pointer rounded bg-rose-500 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-rose-400"
+                            >
+                              确认删?
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`删除装备 ${part.name}`}
+                              title="删除装备（点击一次确认）"
+                              onClick={() => setConfirmDeleteId(`part:${part.id}`)}
+                              className="shrink-0 cursor-pointer rounded p-0.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <button
@@ -1694,6 +1881,14 @@ export function ModularWorkshopStage({
             <div className="relative flex min-h-[340px] flex-col items-center justify-center rounded-lg border border-slate-800 p-4 pixel-checker-sm">
               {composeResult?.imageDataUrl ? (
                 <>
+                  <div className="absolute top-3 left-3 flex items-center gap-1.5">
+                    {composeResult.composite && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-100 backdrop-blur-xs">
+                        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                        <span>已自动落盘留档</span>
+                      </span>
+                    )}
+                  </div>
                   <div className="absolute top-3 right-3 flex items-center gap-1.5">
                     <button
                       type="button"
@@ -1841,15 +2036,7 @@ export function ModularWorkshopStage({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() =>
-                        void onSendComposedToCharacter({
-                          mode: 'update_existing',
-                          targetProjectId: linkedProject.id,
-                          characterName: composedCharName.trim() || linkedProject.name,
-                          stylePackId: filterStylePackId || selectedBody?.stylePackId || null,
-                          result: composeResult,
-                        })
-                      }
+                      onClick={() => void handleHandoffToCharacter('update_existing')}
                       className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-400/60 bg-[#0D111A] px-3 py-2 text-xs font-semibold text-cyan-100 transition-colors hover:bg-cyan-500/15"
                     >
                       <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1859,17 +2046,7 @@ export function ModularWorkshopStage({
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() =>
-                      void onSendComposedToCharacter({
-                        mode: 'new',
-                        characterName:
-                          composedCharName.trim() ||
-                          composeResult.bible.name ||
-                          '模块化穿戴角色',
-                        stylePackId: filterStylePackId || selectedBody?.stylePackId || null,
-                        result: composeResult,
-                      })
-                    }
+                    onClick={() => void handleHandoffToCharacter('new')}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 transition-colors hover:bg-cyan-300"
                   >
                     <span>保存为角色并进入 8 向与动画</span>
@@ -1878,6 +2055,181 @@ export function ModularWorkshopStage({
                 </div>
               </div>
             )}
+
+            {/* Persistent Fusion Lookbook Gallery (Auto-Saved on Disk) */}
+            <div className="space-y-2.5 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <BookMarked className="h-4 w-4 text-violet-300" aria-hidden="true" />
+                  <h3 className="text-xs font-semibold text-white">
+                    融合定妆留档画廊（自动落盘 · {visibleComposites.length}）
+                  </h3>
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  每次 AI 融合均自动保存至本地 <code className="text-slate-300">modular/composites/</code>，切页或刷新永不丢失
+                </span>
+              </div>
+
+              {visibleComposites.length === 0 ? (
+                <div className="rounded-md border border-dashed border-slate-800 px-3 py-4 text-center text-[11px] text-slate-500">
+                  暂无历史融合留档。完成一次「AI 二次融合定妆」后会自动出现在这里，随时可回看、对比、下载或继续局部换件。
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {visibleComposites.map((comp) => {
+                    const isViewing = activeCompositeId === comp.id
+                    const linkedProj = comp.linkedProjectId
+                      ? savedProjects.find((p) => p.id === comp.linkedProjectId)
+                      : null
+                    return (
+                      <div
+                        key={comp.id}
+                        className={`flex flex-col rounded-lg border bg-[#111622] p-2 transition-colors ${
+                          isViewing
+                            ? 'border-violet-400/75 ring-1 ring-violet-400/30'
+                            : 'border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          aria-label={`查看融合留档 ${comp.name}`}
+                          onClick={() => handleInspectComposite(comp)}
+                          className="relative flex aspect-square w-full cursor-pointer items-center justify-center overflow-hidden rounded border border-slate-800/80 pixel-checker-sm"
+                        >
+                          {comp.imageUrl && (
+                            <img
+                              src={comp.imageUrl}
+                              alt={comp.name}
+                              className={`h-full w-full object-contain p-1 ${
+                                isPixelStyle ? 'pixel-crisp' : ''
+                              }`}
+                            />
+                          )}
+                          {comp.audit && (
+                            <span
+                              className={`absolute top-1 left-1 rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                                comp.audit.passed
+                                  ? 'bg-emerald-500/85 text-slate-950'
+                                  : 'bg-amber-500/85 text-slate-950'
+                              }`}
+                            >
+                              {comp.audit.fusionNaturalnessScore}分
+                            </span>
+                          )}
+                          {linkedProj && (
+                            <span className="absolute right-1 bottom-1 rounded bg-cyan-500/90 px-1.5 py-0.5 text-[9px] font-bold text-slate-950">
+                              已入角色库
+                            </span>
+                          )}
+                        </button>
+
+                        <div className="mt-1.5 flex items-center justify-between gap-1">
+                          {editingKey === `composite:${comp.id}` ? (
+                            <div className="flex min-w-0 flex-1 items-center gap-1">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingName}
+                                onChange={(e) => setEditingName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter')
+                                    void handleCommitInlineRename('composite', comp.id)
+                                  if (e.key === 'Escape') setEditingKey(null)
+                                }}
+                                className="w-full rounded border border-violet-400/70 bg-slate-950 px-1 py-0.5 text-[10px] text-white outline-none"
+                              />
+                              <button
+                                type="button"
+                                aria-label="保存融合名称"
+                                onClick={() => void handleCommitInlineRename('composite', comp.id)}
+                                className="cursor-pointer rounded bg-violet-500 p-0.5 text-white"
+                              >
+                                <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="truncate text-[11px] font-semibold text-slate-100">
+                              {comp.name}
+                            </span>
+                          )}
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              aria-label={`重命名融合留档 ${comp.name}`}
+                              title="重命名"
+                              onClick={() => {
+                                setEditingKey(`composite:${comp.id}`)
+                                setEditingName(comp.name)
+                              }}
+                              className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                            >
+                              <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                            </button>
+                            {confirmDeleteId === `composite:${comp.id}` ? (
+                              <button
+                                type="button"
+                                aria-label={`确认删除融合留档 ${comp.name}`}
+                                onClick={() => {
+                                  setConfirmDeleteId(null)
+                                  if (activeCompositeId === comp.id) {
+                                    setActiveCompositeId(null)
+                                    setComposeResult(null)
+                                  }
+                                  void onDeleteComposite(comp.id)
+                                }}
+                                onBlur={() => setConfirmDeleteId(null)}
+                                className="cursor-pointer rounded bg-rose-500 px-1 py-0.5 text-[9px] font-semibold text-white"
+                              >
+                                删?
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`删除融合留档 ${comp.name}`}
+                                title="删除留档（点击一次确认）"
+                                onClick={() => setConfirmDeleteId(`composite:${comp.id}`)}
+                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:text-rose-300"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="mt-1.5 flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectComposite(comp, { loadRecipe: true, swapMode: true })}
+                            className="flex-1 cursor-pointer rounded border border-slate-700 bg-[#0D111A] py-0.5 text-[10px] font-medium text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200"
+                          >
+                            载入局部换件
+                          </button>
+                          {comp.imageUrl && (
+                            <button
+                              type="button"
+                              aria-label={`下载融合定妆 ${comp.name}`}
+                              title="下载透明原图"
+                              onClick={() =>
+                                void downloadEquipmentIconPng({
+                                  imageUrl: comp.imageUrl!,
+                                  filename: `${comp.id}.png`,
+                                  size: 1024,
+                                  rarity: 'none',
+                                  pixelCrisp: isPixelStyle,
+                                })
+                              }
+                              className="cursor-pointer rounded border border-slate-700 bg-[#0D111A] px-1.5 py-0.5 text-slate-400 hover:border-cyan-400/50 hover:text-cyan-200"
+                            >
+                              <Download className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           </section>
         </div>
       )}

@@ -1,5 +1,7 @@
 import type {
   ActionType,
+  AssetManageAction,
+  AssetManageResult,
   AssetUpscaleResult,
   AssetUpscaleTargetSize,
   BundleInventoryResponse,
@@ -16,6 +18,7 @@ import type {
   ModularBodyType,
   ModularComposeMode,
   ModularComposeResult,
+  ModularCompositeRecord,
   ModularEquipmentPart,
   ModularPartSlot,
   MotionClipMeta,
@@ -316,6 +319,7 @@ export async function apiUpdateProjectMeta(
     pinnedActions?: ActionType[]
     actionFps?: Record<ActionType, number>
     actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+    lastQaReport?: QAFrameReport | null
     previewDataUrl?: string
   }
 ): Promise<ProjectManifest> {
@@ -678,6 +682,33 @@ export async function apiComposeModularCharacter(params: {
   return postJson<ModularComposeResult>('/api/modular/compose', params)
 }
 
+export async function apiListModularComposites(
+  stylePackId?: string
+): Promise<ModularCompositeRecord[]> {
+  const qs = stylePackId ? `?stylePackId=${encodeURIComponent(stylePackId)}` : ''
+  const data = await requestJson<{ composites: ModularCompositeRecord[] }>(
+    `/api/modular/composites${qs}`,
+    'GET'
+  )
+  return data.composites
+}
+
+export async function apiUpdateModularComposite(
+  id: string,
+  patch: Partial<Pick<ModularCompositeRecord, 'name' | 'stylePackId' | 'linkedProjectId'>>
+): Promise<ModularCompositeRecord> {
+  const data = await requestJson<{ composite: ModularCompositeRecord }>(
+    `/api/modular/composites/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.composite
+}
+
+export async function apiDeleteModularComposite(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/modular/composites/${encodeURIComponent(id)}`, 'DELETE')
+}
+
 // --- Phase 3: Scene Workshop APIs (Master Scene -> Native Layer Decomposition + Seamless Tiles + Props) ---
 
 export async function apiListScenes(): Promise<SceneProjectSummary[]> {
@@ -805,6 +836,17 @@ export async function apiDeleteSceneProp(id: string, propId: string): Promise<Sc
   return data.scene
 }
 
+export async function apiPromoteScenePropToProp(
+  sceneId: string,
+  propId: string
+): Promise<PropIconAsset> {
+  const data = await postJson<{ prop: PropIconAsset }>(
+    `/api/scenes/${encodeURIComponent(sceneId)}/props/${encodeURIComponent(propId)}/promote-to-prop`,
+    {}
+  )
+  return data.prop
+}
+
 // --- Phase 4: Prop & Icon Workshop APIs (World Pickups / Inventory Icons / Skill Icons) ---
 
 export async function apiListProps(filter?: {
@@ -858,7 +900,7 @@ export async function apiAuditPropIcon(
 
 export async function apiUpdatePropIcon(
   id: string,
-  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint'>>
+  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'stylePackId'>>
 ): Promise<PropIconAsset> {
   const data = await requestJson<{ prop: PropIconAsset }>(
     `/api/props/${encodeURIComponent(id)}`,
@@ -920,7 +962,7 @@ export async function apiAuditUiAsset(
 
 export async function apiUpdateUiAsset(
   id: string,
-  patch: Partial<Pick<UiAsset, 'name'>> & { sliceMargins?: Partial<NineSliceMargins> }
+  patch: Partial<Pick<UiAsset, 'name' | 'stylePackId'>> & { sliceMargins?: Partial<NineSliceMargins> }
 ): Promise<UiAsset> {
   const data = await requestJson<{ asset: UiAsset }>(
     `/api/ui-assets/${encodeURIComponent(id)}`,
@@ -956,7 +998,20 @@ export async function apiAuditCrossAssetBundle(params: {
 export async function apiUpscaleAsset(params: {
   assetKind: UpscalableAssetKind
   assetId: string
+  parentId?: string
   targetSize: AssetUpscaleTargetSize
 }): Promise<AssetUpscaleResult> {
   return postJson<AssetUpscaleResult>('/api/assets/upscale', params)
+}
+
+export async function apiManageAsset(params: {
+  action: AssetManageAction
+  assetKind?: UpscalableAssetKind
+  assetId?: string
+  parentId?: string
+  name?: string
+  stylePackId?: string | null
+  force?: boolean
+}): Promise<AssetManageResult> {
+  return postJson<AssetManageResult>('/api/assets/manage', params)
 }

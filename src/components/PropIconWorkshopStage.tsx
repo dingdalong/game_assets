@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   ArrowRight,
+  Check,
   CheckCircle2,
   Contrast,
   Download,
@@ -12,6 +13,7 @@ import {
   Layers,
   Loader2,
   Package,
+  Pencil,
   ShieldCheck,
   Sparkles,
   Swords,
@@ -186,6 +188,8 @@ export function PropIconWorkshopStage({
   const [variantLabel, setVariantLabel] = useState('')
   const [variantPrompt, setVariantPrompt] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [editingPropName, setEditingPropName] = useState(false)
+  const [draftPropName, setDraftPropName] = useState('')
 
   // Step 1 live 128/64/32px preview cache (runs ONLY on Step 1 when an asset is selected)
   const [step1PreviewRarity, setStep1PreviewRarity] = useState<IconRarityFrame>('rare')
@@ -1057,7 +1061,52 @@ export function PropIconWorkshopStage({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-sm font-semibold text-white">{selectedProp.name}</h2>
+                    {editingPropName ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={draftPropName}
+                          onChange={(e) => setDraftPropName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && draftPropName.trim()) {
+                              setEditingPropName(false)
+                              void onUpdateProp(selectedProp.id, { name: draftPropName.trim() })
+                            }
+                            if (e.key === 'Escape') setEditingPropName(false)
+                          }}
+                          className="rounded border border-rose-400/70 bg-[#0D111A] px-2 py-0.5 text-sm text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label="保存道具名称"
+                          onClick={() => {
+                            if (!draftPropName.trim()) return
+                            setEditingPropName(false)
+                            void onUpdateProp(selectedProp.id, { name: draftPropName.trim() })
+                          }}
+                          className="cursor-pointer rounded bg-rose-500 p-1 text-white hover:bg-rose-400"
+                        >
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <h2 className="text-sm font-semibold text-white">{selectedProp.name}</h2>
+                        <button
+                          type="button"
+                          aria-label={`重命名道具 ${selectedProp.name}`}
+                          title="重命名道具"
+                          onClick={() => {
+                            setDraftPropName(selectedProp.name)
+                            setEditingPropName(true)
+                          }}
+                          className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                        >
+                          <Pencil className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
                     <span className="rounded border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
                       {PROP_ICON_CATEGORY_META[selectedProp.category].shortLabel}
                     </span>

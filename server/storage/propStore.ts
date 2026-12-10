@@ -16,6 +16,11 @@ import type {
   PropRarityTier,
   SkillIconFraming,
 } from '../../shared/types.js'
+import {
+  listAssetSnapshots,
+  recordAssetFileSnapshot,
+  restoreAssetFileSnapshot,
+} from './historyUtils.js'
 
 const DEFAULT_PROPS_DIR = path.join(process.cwd(), 'props')
 
@@ -63,6 +68,7 @@ export interface CreatePropAssetInput {
 export interface UpdatePropAssetPatch {
   name?: string
   rarityHint?: PropRarityTier
+  stylePackId?: string | null
   lastAudit?: PropIconReadabilityAudit | null
 }
 
@@ -227,16 +233,56 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
       ...existing,
       name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
       rarityHint: patch.rarityHint !== undefined ? patch.rarityHint : existing.rarityHint,
+      stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : existing.stylePackId,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : existing.lastAudit,
     }
     return writeAsset(dir, merged)
   }
 
-  const replacePropImage = (id: string, imageDataUrl: string): PropIconAsset => {
+  const replacePropImage = (
+    id: string,
+    imageDataUrl: string,
+    label = '超分/覆盖道具图前自动留档'
+  ): PropIconAsset => {
     const existing = loadProp(id)
     if (!existing) throw new Error('道具资产不存在')
     const { dir } = getPropDir(existing.id)
+    recordAssetFileSnapshot(dir, existing.file, label)
     atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeAsset(dir, existing)
+  }
+
+  const replaceVariantImage = (
+    id: string,
+    variantId: string,
+    imageDataUrl: string,
+    label = '超分/覆盖变体图前自动留档'
+  ): PropIconAsset => {
+    const existing = loadProp(id)
+    if (!existing) throw new Error('道具资产不存在')
+    const target = existing.variants.find((v) => v.id === variantId)
+    if (!target) throw new Error('道具变体不存在')
+    const { dir } = getPropDir(existing.id)
+    recordAssetFileSnapshot(dir, target.file, label)
+    atomicWriteFile(path.join(dir, target.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeAsset(dir, existing)
+  }
+
+  const countPropSnapshots = (id: string, targetFile = 'base.png'): number => {
+    try {
+      const { dir } = getPropDir(id)
+      return listAssetSnapshots(dir, targetFile).length
+    } catch {
+      return 0
+    }
+  }
+
+  const restorePropSnapshot = (id: string, targetFile = 'base.png'): PropIconAsset | null => {
+    const existing = loadProp(id)
+    if (!existing) return null
+    const { dir } = getPropDir(existing.id)
+    const restored = restoreAssetFileSnapshot(dir, targetFile)
+    if (!restored) return null
     return writeAsset(dir, existing)
   }
 
@@ -308,6 +354,9 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
     createProp,
     updateProp,
     replacePropImage,
+    replaceVariantImage,
+    countPropSnapshots,
+    restorePropSnapshot,
     addVariant,
     deleteVariant,
     deleteProp,

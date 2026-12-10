@@ -8,16 +8,30 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   MODULAR_PART_SLOTS,
+  type CharacterBible,
+  type ChromaKeyColor,
   type ModularBaseBody,
   type ModularBodyType,
+  type ModularComposeMode,
+  type ModularCompositeRecord,
   type ModularEquipmentPart,
+  type ModularFusionAudit,
   type ModularPartSlot,
+  type ModularRecipe,
 } from '../../shared/types.js'
+import {
+  listAssetSnapshots,
+  recordAssetFileSnapshot,
+  restoreAssetFileSnapshot,
+} from './historyUtils.js'
 
 const DEFAULT_MODULAR_DIR = path.join(process.cwd(), 'modular')
 const VALID_SLOTS = new Set<string>(MODULAR_PART_SLOTS)
 
-export function sanitizeModularId(raw: string, prefix: 'body' | 'part'): string {
+export function sanitizeModularId(
+  raw: string,
+  prefix: 'body' | 'part' | 'composite'
+): string {
   const cleaned = raw
     .toLowerCase()
     .trim()
@@ -84,18 +98,42 @@ export interface UpdateEquipmentPartPatch {
   sourceSummary?: string
 }
 
+export interface CreateModularCompositeInput {
+  id?: string
+  name: string
+  mode: ModularComposeMode
+  stylePackId?: string | null
+  interactionId: string
+  bible: CharacterBible
+  chromaHex: ChromaKeyColor
+  recipe: ModularRecipe
+  audit: ModularFusionAudit | null
+  linkedProjectId?: string | null
+}
+
+export interface UpdateModularCompositePatch {
+  name?: string
+  stylePackId?: string | null
+  linkedProjectId?: string | null
+}
+
 export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
   const bodiesRoot = path.join(rootDir, 'bodies')
   const partsRoot = path.join(rootDir, 'parts')
+  const compositesRoot = path.join(rootDir, 'composites')
 
   const ensureRoots = () => {
     fs.mkdirSync(bodiesRoot, { recursive: true })
     fs.mkdirSync(partsRoot, { recursive: true })
+    fs.mkdirSync(compositesRoot, { recursive: true })
   }
 
-  const getItemDir = (kind: 'bodies' | 'parts', rawId: string) => {
-    const base = kind === 'bodies' ? bodiesRoot : partsRoot
-    const safeId = sanitizeModularId(rawId, kind === 'bodies' ? 'body' : 'part')
+  const getItemDir = (kind: 'bodies' | 'parts' | 'composites', rawId: string) => {
+    const base =
+      kind === 'bodies' ? bodiesRoot : kind === 'parts' ? partsRoot : compositesRoot
+    const prefix =
+      kind === 'bodies' ? 'body' : kind === 'parts' ? 'part' : 'composite'
+    const safeId = sanitizeModularId(rawId, prefix)
     const dir = path.resolve(base, safeId)
     const resolvedBase = path.resolve(base)
     if (!dir.startsWith(`${resolvedBase}${path.sep}`)) {
@@ -113,6 +151,40 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     ...part,
     imageUrl: `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}?v=${encodeURIComponent(part.updatedAt)}`,
   })
+
+  const hydrateCompositeUrl = (comp: ModularCompositeRecord): ModularCompositeRecord => ({
+    ...comp,
+    imageUrl: `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}?v=${encodeURIComponent(comp.updatedAt)}`,
+  })
+
+  const readCompositeFromDir = (dir: string): ModularCompositeRecord | null => {
+    const metaPath = path.join(dir, 'composite.json')
+    if (!fs.existsSync(metaPath)) return null
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<ModularCompositeRecord>
+      if (!parsed || typeof parsed !== 'object' || !parsed.bible || !parsed.recipe) return null
+      const id = sanitizeModularId(String(parsed.id || path.basename(dir)), 'composite')
+      const comp: ModularCompositeRecord = {
+        version: 1,
+        id,
+        name: String(parsed.name || parsed.bible.name || '模块化融合定妆'),
+        mode: parsed.mode === 'swap_slot' ? 'swap_slot' : 'full_dress',
+        stylePackId: parsed.stylePackId ? String(parsed.stylePackId) : null,
+        imageFile: String(parsed.imageFile || 'composite.png'),
+        interactionId: String(parsed.interactionId || ''),
+        bible: parsed.bible,
+        chromaHex: (parsed.chromaHex as ChromaKeyColor) || '#00FF00',
+        recipe: parsed.recipe,
+        audit: parsed.audit ?? null,
+        linkedProjectId: parsed.linkedProjectId ? String(parsed.linkedProjectId) : null,
+        createdAt: String(parsed.createdAt || new Date().toISOString()),
+        updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+      }
+      return hydrateCompositeUrl(comp)
+    } catch {
+      return null
+    }
+  }
 
   const readBodyFromDir = (dir: string): ModularBaseBody | null => {
     const metaPath = path.join(dir, 'body.json')
@@ -378,10 +450,11 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     }
   }
 
-  const replaceBodyImage = (id: string, imageDataUrl: string): ModularBaseBody => {
+  const replaceBodyImage = (id: string, imageDataUrl: string, label = '更新体模前自动留档'): ModularBaseBody => {
     const existing = loadBaseBody(id)
     if (!existing) throw new Error('体模不存在')
     const { dir } = getItemDir('bodies', existing.id)
+    recordAssetFileSnapshot(dir, existing.imageFile, label)
     const { imageUrl: _ignored, ...clean } = existing
     const updated: ModularBaseBody = { ...clean, updatedAt: new Date().toISOString() }
     atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
@@ -389,10 +462,11 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     return hydrateBodyUrl(updated)
   }
 
-  const replacePartImage = (id: string, imageDataUrl: string): ModularEquipmentPart => {
+  const replacePartImage = (id: string, imageDataUrl: string, label = '更新装备前自动留档'): ModularEquipmentPart => {
     const existing = loadEquipmentPart(id)
     if (!existing) throw new Error('装备散件不存在')
     const { dir } = getItemDir('parts', existing.id)
+    recordAssetFileSnapshot(dir, existing.imageFile, label)
     const { imageUrl: _ignored, ...clean } = existing
     const updated: ModularEquipmentPart = { ...clean, updatedAt: new Date().toISOString() }
     atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
@@ -400,12 +474,176 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     return hydratePartUrl(updated)
   }
 
+  // --- Modular Composites Lookbook (`modular/composites/<id>/`) ---
+  const listComposites = (stylePackId?: string | null): ModularCompositeRecord[] => {
+    ensureRoots()
+    const entries = fs.readdirSync(compositesRoot, { withFileTypes: true })
+    const items: ModularCompositeRecord[] = []
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue
+      const item = readCompositeFromDir(path.join(compositesRoot, ent.name))
+      if (!item) continue
+      if (stylePackId && item.stylePackId !== stylePackId) continue
+      items.push(item)
+    }
+    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+
+  const loadComposite = (id: string): ModularCompositeRecord | null => {
+    try {
+      const { dir } = getItemDir('composites', id)
+      return readCompositeFromDir(dir)
+    } catch {
+      return null
+    }
+  }
+
+  const saveComposite = (
+    input: CreateModularCompositeInput,
+    imageDataUrl: string
+  ): ModularCompositeRecord => {
+    ensureRoots()
+    const baseId = sanitizeModularId(
+      input.id || `comp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      'composite'
+    )
+    let safeId = baseId
+    let suffix = 2
+    while (fs.existsSync(path.join(compositesRoot, safeId))) {
+      safeId = `${baseId}_${suffix++}`
+    }
+    const { dir } = getItemDir('composites', safeId)
+    const now = new Date().toISOString()
+    const imageFile = 'composite.png'
+    const raw: ModularCompositeRecord = {
+      version: 1,
+      id: safeId,
+      name: input.name.trim() || input.bible.name || '模块化融合定妆',
+      mode: input.mode === 'swap_slot' ? 'swap_slot' : 'full_dress',
+      stylePackId: input.stylePackId ?? null,
+      imageFile,
+      interactionId: input.interactionId,
+      bible: input.bible,
+      chromaHex: input.chromaHex,
+      recipe: input.recipe,
+      audit: input.audit,
+      linkedProjectId: input.linkedProjectId ?? null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    atomicWriteFile(path.join(dir, imageFile), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(raw, null, 2)}\n`)
+    return hydrateCompositeUrl(raw)
+  }
+
+  const updateComposite = (
+    id: string,
+    patch: UpdateModularCompositePatch
+  ): ModularCompositeRecord => {
+    const existing = loadComposite(id)
+    if (!existing) throw new Error('融合定妆记录不存在')
+    const { dir } = getItemDir('composites', existing.id)
+    const { imageUrl: _ignored, ...clean } = existing
+    const updated: ModularCompositeRecord = {
+      ...clean,
+      name: patch.name !== undefined ? patch.name.trim() || clean.name : clean.name,
+      stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : clean.stylePackId,
+      linkedProjectId:
+        patch.linkedProjectId !== undefined ? patch.linkedProjectId : clean.linkedProjectId,
+      updatedAt: new Date().toISOString(),
+    }
+    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(updated, null, 2)}\n`)
+    return hydrateCompositeUrl(updated)
+  }
+
+  const replaceCompositeImage = (
+    id: string,
+    imageDataUrl: string,
+    label = '超分/覆盖融合图前自动留档'
+  ): ModularCompositeRecord => {
+    const existing = loadComposite(id)
+    if (!existing) throw new Error('融合定妆记录不存在')
+    const { dir } = getItemDir('composites', existing.id)
+    recordAssetFileSnapshot(dir, existing.imageFile, label)
+    const { imageUrl: _ignored, ...clean } = existing
+    const updated: ModularCompositeRecord = { ...clean, updatedAt: new Date().toISOString() }
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(updated, null, 2)}\n`)
+    return hydrateCompositeUrl(updated)
+  }
+
+  const deleteComposite = (id: string): boolean => {
+    try {
+      const { dir } = getItemDir('composites', id)
+      if (!fs.existsSync(dir)) return false
+      fs.rmSync(dir, { recursive: true, force: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const readCompositeDataUrl = (id: string): string | null => {
+    try {
+      const comp = loadComposite(id)
+      if (!comp) return null
+      const filePath = resolveModularAssetPath('composites', comp.id, comp.imageFile)
+      if (!filePath || !fs.existsSync(filePath)) return null
+      return `data:image/png;base64,${fs.readFileSync(filePath).toString('base64')}`
+    } catch {
+      return null
+    }
+  }
+
+  const countModularSnapshots = (kind: 'bodies' | 'parts' | 'composites', id: string): number => {
+    try {
+      const { dir } = getItemDir(kind, id)
+      const targetFile =
+        kind === 'bodies' ? 'body.png' : kind === 'parts' ? 'part.png' : 'composite.png'
+      return listAssetSnapshots(dir, targetFile).length
+    } catch {
+      return 0
+    }
+  }
+
+  const restoreModularSnapshot = (kind: 'bodies' | 'parts' | 'composites', id: string): boolean => {
+    const { dir } = getItemDir(kind, id)
+    const targetFile =
+      kind === 'bodies' ? 'body.png' : kind === 'parts' ? 'part.png' : 'composite.png'
+    const restored = restoreAssetFileSnapshot(dir, targetFile)
+    if (!restored) return false
+    const now = new Date().toISOString()
+    if (kind === 'bodies') {
+      const existing = loadBaseBody(id)
+      if (existing) {
+        const { imageUrl: _ignored, ...clean } = existing
+        atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify({ ...clean, updatedAt: now }, null, 2))
+      }
+    } else if (kind === 'parts') {
+      const existing = loadEquipmentPart(id)
+      if (existing) {
+        const { imageUrl: _ignored, ...clean } = existing
+        atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify({ ...clean, updatedAt: now }, null, 2))
+      }
+    } else {
+      const existing = loadComposite(id)
+      if (existing) {
+        const { imageUrl: _ignored, ...clean } = existing
+        atomicWriteFile(
+          path.join(dir, 'composite.json'),
+          `${JSON.stringify({ ...clean, updatedAt: now }, null, 2)}\n`
+        )
+      }
+    }
+    return true
+  }
+
   const resolveModularAssetPath = (
-    kind: 'bodies' | 'parts',
+    kind: 'bodies' | 'parts' | 'composites',
     id: string,
     relPath: string
   ): string | null => {
-    if (kind !== 'bodies' && kind !== 'parts') return null
+    if (kind !== 'bodies' && kind !== 'parts' && kind !== 'composites') return null
     try {
       const { dir } = getItemDir(kind, id)
       const cleaned = relPath.replace(/^\/+/, '')
@@ -433,6 +671,15 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
     replacePartImage,
     deleteEquipmentPart,
     readEquipmentPartDataUrl,
+    listComposites,
+    loadComposite,
+    saveComposite,
+    updateComposite,
+    replaceCompositeImage,
+    deleteComposite,
+    readCompositeDataUrl,
+    countModularSnapshots,
+    restoreModularSnapshot,
     resolveModularAssetPath,
   }
 }
@@ -453,4 +700,13 @@ export const updateEquipmentPart = defaultStore.updateEquipmentPart
 export const replacePartImage = defaultStore.replacePartImage
 export const deleteEquipmentPart = defaultStore.deleteEquipmentPart
 export const readEquipmentPartDataUrl = defaultStore.readEquipmentPartDataUrl
+export const listComposites = defaultStore.listComposites
+export const loadComposite = defaultStore.loadComposite
+export const saveComposite = defaultStore.saveComposite
+export const updateComposite = defaultStore.updateComposite
+export const replaceCompositeImage = defaultStore.replaceCompositeImage
+export const deleteComposite = defaultStore.deleteComposite
+export const readCompositeDataUrl = defaultStore.readCompositeDataUrl
+export const countModularSnapshots = defaultStore.countModularSnapshots
+export const restoreModularSnapshot = defaultStore.restoreModularSnapshot
 export const resolveModularAssetPath = defaultStore.resolveModularAssetPath

@@ -5,6 +5,7 @@
  */
 
 import JSZip from 'jszip'
+import { apiLoadProject } from './api'
 import {
   buildColorGradeCubeLutText,
   buildGodot4ColorGradeShader,
@@ -25,7 +26,9 @@ import {
 } from './uiExport'
 import type {
   ColorGradeConfig,
+  Direction8,
   ModularBaseBody,
+  ModularCompositeRecord,
   ModularEquipmentPart,
   PaperDollRigConfig,
   PropIconAsset,
@@ -86,6 +89,84 @@ export function buildGodot4SceneParallaxTscn(params: {
   return `[gd_scene load_steps=${extLines.length + 1} format=3]\n\n${extLines.join('\n')}\n\n${nodeLines.join('\n')}\n`
 }
 
+/**
+ * Pure Godot 4 `SpriteFrames` `.tres` generator referencing per-direction action strips
+ * (e.g. `characters/<slug>/actions/walk/S_strip.png`) directly with zero lossy re-encoding.
+ */
+export function buildGodot4CharacterStripsTres(params: {
+  strips: Array<{
+    action: string
+    direction: Direction8
+    relPath: string
+    cols: number
+    rows: number
+    frameCount: number
+    frameWidth: number
+    frameHeight: number
+    fps: number
+    loop?: boolean
+  }>
+}): string {
+  const extLines: string[] = []
+  const subLines: string[] = []
+  const animBlocks: string[] = []
+  let loadSteps = 1
+
+  params.strips.forEach((strip, idx) => {
+    const extId = `${idx + 1}_${strip.action}_${strip.direction.toLowerCase()}`
+    extLines.push(`[ext_resource type="Texture2D" path="res://${strip.relPath}" id="${extId}"]`)
+    loadSteps++
+
+    const frameIds: string[] = []
+    const cols = Math.max(1, strip.cols)
+    const count = Math.max(1, strip.frameCount)
+    for (let f = 0; f < count; f++) {
+      const col = f % cols
+      const row = Math.floor(f / cols)
+      const subId = `Atlas_${strip.action}_${strip.direction.toLowerCase()}_${f}`
+      frameIds.push(subId)
+      subLines.push(
+        `[sub_resource type="AtlasTexture" id="${subId}"]\natlas = ExtResource("${extId}")\nregion = Rect2(${col * strip.frameWidth}, ${row * strip.frameHeight}, ${strip.frameWidth}, ${strip.frameHeight})`
+      )
+      loadSteps++
+    }
+
+    const framesCode = frameIds
+      .map((id) => `{\n"duration": 1.0,\n"texture": SubResource("${id}")\n}`)
+      .join(', ')
+    const shouldLoop = strip.loop ?? strip.action !== 'attack'
+    animBlocks.push(
+      `{\n"frames": [${framesCode}],\n"loop": ${shouldLoop ? 'true' : 'false'},\n"name": &"${strip.action}_${strip.direction.toLowerCase()}",\n"speed": ${strip.fps.toFixed(1)}\n}`
+    )
+  })
+
+  return `[gd_resource type="SpriteFrames" load_steps=${loadSteps} format=3]\n\n${extLines.join('\n')}\n\n${subLines.join('\n\n')}\n\n[resource]\nanimations = [${animBlocks.join(', ')}]\n`
+}
+
+async function readImageDimensionsFromBase64Png(b64: string): Promise<{ width: number; height: number }> {
+  try {
+    const bin = atob(b64.slice(0, 64))
+    if (bin.length >= 24 && bin.charCodeAt(1) === 80 && bin.charCodeAt(2) === 78 && bin.charCodeAt(3) === 71) {
+      const w =
+        ((bin.charCodeAt(16) << 24) |
+          (bin.charCodeAt(17) << 16) |
+          (bin.charCodeAt(18) << 8) |
+          bin.charCodeAt(19)) >>>
+        0
+      const h =
+        ((bin.charCodeAt(20) << 24) |
+          (bin.charCodeAt(21) << 16) |
+          (bin.charCodeAt(22) << 8) |
+          bin.charCodeAt(23)) >>>
+        0
+      if (w > 0 && h > 0) return { width: w, height: h }
+    }
+  } catch {
+    // fallback below
+  }
+  return { width: 256, height: 256 }
+}
+
 export interface FullGameBundleSelection {
   includeCharacters: boolean
   includeModularRig: boolean
@@ -120,6 +201,7 @@ export interface GameBundleManifest {
     characters: number
     modularBodies: number
     modularParts: number
+    modularComposites?: number
     scenes: number
     props: number
     uiAssets: number
@@ -225,6 +307,7 @@ export async function buildFullGameBundleFiles(params: {
   characters: SavedProjectSummary[]
   modularBodies: ModularBaseBody[]
   modularParts: ModularEquipmentPart[]
+  modularComposites?: ModularCompositeRecord[]
   paperDollRig: PaperDollRigConfig
   scenes: SceneProject[]
   props: PropIconAsset[]
@@ -262,10 +345,10 @@ export async function buildFullGameBundleFiles(params: {
     }
   }
 
-  // 2. Characters (Master + Preview)
+  // 2. Characters (Master + Full 8-Dir Anchors + All Action Strips + Godot 4 SpriteFrames `.tres` + Manifest)
   let exportedCharCount = 0
   if (selection.includeCharacters && params.characters.length > 0) {
-    params.onProgress?.(`正在打包 ${params.characters.length} 个角色资产…`)
+    params.onProgress?.(`正在打包 ${params.characters.length} 个完整角色资产（含 8 向锚点与动作序列）…`)
     for (const ch of params.characters) {
       const slug = slugifySegment(ch.name || ch.id, ch.id)
       const masterUrl = ch.masterUrl || ch.previewUrl
@@ -277,15 +360,111 @@ export async function buildFullGameBundleFiles(params: {
         encoding: 'base64',
         content: b64,
       })
+
+      // Hydrate full manifest so anchors & actions are never omitted from full-game bundle!
+      const fullManifest = await apiLoadProject(ch.id).catch(() => null)
+      if (fullManifest) {
+        const assetBase = `/api/projects/${encodeURIComponent(fullManifest.id)}/asset`
+        const ver = encodeURIComponent(fullManifest.updatedAt)
+        const exportedAnchors: Partial<Record<Direction8, string>> = {}
+
+        for (const [dir, rel] of Object.entries(fullManifest.assets.anchors || {}) as [
+          Direction8,
+          string | undefined,
+        ][]) {
+          if (!rel) continue
+          const ab64 = await fetchImageUrlToPngBase64(`${assetBase}/${rel}?v=${ver}`, {
+            colorGrade: bakeGrade,
+          })
+          if (!ab64) continue
+          const outRel = `characters/${slug}/anchors/${dir}.png`
+          files.push({ relativePath: outRel, encoding: 'base64', content: ab64 })
+          exportedAnchors[dir] = outRel
+        }
+
+        const exportedStrips: Array<{
+          action: string
+          direction: Direction8
+          relPath: string
+          cols: number
+          rows: number
+          frameCount: number
+          frameWidth: number
+          frameHeight: number
+          fps: number
+        }> = []
+
+        for (const [act, dirMap] of Object.entries(fullManifest.assets.actions || {})) {
+          const fps = fullManifest.actionFps?.[act] || 8
+          for (const [dir, ref] of Object.entries(dirMap || {}) as [
+            Direction8,
+            NonNullable<typeof dirMap>[Direction8],
+          ][]) {
+            if (!ref?.file) continue
+            const sb64 = await fetchImageUrlToPngBase64(`${assetBase}/${ref.file}?v=${ver}`, {
+              colorGrade: bakeGrade,
+            })
+            if (!sb64) continue
+            const outRel = `characters/${slug}/actions/${act}/${dir}_strip.png`
+            files.push({ relativePath: outRel, encoding: 'base64', content: sb64 })
+            const dims = await readImageDimensionsFromBase64Png(sb64)
+            exportedStrips.push({
+              action: act,
+              direction: dir,
+              relPath: outRel,
+              cols: Math.max(1, ref.cols || ref.frameCount || 1),
+              rows: Math.max(1, ref.rows || 1),
+              frameCount: Math.max(1, ref.frameCount || 1),
+              frameWidth: Math.max(1, Math.round(dims.width / Math.max(1, ref.cols || ref.frameCount || 1))),
+              frameHeight: Math.max(1, Math.round(dims.height / Math.max(1, ref.rows || 1))),
+              fps,
+            })
+          }
+        }
+
+        if (exportedStrips.length > 0 && selection.targetEngine !== 'unity_phaser') {
+          files.push({
+            relativePath: `characters/${slug}/${slug}_spriteframes.tres`,
+            encoding: 'utf8',
+            content: buildGodot4CharacterStripsTres({ strips: exportedStrips }),
+          })
+        }
+
+        files.push({
+          relativePath: `characters/${slug}/character_export.json`,
+          encoding: 'utf8',
+          content: `${JSON.stringify(
+            {
+              id: fullManifest.id,
+              name: fullManifest.name,
+              stylePackId: fullManifest.config.stylePackId ?? null,
+              spriteSize: fullManifest.config.spriteSize,
+              masterFile: `characters/${slug}/master.png`,
+              anchors: exportedAnchors,
+              actions: exportedStrips,
+              modularRecipe: fullManifest.config.modularRecipe ?? null,
+              palette: fullManifest.bible?.colorPalette ?? [],
+            },
+            null,
+            2
+          )}\n`,
+        })
+      }
+
       exportedCharCount++
     }
   }
 
-  // 3. Modular Base Bodies, Equipment Parts & 2D Paper-Doll Socket Rig
+  // 3. Modular Base Bodies, Equipment Parts, Saved Composites Lookbook & 2D Paper-Doll Socket Rig
   let exportedBodyCount = 0
   let exportedPartCount = 0
-  if (selection.includeModularRig && (params.modularBodies.length > 0 || params.modularParts.length > 0)) {
-    params.onProgress?.('正在打包 2D 模块化换装体模、装备散件与骨架场景…')
+  let exportedCompositeCount = 0
+  const compositesList = params.modularComposites || []
+  if (
+    selection.includeModularRig &&
+    (params.modularBodies.length > 0 || params.modularParts.length > 0 || compositesList.length > 0)
+  ) {
+    params.onProgress?.('正在打包 2D 模块化换装体模、装备散件、融合留档与骨架场景…')
     const bodyPathById = new Map<string, string>()
     for (const body of params.modularBodies) {
       if (!body.imageUrl) continue
@@ -308,6 +487,35 @@ export async function buildFullGameBundleFiles(params: {
       files.push({ relativePath: rel, encoding: 'base64', content: b64 })
       partPathById.set(part.id, rel)
       exportedPartCount++
+    }
+
+    const lookbookMeta: Array<Record<string, unknown>> = []
+    for (const comp of compositesList) {
+      if (!comp.imageUrl) continue
+      const slug = slugifySegment(comp.name, comp.id)
+      const b64 = await fetchImageUrlToPngBase64(comp.imageUrl, { colorGrade: bakeGrade })
+      if (!b64) continue
+      const rel = `modular/composites/${slug}.png`
+      files.push({ relativePath: rel, encoding: 'base64', content: b64 })
+      lookbookMeta.push({
+        id: comp.id,
+        name: comp.name,
+        mode: comp.mode,
+        file: rel,
+        stylePackId: comp.stylePackId,
+        recipe: comp.recipe,
+        linkedProjectId: comp.linkedProjectId ?? null,
+        audit: comp.audit ?? null,
+        updatedAt: comp.updatedAt,
+      })
+      exportedCompositeCount++
+    }
+    if (lookbookMeta.length > 0) {
+      files.push({
+        relativePath: 'modular/composites_lookbook.json',
+        encoding: 'utf8',
+        content: `${JSON.stringify(lookbookMeta, null, 2)}\n`,
+      })
     }
 
     const activeBodyId = params.paperDollRig.baseBodyId || params.modularBodies[0]?.id || null
@@ -548,6 +756,7 @@ export async function buildFullGameBundleFiles(params: {
       characters: exportedCharCount,
       modularBodies: exportedBodyCount,
       modularParts: exportedPartCount,
+      modularComposites: exportedCompositeCount,
       scenes: exportedSceneCount,
       props: exportedPropCount,
       uiAssets: exportedUiCount,

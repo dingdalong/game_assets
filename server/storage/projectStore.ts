@@ -22,11 +22,14 @@ import {
   type ProjectHistoryEntry,
   type ProjectHistoryKind,
   type ProjectManifest,
+  type QAFrameReport,
   type SavedProjectSummary,
   type StudioWorkspaceConfig,
+  type StylePackWorkspaceProfile,
   type SyncExportConfig,
   type SyncExportFilePayload,
   type SyncExportResult,
+  type UiHudThemeBinding,
 } from '../../shared/types.js'
 
 const DEFAULT_PROJECTS_DIR = path.join(process.cwd(), 'projects')
@@ -160,6 +163,7 @@ export interface ProjectMetadataPatch {
   pinnedActions?: ActionType[]
   actionFps?: Record<ActionType, number>
   actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
+  lastQaReport?: QAFrameReport | null
   previewDataUrl?: string
 }
 
@@ -203,6 +207,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         actionOffsets: parsed.actionOffsets || {},
         assets: parsed.assets || emptyAssetIndex(),
         history: Array.isArray(parsed.history) ? parsed.history : [],
+        lastQaReport: parsed.lastQaReport ?? null,
         lastSyncedAt: parsed.lastSyncedAt,
         lastSyncedDir: parsed.lastSyncedDir,
       }
@@ -338,7 +343,12 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
         globalColorGrade: parsed.globalColorGrade,
         paperDollRig: parsed.paperDollRig,
+        uiHudBinding: parsed.uiHudBinding,
         lastBundleAudit: parsed.lastBundleAudit ?? null,
+        styleProfiles:
+          parsed.styleProfiles && typeof parsed.styleProfiles === 'object'
+            ? parsed.styleProfiles
+            : {},
       }
     } catch {
       return {
@@ -347,6 +357,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         lastOpenedStylePackId: null,
         lastOpenedSceneId: null,
         lastBundleAudit: null,
+        styleProfiles: {},
       }
     }
   }
@@ -359,6 +370,18 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       : current.defaultSyncExport
     if (nextExport.targetDir.trim()) {
       nextExport.targetDir = validateSyncTargetDir(nextExport.targetDir)
+    }
+    const mergedProfiles: Record<string, StylePackWorkspaceProfile> = {
+      ...(current.styleProfiles || {}),
+    }
+    if (patch.styleProfiles && typeof patch.styleProfiles === 'object') {
+      for (const [scopeKey, profilePatch] of Object.entries(patch.styleProfiles)) {
+        if (!profilePatch || typeof profilePatch !== 'object') continue
+        mergedProfiles[scopeKey] = {
+          ...(mergedProfiles[scopeKey] || {}),
+          ...profilePatch,
+        }
+      }
     }
     const next: StudioWorkspaceConfig = {
       defaultSyncExport: nextExport,
@@ -380,11 +403,37 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
           : current.globalColorGrade,
       paperDollRig:
         patch.paperDollRig !== undefined ? patch.paperDollRig : current.paperDollRig,
+      uiHudBinding:
+        patch.uiHudBinding !== undefined
+          ? (patch.uiHudBinding as UiHudThemeBinding)
+          : current.uiHudBinding,
       lastBundleAudit:
         patch.lastBundleAudit !== undefined ? patch.lastBundleAudit : current.lastBundleAudit,
+      styleProfiles: mergedProfiles,
     }
     atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
     return next
+  }
+
+  const bundleAuditDir = path.join(rootDir, '_bundle_audit')
+
+  const saveBundleAuditSheetPng = (scopeKey: string, pngBuffer: Buffer): string => {
+    ensureRoot()
+    const safeScope = sanitizeId(scopeKey || 'all', 'all')
+    const absPath = assertInsideDir(bundleAuditDir, path.join(bundleAuditDir, `${safeScope}.png`))
+    atomicWriteFile(absPath, pngBuffer)
+    return `/api/bundle/audit-sheet/${encodeURIComponent(safeScope)}?v=${Date.now()}`
+  }
+
+  const resolveBundleAuditSheetPath = (scopeKey: string): string | null => {
+    try {
+      const safeScope = sanitizeId(scopeKey || 'all', 'all')
+      const absPath = assertInsideDir(bundleAuditDir, path.join(bundleAuditDir, `${safeScope}.png`))
+      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return null
+      return absPath
+    } catch {
+      return null
+    }
   }
 
   // --- Project CRUD ---
@@ -473,6 +522,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     }
     if (patch.actionFps !== undefined) manifest.actionFps = patch.actionFps
     if (patch.actionOffsets !== undefined) manifest.actionOffsets = patch.actionOffsets
+    if (patch.lastQaReport !== undefined) manifest.lastQaReport = patch.lastQaReport
 
     if (patch.previewDataUrl) {
       atomicWriteFile(path.join(dir, 'preview.png'), decodeDataUrlOrBase64(patch.previewDataUrl))
@@ -926,6 +976,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     deleteHistorySnapshot,
     resolveProjectAssetFile,
     syncExportToDisk,
+    saveBundleAuditSheetPng,
+    resolveBundleAuditSheetPath,
   }
 }
 
@@ -950,3 +1002,5 @@ export const restoreHistorySnapshot = defaultStore.restoreHistorySnapshot
 export const deleteHistorySnapshot = defaultStore.deleteHistorySnapshot
 export const resolveProjectAssetFile = defaultStore.resolveProjectAssetFile
 export const syncExportToDisk = defaultStore.syncExportToDisk
+export const saveBundleAuditSheetPng = defaultStore.saveBundleAuditSheetPng
+export const resolveBundleAuditSheetPath = defaultStore.resolveBundleAuditSheetPath

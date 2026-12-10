@@ -11,6 +11,7 @@ import {
   Layers,
   Loader2,
   Map as MapIcon,
+  PackagePlus,
   Pause,
   Play,
   Scissors,
@@ -71,6 +72,7 @@ interface SceneWorkshopStageProps {
     imageSize: GeminiImageSize
   }) => Promise<void>
   onDeleteProp: (propId: string) => Promise<void>
+  onPromotePropToLibrary?: (propId: string) => Promise<unknown>
   onSyncExportScene?: (files: SyncExportFilePayload[], subfolderSlug: string) => Promise<void>
   stylePacks: StylePackSummary[]
   savedProjects: SavedProjectSummary[]
@@ -118,6 +120,7 @@ export function SceneWorkshopStage({
   onDecomposeLayers,
   onExtractProp,
   onDeleteProp,
+  onPromotePropToLibrary,
   onSyncExportScene,
   stylePacks,
   savedProjects,
@@ -1197,6 +1200,17 @@ export function SceneWorkshopStage({
                             {prop.name}
                           </span>
                           <div className="flex shrink-0 items-center gap-0.5">
+                            {onPromotePropToLibrary && (
+                              <button
+                                type="button"
+                                aria-label={`将 ${prop.name} 转入道具库`}
+                                title="一键转入「道具与图标」独立库（$0，可做状态变体与打包导出）"
+                                onClick={() => void onPromotePropToLibrary(prop.id)}
+                                className="cursor-pointer rounded p-0.5 text-emerald-300/80 hover:bg-emerald-500/15 hover:text-emerald-200"
+                              >
+                                <PackagePlus className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
                             {prop.imageUrl && (
                               <button
                                 type="button"

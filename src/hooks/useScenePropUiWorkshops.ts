@@ -19,6 +19,7 @@ import {
   apiListScenes,
   apiListUiAssets,
   apiLoadScene,
+  apiPromoteScenePropToProp,
   apiSyncExportToDisk,
   apiUpdatePropIcon,
   apiUpdateScene,
@@ -431,6 +432,29 @@ export function useScenePropUiWorkshops({
     [activeScene.id, refreshScenes, setErrorBanner]
   )
 
+  const handlePromoteSceneProp = useCallback(
+    async (propId: string): Promise<PropIconAsset | null> => {
+      if (!activeScene.id) return null
+      setErrorBanner(null)
+      try {
+        const created = await apiPromoteScenePropToProp(activeScene.id, propId)
+        setPropAssets((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
+        notify({
+          level: 'success',
+          title: `已将「${created.name}」转入道具与图标库`,
+          detail: '现可在「道具与图标」工坊中生成状态变体、剪影盲测或单独打包导出。',
+        })
+        return created
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        notify({ level: 'error', title: '转入道具库失败', detail: msg })
+        return null
+      }
+    },
+    [activeScene.id, notify, setErrorBanner]
+  )
+
   const handleSyncExportScene = useCallback(
     async (files: SyncExportFilePayload[], subfolderSlug: string) => {
       await syncFilesToEngineDir({
@@ -819,6 +843,7 @@ export function useScenePropUiWorkshops({
     handleDecomposeSceneLayers,
     handleExtractSceneProp,
     handleDeleteSceneProp,
+    handlePromoteSceneProp,
     handleSyncExportScene,
     handleGeneratePropIcon,
     handleGeneratePropVariant,

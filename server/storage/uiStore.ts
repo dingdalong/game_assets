@@ -15,6 +15,11 @@ import {
   type UiAssetReadabilityAudit,
   type UiOutputMode,
 } from '../../shared/types.js'
+import {
+  listAssetSnapshots,
+  recordAssetFileSnapshot,
+  restoreAssetFileSnapshot,
+} from './historyUtils.js'
 
 const DEFAULT_UI_DIR = path.join(process.cwd(), 'ui_assets')
 
@@ -78,6 +83,7 @@ export interface CreateUiAssetInput {
 
 export interface UpdateUiAssetPatch {
   name?: string
+  stylePackId?: string | null
   sliceMargins?: Partial<NineSliceMargins>
   lastAudit?: UiAssetReadabilityAudit | null
 }
@@ -238,6 +244,7 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
     const merged: UiAsset = {
       ...existing,
       name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+      stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : existing.stylePackId,
       sliceMargins: patch.sliceMargins
         ? clampNineSliceMargins(patch.sliceMargins, existing.sliceMargins)
         : existing.sliceMargins,
@@ -246,11 +253,34 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
     return writeAsset(dir, merged)
   }
 
-  const replaceUiImage = (id: string, imageDataUrl: string): UiAsset => {
+  const replaceUiImage = (
+    id: string,
+    imageDataUrl: string,
+    label = '超分/覆盖UI图前自动留档'
+  ): UiAsset => {
     const existing = loadUiAsset(id)
     if (!existing) throw new Error('UI 资产不存在')
     const { dir } = getAssetDir(existing.id)
+    recordAssetFileSnapshot(dir, existing.file, label)
     atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeAsset(dir, existing)
+  }
+
+  const countUiSnapshots = (id: string): number => {
+    try {
+      const { dir } = getAssetDir(id)
+      return listAssetSnapshots(dir, 'base.png').length
+    } catch {
+      return 0
+    }
+  }
+
+  const restoreUiSnapshot = (id: string): UiAsset | null => {
+    const existing = loadUiAsset(id)
+    if (!existing) return null
+    const { dir } = getAssetDir(existing.id)
+    const restored = restoreAssetFileSnapshot(dir, existing.file)
+    if (!restored) return null
     return writeAsset(dir, existing)
   }
 
@@ -284,6 +314,8 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
     createUiAsset,
     updateUiAsset,
     replaceUiImage,
+    countUiSnapshots,
+    restoreUiSnapshot,
     deleteUiAsset,
     resolveAssetPath,
     readBaseImageDataUrl,

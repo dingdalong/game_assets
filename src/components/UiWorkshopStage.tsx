@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Archive,
   ArrowRight,
+  Check,
   CheckCircle2,
   Code2,
   Download,
@@ -11,6 +12,7 @@ import {
   Heart,
   Layers,
   Loader2,
+  Pencil,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -30,6 +32,7 @@ import {
   type SyncExportFilePayload,
   type UiAsset,
   type UiAssetCategory,
+  type UiHudThemeBinding,
   type UiOutputMode,
 } from '@shared/types'
 import type { UiStep } from './HeaderBar'
@@ -79,6 +82,8 @@ interface UiWorkshopStageProps {
   ) => Promise<UiAsset | null>
   onDeleteUi: (id: string) => Promise<void>
   onSyncExportUi?: (files: SyncExportFilePayload[], subfolderSlug: string) => Promise<void>
+  hudBinding?: UiHudThemeBinding
+  onHudBindingChange?: (next: UiHudThemeBinding) => void
 }
 
 function triggerBlobDownload(blob: Blob, filename: string) {
@@ -190,6 +195,8 @@ export function UiWorkshopStage({
   onUpdateUi,
   onDeleteUi,
   onSyncExportUi,
+  hudBinding,
+  onHudBindingChange,
 }: UiWorkshopStageProps) {
   const activeStyleSummary = useMemo(
     () => stylePacks.find((s) => s.id === filterStylePackId) || null,
@@ -228,10 +235,35 @@ export function UiWorkshopStage({
   const [hpTrailPct, setHpTrailPct] = useState(82)
   const [mpPct, setMpPct] = useState(66)
   const [showHudDialog, setShowHudDialog] = useState(true)
-  const [hudPanelId, setHudPanelId] = useState<string>('')
-  const [hudButtonId, setHudButtonId] = useState<string>('')
-  const [hudBarId, setHudBarId] = useState<string>('')
-  const [hudSlotId, setHudSlotId] = useState<string>('')
+  const [editingUiName, setEditingUiName] = useState(false)
+  const [draftUiName, setDraftUiName] = useState('')
+  const [hudPanelId, setHudPanelId] = useState<string>(hudBinding?.panelId || '')
+  const [hudButtonId, setHudButtonId] = useState<string>(hudBinding?.buttonId || '')
+  const [hudBarId, setHudBarId] = useState<string>(hudBinding?.barFrameId || '')
+  const [hudSlotId, setHudSlotId] = useState<string>(hudBinding?.slotFrameId || '')
+
+  // Sync HUD bindings whenever active StylePack profile switches
+  useEffect(() => {
+    setHudPanelId(hudBinding?.panelId || '')
+    setHudButtonId(hudBinding?.buttonId || '')
+    setHudBarId(hudBinding?.barFrameId || '')
+    setHudSlotId(hudBinding?.slotFrameId || '')
+  }, [hudBinding?.panelId, hudBinding?.buttonId, hudBinding?.barFrameId, hudBinding?.slotFrameId])
+
+  const updateHudBindingSlot = (slot: keyof UiHudThemeBinding, value: string) => {
+    const next: UiHudThemeBinding = {
+      panelId: hudPanelId || null,
+      buttonId: hudButtonId || null,
+      barFrameId: hudBarId || null,
+      slotFrameId: hudSlotId || null,
+      [slot]: value || null,
+    }
+    if (slot === 'panelId') setHudPanelId(value)
+    else if (slot === 'buttonId') setHudButtonId(value)
+    else if (slot === 'barFrameId') setHudBarId(value)
+    else setHudSlotId(value)
+    onHudBindingChange?.(next)
+  }
 
   // --- Step 3: Godot / Unity Engine Export ---
   const [selectedExportIds, setSelectedExportIds] = useState<Record<string, boolean>>({})
@@ -265,6 +297,8 @@ export function UiWorkshopStage({
   useEffect(() => {
     if (!selectedAsset) return
     setDraftMargins(selectedAsset.sliceMargins)
+    setEditingUiName(false)
+    setDraftUiName(selectedAsset.name)
     setPreviewKind('png')
     // Set sensible initial stretch dimensions per category
     if (selectedAsset.category === 'panel') {
@@ -666,7 +700,52 @@ export function UiWorkshopStage({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-sm font-semibold text-white">{selectedAsset.name}</h2>
+                    {editingUiName ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={draftUiName}
+                          onChange={(e) => setDraftUiName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && draftUiName.trim()) {
+                              setEditingUiName(false)
+                              void onUpdateUi(selectedAsset.id, { name: draftUiName.trim() })
+                            }
+                            if (e.key === 'Escape') setEditingUiName(false)
+                          }}
+                          className="rounded border border-sky-400/70 bg-[#0D111A] px-2 py-0.5 text-sm text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label="保存 UI 组件名称"
+                          onClick={() => {
+                            if (!draftUiName.trim()) return
+                            setEditingUiName(false)
+                            void onUpdateUi(selectedAsset.id, { name: draftUiName.trim() })
+                          }}
+                          className="cursor-pointer rounded bg-sky-500 p-1 text-slate-950 hover:bg-sky-400"
+                        >
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <h2 className="text-sm font-semibold text-white">{selectedAsset.name}</h2>
+                        <button
+                          type="button"
+                          aria-label={`重命名 UI 组件 ${selectedAsset.name}`}
+                          title="重命名组件"
+                          onClick={() => {
+                            setDraftUiName(selectedAsset.name)
+                            setEditingUiName(true)
+                          }}
+                          className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                        >
+                          <Pencil className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
                     <span className="rounded border border-sky-500/35 bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
                       {UI_CATEGORY_META[selectedAsset.category].shortLabel}
                     </span>
@@ -1393,6 +1472,70 @@ export function UiWorkshopStage({
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                   <span>画布支持 WASD / 方向键自由跑动 + J 攻击</span>
                 </div>
+              </div>
+
+              {/* Per-StylePack Persistent HUD Suite Binding Selector */}
+              <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800/90 bg-[#111622] px-4 py-2.5 text-[11px] sm:grid-cols-4">
+                <label className="space-y-1">
+                  <span className="text-slate-400">对话面板（自动保存）</span>
+                  <select
+                    value={hudPanel?.id || ''}
+                    onChange={(e) => updateHudBindingSlot('panelId', e.target.value)}
+                    className="w-full cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
+                  >
+                    {panels.length === 0 && <option value="">未生成面板</option>}
+                    {panels.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">主确认按钮</span>
+                  <select
+                    value={hudButton?.id || ''}
+                    onChange={(e) => updateHudBindingSlot('buttonId', e.target.value)}
+                    className="w-full cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
+                  >
+                    {buttons.length === 0 && <option value="">未生成按钮</option>}
+                    {buttons.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">HP/MP 条框</span>
+                  <select
+                    value={hudBar?.id || ''}
+                    onChange={(e) => updateHudBindingSlot('barFrameId', e.target.value)}
+                    className="w-full cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
+                  >
+                    {bars.length === 0 && <option value="">未生成条框</option>}
+                    {bars.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">头像 / 技能方槽</span>
+                  <select
+                    value={hudSlot?.id || ''}
+                    onChange={(e) => updateHudBindingSlot('slotFrameId', e.target.value)}
+                    className="w-full cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
+                  >
+                    {slots.length === 0 && <option value="">未生成方槽</option>}
+                    {slots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
 
               {/* Combined Live Playable Canvas + Real Generated HUD Layers */}

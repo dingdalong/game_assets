@@ -29,6 +29,7 @@ import {
   type ModularBodyType,
   type ModularComposeMode,
   type ModularComposeResult,
+  type ModularCompositeRecord,
   type ModularEquipmentPart,
   type ModularPartSlot,
   type MotionClipMeta,
@@ -56,6 +57,7 @@ import {
   apiCreateProject,
   apiCreateStylePack,
   apiDeleteModularBody,
+  apiDeleteModularComposite,
   apiDeleteModularPart,
   apiDeleteProject,
   apiDeleteProjectHistory,
@@ -73,6 +75,7 @@ import {
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
   apiListModularBodies,
+  apiListModularComposites,
   apiListModularParts,
   apiListProps,
   apiListScenes,
@@ -92,6 +95,9 @@ import {
   apiSaveProjectOverride,
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
+  apiUpdateModularBody,
+  apiUpdateModularComposite,
+  apiUpdateModularPart,
   apiUpdateProjectMeta,
   apiUpdateStylePack,
   fetchMotionLibrary,
@@ -271,6 +277,7 @@ export default function App() {
   const [globalStylePackId, setGlobalStylePackId] = useState<string>('')
   const [modularBodies, setModularBodies] = useState<ModularBaseBody[]>([])
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
+  const [modularComposites, setModularComposites] = useState<ModularCompositeRecord[]>([])
   const [modularComposeSeed, setModularComposeSeed] = useState<ModularComposeSeed | null>(null)
   const [demoMode, setDemoMode] = useState(true)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
@@ -429,6 +436,7 @@ export default function App() {
     handleDecomposeSceneLayers,
     handleExtractSceneProp,
     handleDeleteSceneProp,
+    handlePromoteSceneProp,
     handleSyncExportScene,
     handleGeneratePropIcon,
     handleGeneratePropVariant,
@@ -462,15 +470,17 @@ export default function App() {
     notify,
   })
 
-  const afterUpscaleRefreshRef = useRef<(kind: UpscalableAssetKind, id: string) => Promise<void>>(
-    async () => {}
-  )
+  const afterAssetMutationRefreshRef = useRef<
+    (kind?: UpscalableAssetKind, id?: string) => Promise<void>
+  >(async () => {})
 
   const {
     globalColorGrade,
     handleUpdateColorGrade,
     paperDollRig,
     handleUpdatePaperDollRig,
+    uiHudBinding,
+    handleUpdateUiHudBinding,
     bundleInventory,
     inventoryLoading,
     refreshBundleInventory,
@@ -479,6 +489,7 @@ export default function App() {
     hydrateFromWorkspaceConfig,
     handleRunBundleAudit,
     handleUpscaleAsset,
+    handleManageAsset,
     handleSyncExportFullBundle,
   } = useBundleStudio({
     activeModule,
@@ -492,7 +503,7 @@ export default function App() {
     addCost,
     notify,
     syncFilesToEngineDir,
-    onAfterUpscaleRefresh: (kind, id) => afterUpscaleRefreshRef.current(kind, id),
+    onAfterAssetMutationRefresh: (kind, id) => afterAssetMutationRefreshRef.current(kind, id),
   })
 
   const handleGlobalStylePackChange = useCallback(
@@ -706,7 +717,7 @@ export default function App() {
       setActionCachedVideos(loadedVideos)
       setActionManualOverrides(loadedOverrides)
       setActionDirProgress({ walk: {}, idle: {}, attack: {} })
-      setQaReport(null)
+      setQaReport(manifest.lastQaReport ?? null)
     } finally {
       // Allow React state commit to settle before re-enabling debounced metadata auto-save
       window.setTimeout(() => {
@@ -734,19 +745,22 @@ export default function App() {
 
     void (async () => {
       try {
-        const [wsCfg, projects, packs, bodies, parts, sceneList, propsList, uiList] = await Promise.all([
-          fetchStudioWorkspaceConfig(),
-          refreshSavedProjects(),
-          apiListStylePacks().catch(() => [] as StylePackSummary[]),
-          apiListModularBodies().catch(() => [] as ModularBaseBody[]),
-          apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
-          apiListScenes().catch(() => [] as SceneProjectSummary[]),
-          apiListProps().catch(() => [] as PropIconAsset[]),
-          apiListUiAssets().catch(() => [] as UiAsset[]),
-        ])
+        const [wsCfg, projects, packs, bodies, parts, composites, sceneList, propsList, uiList] =
+          await Promise.all([
+            fetchStudioWorkspaceConfig(),
+            refreshSavedProjects(),
+            apiListStylePacks().catch(() => [] as StylePackSummary[]),
+            apiListModularBodies().catch(() => [] as ModularBaseBody[]),
+            apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
+            apiListModularComposites().catch(() => [] as ModularCompositeRecord[]),
+            apiListScenes().catch(() => [] as SceneProjectSummary[]),
+            apiListProps().catch(() => [] as PropIconAsset[]),
+            apiListUiAssets().catch(() => [] as UiAsset[]),
+          ])
         setStylePacks(packs)
         setModularBodies(bodies)
         setModularParts(parts)
+        setModularComposites(composites)
         setScenes(sceneList)
         setPropAssets(propsList)
         setUiAssets(uiList)
@@ -2689,6 +2703,11 @@ export default function App() {
       const sheetDataUrl = pixelBufferToDataUrl(qaMasterSheet)
       const report = await apiEvaluateQA({ sheetDataUrl, bible, models })
       setQaReport(report)
+      if (activeProjectIdRef.current) {
+        void apiUpdateProjectMeta(activeProjectIdRef.current, { lastQaReport: report }).catch(
+          () => {}
+        )
+      }
       addCost({ textCalls: 1, estimatedUsd: 0.002 })
       notify({
         level: 'success',
@@ -3249,9 +3268,14 @@ export default function App() {
   // --- Phase 2: Modular Character Workshop Handlers ---
   const refreshModularAssets = async () => {
     try {
-      const [b, p] = await Promise.all([apiListModularBodies(), apiListModularParts()])
+      const [b, p, c] = await Promise.all([
+        apiListModularBodies(),
+        apiListModularParts(),
+        apiListModularComposites(),
+      ])
       setModularBodies(b)
       setModularParts(p)
+      setModularComposites(c)
     } catch {
       // keep existing state cleanly
     }
@@ -3325,6 +3349,17 @@ export default function App() {
       await apiDeleteModularBody(id)
       await refreshModularAssets()
       notify({ level: 'info', title: '已删除标准体模' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleRenameModularBody = async (id: string, name: string) => {
+    try {
+      await apiUpdateModularBody(id, { name })
+      await refreshModularAssets()
+      notify({ level: 'success', title: `体模已重命名为「${name}」` })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
@@ -3417,6 +3452,39 @@ export default function App() {
     }
   }
 
+  const handleRenameModularPart = async (id: string, name: string) => {
+    try {
+      await apiUpdateModularPart(id, { name })
+      await refreshModularAssets()
+      notify({ level: 'success', title: `装备件已重命名为「${name}」` })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleRenameModularComposite = async (id: string, name: string) => {
+    try {
+      await apiUpdateModularComposite(id, { name })
+      await refreshModularAssets()
+      notify({ level: 'success', title: `融合定妆已重命名为「${name}」` })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
+  const handleDeleteModularComposite = async (id: string) => {
+    try {
+      await apiDeleteModularComposite(id)
+      await refreshModularAssets()
+      notify({ level: 'info', title: '已删除融合定妆留档' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+    }
+  }
+
   const handleComposeModular = async (params: {
     mode: ModularComposeMode
     baseBodyId: string
@@ -3453,13 +3521,21 @@ export default function App() {
         models: { ...models, imageSize: params.imageSize },
       })
       addCost({ imageCalls: 1, textCalls: 2, estimatedUsd: res.estimatedCostUsd })
+      if (res.composite) {
+        setModularComposites((prev) => [
+          res.composite!,
+          ...prev.filter((c) => c.id !== res.composite!.id),
+        ])
+      }
       notify({
         level: res.audit && !res.audit.passed ? 'warning' : 'success',
         title:
-          params.mode === 'swap_slot' ? '局部换件融合完成' : 'AI 二次穿戴融合定妆完成',
+          params.mode === 'swap_slot'
+            ? '局部换件融合完成（已自动落盘留档）'
+            : 'AI 二次穿戴融合定妆完成（已自动落盘留档）',
         detail: res.audit
-          ? `比例 ${res.audit.proportionLockScore} · 融合 ${res.audit.fusionNaturalnessScore} · 还原 ${res.audit.partFidelityScore}｜${res.audit.summary}`
-          : '满意后点击「保存为角色并进入 8 向与动画」即可继续量产。',
+          ? `比例 ${res.audit.proportionLockScore} · 融合 ${res.audit.fusionNaturalnessScore} · 还原 ${res.audit.partFidelityScore}｜已存入下方融合留档画廊，切页或刷新都不会丢失。`
+          : '已自动存入下方融合留档画廊，随时可回看、下载或送入角色工坊。',
         durationMs: Date.now() - started,
         costUsd: res.estimatedCostUsd,
       })
@@ -3508,6 +3584,13 @@ export default function App() {
           imageDataUrl: params.result.imageDataUrl,
           label: '模块化二次融合更新前留档',
         })
+        if (params.result.composite?.id) {
+          void apiUpdateModularComposite(params.result.composite.id, {
+            linkedProjectId: existing.id,
+          })
+            .then(() => refreshModularAssets())
+            .catch(() => {})
+        }
         await hydrateProjectFromManifest(updated)
         void refreshSavedProjects()
         setActiveModule('character')
@@ -3558,6 +3641,13 @@ export default function App() {
         imageDataUrl: params.result.imageDataUrl,
         skipHistory: true,
       })
+      if (params.result.composite?.id) {
+        void apiUpdateModularComposite(params.result.composite.id, {
+          linkedProjectId: created.id,
+        })
+          .then(() => refreshModularAssets())
+          .catch(() => {})
+      }
       await hydrateProjectFromManifest(withMaster)
       void refreshSavedProjects()
       setActiveModule('character')
@@ -3600,27 +3690,37 @@ export default function App() {
     () => ({
       bodies: modularBodies.length > 0,
       parts: modularParts.length > 0,
-      compose: savedProjects.some((p) => p.hasModularRecipe),
+      compose: modularComposites.length > 0 || savedProjects.some((p) => p.hasModularRecipe),
     }),
-    [modularBodies.length, modularParts.length, savedProjects]
+    [modularBodies.length, modularParts.length, modularComposites.length, savedProjects]
   )
 
-  // --- Phase 6: Cross-Workshop Upscale Refresh & Direct Asset Jump ---
-  afterUpscaleRefreshRef.current = async (kind, id) => {
+  // --- Phase 6: Cross-Workshop Mutation Refresh & Direct Asset Jump ---
+  afterAssetMutationRefreshRef.current = async (kind, id) => {
+    if (!kind) {
+      await Promise.all([
+        refreshSavedProjects(),
+        refreshModularAssets(),
+        refreshScenes(),
+        refreshProps(),
+        refreshUiAssets(),
+      ])
+      return
+    }
     if (kind === 'character_master') {
       await refreshSavedProjects()
-      if (activeProjectIdRef.current === id) {
-        const reloaded = await apiLoadProject(id)
-        await hydrateProjectFromManifest(reloaded)
+      if (id && activeProjectIdRef.current === id) {
+        const reloaded = await apiLoadProject(id).catch(() => null)
+        if (reloaded) await hydrateProjectFromManifest(reloaded)
       }
-    } else if (kind === 'modular_body' || kind === 'modular_part') {
+    } else if (kind === 'modular_body' || kind === 'modular_part' || kind === 'modular_composite') {
       await refreshModularAssets()
-    } else if (kind === 'scene_master' || kind === 'scene_tile') {
+    } else if (kind === 'scene_master' || kind === 'scene_tile' || kind === 'scene_prop') {
       await refreshScenes()
-      if (activeScene.id === id) {
+      if (id && activeScene.id === id) {
         await handleSelectScene(id)
       }
-    } else if (kind === 'prop') {
+    } else if (kind === 'prop' || kind === 'prop_variant') {
       await refreshProps()
     } else if (kind === 'ui') {
       await refreshUiAssets()
@@ -3639,7 +3739,13 @@ export default function App() {
     } else if (module === 'style' && stylePacks.some((s) => s.id === assetId)) {
       void handleSelectStylePack(assetId)
     } else if (module === 'modular') {
-      setActiveModularStep(modularBodies.some((b) => b.id === assetId) ? 'bodies' : 'parts')
+      if (modularComposites.some((c) => c.id === assetId)) {
+        setActiveModularStep('compose')
+      } else if (modularBodies.some((b) => b.id === assetId)) {
+        setActiveModularStep('bodies')
+      } else {
+        setActiveModularStep('parts')
+      }
     } else if (module === 'prop') {
       setActivePropStep('create')
     } else if (module === 'ui') {
@@ -3651,6 +3757,7 @@ export default function App() {
     savedProjects.length +
     modularBodies.length +
     modularParts.length +
+    modularComposites.length +
     scenes.length +
     propAssets.length +
     uiAssets.length
@@ -3917,6 +4024,7 @@ export default function App() {
               filterStylePackId={globalStylePackId}
               bodies={modularBodies}
               parts={modularParts}
+              composites={modularComposites}
               savedProjects={savedProjects}
               imageSize={models.imageSize}
               onImageSizeChange={handleImageSizeChange}
@@ -3927,10 +4035,14 @@ export default function App() {
               onConsumeComposeSeed={() => setModularComposeSeed(null)}
               onGenerateBody={handleGenerateModularBody}
               onPromoteStyleAnchorToBody={handlePromoteStyleAnchorToBody}
+              onRenameBody={handleRenameModularBody}
               onDeleteBody={handleDeleteModularBody}
               onGeneratePart={handleGenerateModularPart}
               onExtractPart={handleExtractModularPart}
+              onRenamePart={handleRenameModularPart}
               onDeletePart={handleDeleteModularPart}
+              onRenameComposite={handleRenameModularComposite}
+              onDeleteComposite={handleDeleteModularComposite}
               onCompose={handleComposeModular}
               onSendComposedToCharacter={handleSendComposedToCharacter}
             />
@@ -3949,6 +4061,7 @@ export default function App() {
               onDecomposeLayers={handleDecomposeSceneLayers}
               onExtractProp={handleExtractSceneProp}
               onDeleteProp={handleDeleteSceneProp}
+              onPromotePropToLibrary={handlePromoteSceneProp}
               onSyncExportScene={handleSyncExportScene}
               stylePacks={stylePacks}
               savedProjects={savedProjects}
@@ -4013,6 +4126,8 @@ export default function App() {
               onUpdateUi={handleUpdateUiAsset}
               onDeleteUi={handleDeleteUiAsset}
               onSyncExportUi={handleSyncExportUi}
+              hudBinding={uiHudBinding}
+              onHudBindingChange={handleUpdateUiHudBinding}
             />
           )}
 
@@ -4030,6 +4145,7 @@ export default function App() {
               onRunBundleAudit={handleRunBundleAudit}
               upscalingKey={upscalingKey}
               onUpscaleAsset={handleUpscaleAsset}
+              onManageAsset={handleManageAsset}
               colorGrade={globalColorGrade}
               onColorGradeChange={handleUpdateColorGrade}
               paperDollRig={paperDollRig}
@@ -4037,6 +4153,7 @@ export default function App() {
               savedProjects={savedProjects}
               modularBodies={modularBodies}
               modularParts={modularParts}
+              modularComposites={modularComposites}
               scenes={scenes}
               activeScene={activeScene}
               onSelectScene={(id) => void handleSelectScene(id)}

@@ -3111,4 +3111,225 @@ Frame Time: 0.1
       fs.rmSync(tmpWs, { recursive: true, force: true })
     }
   })
+
+  it('persists modular composites lookbook, rolling asset snapshots, per-StylePack workspace profiles, character QA, and full-strip Godot .tres', async () => {
+    const {
+      listAssetSnapshots,
+      MAX_ASSET_SNAPSHOTS,
+      recordAssetFileSnapshot,
+      restoreAssetFileSnapshot,
+    } = await import('../../../server/storage/historyUtils')
+    const { createModularStore } = await import('../../../server/storage/modularStore')
+    const { createSceneStore } = await import('../../../server/storage/sceneStore')
+    const { buildGodot4CharacterStripsTres } = await import('../bundleExport')
+    const { getColorGradePresetConfig } = await import('../colorGrading')
+
+    const makeSolidPngDataUrl = (r: number, g: number, b: number) => {
+      const png = new PNG({ width: 8, height: 8 })
+      for (let i = 0; i < png.data.length; i += 4) {
+        png.data[i] = r
+        png.data[i + 1] = g
+        png.data[i + 2] = b
+        png.data[i + 3] = 255
+      }
+      return `data:image/png;base64,${PNG.sync.write(png).toString('base64')}`
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-planb-'))
+    try {
+      // 1. Unified rolling snapshot utility (cap = MAX_ASSET_SNAPSHOTS = 5 & byte-exact rollback)
+      const snapDir = path.join(tmpRoot, 'snap_asset')
+      fs.mkdirSync(snapDir, { recursive: true })
+      const targetFile = path.join(snapDir, 'base.png')
+      for (let ver = 1; ver <= MAX_ASSET_SNAPSHOTS + 2; ver++) {
+        fs.writeFileSync(targetFile, Buffer.from(`png-v${ver}`))
+        recordAssetFileSnapshot(snapDir, 'base.png', `v${ver}`)
+      }
+      fs.writeFileSync(targetFile, Buffer.from('png-latest'))
+      const snaps = listAssetSnapshots(snapDir, 'base.png')
+      expect(snaps).toHaveLength(MAX_ASSET_SNAPSHOTS)
+      const restored = restoreAssetFileSnapshot(snapDir, 'base.png')
+      expect(restored).not.toBeNull()
+      expect(fs.readFileSync(targetFile, 'utf8')).toBe(`png-v${MAX_ASSET_SNAPSHOTS + 2}`)
+      expect(listAssetSnapshots(snapDir, 'base.png')).toHaveLength(MAX_ASSET_SNAPSHOTS - 1)
+
+      // 2. Modular Composites Lookbook CRUD + overwrite snapshot rollback
+      const modStore = createModularStore(path.join(tmpRoot, 'modular'))
+      const v1Png = makeSolidPngDataUrl(20, 180, 90)
+      const v2Png = makeSolidPngDataUrl(210, 60, 40)
+      const mockBible: CharacterBible = {
+        name: '翡翠游侠',
+        englishPrompt: 'Emerald ranger',
+        silhouetteSummary: 'Bow and cloak',
+        colorPalette: ['#20B45A'],
+        outfitDetails: 'Ranger tunic',
+        accessoriesAndWeapons: 'Emerald bow',
+        proportionsNote: 'Standard',
+        isAsymmetrical: true,
+        recommendedChromaHex: '#00FF00',
+        negativeConstraints: 'blur',
+      }
+      const savedComp = modStore.saveComposite(
+        {
+          name: '翡翠游侠·初版融合',
+          mode: 'full_dress',
+          stylePackId: 'style_a',
+          interactionId: 'inter_test_1',
+          bible: mockBible,
+          chromaHex: '#00FF00',
+          recipe: {
+            baseBodyId: 'body_1',
+            equippedPartIds: { outfit: 'part_1', weapon_main: 'part_2' },
+          },
+          audit: {
+            proportionLockScore: 95,
+            fusionNaturalnessScore: 94,
+            partFidelityScore: 96,
+            passed: true,
+            summary: '融合自然无穿帮',
+            missingParts: [],
+            suggestions: [],
+          },
+        },
+        v1Png
+      )
+      expect(modStore.listComposites('style_a')).toHaveLength(1)
+      expect(modStore.listComposites('style_b')).toHaveLength(0)
+
+      const renamedComp = modStore.updateComposite(savedComp.id, {
+        name: '翡翠游侠·定稿',
+        linkedProjectId: 'proj_ranger',
+      })
+      expect(renamedComp.name).toBe('翡翠游侠·定稿')
+      expect(renamedComp.linkedProjectId).toBe('proj_ranger')
+
+      modStore.replaceCompositeImage(savedComp.id, v2Png, '超分前留档')
+      expect(modStore.countModularSnapshots('composites', savedComp.id)).toBe(1)
+      expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v2Png)
+      expect(modStore.restoreModularSnapshot('composites', savedComp.id)).toBe(true)
+      expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v1Png)
+      expect(modStore.deleteComposite(savedComp.id)).toBe(true)
+      expect(modStore.listComposites()).toHaveLength(0)
+
+      // 3. Scene store snapshots + scene prop rename/replace/rollback
+      const scStore = createSceneStore(path.join(tmpRoot, 'scenes'))
+      const sc = scStore.createScene({ name: '遗迹测试', stylePackId: 'style_a' })
+      scStore.saveSceneMaster(sc.id, v1Png)
+      scStore.saveSceneMaster(sc.id, v2Png)
+      expect(scStore.countSceneSnapshots(sc.id, 'master.png')).toBe(1)
+      const scRestored = scStore.restoreSceneSnapshot(sc.id, 'master.png')
+      expect(scRestored).not.toBeNull()
+      expect(scStore.readSceneAssetDataUrl(sc.id, 'master.png')).toBe(v1Png)
+
+      const withProp = scStore.saveSceneProp(sc.id, {
+        name: '旧石柱',
+        prompt: 'stone pillar',
+        imageDataUrl: v1Png,
+      })
+      const propId = withProp.props[0].id
+      const renamedSc = scStore.renameSceneProp(sc.id, propId, '青苔石柱')
+      expect(renamedSc.props[0].name).toBe('青苔石柱')
+      scStore.replaceScenePropImage(sc.id, propId, v2Png)
+      expect(scStore.countSceneSnapshots(sc.id, renamedSc.props[0].file)).toBe(1)
+
+      // 4. Project store: lastQaReport + per-StylePack isolated profiles + bundle audit sheet PNG
+      const pStore = createProjectStore(path.join(tmpRoot, 'projects'))
+      const createdProj = pStore.createProject({
+        name: '测试主角',
+        config: {
+          prompt: 'hero',
+          style: 'anime_cel',
+          perspective: 'topdown_34',
+          spriteSize: 256,
+          directionMode: 'full_8',
+          walkFrameCount: 8,
+          walkEngine: 'video_omni',
+          sourceRenderMode: 'hd_2d_art',
+        },
+        processConfig: {
+          outputMode: 'hd_smooth',
+          removeBackground: true,
+          chromaHex: 'auto',
+          chromaTolerance: 72,
+          despillStrength: 65,
+          quantizeToGrid: false,
+          targetSize: 256,
+          sampleMethod: 'majority',
+          lockGlobalPalette: false,
+          maxColors: 32,
+          alignFeetBaseline: true,
+          footMarginPx: 0,
+          addOutline: false,
+          outlineColor: '#1A1528',
+        },
+      })
+      pStore.updateProjectMetadata(createdProj.id, {
+        lastQaReport: {
+          overallScore: 93,
+          consistencyScore: 94,
+          silhouetteScore: 92,
+          issues: [],
+          suggestion: '8 向一致性优秀',
+        },
+      })
+      expect(pStore.loadProject(createdProj.id)?.lastQaReport?.overallScore).toBe(93)
+
+      pStore.updateStudioConfig({
+        styleProfiles: {
+          style_a: {
+            colorGrade: getColorGradePresetConfig('jrpg_sunlit'),
+            uiHudBinding: { panelId: 'p_a', buttonId: 'b_a', barFrameId: null, slotFrameId: null },
+          },
+          style_b: {
+            colorGrade: getColorGradePresetConfig('dungeon_steel'),
+            uiHudBinding: { panelId: 'p_b', buttonId: null, barFrameId: 'bar_b', slotFrameId: null },
+          },
+        },
+      })
+      const ws = pStore.getStudioConfig()
+      expect(ws.styleProfiles?.style_a?.colorGrade?.presetId).toBe('jrpg_sunlit')
+      expect(ws.styleProfiles?.style_b?.colorGrade?.presetId).toBe('dungeon_steel')
+      expect(ws.styleProfiles?.style_a?.uiHudBinding?.panelId).toBe('p_a')
+      expect(ws.styleProfiles?.style_b?.uiHudBinding?.barFrameId).toBe('bar_b')
+
+      const sheetUrl = pStore.saveBundleAuditSheetPng('style_a', Buffer.from([137, 80, 78, 71]))
+      expect(sheetUrl).toContain('/api/bundle/audit-sheet/style_a')
+      expect(pStore.resolveBundleAuditSheetPath('style_a')).not.toBeNull()
+
+      // 5. Full-strip Godot 4 SpriteFrames .tres generator for per-direction bundle strips
+      const stripsTres = buildGodot4CharacterStripsTres({
+        strips: [
+          {
+            action: 'walk',
+            direction: 'S',
+            relPath: 'characters/hero/actions/walk/S_strip.png',
+            cols: 8,
+            rows: 1,
+            frameCount: 8,
+            frameWidth: 256,
+            frameHeight: 256,
+            fps: 10,
+          },
+          {
+            action: 'attack',
+            direction: 'E',
+            relPath: 'characters/hero/actions/attack/E_strip.png',
+            cols: 6,
+            rows: 1,
+            frameCount: 6,
+            frameWidth: 256,
+            frameHeight: 256,
+            fps: 12,
+          },
+        ],
+      })
+      expect(stripsTres).toContain('path="res://characters/hero/actions/walk/S_strip.png"')
+      expect(stripsTres).toContain('"name": &"walk_s"')
+      expect(stripsTres).toContain('"loop": true')
+      expect(stripsTres).toContain('"name": &"attack_e"')
+      expect(stripsTres).toContain('"loop": false')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

@@ -3,19 +3,26 @@ import {
   AlertTriangle,
   Archive,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   Download,
   ExternalLink,
   FolderSync,
+  GitBranch,
+  History,
   Layers,
   Loader2,
   PackageCheck,
+  Pencil,
   RefreshCw,
   RotateCcw,
   ScanSearch,
+  ShieldAlert,
   Shirt,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
+  Undo2,
   Wand2,
 } from 'lucide-react'
 import {
@@ -49,6 +56,9 @@ import {
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_PAPER_DOLL_SOCKETS,
   estimateImageUnitUsd,
+  type AssetLineageRef,
+  type AssetManageAction,
+  type AssetManageResult,
   type AssetUpscaleResult,
   type AssetUpscaleTargetSize,
   type BundleAssetInventoryItem,
@@ -57,6 +67,7 @@ import {
   type ColorGradePresetId,
   type CrossAssetStyleAudit,
   type ModularBaseBody,
+  type ModularCompositeRecord,
   type ModularEquipmentPart,
   type PaperDollRigConfig,
   type PaperDollSlotId,
@@ -87,9 +98,19 @@ export interface BundleHubStageProps {
   onUpscaleAsset: (params: {
     assetKind: UpscalableAssetKind
     assetId: string
+    parentId?: string
     assetName: string
     targetSize: AssetUpscaleTargetSize
   }) => Promise<AssetUpscaleResult | null>
+  onManageAsset: (params: {
+    action: AssetManageAction
+    assetKind?: UpscalableAssetKind
+    assetId?: string
+    parentId?: string
+    name?: string
+    stylePackId?: string | null
+    force?: boolean
+  }) => Promise<AssetManageResult | null>
   colorGrade: ColorGradeConfig
   onColorGradeChange: (next: ColorGradeConfig) => void
   paperDollRig: PaperDollRigConfig
@@ -97,6 +118,7 @@ export interface BundleHubStageProps {
   savedProjects: SavedProjectSummary[]
   modularBodies: ModularBaseBody[]
   modularParts: ModularEquipmentPart[]
+  modularComposites: ModularCompositeRecord[]
   scenes: SceneProjectSummary[]
   activeScene: SceneProject
   onSelectScene: (id: string) => void
@@ -147,6 +169,7 @@ export function BundleHubStage({
   onRunBundleAudit,
   upscalingKey,
   onUpscaleAsset,
+  onManageAsset,
   colorGrade,
   onColorGradeChange,
   paperDollRig,
@@ -154,6 +177,7 @@ export function BundleHubStage({
   savedProjects,
   modularBodies,
   modularParts,
+  modularComposites,
   scenes,
   activeScene,
   onSelectScene,
@@ -168,10 +192,17 @@ export function BundleHubStage({
   busy,
   busyLabel,
 }: BundleHubStageProps) {
-  // Step 1: Inventory filter
+  // Step 1: Inventory filter & Unified Asset Manager inline controls
   const [inventoryModuleFilter, setInventoryModuleFilter] = useState<
     'all' | 'character' | 'modular' | 'scene' | 'prop' | 'ui'
   >('all')
+  const [editingAssetKey, setEditingAssetKey] = useState<string | null>(null)
+  const [editingAssetName, setEditingAssetName] = useState('')
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null)
+  const [blockedDeleteMap, setBlockedDeleteMap] = useState<
+    Record<string, { message: string; refs: AssetLineageRef[] }>
+  >({})
+  const [managingKey, setManagingKey] = useState<string | null>(null)
 
   // Step 2: Sub-mode (`lut_stage` vs `paper_doll`)
   const [gradeSubMode, setGradeSubMode] = useState<'lut_stage' | 'paper_doll'>('lut_stage')
@@ -254,6 +285,13 @@ export function BundleHubStage({
         ? modularParts.filter((p) => p.stylePackId === globalStylePackId)
         : modularParts,
     [modularParts, globalStylePackId]
+  )
+  const filteredComposites = useMemo(
+    () =>
+      globalStylePackId
+        ? modularComposites.filter((c) => c.stylePackId === globalStylePackId)
+        : modularComposites,
+    [modularComposites, globalStylePackId]
   )
   const filteredProps = useMemo(
     () =>
@@ -416,6 +454,7 @@ export function BundleHubStage({
       characters: filteredCharacters,
       modularBodies: filteredBodies,
       modularParts: filteredParts,
+      modularComposites: filteredComposites,
       paperDollRig,
       scenes: scenesToExport,
       props: filteredProps,
@@ -429,6 +468,7 @@ export function BundleHubStage({
     filteredCharacters,
     filteredBodies,
     filteredParts,
+    filteredComposites,
     paperDollRig,
     activeScene,
     filteredProps,
@@ -687,9 +727,12 @@ export function BundleHubStage({
                     全项目资产全景总控
                     {matchedStylePackMeta ? ` · ${matchedStylePackMeta.name}` : ' · 全部本地资产'}
                   </span>
+                  <span className="rounded-full border border-teal-500/35 bg-teal-500/12 px-2 py-0.5 text-[10px] font-medium text-teal-200">
+                    {matchedStylePackMeta ? '按画风包独立保存配置' : '全局混合配置'}
+                  </span>
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  全局盘点 5 大工坊真实资产分辨率与透明通道，支持 Gemini 4 跨品类画风巡检与 Nano Banana 3 原生 2K/4K 无损直放大。
+                  全局盘点 5 大工坊全部 10 类真实资产（含体模融合留档、场景物件、道具变体），支持跨模块血缘追踪、版本撤回、改名、换画风包、安全删除与原生 2K/4K 无损超分。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -715,6 +758,39 @@ export function BundleHubStage({
                 </button>
               </div>
             </div>
+
+            {/* Orphan Empty Character Drafts Cleanup Banner */}
+            {(inventory?.orphanProjects?.length ?? 0) > 0 && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                  <div>
+                    <div className="font-semibold text-amber-100">
+                      发现 {inventory!.orphanProjects.length} 个未生成定妆图的空壳角色草稿
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-amber-200/80">
+                      {inventory!.orphanProjects.map((o) => `${o.name} (${o.id})`).join('、')}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={managingKey === 'cleanup_orphans'}
+                  onClick={async () => {
+                    setManagingKey('cleanup_orphans')
+                    try {
+                      await onManageAsset({ action: 'cleanup_orphans' })
+                    } finally {
+                      setManagingKey(null)
+                    }
+                  }}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>一键清理空壳草稿</span>
+                </button>
+              </div>
+            )}
 
             <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
               {(
@@ -946,9 +1022,9 @@ export function BundleHubStage({
                       <span>跨品类同屏巡检拼板（中立灰底）</span>
                       <span className="font-mono">{bundleAudit.assetCount} 项样本</span>
                     </div>
-                    {bundleAudit.contactSheetDataUrl ? (
+                    {bundleAudit.contactSheetDataUrl || bundleAudit.contactSheetUrl ? (
                       <img
-                        src={bundleAudit.contactSheetDataUrl}
+                        src={bundleAudit.contactSheetDataUrl || bundleAudit.contactSheetUrl}
                         alt="全品类跨资产巡检拼板"
                         className="w-full rounded-lg border border-slate-800 object-contain"
                       />
@@ -973,10 +1049,10 @@ export function BundleHubStage({
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                   <Sparkles className="h-4 w-4 text-cyan-300" aria-hidden="true" />
-                  <span>全品类资产分辨率台账 & Nano Banana 3 原生无损超分（2K / 4K）</span>
+                  <span>全工坊统一资产管理器 · 血缘追踪 · 版本撤回 & 原生超分（2K / 4K）</span>
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  调用官方 `image_config.task = &quot;upscale&quot;` 直放大并自动保透明底；角色主图超分前自动写入版本留档快照可随时回滚。
+                  所有资产改名、切换画风包、版本撤回、安全删除与 2K/4K 无损超分统一收敛于此；任意覆盖或超分前均自动留档历史快照，删除被引用资产时自动拦截提示。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
@@ -1013,11 +1089,51 @@ export function BundleHubStage({
             ) : (
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {visibleInventoryItems.map((item: BundleAssetInventoryItem) => {
-                  const key = `${item.kind}:${item.id}`
+                  const key = item.parentId
+                    ? `${item.kind}:${item.parentId}:${item.id}`
+                    : `${item.kind}:${item.id}`
                   const isUpscalingThis = upscalingKey === key
+                  const isManagingThis = managingKey === key
                   const maxDim = Math.max(item.width, item.height)
                   const already2K = maxDim >= 1800
                   const already4K = maxDim >= 3600
+                  const nonStyleParents = (item.lineage?.parents || []).filter(
+                    (p) => p.kind !== 'style_pack'
+                  )
+                  const childRefs = item.lineage?.children || []
+                  const blockedState = blockedDeleteMap[key]
+                  const canRename = item.kind !== 'prop_variant'
+                  const canRebindStyle =
+                    item.kind !== 'scene_prop' && item.kind !== 'prop_variant'
+
+                  const handleAttemptDelete = async (force = false) => {
+                    setManagingKey(key)
+                    try {
+                      const res = await onManageAsset({
+                        action: 'delete',
+                        assetKind: item.kind,
+                        assetId: item.id,
+                        parentId: item.parentId,
+                        force,
+                      })
+                      if (res && !res.ok && res.blockedByReferences) {
+                        setBlockedDeleteMap((prev) => ({
+                          ...prev,
+                          [key]: { message: res.message, refs: res.blockedByReferences! },
+                        }))
+                        setConfirmDeleteKey(null)
+                      } else {
+                        setBlockedDeleteMap((prev) => {
+                          const next = { ...prev }
+                          delete next[key]
+                          return next
+                        })
+                        setConfirmDeleteKey(null)
+                      }
+                    } finally {
+                      setManagingKey(null)
+                    }
+                  }
 
                   return (
                     <div
@@ -1035,78 +1151,320 @@ export function BundleHubStage({
                           <span className="absolute left-1.5 top-1.5 rounded bg-slate-950/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
                             {formatResolutionBadge(item.width, item.height)}
                           </span>
-                          {item.hasSvg && (
-                            <span className="absolute right-1.5 top-1.5 rounded bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
-                              SVG
-                            </span>
-                          )}
+                          <div className="absolute right-1.5 top-1.5 flex items-center gap-1">
+                            {(item.historyCount ?? 0) > 0 && (
+                              <span
+                                title={`可撤回 ${item.historyCount} 个历史快照版本`}
+                                className="inline-flex items-center gap-0.5 rounded bg-amber-500/25 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200"
+                              >
+                                <History className="h-2.5 w-2.5" aria-hidden="true" />
+                                {item.historyCount}
+                              </span>
+                            )}
+                            {item.hasSvg && (
+                              <span className="rounded bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
+                                SVG
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-2.5 flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="truncate text-xs font-semibold text-slate-100">
-                              {item.name}
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+
+                        <div className="mt-2.5 flex items-start justify-between gap-1.5">
+                          <div className="min-w-0 flex-1">
+                            {editingAssetKey === key ? (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingAssetName}
+                                  onChange={(e) => setEditingAssetName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && editingAssetName.trim()) {
+                                      const nextName = editingAssetName.trim()
+                                      setEditingAssetKey(null)
+                                      setManagingKey(key)
+                                      void onManageAsset({
+                                        action: 'rename',
+                                        assetKind: item.kind,
+                                        assetId: item.id,
+                                        parentId: item.parentId,
+                                        name: nextName,
+                                      }).finally(() => setManagingKey(null))
+                                    }
+                                    if (e.key === 'Escape') setEditingAssetKey(null)
+                                  }}
+                                  className="w-full rounded border border-teal-400/70 bg-slate-950 px-1.5 py-0.5 text-xs text-white outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label="保存资产名称"
+                                  onClick={() => {
+                                    const nextName = editingAssetName.trim()
+                                    setEditingAssetKey(null)
+                                    if (!nextName) return
+                                    setManagingKey(key)
+                                    void onManageAsset({
+                                      action: 'rename',
+                                      assetKind: item.kind,
+                                      assetId: item.id,
+                                      parentId: item.parentId,
+                                      name: nextName,
+                                    }).finally(() => setManagingKey(null))
+                                  }}
+                                  className="cursor-pointer rounded bg-teal-500 p-1 text-slate-950 hover:bg-teal-400"
+                                >
+                                  <Check className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="truncate text-xs font-semibold text-slate-100">
+                                {item.name}
+                              </div>
+                            )}
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-400">
                               <span>{item.categoryLabel}</span>
                               <span>·</span>
                               <span>{item.hasAlphaBorder ? '透明 RGBA' : '不透明画面'}</span>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            title="直达该资产所在工坊"
-                            onClick={() => onJumpToAsset(item.module, item.id)}
-                            className="shrink-0 cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-teal-200"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {canRename && (
+                              <button
+                                type="button"
+                                aria-label={`重命名资产 ${item.name}`}
+                                title="重命名"
+                                onClick={() => {
+                                  setEditingAssetKey(key)
+                                  setEditingAssetName(
+                                    item.kind === 'scene_master' || item.kind === 'scene_tile'
+                                      ? item.name.replace(/\s*·\s*(主场景|无缝地砖)$/, '')
+                                      : item.name
+                                  )
+                                }}
+                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-100"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`直达工坊 ${item.name}`}
+                              title="直达该资产所在工坊"
+                              onClick={() => onJumpToAsset(item.module, item.parentId || item.id)}
+                              className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-teal-200"
+                            >
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
+
+                        {/* Cross-Module Lineage Badges */}
+                        {(nonStyleParents.length > 0 || childRefs.length > 0) && (
+                          <div className="mt-2 space-y-1 rounded-lg border border-slate-800/80 bg-[#0B0F18] px-2 py-1.5 text-[10px]">
+                            {nonStyleParents.length > 0 && (
+                              <div className="flex items-start gap-1 text-slate-400">
+                                <GitBranch className="mt-0.5 h-3 w-3 shrink-0 text-cyan-400/80" aria-hidden="true" />
+                                <span className="leading-snug">
+                                  源自：
+                                  {nonStyleParents
+                                    .map((p) => `${p.name}`)
+                                    .slice(0, 3)
+                                    .join(' / ')}
+                                  {nonStyleParents.length > 3 ? ` 等 ${nonStyleParents.length} 项` : ''}
+                                </span>
+                              </div>
+                            )}
+                            {childRefs.length > 0 && (
+                              <div className="flex items-start gap-1 text-amber-200/90">
+                                <ShieldAlert className="mt-0.5 h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+                                <span className="leading-snug">
+                                  被 {childRefs.length} 项引用：
+                                  {childRefs
+                                    .map((c) => c.name)
+                                    .slice(0, 2)
+                                    .join('、')}
+                                  {childRefs.length > 2 ? '…' : ''}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Safe-Delete Reference Guard Warning Panel */}
+                        {blockedState && (
+                          <div className="mt-2 space-y-1.5 rounded-lg border border-rose-500/45 bg-rose-500/12 p-2 text-[10px]">
+                            <div className="font-semibold text-rose-200">
+                              安全拦截：正被以下 {blockedState.refs.length} 项下游产物引用
+                            </div>
+                            <ul className="space-y-0.5 text-rose-100/90">
+                              {blockedState.refs.slice(0, 4).map((r) => (
+                                <li key={`${r.kind}:${r.id}`} className="truncate">
+                                  • [{r.relationLabel}] {r.name}
+                                </li>
+                              ))}
+                            </ul>
+                            <div className="flex items-center gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBlockedDeleteMap((prev) => {
+                                    const next = { ...prev }
+                                    delete next[key]
+                                    return next
+                                  })
+                                }
+                                className="flex-1 cursor-pointer rounded border border-slate-700 bg-slate-900 py-1 font-medium text-slate-200 hover:bg-slate-800"
+                              >
+                                取消保护
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isManagingThis}
+                                onClick={() => void handleAttemptDelete(true)}
+                                className="flex-1 cursor-pointer rounded bg-rose-500 py-1 font-bold text-white hover:bg-rose-400"
+                              >
+                                仍然强制删除
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      <div className="mt-3 flex items-center gap-1.5 border-t border-slate-800/80 pt-2.5">
-                        <button
-                          type="button"
-                          disabled={busy || demoMode || already2K}
-                          onClick={() =>
-                            void onUpscaleAsset({
-                              assetKind: item.kind,
-                              assetId: item.id,
-                              assetName: item.name,
-                              targetSize: '2K',
-                            })
-                          }
-                          className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2 py-1.5 text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/22 disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          {isUpscalingThis ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Sparkles className="h-3 w-3" />
+                      <div className="mt-2.5 space-y-1.5 border-t border-slate-800/80 pt-2">
+                        {/* Unified Management Row: Rebind Style + Rollback Snapshot + Safe Delete */}
+                        <div className="flex items-center gap-1.5">
+                          {canRebindStyle && (
+                            <select
+                              aria-label={`修改 ${item.name} 归属画风包`}
+                              value={item.stylePackId || ''}
+                              disabled={isManagingThis || busy}
+                              onChange={(e) => {
+                                const nextPackId = e.target.value || null
+                                setManagingKey(key)
+                                void onManageAsset({
+                                  action: 'rebind_style',
+                                  assetKind: item.kind,
+                                  assetId: item.id,
+                                  parentId: item.parentId,
+                                  stylePackId: nextPackId,
+                                }).finally(() => setManagingKey(null))
+                              }}
+                              className="min-w-0 flex-1 cursor-pointer truncate rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[10px] text-slate-300 outline-none focus-visible:border-teal-400"
+                            >
+                              <option value="">未绑定画风</option>
+                              {stylePacks.map((sp) => (
+                                <option key={sp.id} value={sp.id}>
+                                  {sp.name}
+                                </option>
+                              ))}
+                            </select>
                           )}
-                          <span>
-                            {already2K
-                              ? '已达 2K+'
-                              : `超分 2K (~$${estimateImageUnitUsd('2K').toFixed(2)})`}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy || demoMode || already4K}
-                          onClick={() =>
-                            void onUpscaleAsset({
-                              assetKind: item.kind,
-                              assetId: item.id,
-                              assetName: item.name,
-                              targetSize: '4K',
-                            })
-                          }
-                          className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2 py-1.5 text-[11px] font-semibold text-violet-200 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          <span>
-                            {already4K
-                              ? '已达 4K'
-                              : `超分 4K (~$${estimateImageUnitUsd('4K').toFixed(2)})`}
-                          </span>
-                        </button>
+
+                          {(item.historyCount ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              aria-label={`撤回上一版 ${item.name}`}
+                              title={`一键撤回到上一版历史快照（共 ${item.historyCount} 版）`}
+                              disabled={isManagingThis || busy}
+                              onClick={() => {
+                                setManagingKey(key)
+                                void onManageAsset({
+                                  action: 'restore_latest_snapshot',
+                                  assetKind: item.kind,
+                                  assetId: item.id,
+                                  parentId: item.parentId,
+                                }).finally(() => setManagingKey(null))
+                              }}
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/12 px-1.5 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/22 disabled:opacity-45"
+                            >
+                              <Undo2 className="h-3 w-3" aria-hidden="true" />
+                              <span>撤回</span>
+                            </button>
+                          )}
+
+                          {confirmDeleteKey === key ? (
+                            <button
+                              type="button"
+                              aria-label={`确认删除资产 ${item.name}`}
+                              disabled={isManagingThis}
+                              onClick={() => void handleAttemptDelete(false)}
+                              onBlur={() => setConfirmDeleteKey(null)}
+                              className="shrink-0 cursor-pointer rounded bg-rose-500 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-400"
+                            >
+                              确认删?
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`删除资产 ${item.name}`}
+                              title={
+                                childRefs.length > 0
+                                  ? `安全删除（正被 ${childRefs.length} 项下游资产引用，点击触发安全检查）`
+                                  : '删除该资产（点击一次确认）'
+                              }
+                              disabled={isManagingThis || busy}
+                              onClick={() => {
+                                if (childRefs.length > 0) {
+                                  void handleAttemptDelete(false)
+                                } else {
+                                  setConfirmDeleteKey(key)
+                                }
+                              }}
+                              className="shrink-0 cursor-pointer rounded border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:border-rose-500/45 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-45"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Native 2K / 4K Upscale Row */}
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy || demoMode || already2K}
+                            onClick={() =>
+                              void onUpscaleAsset({
+                                assetKind: item.kind,
+                                assetId: item.id,
+                                parentId: item.parentId,
+                                assetName: item.name,
+                                targetSize: '2K',
+                              })
+                            }
+                            className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2 py-1.5 text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {isUpscalingThis ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            <span>
+                              {already2K
+                                ? '已达 2K+'
+                                : `超分 2K (~$${estimateImageUnitUsd('2K').toFixed(2)})`}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || demoMode || already4K}
+                            onClick={() =>
+                              void onUpscaleAsset({
+                                assetKind: item.kind,
+                                assetId: item.id,
+                                parentId: item.parentId,
+                                assetName: item.name,
+                                targetSize: '4K',
+                              })
+                            }
+                            className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2 py-1.5 text-[11px] font-semibold text-violet-200 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <span>
+                              {already4K
+                                ? '已达 4K'
+                                : `超分 4K (~$${estimateImageUnitUsd('4K').toFixed(2)})`}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )
@@ -1867,13 +2225,13 @@ export function BundleHubStage({
                 [
                   {
                     key: 'includeCharacters',
-                    title: `角色定妆与核心贴图（${filteredCharacters.length} 个角色）`,
-                    sub: 'characters/<角色>/master.png',
+                    title: `完整角色全套资产（${filteredCharacters.length} 个角色 · 含 8 向与全动作序列）`,
+                    sub: 'characters/<角色>/master.png + anchors/*.png + actions/*/*_strip.png + *_spriteframes.tres',
                   },
                   {
                     key: 'includeModularRig',
-                    title: `2D 模块化换装素体、散件与挂点骨架（${filteredBodies.length} 体模 · ${filteredParts.length} 装备）`,
-                    sub: 'modular/bodies/ + parts/ + paper_doll_rig.tscn + paper_doll_spine_rig.json',
+                    title: `2D 模块化换装素体、散件、融合留档与挂点骨架（${filteredBodies.length} 体模 · ${filteredParts.length} 装备 · ${filteredComposites.length} 融合）`,
+                    sub: 'modular/bodies/ + parts/ + composites/ + paper_doll_rig.tscn + paper_doll_spine_rig.json',
                   },
                   {
                     key: 'includeScenes',
@@ -1996,10 +2354,10 @@ export function BundleHubStage({
                   ? `├── grading/\n│   ├── *_lut17.cube\n│   ├── godot_color_grade.gdshader\n│   └── unity_urp_grading.json`
                   : null,
                 selection.includeCharacters
-                  ? `├── characters/ (${filteredCharacters.length})\n│   └── <hero>/master.png`
+                  ? `├── characters/ (${filteredCharacters.length})\n│   └── <hero>/\n│       ├── master.png & anchors/*.png\n│       ├── actions/<act>/*_strip.png\n│       ├── <hero>_spriteframes.tres\n│       └── character_export.json`
                   : null,
                 selection.includeModularRig
-                  ? `├── modular/\n│   ├── bodies/ (${filteredBodies.length})\n│   ├── parts/ (${filteredParts.length})\n│   ├── paper_doll_rig.tscn\n│   └── paper_doll_spine_rig.json`
+                  ? `├── modular/\n│   ├── bodies/ (${filteredBodies.length})\n│   ├── parts/ (${filteredParts.length})\n│   ├── composites/ (${filteredComposites.length}) + lookbook.json\n│   ├── paper_doll_rig.tscn\n│   └── paper_doll_spine_rig.json`
                   : null,
                 selection.includeScenes
                   ? `├── scenes/\n│   └── <scene>/\n│       ├── master.png & tile_seamless.png\n│       ├── layers/ (${activeScene.layers.length})\n│       └── parallax_stage.tscn`

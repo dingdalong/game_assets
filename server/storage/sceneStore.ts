@@ -19,6 +19,11 @@ import type {
   ScenePropCutout,
   SceneReadabilityAudit,
 } from '../../shared/types.js'
+import {
+  listAssetSnapshots,
+  recordAssetFileSnapshot,
+  restoreAssetFileSnapshot,
+} from './historyUtils.js'
 
 const DEFAULT_SCENES_DIR = path.join(process.cwd(), 'scenes')
 
@@ -253,6 +258,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     if (!existing) throw new Error('场景不存在')
     const { dir } = getSceneDir(existing.id)
     const rel = 'master.png'
+    recordAssetFileSnapshot(dir, rel, '更新场景原画前自动留档')
     atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
     return writeScene(dir, {
       ...existing,
@@ -271,6 +277,7 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     if (!existing) throw new Error('场景不存在')
     const { dir } = getSceneDir(existing.id)
     const rel = 'tile.png'
+    recordAssetFileSnapshot(dir, rel, '更新无缝地表砖前自动留档')
     atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
     return writeScene(dir, {
       ...existing,
@@ -364,6 +371,60 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     })
   }
 
+  const renameSceneProp = (id: string, propId: string, nextName: string): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const trimmed = nextName.trim()
+    if (!trimmed) return existing
+    const { dir } = getSceneDir(existing.id)
+    let found = false
+    const nextProps = existing.props.map((p) => {
+      if (p.id !== propId) return p
+      found = true
+      return { ...p, name: trimmed }
+    })
+    if (!found) throw new Error('场景提取物件不存在')
+    return writeScene(dir, { ...existing, props: nextProps })
+  }
+
+  const replaceScenePropImage = (
+    id: string,
+    propId: string,
+    imageDataUrl: string,
+    label?: string
+  ): SceneProject => {
+    const existing = loadScene(id)
+    if (!existing) throw new Error('场景不存在')
+    const target = existing.props.find((p) => p.id === propId)
+    if (!target) throw new Error('场景提取物件不存在')
+    const { dir } = getSceneDir(existing.id)
+    recordAssetFileSnapshot(dir, target.file, label || '更新场景提取物件前自动留档')
+    atomicWriteFile(path.join(dir, target.file), decodeDataUrlOrBase64(imageDataUrl))
+    return writeScene(dir, existing)
+  }
+
+  const countSceneSnapshots = (id: string, targetRelFile: string): number => {
+    try {
+      const { dir } = getSceneDir(id)
+      return listAssetSnapshots(dir, targetRelFile).length
+    } catch {
+      return 0
+    }
+  }
+
+  const restoreSceneSnapshot = (
+    id: string,
+    targetRelFile: string
+  ): { scene: SceneProject; remainingSnapshots: number } | null => {
+    const existing = loadScene(id)
+    if (!existing) return null
+    const { dir } = getSceneDir(existing.id)
+    const res = restoreAssetFileSnapshot(dir, targetRelFile)
+    if (!res) return null
+    const updated = writeScene(dir, existing)
+    return { scene: updated, remainingSnapshots: listAssetSnapshots(dir, targetRelFile).length }
+  }
+
   const resolveSceneAssetPath = (id: string, relPath: string): string | null => {
     try {
       const { dir } = getSceneDir(id)
@@ -394,6 +455,10 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
     saveSceneLayers,
     saveSceneProp,
     deleteSceneProp,
+    renameSceneProp,
+    replaceScenePropImage,
+    countSceneSnapshots,
+    restoreSceneSnapshot,
     resolveSceneAssetPath,
     readSceneAssetDataUrl,
   }
@@ -411,5 +476,9 @@ export const saveSceneTile = defaultStore.saveSceneTile
 export const saveSceneLayers = defaultStore.saveSceneLayers
 export const saveSceneProp = defaultStore.saveSceneProp
 export const deleteSceneProp = defaultStore.deleteSceneProp
+export const renameSceneProp = defaultStore.renameSceneProp
+export const replaceScenePropImage = defaultStore.replaceScenePropImage
+export const countSceneSnapshots = defaultStore.countSceneSnapshots
+export const restoreSceneSnapshot = defaultStore.restoreSceneSnapshot
 export const resolveSceneAssetPath = defaultStore.resolveSceneAssetPath
 export const readSceneAssetDataUrl = defaultStore.readSceneAssetDataUrl
