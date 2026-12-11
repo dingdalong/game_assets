@@ -4,6 +4,7 @@ import { AppShell, type AppShellContext } from '@/shell/AppShell'
 import { LegacyWorkshopHost, NewGameRoute } from '@/shell/LegacyWorkshopHost'
 import { CharacterWorkshop } from '@/workshops/character/CharacterWorkshop'
 import { ModularWorkshop } from '@/workshops/modular/ModularWorkshop'
+import { SceneWorkshop } from '@/workshops/scene/SceneWorkshop'
 import { StyleWorkshop } from '@/workshops/style/StyleWorkshop'
 import { StartupRedirect } from './startupRedirect'
 
@@ -52,6 +53,10 @@ export const router = createBrowserRouter([
       { path: 'g/:gameId/modular', element: <ModularWorkshop /> },
       { path: 'g/:gameId/modular/:segment1', element: <ModularWorkshop /> },
       { path: 'g/:gameId/modular/:assetId/:step', element: <ModularWorkshop /> },
+      { path: 'g/:gameId/scene', element: <SceneWorkshop /> },
+      { path: 'g/:gameId/scene/new', element: <SceneWorkshop /> },
+      { path: 'g/:gameId/scene/:segment1', element: <SceneWorkshop /> },
+      { path: 'g/:gameId/scene/:assetId/:step', element: <SceneWorkshop /> },
       {
         element: <LegacyWorkshopHost />,
         children: [

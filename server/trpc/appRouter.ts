@@ -4,6 +4,7 @@ import { gamesRouter } from './routers/games.js'
 import { jobsRouter } from './routers/jobs.js'
 import { modularRouter } from './routers/modular.js'
 import { motionsRouter } from './routers/motions.js'
+import { sceneRouter } from './routers/scene.js'
 import { stylesRouter } from './routers/styles.js'
 import { systemRouter } from './routers/system.js'
 
@@ -15,6 +16,7 @@ export const appRouter = router({
   character: characterRouter,
   modular: modularRouter,
   motions: motionsRouter,
+  scene: sceneRouter,
 })
 
 export type AppRouter = typeof appRouter

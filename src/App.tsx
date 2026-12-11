@@ -13,6 +13,7 @@ import {
   type ModularEquipmentPart,
   type PropIconAsset,
   type SavedProjectSummary,
+  type SceneProject,
   type SceneProjectSummary,
   type StudioQualityTier,
   type StudioStatusResponse,
@@ -27,10 +28,8 @@ import { queryClient } from '@/app/queryClient'
 import { trpc, trpcClient } from '@/app/trpc'
 import {
   apiListProps,
-  apiListScenes,
   apiListUiAssets,
   apiLoadGame,
-  apiLoadScene,
   fetchStudioStatus,
   fetchStudioWorkspaceConfig,
   saveStudioSettings,
@@ -50,12 +49,9 @@ import {
 } from '@/components/HeaderBar'
 import { useBundleStudio } from '@/hooks/useBundleStudio'
 import { useCharacterRuntime } from '@/hooks/useCharacterRuntime'
-import { createDraftScene, useScenePropUiWorkshops } from '@/hooks/useScenePropUiWorkshops'
+import { useScenePropUiWorkshops } from '@/hooks/useScenePropUiWorkshops'
 
-// On-demand route-level code splitting for remaining legacy workshop stages (Phase 3–5)
-const SceneWorkshopStage = lazy(() =>
-  import('@/components/SceneWorkshopStage').then((m) => ({ default: m.SceneWorkshopStage }))
-)
+// On-demand route-level code splitting for remaining legacy workshop stages (Phase 4–5)
 const PropIconWorkshopStage = lazy(() =>
   import('@/components/PropIconWorkshopStage').then((m) => ({ default: m.PropIconWorkshopStage }))
 )
@@ -92,11 +88,23 @@ interface LegacyToastInput {
   toast?: boolean
 }
 
-function mapRouteStepToSceneStep(step: string): SceneStep | null {
-  if (step === 'master' || step === 'concept') return 'concept'
-  if (step === 'layers' || step === 'decompose') return 'decompose'
-  if (step === 'playtest') return 'playtest'
-  return null
+function createEmptySceneSnapshot(stylePackId: string | null = null): SceneProject {
+  const now = new Date().toISOString()
+  return {
+    version: 1,
+    id: '',
+    name: '未选场景',
+    stylePackId,
+    perspective: 'topdown_34',
+    aspectRatio: '16:9',
+    masterPrompt: '',
+    tilePrompt: '',
+    layers: [],
+    props: [],
+    lastAudit: null,
+    createdAt: now,
+    updatedAt: now,
+  }
 }
 
 function mapRouteStepToPropStep(step: string): PropStep | null {
@@ -132,19 +140,24 @@ const EMPTY_MODULAR_STEPS: Record<ModularStep, boolean> = {
   compose: false,
 }
 
+const EMPTY_SCENE_STEPS: Record<SceneStep, boolean> = {
+  concept: false,
+  decompose: false,
+  playtest: false,
+}
+
 const EMPTY_STYLE_PACKS: StylePackSummary[] = []
 const NOOP = () => {}
 
 /**
- * Transitional host for remaining unmigrated legacy workshops (Scene, Prop, UI, Bundle).
- * Character, Style Lab, and Modular workshops now run on dedicated modern routes;
- * Scene / Prop / UI / Bundle consume read-only character/style/modular data via tRPC.
+ * Transitional host for remaining unmigrated legacy workshops (Prop, UI, Bundle).
+ * Character, Style Lab, Modular, and Scene workshops now run on dedicated modern routes;
+ * Prop / UI / Bundle consume read-only character/style/modular/scene snapshots via tRPC.
  */
 export default function App({
   routeGameId,
   routeModule,
   routeDemoMode,
-  routeAssetId = null,
   routeStep = null,
   settingsRevision = 0,
   onNavigateModule,
@@ -154,9 +167,6 @@ export default function App({
   onOpenGameDialog,
 }: LegacyAppProps) {
   const [activeModule, setActiveModuleState] = useState<StudioModule>(routeModule)
-  const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>(() =>
-    routeStep ? (mapRouteStepToSceneStep(routeStep) ?? 'concept') : 'concept'
-  )
   const [activePropStep, setActivePropStep] = useState<PropStep>(() =>
     routeStep ? (mapRouteStepToPropStep(routeStep) ?? 'create') : 'create'
   )
@@ -172,6 +182,8 @@ export default function App({
   const [modularBodies, setModularBodies] = useState<ModularBaseBody[]>([])
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
   const [modularComposites, setModularComposites] = useState<ModularCompositeRecord[]>([])
+  const [scenes, setScenes] = useState<SceneProjectSummary[]>([])
+  const [activeScene, setActiveScene] = useState<SceneProject>(() => createEmptySceneSnapshot())
   const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([])
   const [demoMode, setDemoMode] = useState(routeDemoMode)
   const [_status, setStatus] = useState<StudioStatusResponse | null>(null)
@@ -233,38 +245,14 @@ export default function App({
     [onOpenSettings]
   )
 
-  const activeGameStylePackId = activeGameStylePack?.id || activeGame?.stylePackId || null
-
   const {
-    scenes,
-    setScenes,
-    activeScene,
-    setActiveScene,
     propAssets,
     setPropAssets,
     uiAssets,
     setUiAssets,
     syncFilesToEngineDir,
-    refreshScenes,
     refreshProps,
     refreshUiAssets,
-    handleSelectScene,
-    handleCreateNewScene,
-    handlePersistScene,
-    handleDeleteScene,
-    handleGenerateSceneMaster,
-    handleGenerateSceneTile,
-    handleMendSceneTileSeam,
-    handleGenerateSceneAutoTile,
-    handleDecomposeSceneLayers,
-    handleRegenerateSceneLayer,
-    handleRecomputeSceneAudit,
-    handleGenerateSceneRelightMaps,
-    handleExtractSceneProp,
-    handleExtractScenePropsBatch,
-    handleDeleteSceneProp,
-    handlePromoteSceneProp,
-    handleSyncExportScene,
     handleGeneratePropIcon,
     handleGeneratePropVariant,
     handleAuditPropIcon,
@@ -277,16 +265,12 @@ export default function App({
     handleUpdateUiAsset,
     handleDeleteUiAsset,
     handleSyncExportUi,
-    completedSceneSteps,
     completedPropSteps,
     completedUiSteps,
   } = useScenePropUiWorkshops({
     models,
-    activeStylePackId: activeGameStylePackId,
     modularParts,
     syncExportConfig,
-    setActiveModule,
-    setActiveSceneStep,
     setErrorBanner,
     setBusy,
     setBusyLabel,
@@ -400,11 +384,46 @@ export default function App({
     [activeGame?.id, routeGameId]
   )
 
+  const refreshScenesReadOnly = useCallback(
+    async (targetGameId?: string | null) => {
+      const gid = targetGameId ?? activeGame?.id ?? routeGameId
+      if (!gid) {
+        setScenes([])
+        return [] as SceneProjectSummary[]
+      }
+      try {
+        const list = await trpcClient.scene.list.query({ gameId: gid })
+        setScenes(list)
+        return list as SceneProjectSummary[]
+      } catch {
+        return [] as SceneProjectSummary[]
+      }
+    },
+    [activeGame?.id, routeGameId]
+  )
+
+  const selectSceneSnapshot = useCallback(
+    async (sceneId: string, targetGameId?: string | null) => {
+      const gid = targetGameId ?? activeGame?.id ?? routeGameId
+      if (!gid || !sceneId) return
+      try {
+        const loaded = await trpcClient.scene.get.query({
+          gameId: gid,
+          id: sceneId,
+          recordLastOpened: false,
+        })
+        setActiveScene(loaded)
+      } catch {
+        // Ignore read-only snapshot load failure
+      }
+    },
+    [activeGame?.id, routeGameId]
+  )
+
   const loadGameWorkspace = async (
     gameId: string,
     opts?: {
       isCancelled?: () => boolean
-      initialSceneId?: string | null
     }
   ) => {
     const isCancelled = opts?.isCancelled ?? (() => false)
@@ -422,7 +441,7 @@ export default function App({
     const [, modularOverview, sceneList, propsList, uiList] = await Promise.all([
       refreshSavedProjects(gameId),
       trpcClient.modular.overview.query({ gameId }).catch(() => null),
-      apiListScenes().catch(() => [] as SceneProjectSummary[]),
+      trpcClient.scene.list.query({ gameId }).catch(() => [] as SceneProjectSummary[]),
       apiListProps().catch(() => [] as PropIconAsset[]),
       apiListUiAssets().catch(() => [] as UiAsset[]),
     ])
@@ -437,22 +456,18 @@ export default function App({
 
     if (sceneList.length > 0) {
       const targetSceneId =
-        (opts?.initialSceneId && sceneList.some((sc) => sc.id === opts.initialSceneId)
-          ? opts.initialSceneId
-          : null) ||
-        (loadedGame.lastOpenedSceneId &&
+        loadedGame.lastOpenedSceneId &&
         sceneList.some((sc) => sc.id === loadedGame.lastOpenedSceneId)
           ? loadedGame.lastOpenedSceneId
-          : sceneList[0].id)
-      void apiLoadScene(targetSceneId)
+          : sceneList[0].id
+      void trpcClient.scene.get
+        .query({ gameId, id: targetSceneId, recordLastOpened: false })
         .then((sc) => {
           if (!isCancelled()) setActiveScene(sc)
         })
         .catch(() => {})
     } else {
-      const draftScene = createDraftScene('新建场景包', loadedStyle?.id || loadedGame.stylePackId)
-      if (loadedStyle) draftScene.perspective = loadedStyle.techSpecs.perspective
-      setActiveScene(draftScene)
+      setActiveScene(createEmptySceneSnapshot(loadedStyle?.id || loadedGame.stylePackId))
     }
 
     if (isCancelled()) return
@@ -518,13 +533,16 @@ export default function App({
     if (routeGameId) {
       setDemoMode(false)
       if (loadedWorkspaceKeyRef.current === `game:${routeGameId}`) {
-        void Promise.all([refreshSavedProjects(routeGameId), refreshModularReadOnly(routeGameId)])
+        void Promise.all([
+          refreshSavedProjects(routeGameId),
+          refreshModularReadOnly(routeGameId),
+          refreshScenesReadOnly(routeGameId),
+        ])
         return
       }
       loadedWorkspaceKeyRef.current = null
       void loadGameWorkspace(routeGameId, {
         isCancelled: () => cancelled,
-        initialSceneId: routeModule === 'scene' ? routeAssetId : null,
       }).catch(() => {
         if (!cancelled) {
           onInvalidGame()
@@ -541,15 +559,12 @@ export default function App({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeGameId, routeDemoMode])
 
-  // Sync URL module, step, and assetId into stage state
+  // Sync URL module and step into stage state
   useEffect(() => {
     setActiveModuleState(routeModule)
 
     if (routeStep) {
-      if (routeModule === 'scene') {
-        const mapped = mapRouteStepToSceneStep(routeStep)
-        if (mapped) setActiveSceneStep(mapped)
-      } else if (routeModule === 'prop') {
+      if (routeModule === 'prop') {
         const mapped = mapRouteStepToPropStep(routeStep)
         if (mapped) setActivePropStep(mapped)
       } else if (routeModule === 'ui') {
@@ -560,18 +575,8 @@ export default function App({
         if (mapped) setActiveBundleStep(mapped)
       }
     }
-
-    if (
-      routeModule === 'scene' &&
-      routeGameId &&
-      routeAssetId &&
-      loadedWorkspaceKeyRef.current === `game:${routeGameId}` &&
-      routeAssetId !== activeScene.id
-    ) {
-      void handleSelectScene(routeAssetId)
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeModule, routeStep, routeAssetId])
+  }, [routeModule, routeStep])
 
   const activeCapabilities: StyleCapabilities = useMemo(() => {
     if (activeGameStylePack) {
@@ -627,7 +632,7 @@ export default function App({
       await Promise.all([
         refreshSavedProjects(),
         refreshModularReadOnly(),
-        refreshScenes(),
+        refreshScenesReadOnly(),
         refreshProps(),
         refreshUiAssets(),
       ])
@@ -644,9 +649,15 @@ export default function App({
         })
       }
     } else if (kind === 'scene_master' || kind === 'scene_tile' || kind === 'scene_prop') {
-      await refreshScenes()
+      await refreshScenesReadOnly()
+      if (gid) {
+        void queryClient.invalidateQueries({
+          queryKey: trpc.scene.list.queryKey({ gameId: gid }),
+        })
+        void queryClient.invalidateQueries({ queryKey: trpc.scene.get.queryKey() })
+      }
       if (id && activeScene.id === id) {
-        await handleSelectScene(id)
+        await selectSceneSnapshot(id)
       }
     } else if (kind === 'prop' || kind === 'prop_variant') {
       await refreshProps()
@@ -659,10 +670,7 @@ export default function App({
     setActiveModuleState(module)
     onNavigateModule(module, assetId ? { assetId } : undefined)
     if (!assetId) return
-    if (module === 'scene' && scenes.some((s) => s.id === assetId)) {
-      void handleSelectScene(assetId)
-      setActiveSceneStep('concept')
-    } else if (module === 'prop') {
+    if (module === 'prop') {
       setActivePropStep('create')
     } else if (module === 'ui') {
       setActiveUiStep('create')
@@ -721,16 +729,13 @@ export default function App({
           completedModularSteps={EMPTY_MODULAR_STEPS}
           modularBodyCount={modularBodies.length}
           modularPartCount={modularParts.length}
-          activeSceneStep={activeSceneStep}
-          onSceneStepChange={(s) => {
-            handleModuleChange('scene')
-            setActiveSceneStep(s)
-          }}
-          completedSceneSteps={completedSceneSteps}
+          activeSceneStep="concept"
+          onSceneStepChange={() => onNavigateModule('scene')}
+          completedSceneSteps={EMPTY_SCENE_STEPS}
           scenes={scenes}
           activeSceneId={activeScene.id || null}
-          onSelectScene={(id) => void handleSelectScene(id)}
-          onCreateNewScene={handleCreateNewScene}
+          onSelectScene={(id) => onNavigateModule('scene', { assetId: id })}
+          onCreateNewScene={NOOP}
           activePropStep={activePropStep}
           onPropStepChange={(s) => {
             handleModuleChange('prop')
@@ -829,41 +834,6 @@ export default function App({
               </section>
             )}
 
-            {!needsGameOnboarding && activeModule === 'scene' && (
-              <SceneWorkshopStage
-                scene={activeScene}
-                activeStep={activeSceneStep}
-                onStepChange={setActiveSceneStep}
-                onUpdateSceneLocal={setActiveScene}
-                onPersistScene={handlePersistScene}
-                onDeleteScene={handleDeleteScene}
-                onGenerateMaster={handleGenerateSceneMaster}
-                onGenerateTile={handleGenerateSceneTile}
-                onMendTileSeam={handleMendSceneTileSeam}
-                onGenerateAutoTile={handleGenerateSceneAutoTile}
-                onDecomposeLayers={handleDecomposeSceneLayers}
-                onRegenerateLayer={handleRegenerateSceneLayer}
-                onRecomputeAudit={handleRecomputeSceneAudit}
-                onGenerateRelightMaps={handleGenerateSceneRelightMaps}
-                onExtractProp={handleExtractSceneProp}
-                onExtractPropsBatch={handleExtractScenePropsBatch}
-                onDeleteProp={handleDeleteSceneProp}
-                onPromotePropToLibrary={handlePromoteSceneProp}
-                onSyncExportScene={handleSyncExportScene}
-                activeStylePack={activeGameStylePack}
-                capabilities={activeCapabilities}
-                onOpenStyleLab={openActiveGameStyleInLab}
-                savedProjects={savedProjects}
-                activeCharacterRuntime={activeCharacterRuntime}
-                worldMetrics={activeWorldMetrics}
-                imageSize={models.imageSize}
-                onImageSizeChange={handleImageSizeChange}
-                demoMode={demoMode}
-                busy={busy}
-                busyLabel={busyLabel}
-              />
-            )}
-
             {!needsGameOnboarding && activeModule === 'prop' && (
               <PropIconWorkshopStage
                 activeStep={activePropStep}
@@ -944,7 +914,7 @@ export default function App({
                 modularComposites={modularComposites}
                 scenes={scenes}
                 activeScene={activeScene}
-                onSelectScene={(id) => void handleSelectScene(id)}
+                onSelectScene={(id) => void selectSceneSnapshot(id)}
                 propAssets={propAssets}
                 uiAssets={uiAssets}
                 activeCharacterRuntime={activeCharacterRuntime}

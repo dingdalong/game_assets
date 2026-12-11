@@ -16,10 +16,9 @@ import type { StudioModule } from '@/components/HeaderBar'
 import { Button } from '@/components/ui/button'
 import type { AppShellContext } from './AppShell'
 
-type LegacyGameWorkshop = 'scene' | 'prop' | 'ui' | 'bundle'
+type LegacyGameWorkshop = 'prop' | 'ui' | 'bundle'
 
 const VALID_LEGACY_WORKSHOPS = new Set<LegacyGameWorkshop>([
-  'scene',
   'prop',
   'ui',
   'bundle',
@@ -102,8 +101,8 @@ export function NewGameRoute() {
 }
 
 /**
- * Transitional layout host for unmigrated legacy workshops (`scene` / `prop` / `ui` / `bundle`).
- * Character, Style Lab, and Modular workshops now run directly on their dedicated routes.
+ * Transitional layout host for unmigrated legacy workshops (`prop` / `ui` / `bundle`).
+ * Character, Style Lab, Modular, and Scene workshops now run directly on their dedicated routes.
  */
 export function LegacyWorkshopHost() {
   const location = useLocation()
@@ -124,7 +123,7 @@ export function LegacyWorkshopHost() {
     ? 'bundle'
     : isValidLegacyWorkshop(params.workshop)
       ? params.workshop
-      : 'scene'
+      : 'prop'
 
   const routeAssetId = !isDemo && !isBundleRoute ? (params.assetId ?? null) : null
   const routeStep = params.step ?? null

@@ -12,6 +12,13 @@ import type { AssetKind, AssetLineageEntry, AssetRef, VersionMeta } from '../../
 import { createCharacterStore, type CharacterStore } from '../storage/characterStore.js'
 import { findGamesReferencingStylePack } from '../storage/gameProjectStore.js'
 import { createModularStore, type ModularStore } from '../storage/modularStore.js'
+import {
+  createSceneStore,
+  SCENE_LAYERS_BATCH_SLOT,
+  SCENE_MASTER_SLOT,
+  SCENE_TILE_SLOT,
+  type SceneStore,
+} from '../storage/sceneStore.js'
 import { createStyleAssetRegistryEntry } from '../storage/stylePackStore.js'
 import { assertInsideDir, sanitizeId } from '../storage/fsUtils.js'
 import type { VersionStore } from '../storage/versionStore.js'
@@ -227,3 +234,58 @@ registerAssetKind(
     findGamesReferencingStylePack,
   })
 )
+
+// ============================================================================
+// Phase 3 Registration: Scene (`games/<gameId>/scenes/`)
+// ============================================================================
+
+function getSceneStoreForContext(ctx: AssetScopeContext): SceneStore {
+  if (ctx.scope.kind !== 'game') {
+    throw new Error('场景资产必须指定游戏项目作用域（gameId）。')
+  }
+  const gamesRoot = path.resolve(ctx.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const safeGameId = sanitizeId(ctx.scope.gameId, 'game', 48)
+  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
+    errorMessage: '非法游戏项目目录路径。',
+  })
+  const scenesDir = assertInsideDir(gameDir, path.join(gameDir, 'scenes'), {
+    errorMessage: '非法场景目录路径。',
+  })
+  return createSceneStore(scenesDir, { gameId: safeGameId })
+}
+
+registerAssetKind({
+  kind: 'scene',
+  workshop: 'scene',
+  label: '场景',
+  scopeKind: 'game',
+  primarySlot: SCENE_MASTER_SLOT,
+  exportSlots: [SCENE_MASTER_SLOT, SCENE_TILE_SLOT, SCENE_LAYERS_BATCH_SLOT],
+  store: {
+    list(ctx) {
+      const store = getSceneStoreForContext(ctx)
+      return store.list().map((summary) => ({
+        id: summary.id,
+        name: summary.name,
+        updatedAt: summary.updatedAt,
+        previewUrl: summary.previewUrl,
+        lineage: summary.lineage || [],
+      }))
+    },
+    exists(ctx, id) {
+      return Boolean(getSceneStoreForContext(ctx).getView(id))
+    },
+    rename(ctx, id, name) {
+      return getSceneStoreForContext(ctx).rename(id, name)
+    },
+    remove(ctx, id) {
+      return getSceneStoreForContext(ctx).deleteScene(id)
+    },
+    resolveVersionFile(ctx, id, versionId, relPath) {
+      return getSceneStoreForContext(ctx).resolveAssetFile(id, versionId, relPath)
+    },
+    getVersionStore(ctx, id) {
+      return getSceneStoreForContext(ctx).getVersionStore(id)
+    },
+  },
+})

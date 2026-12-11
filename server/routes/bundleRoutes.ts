@@ -8,6 +8,11 @@ import {
 } from '../services/bundleDirector.js'
 import { updateGameProject } from '../storage/gameProjectStore.js'
 import {
+  SCENE_MASTER_SLOT,
+  SCENE_TILE_SLOT,
+  sceneObjectSlot,
+} from '../storage/sceneStore.js'
+import {
   getModularPartSlotMeta,
   PROP_ICON_CATEGORY_META,
   UI_CATEGORY_META,
@@ -219,63 +224,60 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
     )
   }
 
-  // 3. Scenes (Master + Seamless Tile + Extracted Scene Props)
-  for (const sSum of stores.scenes.listScenes()) {
-    const scene = stores.scenes.loadScene(sSum.id)
+  // 3. Scenes (Master + Seamless Tile + Extracted Scene Objects)
+  for (const sSum of stores.scenes.list()) {
+    const scene = stores.scenes.getView(sSum.id)
     if (!scene) continue
-    if (scene.masterFile && scene.masterUrl) {
-      const abs = stores.scenes.resolveSceneAssetPath(scene.id, scene.masterFile)
-      if (abs && fs.existsSync(abs)) {
-        const m = inspectPngFileMetrics(abs)
-        registerItem(
-          {
-            kind: 'scene_master',
-            module: 'scene',
-            id: scene.id,
-            name: `${scene.name} · 主场景`,
-            categoryLabel: `场景定调 (${scene.aspectRatio})`,
-            stylePackId: stylePack.id,
-            isPixelStyle,
-            imageUrl: scene.masterUrl,
-            width: m.width,
-            height: m.height,
-            hasAlphaBorder: m.hasAlphaBorder,
-            historyCount: stores.scenes.countSceneSnapshots(scene.id, scene.masterFile),
-            updatedAt: scene.updatedAt,
-          },
-          abs
-        )
-      }
+    const masterResolved = stores.scenes.resolveActiveFile(scene.id, SCENE_MASTER_SLOT)
+    if (masterResolved && scene.masterUrl && fs.existsSync(masterResolved.absPath)) {
+      const m = inspectPngFileMetrics(masterResolved.absPath)
+      registerItem(
+        {
+          kind: 'scene_master',
+          module: 'scene',
+          id: scene.id,
+          name: `${scene.name} · 主场景`,
+          categoryLabel: `场景定调 (${scene.aspectRatio})`,
+          stylePackId: stylePack.id,
+          isPixelStyle,
+          imageUrl: scene.masterUrl,
+          width: m.width,
+          height: m.height,
+          hasAlphaBorder: m.hasAlphaBorder,
+          historyCount: stores.scenes.countSlotVersions(scene.id, SCENE_MASTER_SLOT),
+          updatedAt: scene.updatedAt,
+        },
+        masterResolved.absPath
+      )
     }
-    if (scene.tileFile && scene.tileUrl) {
-      const abs = stores.scenes.resolveSceneAssetPath(scene.id, scene.tileFile)
-      if (abs && fs.existsSync(abs)) {
-        const m = inspectPngFileMetrics(abs)
-        registerItem(
-          {
-            kind: 'scene_tile',
-            module: 'scene',
-            id: scene.id,
-            name: `${scene.name} · 无缝地砖`,
-            categoryLabel: '无缝地砖',
-            stylePackId: stylePack.id,
-            isPixelStyle,
-            imageUrl: scene.tileUrl,
-            width: m.width,
-            height: m.height,
-            hasAlphaBorder: m.hasAlphaBorder,
-            historyCount: stores.scenes.countSceneSnapshots(scene.id, scene.tileFile),
-            updatedAt: scene.updatedAt,
-          },
-          abs
-        )
-      }
+    const tileResolved = stores.scenes.resolveActiveFile(scene.id, SCENE_TILE_SLOT)
+    if (tileResolved && scene.tileUrl && fs.existsSync(tileResolved.absPath)) {
+      const m = inspectPngFileMetrics(tileResolved.absPath)
+      registerItem(
+        {
+          kind: 'scene_tile',
+          module: 'scene',
+          id: scene.id,
+          name: `${scene.name} · 无缝地砖`,
+          categoryLabel: '无缝地砖',
+          stylePackId: stylePack.id,
+          isPixelStyle,
+          imageUrl: scene.tileUrl,
+          width: m.width,
+          height: m.height,
+          hasAlphaBorder: m.hasAlphaBorder,
+          historyCount: stores.scenes.countSlotVersions(scene.id, SCENE_TILE_SLOT),
+          updatedAt: scene.updatedAt,
+        },
+        tileResolved.absPath
+      )
     }
-    for (const sp of scene.props || []) {
+    for (const sp of scene.extractedObjects || []) {
       if (!sp.imageUrl) continue
-      const abs = stores.scenes.resolveSceneAssetPath(scene.id, sp.file)
-      if (!abs || !fs.existsSync(abs)) continue
-      const m = inspectPngFileMetrics(abs)
+      const spSlot = sceneObjectSlot(sp.id)
+      const spResolved = stores.scenes.resolveActiveFile(scene.id, spSlot)
+      if (!spResolved || !fs.existsSync(spResolved.absPath)) continue
+      const m = inspectPngFileMetrics(spResolved.absPath)
       registerItem(
         {
           kind: 'scene_prop',
@@ -290,10 +292,10 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
           width: m.width,
           height: m.height,
           hasAlphaBorder: m.hasAlphaBorder,
-          historyCount: stores.scenes.countSceneSnapshots(scene.id, sp.file),
-          updatedAt: sp.createdAt || scene.updatedAt,
+          historyCount: stores.scenes.countSlotVersions(scene.id, spSlot),
+          updatedAt: sp.updatedAt || sp.createdAt || scene.updatedAt,
         },
-        abs
+        spResolved.absPath
       )
       const spKey = itemKey('scene_prop', sp.id, scene.id)
       const sceneKey = itemKey('scene_master', scene.id)
@@ -754,17 +756,12 @@ export function createBundleRouter(): Router {
           } else if (assetKind === 'modular_composite') {
             sourceDataUrl = stores.modular.readCompositeDataUrl(assetId)
           } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
-            const scene = stores.scenes.loadScene(assetId)
-            const rel = assetKind === 'scene_master' ? scene?.masterFile : scene?.tileFile
-            if (scene && rel) {
-              sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, rel)
-            }
+            sourceDataUrl = stores.scenes.readActiveFileDataUrl(
+              assetId,
+              assetKind === 'scene_master' ? SCENE_MASTER_SLOT : SCENE_TILE_SLOT
+            )
           } else if (assetKind === 'scene_prop' && parentId) {
-            const scene = stores.scenes.loadScene(parentId)
-            const sp = scene?.props.find((p) => p.id === assetId)
-            if (scene && sp) {
-              sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, sp.file)
-            }
+            sourceDataUrl = stores.scenes.readActiveFileDataUrl(parentId, sceneObjectSlot(assetId))
           } else if (assetKind === 'prop') {
             sourceDataUrl = stores.props.readBaseImageDataUrl(assetId)
           } else if (assetKind === 'prop_variant' && parentId) {
@@ -825,19 +822,23 @@ export function createBundleRouter(): Router {
             )
             updatedImageUrl = comp.imageUrl || ''
           } else if (assetKind === 'scene_master') {
-            const scene = stores.scenes.saveSceneMaster(assetId, upscaled.imageDataUrl)
-            updatedImageUrl = scene.masterUrl || ''
+            const saved = stores.scenes.saveMasterVersion(assetId, {
+              pngBuffer: decodeBase64DataUrl(upscaled.imageDataUrl),
+              label: snapLabel,
+            })
+            updatedImageUrl = saved.view.masterUrl || ''
           } else if (assetKind === 'scene_tile') {
-            const scene = stores.scenes.saveSceneTile(assetId, upscaled.imageDataUrl)
-            updatedImageUrl = scene.tileUrl || ''
+            const saved = stores.scenes.saveTileVersion(assetId, {
+              pngBuffer: decodeBase64DataUrl(upscaled.imageDataUrl),
+              label: snapLabel,
+            })
+            updatedImageUrl = saved.view.tileUrl || ''
           } else if (assetKind === 'scene_prop' && parentId) {
-            const scene = stores.scenes.replaceScenePropImage(
-              parentId,
-              assetId,
-              upscaled.imageDataUrl,
-              `${snapLabel} 前留档`
-            )
-            updatedImageUrl = scene.props.find((p) => p.id === assetId)?.imageUrl || ''
+            const saved = stores.scenes.replaceExtractedObjectImage(parentId, assetId, {
+              pngBuffer: decodeBase64DataUrl(upscaled.imageDataUrl),
+              label: snapLabel,
+            })
+            updatedImageUrl = saved.object.imageUrl || ''
           } else if (assetKind === 'prop') {
             const prop = stores.props.replacePropImage(
               assetId,
@@ -985,13 +986,13 @@ export function createBundleRouter(): Router {
         } else if (assetKind === 'modular_composite') {
           restored = stores.modular.restoreModularSnapshot('composites', assetId)
         } else if (assetKind === 'scene_master') {
-          restored = Boolean(stores.scenes.restoreSceneSnapshot(assetId, 'master.png'))
+          restored = Boolean(stores.scenes.restorePreviousSlotVersion(assetId, SCENE_MASTER_SLOT))
         } else if (assetKind === 'scene_tile') {
-          restored = Boolean(stores.scenes.restoreSceneSnapshot(assetId, 'tile.png'))
+          restored = Boolean(stores.scenes.restorePreviousSlotVersion(assetId, SCENE_TILE_SLOT))
         } else if (assetKind === 'scene_prop' && parentId) {
-          const scene = stores.scenes.loadScene(parentId)
-          const sp = scene?.props.find((p) => p.id === assetId)
-          if (sp) restored = Boolean(stores.scenes.restoreSceneSnapshot(parentId, sp.file))
+          restored = Boolean(
+            stores.scenes.restorePreviousSlotVersion(parentId, sceneObjectSlot(assetId))
+          )
         } else if (assetKind === 'prop') {
           restored = Boolean(stores.props.restorePropSnapshot(assetId, 'base.png'))
         } else if (assetKind === 'prop_variant' && parentId) {
@@ -1040,7 +1041,7 @@ export function createBundleRouter(): Router {
         } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
           stores.scenes.deleteScene(assetId)
         } else if (assetKind === 'scene_prop' && parentId) {
-          stores.scenes.deleteSceneProp(parentId, assetId)
+          stores.scenes.deleteExtractedObject(parentId, assetId)
         } else if (assetKind === 'prop') {
           stores.props.deleteProp(assetId)
         } else if (assetKind === 'prop_variant' && parentId) {

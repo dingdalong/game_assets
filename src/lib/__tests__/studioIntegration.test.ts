@@ -2171,10 +2171,14 @@ Frame Time: 0.1
 
       const created = store.createScene({ name: '古林遗迹', aspectRatio: '16:9', stylePackId: 'style_a' })
       const withMaster = store.saveSceneMaster(created.id, tinyDataUrl, { masterPrompt: 'forest' })
-      expect(withMaster.masterUrl).toContain(`/api/scenes/${created.id}/asset/master.png`)
+      expect(withMaster.masterUrl).toMatch(
+        new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
+      )
 
       const withTile = store.saveSceneTile(created.id, tinyDataUrl, { tilePrompt: 'moss stone' })
-      expect(withTile.tileUrl).toContain(`/api/scenes/${created.id}/asset/tile.png`)
+      expect(withTile.tileUrl).toMatch(
+        new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
+      )
 
       const withLayers = store.saveSceneLayers(created.id, [
         {
@@ -2197,7 +2201,9 @@ Frame Time: 0.1
         },
       ])
       expect(withLayers.layers).toHaveLength(2)
-      expect(withLayers.layers[1].imageUrl).toContain('layers/layer_1.png')
+      expect(withLayers.layers[1].imageUrl).toMatch(
+        new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
+      )
 
       const withProp = store.saveSceneProp(created.id, {
         name: '古石柱',
@@ -2209,7 +2215,9 @@ Frame Time: 0.1
       expect(store.listScenes()[0].propCount).toBe(1)
 
       // Path traversal blocked
-      expect(store.resolveSceneAssetPath(created.id, '../../etc/passwd')).toBeNull()
+      expect(() =>
+        store.resolveAssetFile(created.id, withMaster.activeMasterVersionId!, '../../etc/passwd')
+      ).toThrow(/越界/)
 
       const afterPropDel = store.deleteSceneProp(created.id, withProp.props[0].id)
       expect(afterPropDel.props).toHaveLength(0)
@@ -2894,7 +2902,7 @@ Frame Time: 0.1
       const sc = scStore.createScene({ name: '遗迹测试', stylePackId: 'style_a' })
       scStore.saveSceneMaster(sc.id, v1Png)
       scStore.saveSceneMaster(sc.id, v2Png)
-      expect(scStore.countSceneSnapshots(sc.id, 'master.png')).toBe(1)
+      expect(scStore.countSceneSnapshots(sc.id, 'master.png')).toBe(2)
       const scRestored = scStore.restoreSceneSnapshot(sc.id, 'master.png')
       expect(scRestored).not.toBeNull()
       expect(scStore.readSceneAssetDataUrl(sc.id, 'master.png')).toBe(v1Png)
@@ -2908,7 +2916,7 @@ Frame Time: 0.1
       const renamedSc = scStore.renameSceneProp(sc.id, propId, '青苔石柱')
       expect(renamedSc.props[0].name).toBe('青苔石柱')
       scStore.replaceScenePropImage(sc.id, propId, v2Png)
-      expect(scStore.countSceneSnapshots(sc.id, renamedSc.props[0].file)).toBe(1)
+      expect(scStore.countSceneSnapshots(sc.id, renamedSc.props[0].file)).toBe(2)
 
       // 4. Character store: lastQaReport + bundle audit sheet PNG
       const cStore = createCharacterStore(path.join(tmpRoot, 'characters'), { gameId: 'test_game' })

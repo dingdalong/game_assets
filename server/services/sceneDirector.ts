@@ -37,18 +37,18 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
+import { isAbortError } from '../jobs/jobContext.js'
+import { safeParseJsonObject } from './characterDirector.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
-  runBackgroundInteraction,
   runGeminiBatch,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import {
   analyzeSceneLayersQuality,
@@ -72,6 +72,19 @@ import {
   buildStyleOnlyReferenceInstruction,
   getPerspectivePromptText,
 } from './promptBlocks.js'
+
+export type SceneDecomposeStage =
+  | 'plan'
+  | 'part_seg'
+  | 'layers'
+  | 'semantic_gate'
+  | 'optical_anchor'
+  | 'audit'
+
+function getInteractionId(interaction: unknown): string {
+  const id = (interaction as { id?: unknown } | null)?.id
+  return typeof id === 'string' ? id : ''
+}
 
 function buildFreeSceneStyleBlock(
   style: PixelArtStyle,
@@ -489,8 +502,8 @@ export async function planSceneLayerDecomposition(params: {
   masterSceneDataUrl: string
   layerCount?: number | 'auto'
   settings: ModelSettings
+  signal?: AbortSignal
 }): Promise<{ plan: SceneDecompositionPlan; estimatedCostUsd: number }> {
-  const ai = createGeminiClient(undefined, { connectTimeoutMs: 15_000, maxRetries: 1 })
   const rawMaster = parseDataUrl(params.masterSceneDataUrl)
   const compactMaster = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const explicitCount =
@@ -528,27 +541,37 @@ MANDATORY ANTI-OVERLAP & GAME PHYSICS RULES (CRITICAL):
 
 Return STRICT JSON matching the schema.`
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: params.settings.textModel,
       input: toUserInput([
         { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
         { type: 'text', text: prompt },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: SCENE_DECOMPOSITION_PLAN_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      lane: 'text',
+      background: false,
+      label: 'scene:plan',
+      signal: params.signal,
+      connectTimeoutMs: 15_000,
+      maxRetries: 1,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(interaction)) as {
+  const parsed = safeParseJsonObject<{
     rationale?: unknown
     layers?: Array<Partial<SceneLayerPlanItem>>
-  }
-  const plan = normalizeSceneDecompositionPlan(parsed, explicitCount)
+  }>(extractTextFromInteraction(interaction))
+  const plan = parsed
+    ? normalizeSceneDecompositionPlan(parsed, explicitCount)
+    : buildFallbackScenePlan(explicitCount)
   return { plan, estimatedCostUsd: estimateTextCostUsd() }
 }
 
@@ -587,12 +610,14 @@ export async function generateScenePartSegMap(params: {
   aspectRatio: SceneAspectRatio
   plan: SceneDecompositionPlan
   precompactedMaster?: { data: string; mime_type: string }
-}): Promise<{ imageDataUrl: string; pngBuffer: Buffer; estimatedCostUsd: number }> {
-  const ai = createGeminiClient(undefined, {
-    timeoutMs: 150_000,
-    connectTimeoutMs: 15_000,
-    maxRetries: 0,
-  })
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{
+  imageDataUrl: string
+  pngBuffer: Buffer
+  interactionId: string
+  estimatedCostUsd: number
+}> {
   const compactMaster =
     params.precompactedMaster ??
     (await (async () => {
@@ -604,8 +629,7 @@ export async function generateScenePartSegMap(params: {
     plan: params.plan,
     aspectRatio: params.aspectRatio,
   })
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -622,7 +646,16 @@ export async function generateScenePartSegMap(params: {
         background: 'opaque',
       },
     },
-    { label: 'scene:part-seg' }
+    {
+      lane: 'image',
+      background: true,
+      label: 'scene:part-seg',
+      callLabel: params.callLabel ?? 'part-seg',
+      signal: params.signal,
+      timeoutMs: 150_000,
+      connectTimeoutMs: 15_000,
+      maxRetries: 0,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -633,6 +666,7 @@ export async function generateScenePartSegMap(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     pngBuffer,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
   }
 }
@@ -760,11 +794,14 @@ export async function generateMasterScene(params: {
   aspectRatio: SceneAspectRatio
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
+  referenceImageDataUrl?: string | null
+  sceneHeightHeroes?: number
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
   const imageSize = params.imageSize || '1K'
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
@@ -776,18 +813,27 @@ export async function generateMasterScene(params: {
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
   }
 
+  if (params.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(params.referenceImageDataUrl)
+    const compactRef = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 768)
+    input.push({ type: 'image', data: compactRef.data, mime_type: compactRef.mime_type })
+    roleNotes.push(
+      `Image ${input.length} is the user composition/layout reference for this environment scene — preserve its broad spatial staging and mood while rendering cleanly in the locked game style.`
+    )
+  }
+
   const prompt = buildMasterScenePrompt({
     prompt: params.prompt,
     aspectRatio: params.aspectRatio,
     stylePack: params.stylePack,
+    sceneHeightHeroes: params.sceneHeightHeroes,
     fallbackStyle: params.fallbackStyle,
     fallbackPerspective: params.fallbackPerspective,
     roleNotes,
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(input),
@@ -801,13 +847,148 @@ export async function generateMasterScene(params: {
         background: 'opaque',
       },
     },
-    { label: 'scene:master' }
+    {
+      lane: 'image',
+      background: true,
+      label: 'scene:master',
+      callLabel: params.callLabel ?? 'master-image',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error('生成场景定调图失败：模型未返回图像。')
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/**
+ * Localized edit of an existing Master Scene (`background: 'opaque'`).
+ * Follows L-025: passes binary mask or red visual markup as Image 2 and enforces
+ * 0-drift pixel locking outside the mask via `applyLocalizedEditPatch`.
+ */
+export async function editMasterScene(params: {
+  currentMasterDataUrl: string
+  editInstruction: string
+  aspectRatio: SceneAspectRatio
+  stylePack?: StylePack | null
+  imageSize?: GeminiImageSize
+  maskDataUrl?: string | null
+  markupDataUrl?: string | null
+  skipLocalizedPatch?: boolean
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
+  const imageSize = params.imageSize || '1K'
+  const hasMask = Boolean(params.maskDataUrl)
+  const hasMarkup = !hasMask && Boolean(params.markupDataUrl)
+  const styleNote = params.stylePack
+    ? `Preserve the exact art style, brushwork, lighting, and value recession of Style Pack "${params.stylePack.name}".`
+    : 'Preserve the exact art style, brushwork, palette, lighting, and camera perspective of Image 1.'
+
+  const textPrompt = hasMask
+    ? `HARD MASK LOCALIZED SCENE EDIT TASK (${params.aspectRatio}):
+- Image 1 is the current 2D RPG master scene illustration.
+- Image 2 is a strict binary edit mask: WHITE marks the ONLY editable region; BLACK marks pixels that MUST remain 100% untouched.
+Apply this edit instruction strictly inside the WHITE region of Image 2: "${params.editInstruction.trim()}".
+Keep every pixel in the BLACK region 100% identical in framing, camera angle, lighting, and geometry.
+${styleNote}
+Output a 100% OPAQUE edge-to-edge ${params.aspectRatio} PNG with ZERO borders, ZERO characters, and ZERO text.`
+    : hasMarkup
+      ? `VISUAL MARKUP LOCALIZED SCENE EDIT TASK (${params.aspectRatio}):
+- Image 1 is the CLEAN original 2D RPG master scene illustration.
+- Image 2 is the SAME scene with red circles, arrows, or annotations showing the EXACT region(s) to modify.
+Follow the red visual markups on Image 2 and apply this edit instruction to Image 1: "${params.editInstruction.trim()}".
+Keep all unmarked regions identical in composition, perspective, and lighting. STRICTLY ZERO red marks or annotations left in the output!
+${styleNote}
+Output a 100% OPAQUE edge-to-edge ${params.aspectRatio} PNG.`
+      : `LOCALIZED SCENE REFINEMENT TASK (${params.aspectRatio}):
+Modify Image 1 (the current 2D RPG master scene) according to this instruction: "${params.editInstruction.trim()}".
+Preserve the exact ${params.aspectRatio} framing, camera perspective, horizon line, walkable floor clarity, and figure-ground value recession of Image 1.
+${styleNote}
+Output a 100% OPAQUE edge-to-edge ${params.aspectRatio} PNG with ZERO characters, ZERO UI, and ZERO borders.`
+
+  const rawMaster = parseDataUrl(params.currentMasterDataUrl)
+  const compactMaster =
+    rawMaster.data.length > 4_000_000
+      ? await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 1024)
+      : rawMaster
+  const inputParts: Array<Record<string, unknown>> = [
+    { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
+  ]
+  if (hasMask && params.maskDataUrl) {
+    const rawMask = parseDataUrl(params.maskDataUrl)
+    const compactMask = await compactReferencePngBase64(rawMask.data, rawMask.mime_type, 1024)
+    inputParts.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
+  } else if (hasMarkup && params.markupDataUrl) {
+    const rawMarkup = parseDataUrl(params.markupDataUrl)
+    const compactMarkup = await compactReferencePngBase64(
+      rawMarkup.data,
+      rawMarkup.mime_type,
+      1024
+    )
+    inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
+  }
+  inputParts.push({ type: 'text', text: textPrompt })
+
+  const interaction = await callGemini(
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(inputParts),
+      response_modalities: ['text', 'image'],
+      generation_config: {
+        thinking_level: getNb3ThinkingLevel(hasMask || hasMarkup ? 'scene_master' : 'quick_edit'),
+      },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: params.aspectRatio,
+        image_size: imageSize,
+        background: 'opaque',
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: 'scene:edit-master',
+      callLabel: params.callLabel ?? 'master-edit',
+      signal: params.signal,
+    }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error('局部编辑场景定调图失败：模型未返回图像。')
+  }
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  if (!params.skipLocalizedPatch && img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const origBuf = Buffer.from(rawMaster.data, 'base64')
+      const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = params.maskDataUrl
+        ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
+        : null
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: editBuf,
+        maskPngBuffer: maskBuf,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+      }
+    } catch {
+      // Non-fatal: fall back to raw model output if PNG diff patch cannot parse
+    }
+  }
+
+  return {
+    imageDataUrl: finalDataUrl,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -821,8 +1002,9 @@ export async function generateSeamlessGroundTile(params: {
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
   const imageSize = params.imageSize || '1K'
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
@@ -850,8 +1032,7 @@ export async function generateSeamlessGroundTile(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(input),
@@ -865,13 +1046,20 @@ export async function generateSeamlessGroundTile(params: {
         background: 'opaque',
       },
     },
-    { label: 'scene:tile' }
+    {
+      lane: 'image',
+      background: true,
+      label: 'scene:tile',
+      callLabel: params.callLabel ?? 'tile-image',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error('生成无缝地砖失败：模型未返回图像。')
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -926,19 +1114,16 @@ export async function extractSingleSceneLayer(params: {
   precompactedMaster?: { data: string; mime_type: string }
   partSegDataUrl?: string | null
   precompactedPartSeg?: { data: string; mime_type: string } | null
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
   pngBuffer: Buffer
   transparentRatio: number
+  interactionId: string
   estimatedCostUsd: number
 }> {
   const startedAt = Date.now()
-  // Single clean retry handled by withGeminiRetry; disable inner SDK retry to prevent 4x timeout stacking
-  const ai = createGeminiClient(undefined, {
-    timeoutMs: 150_000,
-    connectTimeoutMs: 15_000,
-    maxRetries: 0,
-  })
   const imageSize = params.imageSize || '1K'
   const compactMaster =
     params.precompactedMaster ??
@@ -981,8 +1166,7 @@ export async function extractSingleSceneLayer(params: {
   }
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
@@ -996,7 +1180,16 @@ export async function extractSingleSceneLayer(params: {
         background: params.layer.isOpaque ? 'opaque' : 'transparent',
       },
     },
-    { label: `scene:layer:${params.layer.id}` }
+    {
+      lane: 'image',
+      background: true,
+      label: `scene:layer:${params.layer.id}`,
+      callLabel: params.callLabel ?? `layer-${params.layer.id}`,
+      signal: params.signal,
+      timeoutMs: 150_000,
+      connectTimeoutMs: 15_000,
+      maxRetries: 0,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1019,6 +1212,7 @@ export async function extractSingleSceneLayer(params: {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     pngBuffer,
     transparentRatio,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -1042,6 +1236,7 @@ export async function evaluateSceneLayersAudit(params: {
   opticalAnchoringApplied?: boolean
   semanticGateApplied?: boolean
   semanticGateTrimmedRatio?: number
+  signal?: AbortSignal
 }): Promise<{
   audit: SceneReadabilityAudit
   recompositedPngBuffer: Buffer | null
@@ -1117,7 +1312,6 @@ export async function evaluateSceneLayersAudit(params: {
 
   if (!params.skipVisionAudit && params.settings && params.layers.length > 0) {
     try {
-      const qaAi = createGeminiClient()
       const qaInput: Array<Record<string, unknown>> = []
       const hasHeatmap = Boolean(analysis.diffHeatmapPngBuffer)
       if (analysis.diffHeatmapPngBuffer) {
@@ -1175,26 +1369,35 @@ Score objectively (0-100):
 Set passed=true ONLY if scores >= 75 and ZERO blocker/major defects exist.
 Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
       })
-      const qaResp = await withGeminiRetry(() =>
-        qaAi.interactions.create({
-          model: params.settings!.textModel,
-          input: toUserInput(qaInput) as never,
+      const qaResp = await callGemini(
+        {
+          model: params.settings.textModel,
+          input: toUserInput(qaInput),
           response_format: {
             type: 'text',
             mime_type: 'application/json',
             schema: SCENE_AUDIT_SCHEMA,
-          } as never,
+          },
           store: false,
-        })
+        },
+        {
+          lane: 'text',
+          background: false,
+          label: 'scene:audit',
+          signal: params.signal,
+        }
       )
-      const parsed = JSON.parse(extractTextFromInteraction(qaResp)) as Partial<SceneReadabilityAudit> & {
-        autoActions?: Array<{
-          layerId?: string
-          severity?: 'blocker' | 'major' | 'minor'
-          reason?: string
-          instruction?: string
-        }>
-      }
+      const parsed =
+        safeParseJsonObject<
+          Partial<SceneReadabilityAudit> & {
+            autoActions?: Array<{
+              layerId?: string
+              severity?: 'blocker' | 'major' | 'minor'
+              reason?: string
+              instruction?: string
+            }>
+          }
+        >(extractTextFromInteraction(qaResp)) || {}
       styleCohesionScore = Math.max(0, Math.min(100, Math.round(Number(parsed.styleCohesionScore) || 85)))
       figureGroundScore = Math.max(0, Math.min(100, Math.round(Number(parsed.figureGroundScore) || 83)))
       visionCleanlinessScore = Math.max(
@@ -1235,7 +1438,10 @@ Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
         }
       }
       auditCost = estimateTextCostUsd()
-    } catch {
+    } catch (err) {
+      if (params.signal?.aborted || isAbortError(err)) {
+        throw err
+      }
       // Non-fatal vision audit skip; deterministic pixel metrics still apply!
     }
   }
@@ -1325,6 +1531,8 @@ export async function decomposeSceneIntoLayers(params: {
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
   settings: ModelSettings
+  signal?: AbortSignal
+  onStage?: (stage: SceneDecomposeStage, detail: string) => void
 }): Promise<{
   plan: SceneDecompositionPlan
   layers: DecomposedSceneLayerOutput[]
@@ -1342,6 +1550,7 @@ export async function decomposeSceneIntoLayers(params: {
   let totalCost = 0
 
   // Stage 1: Mutually-exclusive depth planning
+  params.onStage?.('plan', '阶段 1/6 规划：正在分析场景景深与互斥分层清单…')
   let plan: SceneDecompositionPlan
   if (params.existingPlan && params.existingPlan.layers.length >= 2) {
     plan = normalizeSceneDecompositionPlan(params.existingPlan, params.existingPlan.layers.length)
@@ -1352,6 +1561,7 @@ export async function decomposeSceneIntoLayers(params: {
         masterSceneDataUrl: params.masterSceneDataUrl,
         layerCount: params.layerCount,
         settings: params.settings,
+        signal: params.signal,
       })
       plan = planned.plan
       totalCost += planned.estimatedCostUsd
@@ -1359,6 +1569,9 @@ export async function decomposeSceneIntoLayers(params: {
         `[sceneDirector] Stage 1 depth plan ready in ${((Date.now() - planStart) / 1000).toFixed(1)}s: ${plan.layerCount} layers (${plan.layers.map((l) => `${l.id}:${l.label}`).join(' | ')})`
       )
     } catch (err) {
+      if (params.signal?.aborted || isAbortError(err)) {
+        throw err
+      }
       const errText = err instanceof Error ? err.message : String(err)
       const isFatalNetOrAuth =
         isGeminiQuotaOrCapacityError(err) ||
@@ -1381,6 +1594,7 @@ export async function decomposeSceneIntoLayers(params: {
   const precompactedMaster = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
 
   // Stage 1.5: Generate (or reuse) pixel-aligned flat solid-color semantic partition map (`part_seg`)
+  params.onStage?.('part_seg', '阶段 2/6 部件分割：正在生成语义分区图 (part_seg)…')
   let partSegPngBuffer: Buffer | null = null
   let precompactedPartSeg: { data: string; mime_type: string } | null = null
   if (params.existingPartSegDataUrl) {
@@ -1395,6 +1609,8 @@ export async function decomposeSceneIntoLayers(params: {
         aspectRatio: params.aspectRatio,
         plan,
         precompactedMaster,
+        signal: params.signal,
+        callLabel: 'part-seg',
       })
       partSegPngBuffer = segRes.pngBuffer
       totalCost += segRes.estimatedCostUsd
@@ -1407,7 +1623,7 @@ export async function decomposeSceneIntoLayers(params: {
         `[sceneDirector] Stage 1.5 part_seg ready in ${((Date.now() - segStart) / 1000).toFixed(1)}s ($${segRes.estimatedCostUsd})`
       )
     } catch (segErr) {
-      if (isGeminiQuotaOrCapacityError(segErr)) {
+      if (params.signal?.aborted || isAbortError(segErr) || isGeminiQuotaOrCapacityError(segErr)) {
         throw segErr
       }
       console.warn('[sceneDirector] Stage 1.5 part_seg skipped (non-fatal):', segErr)
@@ -1415,6 +1631,7 @@ export async function decomposeSceneIntoLayers(params: {
   }
 
   // Stage 2: Per-layer dedicated Nano Banana 3 extraction (process-wide concurrency governed by geminiScheduler)
+  params.onStage?.('layers', `阶段 3/6 各图层：正在逐层提取 ${plan.layers.length} 个独立图层…`)
   const batch = await runGeminiBatch(
     plan.layers,
     async (layerPlan) =>
@@ -1427,8 +1644,15 @@ export async function decomposeSceneIntoLayers(params: {
         imageSize,
         precompactedMaster,
         precompactedPartSeg,
+        signal: params.signal,
+        callLabel: `layer-${layerPlan.id}`,
       })
   )
+
+  const abortFailure = batch.failed.find((f) => isAbortError(f.error))
+  if (params.signal?.aborted && abortFailure) {
+    throw abortFailure.error
+  }
 
   const layers: DecomposedSceneLayerOutput[] = batch.succeeded.map((ok) => {
     totalCost += ok.value.estimatedCostUsd
@@ -1467,6 +1691,7 @@ export async function decomposeSceneIntoLayers(params: {
 
   // Stage 2.2 ($0 Pure Node): Safe Semantic Gate trims out-of-region leaks using `part_seg`
   // while preserving continuous `ground_base` floors & bbox-clamped behind-occluder parallax fill.
+  params.onStage?.('semantic_gate', '阶段 4/6 语义门控：正在执行 $0 语义溢出裁剪…')
   let semanticGateApplied = false
   let semanticGateTrimmedRatio: number | undefined = undefined
   if (partSegPngBuffer && layers.length >= 2) {
@@ -1507,6 +1732,7 @@ export async function decomposeSceneIntoLayers(params: {
 
   // Stage 2.5 ($0 Pure Node): Optical Anchoring locks unoccluded visible pixels back to Master RGB
   // while smoothly color-matching hidden inpainted regions behind foreground occluders.
+  params.onStage?.('optical_anchor', '阶段 5/6 光学对位：正在执行 $0 像素锚定与色漂对齐…')
   let rawRecompositeDiffRatio: number | null = null
   let opticalAnchoringApplied = false
   try {
@@ -1537,6 +1763,7 @@ export async function decomposeSceneIntoLayers(params: {
   }
 
   // Stage 3: Deterministic pixel metrics + 3-panel 5x Diff Heatmap + Vision audit
+  params.onStage?.('audit', '阶段 6/6 审计：正在执行重叠体检、5×热力图与视觉可读性审计…')
   const qa = await evaluateSceneLayersAudit({
     masterSceneDataUrl: params.masterSceneDataUrl,
     layers: layers.map((l) => ({
@@ -1552,6 +1779,7 @@ export async function decomposeSceneIntoLayers(params: {
     opticalAnchoringApplied,
     semanticGateApplied: semanticGateApplied || undefined,
     semanticGateTrimmedRatio,
+    signal: params.signal,
   })
   totalCost += qa.estimatedCostUsd
 
@@ -1586,12 +1814,14 @@ export async function extractSceneProp(params: {
   removeFromBackdrop?: boolean
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
   cleanedSceneDataUrl?: string
+  interactionId: string
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const imageSize = params.imageSize || '1K'
   const aspectRatio: SceneAspectRatio = params.aspectRatio || '16:9'
   const placementMode = params.placementMode || 'centered'
@@ -1630,8 +1860,7 @@ ${styleNote}
 STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.`
 
     inputParts.push({ type: 'text', text: twoOutPrompt })
-    const interaction = await runBackgroundInteraction(
-      ai as never,
+    const interaction = await callGemini(
       {
         model: IMAGE_MODEL,
         input: toUserInput(inputParts),
@@ -1643,13 +1872,20 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
           image_size: imageSize,
         },
       },
-      { label: `scene:prop-2out:${params.propName}` }
+      {
+        lane: 'image',
+        background: true,
+        label: `scene:prop-2out:${params.propName}`,
+        callLabel: params.callLabel ?? 'extract-prop-2out',
+        signal: params.signal,
+      }
     )
 
     const imgs = extractAllImagesFromInteraction(interaction)
     if (imgs.length === 0) {
       throw new Error(`双出拆取场景物件「${params.propName}」失败：模型未返回图像。`)
     }
+    const interactionId = getInteractionId(interaction)
     if (imgs.length >= 2) {
       const cleaned = imgs[0]
       const propRaw = imgs[imgs.length - 1]
@@ -1658,7 +1894,11 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
         : propRaw.data
       return {
         cleanedSceneDataUrl: toDataUrl(cleaned.data, cleaned.mimeType),
-        imageDataUrl: toDataUrl(cleanPropB64, propRaw.mimeType.toLowerCase().includes('png') ? 'image/png' : propRaw.mimeType),
+        imageDataUrl: toDataUrl(
+          cleanPropB64,
+          propRaw.mimeType.toLowerCase().includes('png') ? 'image/png' : propRaw.mimeType
+        ),
+        interactionId,
         estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, imageSize) * 1.5).toFixed(4)),
       }
     }
@@ -1668,6 +1908,7 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
       : only.data
     return {
       imageDataUrl: toDataUrl(cleanPropB64, 'image/png'),
+      interactionId,
       estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
     }
   }
@@ -1685,8 +1926,7 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
 
   inputParts.push({ type: 'text', text: finalPrompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
@@ -1700,13 +1940,20 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
         background: 'transparent',
       },
     },
-    { label: `scene:prop:${params.propName}` }
+    {
+      lane: 'image',
+      background: true,
+      label: `scene:prop:${params.propName}`,
+      callLabel: params.callLabel ?? 'extract-prop',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error(`提取场景物件「${params.propName}」失败：模型未返回图像。`)
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -1723,13 +1970,15 @@ export async function extractScenePropsBatchSheet(params: {
   removeFromBackdrop?: boolean
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   items: Array<{ name: string; imageDataUrl: string }>
   sheetDataUrl: string
   cleanedSceneDataUrl?: string
+  interactionId: string
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const imageSize: GeminiImageSize = params.imageSize || '2K'
   const aspectRatio: SceneAspectRatio = params.aspectRatio || '16:9'
   const removeFromBackdrop = Boolean(params.removeFromBackdrop)
@@ -1784,8 +2033,7 @@ ${styleNote}`
 
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
@@ -1805,7 +2053,13 @@ ${styleNote}`
             background: 'transparent',
           },
     },
-    { label: `scene:props-batch:${cleanNames.length || 'marked'}` }
+    {
+      lane: 'image',
+      background: true,
+      label: `scene:props-batch:${cleanNames.length || 'marked'}`,
+      callLabel: params.callLabel ?? 'extract-props-batch',
+      signal: params.signal,
+    }
   )
 
   const imgs = extractAllImagesFromInteraction(interaction)
@@ -1845,6 +2099,7 @@ ${styleNote}`
     items,
     sheetDataUrl: toDataUrl(peeledB64, 'image/png'),
     cleanedSceneDataUrl,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: Number(
       (
         estimateImageCostUsd(IMAGE_MODEL, imageSize) *
@@ -1868,10 +2123,13 @@ export async function mendSeamlessTileSeam(params: {
   axis?: TileRollAxis
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
   beforeMetrics: SeamlessTileSeamMetrics
   afterMetrics: SeamlessTileSeamMetrics
+  interactionId: string
   estimatedCostUsd: number
 }> {
   const axis: TileRollAxis = params.axis || 'both'
@@ -1909,9 +2167,7 @@ MENDING RULES (CRITICAL):
   const aspectRatio: '1:1' | '16:9' =
     origPng.width > origPng.height * 1.35 ? '16:9' : '1:1'
 
-  const ai = createGeminiClient()
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -1929,7 +2185,13 @@ MENDING RULES (CRITICAL):
         background: 'opaque',
       },
     },
-    { label: `scene:mend-seam:${axis}` }
+    {
+      lane: 'image',
+      background: true,
+      label: `scene:mend-seam:${axis}`,
+      callLabel: params.callLabel ?? `fix-seam-${axis}`,
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1953,6 +2215,7 @@ MENDING RULES (CRITICAL):
     imageDataUrl: toDataUrl(unrolledBuf.toString('base64'), 'image/png'),
     beforeMetrics,
     afterMetrics,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -2166,14 +2429,16 @@ export async function generateSceneAutoTile(params: {
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
   cols: number
   rows: number
   aligned?: boolean
+  interactionId: string
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const imageSize: GeminiImageSize = params.imageSize || '1K'
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
@@ -2203,8 +2468,7 @@ export async function generateSceneAutoTile(params: {
   input.push({ type: 'text', text: prompt })
 
   const aspectRatio = params.mode === 'platform_3tile' ? '21:9' : '1:1'
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(input),
@@ -2218,7 +2482,13 @@ export async function generateSceneAutoTile(params: {
         background: 'transparent',
       },
     },
-    { label: `scene:auto-tile:${params.mode}` }
+    {
+      lane: 'image',
+      background: true,
+      label: `scene:auto-tile:${params.mode}`,
+      callLabel: params.callLabel ?? `autotile-${params.mode}`,
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -2254,6 +2524,7 @@ export async function generateSceneAutoTile(params: {
     cols: 3,
     rows: params.mode === 'platform_3tile' ? 1 : 3,
     aligned,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }

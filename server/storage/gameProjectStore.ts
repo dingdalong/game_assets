@@ -194,13 +194,13 @@ export function createGameProjectStore(
     const characters = stores.characters.list()
     const bodies = stores.modular.listBaseBodies()
     const parts = stores.modular.listEquipmentParts()
-    const scenes = stores.scenes.listScenes()
+    const scenes = stores.scenes.list()
     const props = stores.props.listProps()
     const uiAssets = stores.ui.listUiAssets()
 
     const previewUrl =
       characters.find((c) => c.previewUrl)?.previewUrl ||
-      scenes.find((s) => s.masterUrl)?.masterUrl ||
+      scenes.find((s) => s.previewUrl)?.previewUrl ||
       bodies.find((b) => b.imageUrl)?.imageUrl ||
       stylePack?.benchmarks?.neutral_char?.imageUrl ||
       undefined
