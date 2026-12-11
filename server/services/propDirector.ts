@@ -489,7 +489,7 @@ export async function generatePropStateVariant(params: {
       response_format: {
         type: 'image',
         mime_type: 'image/png',
-        aspect_ratio: '1:1',
+        aspect_ratio: params.category === 'vfx_sheet' ? '21:9' : '1:1',
         image_size: imageSize,
         background,
       } as never,

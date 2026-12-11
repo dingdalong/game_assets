@@ -89,3 +89,27 @@ Verified · Seen: 1× (2026-12-11)
 使用内置 `ffmpeg-static` 执行 `-c:v libwebp -lossless 1 -f webp pipe:1` 把参考 PNG 无损转 WebP 时，由于标准输出管道不可 `lseek` 回写，RIFF 文件头第 `4..7` 字节长度会被留空为 `0x00000000`（并多出 4 字节尾缀）；该产物虽能骗过只检查 `RIFF....WEBP` 魔数的本地单测，但发往 Gemini `v1beta` Interactions API 时会被服务端解码器直接以 `HTTP 400 Unable to process input image` 拒收。转码 WebP 必须输出到 `os.tmpdir()` 下的唯一可寻址临时 `.webp` 文件并在 `finally` 中清理，同时在业务代码与单测中严格校验 `out.readUInt32LE(4) === out.length - 8`；改动后须用真实 `gemini-4-hydrogen` 与 `gemini-nano-banana-3` 实测 `image/webp` 参考图传参通过。 [templateRenderer.ts](../../server/services/templateRenderer.ts) · [geminiBatch.test.ts](../../server/services/__tests__/geminiBatch.test.ts)
 
 Verified · Seen: 1× (2026-12-11)
+
+<a id="l-023"></a>
+
+### L-023 后台轮询不要在 `try/catch` 内抛出终态失败，且失败详情在 `interaction.errors[]`
+
+`runBackgroundInteraction` 轮询 `interactions.get()` 时，若把 `isTerminalFailureStatus(status)` 的 `throw` 放在同一个 `try` 块中，且前面先重置了 `consecutivePollErrors = 0`，外层 `catch` 会拦截自己抛出的终态失败并把计数永远锁死在 `1`，导致 `status: "failed"` 任务盲等满 10 分钟；同时 `v1beta` Interactions API 把后台失败原因放在复数字段 `interaction.errors[]` 而非单数 `error`。轮询必须仅用 `try/catch` 包裹 `ai.interactions.get()` 本身，在 `try` 外部检查终态失败并读取 `errors[0]`，改动后须用 `geminiBatch.test.ts` 的瞬时失败单测验证。 [geminiClient.ts](../../server/services/geminiClient.ts) · [geminiBatch.test.ts](../../server/services/__tests__/geminiBatch.test.ts)
+
+Verified · Seen: 1× (2026-12-11)
+
+<a id="l-024"></a>
+
+### L-024 Nano Banana 3 `task: 'upscale'` 单次有 ≤4× 倍率上限，`1K → 8K` 会以 `INVALID_ARGUMENT` 失败
+
+`gemini-nano-banana-3` 的 `v1beta` `image_config.task = 'upscale'` 虽原生支持 `image_size: '8K'`（实测 `2048×2048 → 8192×8192` 透明 PNG 约 120s 成功），但单次放大倍率硬限制在 4× 以内——直接把 `1024×1024`（`1K`）送入 `8K`（8×）会在服务端约 2s 后返回 `status: "failed"`、`errors: [{ code: "INVALID_ARGUMENT" }]`。前后端必须在发起 `8K` 超分前校验源图长边 ≥ `1200px`（`1K` 图须先超分至 `2K`/`4K` 再升 `8K`），并用单测与真实 `2K → 8K` 超分验证。 [bundleDirector.ts](../../server/services/bundleDirector.ts) · [BundleHubStage.tsx](../../src/components/BundleHubStage.tsx)
+
+Verified · Seen: 1× (2026-12-11)
+
+<a id="l-025"></a>
+
+### L-025 `v1beta` Interactions API 拒收 `thinking_level: 'low'`、`WxH` 与 `reference_type` 掩码字段
+
+部分非官方评测文档写出的 `thinking_level: 'low'`、`image_size: '1024x512'`/`width`/`height` 以及原生 `reference_type` / `image_metadata` 硬遮罩字段，在当前 `v1beta` Interactions API 实测均直接返回 HTTP 400。`gemini-nano-banana-3` 的思考深度仅允许 `'minimal' | 'medium' | 'high'`（通过 `resolveNb3ThinkingLevel` 统一映射），宽高只接受枚举档位 + `aspect_ratio`（含 `'4:1'`/`'21:9'`），硬遮罩须改为「图 2 传黑白掩码 + 服务端 `applyLocalizedEditPatch` 强制锁定掩码外原图像素（0 漂移）」，改动后须实机核验 400 零触发与掩码外 `diff === 0`。 [types.ts](../../shared/types.ts) · [localizedPatchComposite.ts](../../server/services/localizedPatchComposite.ts)
+
+Verified · Seen: 1× (2026-12-11)

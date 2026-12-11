@@ -243,9 +243,11 @@ export function PropIconWorkshopStage({
   const [exporting, setExporting] = useState<'zip' | 'sync' | null>(null)
 
   // Unified cross-workshop icon pool: Phase 4 Props + Variants + Phase 2 Equipment Parts + Phase 3 Scene Props
+  // (Excludes `vfx_sheet` wide horizontal sprite strips which have their own Step 1 animated player & export)
   const unifiedIcons: UnifiedIconEntry[] = useMemo(() => {
     const out: UnifiedIconEntry[] = []
     for (const p of visibleProps) {
+      if (p.category === 'vfx_sheet') continue
       if (p.imageUrl) {
         out.push({
           uid: `prop:${p.id}`,

@@ -60,7 +60,7 @@ Verified · Seen: 1× (2026-12-08)
 3. 模拟固定 CSS 槽位（如 `64px` RPG 背包格/聚焦体检框）的高清 `<img>` 必须按 `slotCss * dpr`（如 `128px`）出图，严禁拿 `32px/64px` 缩略图拉伸填充更大预览框。
 [PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [ModularWorkshopStage.tsx](../../src/components/ModularWorkshopStage.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
 
-Verified · Seen: 2× (2026-12-10)
+Verified · Seen: 1× (2026-12-10)
 
 <a id="l-016"></a>
 
@@ -92,4 +92,4 @@ Verified · Seen: 1× (2026-12-10)
 
 `App.tsx` 初始 `processConfig` 为默认像素 `96px`，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在 `96`，会导致系统先白跑一整遍 136 帧 `96px` 像素 K-means 量化并把 `96/256 = 37.5%` 缩微人物画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `boundStylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；同时在 `hydrateProjectFromManifest` 中并发预加载 `boundStylePack` 并在同一次状态提交落位，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [src/App.tsx](../../src/App.tsx) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
 
-Verified · Seen: 2× (2026-12-10)
+Verified · Seen: 1× (2026-12-10)

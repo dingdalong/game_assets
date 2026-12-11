@@ -93,7 +93,8 @@ export function CanvasMarkupMaskOverlay({
       w: number,
       h: number,
       list: DrawStroke[],
-      target: 'preview' | 'export_markup' | 'export_mask'
+      target: 'preview' | 'export_markup' | 'export_mask',
+      renderMode: OverlayEditMode
     ) => {
       const minDim = Math.max(16, Math.min(w, h))
       if (target === 'export_mask') {
@@ -102,10 +103,10 @@ export function CanvasMarkupMaskOverlay({
       }
 
       for (const s of list) {
-        if (s.mode !== mode) continue
+        if (s.mode !== renderMode) continue
         const pxWidth = Math.max(2, Math.round(minDim * (s.sizeRatio / 100)))
 
-        if (mode === 'mask') {
+        if (renderMode === 'mask') {
           ctx.save()
           ctx.lineCap = 'round'
           ctx.lineJoin = 'round'
@@ -178,7 +179,7 @@ export function CanvasMarkupMaskOverlay({
         ctx.restore()
       }
     },
-    [mode]
+    []
   )
 
   const redrawPreview = useCallback(
@@ -196,9 +197,9 @@ export function CanvasMarkupMaskOverlay({
       if (!ctx) return
       ctx.clearRect(0, 0, bw, bh)
       const list = overrideList ?? strokes
-      drawStrokesOnCtx(ctx, bw, bh, list, 'preview')
+      drawStrokesOnCtx(ctx, bw, bh, list, 'preview', mode)
     },
-    [strokes, drawStrokesOnCtx]
+    [strokes, mode, drawStrokesOnCtx]
   )
 
   const emitExport = useCallback(
@@ -227,7 +228,7 @@ export function CanvasMarkupMaskOverlay({
       if (!ctx) return
 
       if (nextMode === 'mask') {
-        drawStrokesOnCtx(ctx, outW, outH, active, 'export_mask')
+        drawStrokesOnCtx(ctx, outW, outH, active, 'export_mask', 'mask')
         onChangeRef.current({
           mode: 'mask',
           hasDrawing: true,
@@ -240,7 +241,7 @@ export function CanvasMarkupMaskOverlay({
         if (img && img.complete && img.naturalWidth > 0) {
           ctx.drawImage(img, 0, 0, outW, outH)
         }
-        drawStrokesOnCtx(ctx, outW, outH, active, 'export_markup')
+        drawStrokesOnCtx(ctx, outW, outH, active, 'export_markup', 'markup')
         onChangeRef.current({
           mode: 'markup',
           hasDrawing: true,
