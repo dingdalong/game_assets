@@ -315,6 +315,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
           : createEmptyCalibrationMap(),
         assets: parsed.assets || emptyAssetIndex(),
         variants: Array.isArray(parsed.variants) ? parsed.variants : [],
+        activeVersions: parsed.activeVersions,
+        versionCounters: parsed.versionCounters,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         lastQaReport: parsed.lastQaReport ?? null,
         lastSyncedAt: parsed.lastSyncedAt,
@@ -373,7 +375,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     }
   }
 
-  const historySlotKey = (entry: ProjectHistoryEntry): string => {
+  const historySlotKey = (
+    entry: Pick<ProjectHistoryEntry, 'kind' | 'actionType' | 'direction'>
+  ): string => {
     if (entry.kind === 'master') return 'master'
     if (entry.kind === 'turnaround_batch') return 'turnaround_batch'
     if (entry.kind === 'anchor') return `anchor:${entry.direction || 'S'}`
@@ -381,13 +385,88 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     return `action_dir:${entry.actionType || 'walk'}:${entry.direction || 'S'}`
   }
 
+  const ensureActiveVersions = (manifest: ProjectManifest): NonNullable<ProjectManifest['activeVersions']> => {
+    if (!manifest.activeVersions) manifest.activeVersions = {}
+    if (!manifest.activeVersions.anchors) manifest.activeVersions.anchors = {}
+    if (!manifest.activeVersions.actionBatches) manifest.activeVersions.actionBatches = {}
+    if (!manifest.activeVersions.actionDirs) manifest.activeVersions.actionDirs = {}
+    if (!manifest.versionCounters) manifest.versionCounters = {}
+    return manifest.activeVersions
+  }
+
+  const getActiveVersionIdForSlot = (
+    manifest: ProjectManifest,
+    kind: ProjectHistoryKind,
+    actionType?: ActionType,
+    direction?: Direction8
+  ): string | undefined => {
+    const av = manifest.activeVersions
+    if (!av) return undefined
+    if (kind === 'master') return av.master
+    if (kind === 'turnaround_batch') return av.turnaroundBatch
+    if (kind === 'anchor' && direction) return av.anchors?.[direction]
+    if (kind === 'action_batch' && actionType) return av.actionBatches?.[actionType]
+    if (kind === 'action_dir' && actionType && direction) return av.actionDirs?.[actionType]?.[direction]
+    return undefined
+  }
+
+  const setActiveVersionIdForSlot = (
+    manifest: ProjectManifest,
+    kind: ProjectHistoryKind,
+    snapId: string | undefined,
+    actionType?: ActionType,
+    direction?: Direction8
+  ): void => {
+    const av = ensureActiveVersions(manifest)
+    if (kind === 'master') {
+      av.master = snapId
+    } else if (kind === 'turnaround_batch') {
+      av.turnaroundBatch = snapId
+    } else if (kind === 'anchor' && direction) {
+      if (snapId) av.anchors![direction] = snapId
+      else delete av.anchors![direction]
+    } else if (kind === 'action_batch' && actionType) {
+      if (snapId) av.actionBatches![actionType] = snapId
+      else delete av.actionBatches![actionType]
+    } else if (kind === 'action_dir' && actionType && direction) {
+      if (!av.actionDirs![actionType]) av.actionDirs![actionType] = {}
+      if (snapId) av.actionDirs![actionType]![direction] = snapId
+      else delete av.actionDirs![actionType]![direction]
+    }
+  }
+
+  const isActiveHistoryEntry = (manifest: ProjectManifest, entry: ProjectHistoryEntry): boolean =>
+    getActiveVersionIdForSlot(manifest, entry.kind, entry.actionType, entry.direction) === entry.id
+
+  const nextSlotVersionNumber = (manifest: ProjectManifest, slotKey: string): number => {
+    ensureActiveVersions(manifest)
+    let maxSeen = manifest.versionCounters![slotKey] ?? 0
+    for (const h of manifest.history) {
+      if (historySlotKey(h) === slotKey && typeof h.versionNumber === 'number' && h.versionNumber > maxSeen) {
+        maxSeen = h.versionNumber
+      }
+    }
+    const next = maxSeen + 1
+    manifest.versionCounters![slotKey] = next
+    return next
+  }
+
   const pruneHistoryBySlot = (dir: string, manifest: ProjectManifest): void => {
     const slotCounts = new Map<string, number>()
     const kept: ProjectHistoryEntry[] = []
     const evicted: ProjectHistoryEntry[] = []
 
+    // Pre-reserve 1 slot count for any unstarred currently active entry so active versions are NEVER evicted
+    // AND total unstarred entries in a slot strictly honor `SLOT_HISTORY_LIMITS`.
     for (const entry of manifest.history) {
-      if (entry.starred) {
+      if (!entry.starred && isActiveHistoryEntry(manifest, entry)) {
+        const key = historySlotKey(entry)
+        slotCounts.set(key, (slotCounts.get(key) ?? 0) + 1)
+      }
+    }
+
+    for (const entry of manifest.history) {
+      if (entry.starred || isActiveHistoryEntry(manifest, entry)) {
         kept.push(entry)
         continue
       }
@@ -494,9 +573,17 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         ? { hasOverrides: true }
         : undefined
 
+    const slotKey = historySlotKey({
+      kind: params.kind,
+      actionType: params.actionType,
+      direction: params.direction,
+    })
+    const versionNumber = nextSlotVersionNumber(manifest, slotKey)
+
     const entry: ProjectHistoryEntry = {
       id: snapId,
       kind: params.kind,
+      versionNumber,
       label: params.label,
       createdAt: new Date().toISOString(),
       direction: params.direction,
@@ -586,6 +673,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const entry: ProjectHistoryEntry = {
       id: snapId,
       kind: 'turnaround_batch',
+      versionNumber: nextSlotVersionNumber(manifest, 'turnaround_batch'),
       label: label?.trim() || `8 方位转向批次 (${presentDirs.length}向)`,
       createdAt: new Date().toISOString(),
       directions: presentDirs,
@@ -757,6 +845,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const entry: ProjectHistoryEntry = {
       id: snapId,
       kind: 'action_batch',
+      versionNumber: nextSlotVersionNumber(manifest, `action_batch:${actionType}`),
       actionType,
       directions: presentDirs,
       cols: inferredCols,
@@ -789,6 +878,281 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     manifest.history = [entry, ...manifest.history]
     pruneHistoryBySlot(dir, manifest)
     return entry
+  }
+
+  /**
+   * Mirror latest live metadata/baked cache/manual overrides INTO an already-existing active version's folder
+   * WITHOUT creating a new version (`count + 0`). Called before pointer-switching away or after cache/filter updates.
+   */
+  const syncActiveVersionSnapshotInPlace = (
+    dir: string,
+    manifest: ProjectManifest,
+    snapId: string,
+    opts?: { metadataOnly?: boolean }
+  ): void => {
+    const entry = manifest.history.find((h) => h.id === snapId)
+    if (!entry) return
+    const snapDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(entry.id, 'snap')))
+    if (!fs.existsSync(snapDir)) return
+    const metadataOnly = Boolean(opts?.metadataOnly)
+
+    if (entry.kind === 'master') {
+      entry.context = {
+        ...(entry.context || {}),
+        masterInteractionId: manifest.masterInteractionId,
+        bible: manifest.bible,
+        chromaHex: manifest.chromaHex,
+        masterCalibration: manifest.calibrations?.master,
+        configPatch: {
+          prompt: manifest.config.prompt,
+          style: manifest.config.style,
+          perspective: manifest.config.perspective,
+          sourceRenderMode: manifest.config.sourceRenderMode,
+        },
+      }
+      if (!metadataOnly && manifest.assets.bakedMaster?.file) {
+        const bakedAbs = assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+        if (fs.existsSync(bakedAbs)) {
+          const buf = fs.readFileSync(bakedAbs)
+          fs.writeFileSync(path.join(snapDir, 'baked.png'), buf)
+          fs.writeFileSync(path.join(snapDir, 'preview.png'), buf)
+          entry.bakedFile = `history/${entry.id}/baked.png`
+          entry.bakedProcessHash = manifest.assets.bakedMaster.processHash
+          entry.bakedFrameSize = manifest.assets.bakedMaster.frameSize
+        }
+      }
+    } else if (entry.kind === 'anchor' && entry.direction) {
+      const d = entry.direction
+      entry.context = {
+        ...(entry.context || {}),
+        anchorCalibration: manifest.calibrations?.anchors?.[d],
+        backBiblePatch:
+          d === 'N' && manifest.bible
+            ? {
+                backDesign: manifest.bible.backDesign,
+                outfitDetails: manifest.bible.outfitDetails,
+              }
+            : entry.context?.backBiblePatch,
+      }
+      const bakedRef = manifest.assets.bakedAnchors?.[d]
+      if (!metadataOnly && bakedRef?.file) {
+        const bakedAbs = assertInsideDir(dir, path.join(dir, bakedRef.file))
+        if (fs.existsSync(bakedAbs)) {
+          const buf = fs.readFileSync(bakedAbs)
+          fs.writeFileSync(path.join(snapDir, 'baked.png'), buf)
+          fs.writeFileSync(path.join(snapDir, 'preview.png'), buf)
+          entry.bakedFile = `history/${entry.id}/baked.png`
+          entry.bakedProcessHash = bakedRef.processHash
+          entry.bakedFrameSize = bakedRef.frameSize
+        }
+      }
+    } else if (entry.kind === 'turnaround_batch') {
+      const dirs = entry.directions?.length ? entry.directions : [...DIRECTIONS_8]
+      const anchorCalibrations: Partial<Record<Direction8, NonNullable<CharacterCalibrationMap['anchors']>[Direction8]>> = {}
+      const anchorBakedMeta: Partial<Record<Direction8, { processHash: string; frameSize: number }>> = {
+        ...(entry.context?.anchorBakedMeta || {}),
+      }
+      const bakedOutDir = path.join(snapDir, 'baked')
+      for (const d of dirs) {
+        if (manifest.calibrations?.anchors?.[d]) {
+          anchorCalibrations[d] = manifest.calibrations.anchors[d]
+        }
+        const bakedRef = manifest.assets.bakedAnchors?.[d]
+        if (!metadataOnly && bakedRef?.file) {
+          const bakedAbs = assertInsideDir(dir, path.join(dir, bakedRef.file))
+          if (fs.existsSync(bakedAbs)) {
+            fs.mkdirSync(bakedOutDir, { recursive: true })
+            const buf = fs.readFileSync(bakedAbs)
+            fs.writeFileSync(path.join(bakedOutDir, `${d}.png`), buf)
+            anchorBakedMeta[d] = {
+              processHash: bakedRef.processHash,
+              frameSize: bakedRef.frameSize,
+            }
+            if (d === 'E' || d === 'S') {
+              fs.writeFileSync(path.join(snapDir, 'preview.png'), buf)
+            }
+          }
+        }
+      }
+      entry.context = {
+        ...(entry.context || {}),
+        anchorCalibrations: Object.keys(anchorCalibrations).length > 0 ? anchorCalibrations : undefined,
+        anchorBakedMeta: Object.keys(anchorBakedMeta).length > 0 ? anchorBakedMeta : undefined,
+        backBiblePatch: manifest.bible
+          ? {
+              backDesign: manifest.bible.backDesign,
+              outfitDetails: manifest.bible.outfitDetails,
+            }
+          : entry.context?.backBiblePatch,
+        configPatch: {
+          directionMode: manifest.config.directionMode,
+          perspective: manifest.config.perspective,
+          sourceRenderMode: manifest.config.sourceRenderMode,
+        },
+      }
+    } else if (entry.kind === 'action_dir' && entry.actionType && entry.direction) {
+      const act = entry.actionType
+      const d = entry.direction
+      const ref = manifest.assets.actions?.[act]?.[d]
+      let hasOverrides = Boolean(entry.context?.hasOverrides)
+      if (!metadataOnly) {
+        if (ref?.bakedFile) {
+          const bakedAbs = assertInsideDir(dir, path.join(dir, ref.bakedFile))
+          if (fs.existsSync(bakedAbs)) {
+            const buf = fs.readFileSync(bakedAbs)
+            fs.writeFileSync(path.join(snapDir, 'baked.png'), buf)
+            fs.writeFileSync(
+              path.join(snapDir, 'preview.png'),
+              (ref.cols ?? 1) > 1 ? extractFirstFramePngBuffer(buf, ref.cols) : buf
+            )
+            entry.bakedFile = `history/${entry.id}/baked.png`
+            entry.bakedProcessHash = ref.bakedProcessHash
+            entry.bakedFrameSize = ref.bakedFrameSize
+          }
+        }
+        const ovDir = path.join(snapDir, 'overrides')
+        if (fs.existsSync(ovDir)) fs.rmSync(ovDir, { recursive: true, force: true })
+        hasOverrides = false
+        const ovMap = manifest.assets.overrides?.[act]?.[d]
+        if (ovMap) {
+          for (const [idxStr, rel] of Object.entries(ovMap)) {
+            const ovAbs = assertInsideDir(dir, path.join(dir, rel))
+            if (!fs.existsSync(ovAbs)) continue
+            fs.mkdirSync(ovDir, { recursive: true })
+            fs.copyFileSync(ovAbs, path.join(ovDir, `f${idxStr}.png`))
+            hasOverrides = true
+          }
+        }
+      }
+      entry.context = {
+        ...(entry.context || {}),
+        actionFps: manifest.actionFps?.[act],
+        actionCanvasScale: manifest.config.actionCanvasScales?.[act],
+        choreography: manifest.config.actionChoreographies?.[act],
+        startNorm: ref?.startNorm ?? entry.context?.startNorm,
+        periodNorm: ref?.periodNorm ?? entry.context?.periodNorm,
+        actionCalibration: manifest.calibrations?.actions?.[act]?.[d],
+        dirOffsets: manifest.actionOffsets?.[act]?.[d],
+        matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+          ? { [d]: Boolean(manifest.processConfig.matchAnchorColorDirs[d]) }
+          : undefined,
+        hasOverrides: hasOverrides || undefined,
+      }
+    } else if (entry.kind === 'action_batch' && entry.actionType) {
+      const act = entry.actionType
+      const dirs = entry.directions?.length ? entry.directions : [...DIRECTIONS_8]
+      const dirMeta: NonNullable<ProjectSnapshotContext['dirMeta']> = {
+        ...(entry.context?.dirMeta || {}),
+      }
+      const actionCalibrations: Partial<Record<Direction8, NonNullable<CharacterCalibrationMap['anchors']>[Direction8]>> = {}
+      const actionOffsets: Partial<Record<Direction8, FrameOffset[]>> = {}
+      let hasAnyOverrides = Boolean(entry.context?.hasOverrides)
+      if (!metadataOnly) hasAnyOverrides = false
+      const bakedOut = path.join(snapDir, 'baked')
+
+      for (const d of dirs) {
+        const ref = manifest.assets.actions?.[act]?.[d]
+        if (manifest.calibrations?.actions?.[act]?.[d]) {
+          actionCalibrations[d] = manifest.calibrations.actions[act]![d]
+        }
+        if (manifest.actionOffsets?.[act]?.[d]?.length) {
+          actionOffsets[d] = manifest.actionOffsets[act]![d]
+        }
+        if (!metadataOnly && ref) {
+          if (ref.bakedFile) {
+            const bakedAbs = assertInsideDir(dir, path.join(dir, ref.bakedFile))
+            if (fs.existsSync(bakedAbs)) {
+              fs.mkdirSync(bakedOut, { recursive: true })
+              const buf = fs.readFileSync(bakedAbs)
+              fs.writeFileSync(path.join(bakedOut, `${d}_baked.png`), buf)
+              if (dirMeta[d]) {
+                dirMeta[d] = {
+                  ...dirMeta[d]!,
+                  bakedProcessHash: ref.bakedProcessHash,
+                  bakedFrameSize: ref.bakedFrameSize,
+                  startNorm: ref.startNorm ?? dirMeta[d]!.startNorm,
+                  periodNorm: ref.periodNorm ?? dirMeta[d]!.periodNorm,
+                }
+              }
+              if (d === 'E' || d === 'S') {
+                fs.writeFileSync(
+                  path.join(snapDir, 'preview.png'),
+                  extractFirstFramePngBuffer(buf, ref.cols)
+                )
+              }
+            }
+          }
+          const ovDir = path.join(snapDir, 'overrides', d)
+          if (fs.existsSync(ovDir)) fs.rmSync(ovDir, { recursive: true, force: true })
+          const ovMap = manifest.assets.overrides?.[act]?.[d]
+          if (ovMap) {
+            for (const [idxStr, rel] of Object.entries(ovMap)) {
+              const ovAbs = assertInsideDir(dir, path.join(dir, rel))
+              if (!fs.existsSync(ovAbs)) continue
+              fs.mkdirSync(ovDir, { recursive: true })
+              fs.copyFileSync(ovAbs, path.join(ovDir, `f${idxStr}.png`))
+              hasAnyOverrides = true
+            }
+          }
+        }
+      }
+
+      entry.context = {
+        ...(entry.context || {}),
+        actionFps: manifest.actionFps?.[act],
+        actionCanvasScale: manifest.config.actionCanvasScales?.[act],
+        choreography: manifest.config.actionChoreographies?.[act],
+        actionCalibrations:
+          Object.keys(actionCalibrations).length > 0 ? actionCalibrations : undefined,
+        actionOffsets: Object.keys(actionOffsets).length > 0 ? actionOffsets : undefined,
+        dirMeta,
+        matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+          ? { ...manifest.processConfig.matchAnchorColorDirs }
+          : undefined,
+        hasOverrides: hasAnyOverrides || undefined,
+      }
+    }
+
+    if (!metadataOnly) {
+      try {
+        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  /** Lightweight JSON-only sync of live metadata into all currently active version entries */
+  const syncActiveMetadataPointersInMemory = (dir: string, manifest: ProjectManifest): void => {
+    const av = manifest.activeVersions
+    if (!av) return
+    if (av.master) syncActiveVersionSnapshotInPlace(dir, manifest, av.master, { metadataOnly: true })
+    if (av.turnaroundBatch) {
+      syncActiveVersionSnapshotInPlace(dir, manifest, av.turnaroundBatch, { metadataOnly: true })
+    }
+    for (const snapId of Object.values(av.anchors || {})) {
+      if (snapId) syncActiveVersionSnapshotInPlace(dir, manifest, snapId, { metadataOnly: true })
+    }
+    for (const snapId of Object.values(av.actionBatches || {})) {
+      if (snapId) syncActiveVersionSnapshotInPlace(dir, manifest, snapId, { metadataOnly: true })
+    }
+    for (const dirMap of Object.values(av.actionDirs || {})) {
+      for (const snapId of Object.values(dirMap || {})) {
+        if (snapId) syncActiveVersionSnapshotInPlace(dir, manifest, snapId, { metadataOnly: true })
+      }
+    }
+  }
+
+  const buffersEqualAtPaths = (pathA: string, pathB: string): boolean => {
+    try {
+      if (!fs.existsSync(pathA) || !fs.existsSync(pathB)) return false
+      const statA = fs.statSync(pathA)
+      const statB = fs.statSync(pathB)
+      if (statA.size !== statB.size) return false
+      return Buffer.compare(fs.readFileSync(pathA), fs.readFileSync(pathB)) === 0
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -983,6 +1347,261 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       pruneHistoryBySlot(dir, manifest)
     }
 
+    // 5. One-time migration for pre-existing manifests lacking `activeVersions`:
+    //    bind every active slot on disk to its fixed version entry (byte-matching existing history first so we NEVER create duplicates!).
+    const needsActivePointerMigration = manifest.activeVersions === undefined
+    const av = ensureActiveVersions(manifest)
+    if (needsActivePointerMigration) {
+      dirty = true
+
+    // 5a. Master active version
+    const masterPath = path.join(dir, 'master.png')
+    if (manifest.assets.hasMaster && fs.existsSync(masterPath)) {
+      if (!av.master || !manifest.history.some((h) => h.id === av.master)) {
+        const matched = manifest.history.find(
+          (h) =>
+            h.kind === 'master' &&
+            buffersEqualAtPaths(
+              masterPath,
+              path.join(dir, 'history', sanitizeId(h.id, 'snap'), 'payload.png')
+            )
+        )
+        if (matched) {
+          av.master = matched.id
+          syncActiveVersionSnapshotInPlace(dir, manifest, matched.id)
+        } else {
+          const bakedMasterAbs = manifest.assets.bakedMaster?.file
+            ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+            : undefined
+          const created = createHistorySnapshot(dir, manifest, {
+            kind: 'master',
+            label: manifest.bible?.name ? `正面定妆 · ${manifest.bible.name}` : '正面定妆',
+            sourcePngPath: masterPath,
+            sourceBakedPngPath: bakedMasterAbs,
+            bakedProcessHash: manifest.assets.bakedMaster?.processHash,
+            bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
+            context: {
+              masterInteractionId: manifest.masterInteractionId,
+              bible: manifest.bible,
+              chromaHex: manifest.chromaHex,
+              masterCalibration: manifest.calibrations?.master,
+              configPatch: {
+                prompt: manifest.config.prompt,
+                style: manifest.config.style,
+                perspective: manifest.config.perspective,
+                sourceRenderMode: manifest.config.sourceRenderMode,
+              },
+            },
+          })
+          if (created) av.master = created.id
+        }
+        dirty = true
+      }
+    }
+
+    // 5b. Turnaround batch active version (when >= 2 anchors exist)
+    const activeAnchorDirs = DIRECTIONS_8.filter((d) => {
+      const rel = manifest.assets.anchors?.[d]
+      return Boolean(rel && fs.existsSync(assertInsideDir(dir, path.join(dir, rel))))
+    })
+    if (activeAnchorDirs.length >= 2) {
+      if (!av.turnaroundBatch || !manifest.history.some((h) => h.id === av.turnaroundBatch)) {
+        const sampleDir = activeAnchorDirs.includes('E') ? 'E' : activeAnchorDirs[0]
+        const sampleAbs = assertInsideDir(dir, path.join(dir, manifest.assets.anchors[sampleDir]!))
+        const matched = manifest.history.find(
+          (h) =>
+            h.kind === 'turnaround_batch' &&
+            (h.directions?.length || 0) === activeAnchorDirs.length &&
+            buffersEqualAtPaths(
+              sampleAbs,
+              path.join(dir, 'history', sanitizeId(h.id, 'snap'), 'anchors', `${sampleDir}.png`)
+            )
+        )
+        if (matched) {
+          av.turnaroundBatch = matched.id
+          syncActiveVersionSnapshotInPlace(dir, manifest, matched.id)
+        } else {
+          const created = archiveTurnaroundBatchInManifest(dir, manifest)
+          if (created) av.turnaroundBatch = created.id
+        }
+        dirty = true
+      }
+    }
+
+    // 5c. Per-direction anchor active versions (only seed when a direction already has anchor history OR exists)
+    for (const d of activeAnchorDirs) {
+      const hasAnyAnchorHist = manifest.history.some((h) => h.kind === 'anchor' && h.direction === d)
+      if (!hasAnyAnchorHist) continue
+      const curId = av.anchors?.[d]
+      if (curId && manifest.history.some((h) => h.id === curId)) continue
+      const absPath = assertInsideDir(dir, path.join(dir, manifest.assets.anchors[d]!))
+      const matched = manifest.history.find(
+        (h) =>
+          h.kind === 'anchor' &&
+          h.direction === d &&
+          buffersEqualAtPaths(
+            absPath,
+            path.join(dir, 'history', sanitizeId(h.id, 'snap'), 'payload.png')
+          )
+      )
+      if (matched) {
+        av.anchors![d] = matched.id
+        syncActiveVersionSnapshotInPlace(dir, manifest, matched.id)
+      } else {
+        const prevBaked = manifest.assets.bakedAnchors?.[d]
+        const created = createHistorySnapshot(dir, manifest, {
+          kind: 'anchor',
+          direction: d,
+          label: `${d} 方向锚点`,
+          sourcePngPath: absPath,
+          sourceBakedPngPath: prevBaked?.file
+            ? assertInsideDir(dir, path.join(dir, prevBaked.file))
+            : undefined,
+          bakedProcessHash: prevBaked?.processHash,
+          bakedFrameSize: prevBaked?.frameSize,
+          chromaHex: manifest.assets.anchorChroma?.[d],
+          context: {
+            anchorCalibration: manifest.calibrations?.anchors?.[d],
+            backBiblePatch:
+              d === 'N' && manifest.bible
+                ? {
+                    backDesign: manifest.bible.backDesign,
+                    outfitDetails: manifest.bible.outfitDetails,
+                  }
+                : undefined,
+          },
+        })
+        if (created) av.anchors![d] = created.id
+      }
+      dirty = true
+    }
+
+    // 5d. Action batch & per-dir active versions
+    for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
+      const actDirs = DIRECTIONS_8.filter((d) => {
+        const ref = dirMap?.[d]
+        return Boolean(ref?.file && fs.existsSync(assertInsideDir(dir, path.join(dir, ref.file))))
+      })
+      if (actDirs.length >= 2) {
+        const curBatchId = av.actionBatches?.[act]
+        if (!curBatchId || !manifest.history.some((h) => h.id === curBatchId)) {
+          const sampleDir = actDirs.includes('E') ? 'E' : actDirs[0]
+          const sampleAbs = assertInsideDir(dir, path.join(dir, dirMap![sampleDir]!.file))
+          const matched = manifest.history.find(
+            (h) =>
+              h.kind === 'action_batch' &&
+              h.actionType === act &&
+              (h.directions?.length || 0) === actDirs.length &&
+              buffersEqualAtPaths(
+                sampleAbs,
+                path.join(dir, 'history', sanitizeId(h.id, 'snap'), 'dirs', `${sampleDir}_strip.png`)
+              )
+          )
+          if (matched) {
+            av.actionBatches![act] = matched.id
+            syncActiveVersionSnapshotInPlace(dir, manifest, matched.id)
+          } else {
+            const created = archiveActionBatchInManifest(dir, manifest, act)
+            if (created) av.actionBatches![act] = created.id
+          }
+          dirty = true
+        }
+      }
+
+      for (const d of actDirs) {
+        const hasDirHist = manifest.history.some(
+          (h) => h.kind === 'action_dir' && h.actionType === act && h.direction === d
+        )
+        if (!hasDirHist) continue
+        if (!av.actionDirs![act]) av.actionDirs![act] = {}
+        const curDirId = av.actionDirs![act]![d]
+        if (curDirId && manifest.history.some((h) => h.id === curDirId)) continue
+        const ref = dirMap![d]!
+        const stripAbs = assertInsideDir(dir, path.join(dir, ref.file))
+        const matched = manifest.history.find(
+          (h) =>
+            h.kind === 'action_dir' &&
+            h.actionType === act &&
+            h.direction === d &&
+            buffersEqualAtPaths(
+              stripAbs,
+              path.join(dir, 'history', sanitizeId(h.id, 'snap'), 'payload.png')
+            )
+        )
+        if (matched) {
+          av.actionDirs![act]![d] = matched.id
+          syncActiveVersionSnapshotInPlace(dir, manifest, matched.id)
+        } else {
+          const created = createHistorySnapshot(dir, manifest, {
+            kind: 'action_dir',
+            actionType: act,
+            direction: d,
+            cols: ref.cols,
+            rows: ref.rows,
+            frameCount: ref.frameCount,
+            label: `${act} · ${d} (${ref.walkEngine === 'nb3_mocap_strip' ? 'NB3 动捕' : 'AI 视频'})`,
+            sourcePngPath: stripAbs,
+            sourceVideoPath: ref.videoFile
+              ? assertInsideDir(dir, path.join(dir, ref.videoFile))
+              : undefined,
+            sourceBakedPngPath: ref.bakedFile
+              ? assertInsideDir(dir, path.join(dir, ref.bakedFile))
+              : undefined,
+            bakedProcessHash: ref.bakedProcessHash,
+            bakedFrameSize: ref.bakedFrameSize,
+            sourceOverrideFiles: manifest.assets.overrides?.[act]?.[d],
+            chromaHex: ref.chromaHex,
+            walkEngine: ref.walkEngine,
+            videoResolution: ref.videoResolution,
+            context: {
+              actionFps: manifest.actionFps?.[act],
+              startNorm: ref.startNorm,
+              periodNorm: ref.periodNorm,
+              actionCalibration: manifest.calibrations?.actions?.[act]?.[d],
+              dirOffsets: manifest.actionOffsets?.[act]?.[d],
+              matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+                ? { [d]: Boolean(manifest.processConfig.matchAnchorColorDirs[d]) }
+                : undefined,
+            },
+          })
+          if (created) av.actionDirs![act]![d] = created.id
+        }
+        dirty = true
+      }
+    }
+    } // end needsActivePointerMigration
+
+    // 6. Backfill stable per-slot monotonic version numbers (v1, v2, v3... oldest -> newest)
+    const bySlot = new Map<string, ProjectHistoryEntry[]>()
+    for (const h of manifest.history) {
+      const k = historySlotKey(h)
+      const arr = bySlot.get(k) || []
+      arr.push(h)
+      bySlot.set(k, arr)
+    }
+    for (const [slotKey, list] of bySlot.entries()) {
+      const chronological = [...list].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      let maxNum = manifest.versionCounters?.[slotKey] ?? 0
+      for (const h of chronological) {
+        if (typeof h.versionNumber === 'number' && h.versionNumber > maxNum) {
+          maxNum = h.versionNumber
+        }
+      }
+      let cursor = 0
+      for (const h of chronological) {
+        if (typeof h.versionNumber !== 'number') {
+          cursor = Math.max(cursor + 1, maxNum + 1)
+          h.versionNumber = cursor
+          maxNum = cursor
+          dirty = true
+        }
+      }
+      if ((manifest.versionCounters?.[slotKey] ?? 0) < maxNum) {
+        manifest.versionCounters![slotKey] = maxNum
+        dirty = true
+      }
+    }
+
     return dirty
   }
 
@@ -1162,6 +1781,8 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       actionOffsets: params.actionOffsets || {},
       calibrations: createEmptyCalibrationMap(),
       assets: emptyAssetIndex(),
+      activeVersions: { anchors: {}, actionBatches: {}, actionDirs: {} },
+      versionCounters: {},
       history: [],
     }
     return writeManifestToDir(dir, manifest)
@@ -1211,6 +1832,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       atomicWriteFile(path.join(dir, 'preview.png'), decodeDataUrlOrBase64(patch.previewDataUrl))
     }
 
+    syncActiveMetadataPointersInMemory(dir, manifest)
     return writeManifestToDir(dir, manifest)
   }
 
@@ -1275,30 +1897,36 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
 
     const masterPath = path.join(dir, 'master.png')
+    const av = ensureActiveVersions(manifest)
     if (!params.skipHistory && fs.existsSync(masterPath)) {
-      const bakedMasterAbs = manifest.assets.bakedMaster?.file
-        ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
-        : undefined
-      createHistorySnapshot(dir, manifest, {
-        kind: 'master',
-        label: params.label || '更新正面定妆图前留档',
-        sourcePngPath: masterPath,
-        sourceBakedPngPath: bakedMasterAbs,
-        bakedProcessHash: manifest.assets.bakedMaster?.processHash,
-        bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
-        context: {
-          masterInteractionId: manifest.masterInteractionId,
-          bible: manifest.bible,
-          chromaHex: manifest.chromaHex,
-          masterCalibration: manifest.calibrations?.master,
-          configPatch: {
-            prompt: manifest.config.prompt,
-            style: manifest.config.style,
-            perspective: manifest.config.perspective,
-            sourceRenderMode: manifest.config.sourceRenderMode,
+      if (av.master && manifest.history.some((h) => h.id === av.master)) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, av.master)
+      } else {
+        const bakedMasterAbs = manifest.assets.bakedMaster?.file
+          ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+          : undefined
+        const prevEntry = createHistorySnapshot(dir, manifest, {
+          kind: 'master',
+          label: manifest.bible?.name ? `正面定妆 · ${manifest.bible.name}` : '正面定妆（旧版）',
+          sourcePngPath: masterPath,
+          sourceBakedPngPath: bakedMasterAbs,
+          bakedProcessHash: manifest.assets.bakedMaster?.processHash,
+          bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
+          context: {
+            masterInteractionId: manifest.masterInteractionId,
+            bible: manifest.bible,
+            chromaHex: manifest.chromaHex,
+            masterCalibration: manifest.calibrations?.master,
+            configPatch: {
+              prompt: manifest.config.prompt,
+              style: manifest.config.style,
+              perspective: manifest.config.perspective,
+              sourceRenderMode: manifest.config.sourceRenderMode,
+            },
           },
-        },
-      })
+        })
+        if (prevEntry) av.master = prevEntry.id
+      }
     }
 
     const masterBuf = decodeDataUrlOrBase64(params.imageDataUrl)
@@ -1313,6 +1941,25 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     if (manifest.calibrations) {
       delete manifest.calibrations.master
       if (manifest.calibrations.anchors) delete manifest.calibrations.anchors.S
+    }
+    if (!params.skipHistory) {
+      const createdEntry = createHistorySnapshot(dir, manifest, {
+        kind: 'master',
+        label: params.label?.trim() || (manifest.bible?.name ? `正面定妆 · ${manifest.bible.name}` : '正面定妆'),
+        sourcePngPath: masterPath,
+        context: {
+          masterInteractionId: manifest.masterInteractionId,
+          bible: manifest.bible,
+          chromaHex: manifest.chromaHex,
+          configPatch: {
+            prompt: manifest.config.prompt,
+            style: manifest.config.style,
+            perspective: manifest.config.perspective,
+            sourceRenderMode: manifest.config.sourceRenderMode,
+          },
+        },
+      })
+      if (createdEntry) av.master = createdEntry.id
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -1343,32 +1990,44 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     const rel = `anchors/${dirCode}.png`
     const absPath = assertInsideDir(dir, path.join(dir, rel))
+    const av = ensureActiveVersions(manifest)
+    // Seal any currently active turnaround batch before its raw anchor pixels are overwritten
+    if (av.turnaroundBatch && manifest.history.some((h) => h.id === av.turnaroundBatch)) {
+      syncActiveVersionSnapshotInPlace(dir, manifest, av.turnaroundBatch)
+      delete av.turnaroundBatch
+    }
     if (!params.skipHistory && fs.existsSync(absPath)) {
-      const prevBaked = manifest.assets.bakedAnchors?.[dirCode]
-      const prevBakedAbs = prevBaked?.file
-        ? assertInsideDir(dir, path.join(dir, prevBaked.file))
-        : undefined
-      createHistorySnapshot(dir, manifest, {
-        kind: 'anchor',
-        direction: dirCode,
-        label: params.label || `重刷 ${dirCode} 方向锚点前留档`,
-        sourcePngPath: absPath,
-        sourceBakedPngPath: prevBakedAbs,
-        bakedProcessHash: prevBaked?.processHash,
-        bakedFrameSize: prevBaked?.frameSize,
-        chromaHex: manifest.assets.anchorChroma?.[dirCode],
-        context: {
-          anchorCalibration: manifest.calibrations?.anchors?.[dirCode],
-          backBiblePatch:
-            dirCode === 'N' && manifest.bible
-              ? {
-                  backDesign: manifest.bible.backDesign,
-                  outfitDetails: manifest.bible.outfitDetails,
-                }
-              : undefined,
-          sourceMasterInteractionId: manifest.masterInteractionId,
-        },
-      })
+      const curAnchorId = av.anchors?.[dirCode]
+      if (curAnchorId && manifest.history.some((h) => h.id === curAnchorId)) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, curAnchorId)
+      } else {
+        const prevBaked = manifest.assets.bakedAnchors?.[dirCode]
+        const prevBakedAbs = prevBaked?.file
+          ? assertInsideDir(dir, path.join(dir, prevBaked.file))
+          : undefined
+        const prevEntry = createHistorySnapshot(dir, manifest, {
+          kind: 'anchor',
+          direction: dirCode,
+          label: `${dirCode} 方向锚点`,
+          sourcePngPath: absPath,
+          sourceBakedPngPath: prevBakedAbs,
+          bakedProcessHash: prevBaked?.processHash,
+          bakedFrameSize: prevBaked?.frameSize,
+          chromaHex: manifest.assets.anchorChroma?.[dirCode],
+          context: {
+            anchorCalibration: manifest.calibrations?.anchors?.[dirCode],
+            backBiblePatch:
+              dirCode === 'N' && manifest.bible
+                ? {
+                    backDesign: manifest.bible.backDesign,
+                    outfitDetails: manifest.bible.outfitDetails,
+                  }
+                : undefined,
+            sourceMasterInteractionId: manifest.masterInteractionId,
+          },
+        })
+        if (prevEntry) av.anchors![dirCode] = prevEntry.id
+      }
     }
 
     const rawBuf = decodeDataUrlOrBase64(params.imageDataUrl)
@@ -1383,6 +2042,26 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     // Invalidate stale calibration for this single regenerated anchor direction
     if (manifest.calibrations?.anchors) {
       delete manifest.calibrations.anchors[dirCode]
+    }
+    if (!params.skipHistory) {
+      const createdEntry = createHistorySnapshot(dir, manifest, {
+        kind: 'anchor',
+        direction: dirCode,
+        label: params.label?.trim() || `${dirCode} 方向锚点`,
+        sourcePngPath: absPath,
+        chromaHex: manifest.assets.anchorChroma[dirCode],
+        context: {
+          backBiblePatch:
+            dirCode === 'N' && manifest.bible
+              ? {
+                  backDesign: manifest.bible.backDesign,
+                  outfitDetails: manifest.bible.outfitDetails,
+                }
+              : undefined,
+          sourceMasterInteractionId: manifest.masterInteractionId,
+        },
+      })
+      if (createdEntry) av.anchors![dirCode] = createdEntry.id
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -1418,41 +2097,57 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const videoAbs = assertInsideDir(dir, path.join(dir, videoRel))
 
     const prevRef = manifest.assets.actions[params.actionType]?.[dirCode]
+    const av = ensureActiveVersions(manifest)
+    if (!av.actionDirs![params.actionType]) av.actionDirs![params.actionType] = {}
+    // Seal any currently active action batch before new strips overwrite it so Take #2's metadata never mutates Take #1!
+    if (
+      av.actionBatches?.[params.actionType] &&
+      manifest.history.some((h) => h.id === av.actionBatches![params.actionType])
+    ) {
+      syncActiveVersionSnapshotInPlace(dir, manifest, av.actionBatches[params.actionType]!)
+      delete av.actionBatches[params.actionType]
+    }
     if (!params.skipHistory && fs.existsSync(stripAbs)) {
-      const prevBakedAbs = prevRef?.bakedFile
-        ? assertInsideDir(dir, path.join(dir, prevRef.bakedFile))
-        : undefined
-      createHistorySnapshot(dir, manifest, {
-        kind: 'action_dir',
-        actionType: params.actionType,
-        direction: dirCode,
-        cols: prevRef?.cols ?? params.cols,
-        rows: prevRef?.rows ?? params.rows,
-        frameCount: prevRef?.frameCount ?? params.frameCount,
-        label: params.label || `更新「${params.actionType} · ${dirCode}」前留档`,
-        sourcePngPath: stripAbs,
-        sourceVideoPath: fs.existsSync(videoAbs) ? videoAbs : undefined,
-        sourceBakedPngPath: prevBakedAbs,
-        bakedProcessHash: prevRef?.bakedProcessHash,
-        bakedFrameSize: prevRef?.bakedFrameSize,
-        sourceOverrideFiles: manifest.assets.overrides?.[params.actionType]?.[dirCode],
-        chromaHex: prevRef?.chromaHex,
-        walkEngine: prevRef?.walkEngine,
-        videoResolution: prevRef?.videoResolution,
-        context: {
-          actionFps: manifest.actionFps?.[params.actionType],
-          actionCanvasScale: manifest.config.actionCanvasScales?.[params.actionType],
-          choreography: manifest.config.actionChoreographies?.[params.actionType],
-          startNorm: prevRef?.startNorm,
-          periodNorm: prevRef?.periodNorm,
-          actionCalibration: manifest.calibrations?.actions?.[params.actionType]?.[dirCode],
-          dirOffsets: manifest.actionOffsets?.[params.actionType]?.[dirCode],
-          matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
-            ? { [dirCode]: Boolean(manifest.processConfig.matchAnchorColorDirs[dirCode]) }
-            : undefined,
-          sourceMasterInteractionId: manifest.masterInteractionId,
-        },
-      })
+      const curDirId = av.actionDirs![params.actionType]![dirCode]
+      if (curDirId && manifest.history.some((h) => h.id === curDirId)) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, curDirId)
+      } else {
+        const prevBakedAbs = prevRef?.bakedFile
+          ? assertInsideDir(dir, path.join(dir, prevRef.bakedFile))
+          : undefined
+        const prevEntry = createHistorySnapshot(dir, manifest, {
+          kind: 'action_dir',
+          actionType: params.actionType,
+          direction: dirCode,
+          cols: prevRef?.cols ?? params.cols,
+          rows: prevRef?.rows ?? params.rows,
+          frameCount: prevRef?.frameCount ?? params.frameCount,
+          label: `${params.actionType} · ${dirCode} (${prevRef?.walkEngine === 'nb3_mocap_strip' ? 'NB3 动捕' : 'AI 视频'})`,
+          sourcePngPath: stripAbs,
+          sourceVideoPath: fs.existsSync(videoAbs) ? videoAbs : undefined,
+          sourceBakedPngPath: prevBakedAbs,
+          bakedProcessHash: prevRef?.bakedProcessHash,
+          bakedFrameSize: prevRef?.bakedFrameSize,
+          sourceOverrideFiles: manifest.assets.overrides?.[params.actionType]?.[dirCode],
+          chromaHex: prevRef?.chromaHex,
+          walkEngine: prevRef?.walkEngine,
+          videoResolution: prevRef?.videoResolution,
+          context: {
+            actionFps: manifest.actionFps?.[params.actionType],
+            actionCanvasScale: manifest.config.actionCanvasScales?.[params.actionType],
+            choreography: manifest.config.actionChoreographies?.[params.actionType],
+            startNorm: prevRef?.startNorm,
+            periodNorm: prevRef?.periodNorm,
+            actionCalibration: manifest.calibrations?.actions?.[params.actionType]?.[dirCode],
+            dirOffsets: manifest.actionOffsets?.[params.actionType]?.[dirCode],
+            matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+              ? { [dirCode]: Boolean(manifest.processConfig.matchAnchorColorDirs[dirCode]) }
+              : undefined,
+            sourceMasterInteractionId: manifest.masterInteractionId,
+          },
+        })
+        if (prevEntry) av.actionDirs![params.actionType]![dirCode] = prevEntry.id
+      }
     }
 
     const rawBuf = decodeDataUrlOrBase64(params.stripDataUrl)
@@ -1492,6 +2187,40 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     if (manifest.calibrations?.actions?.[params.actionType]) {
       delete manifest.calibrations.actions[params.actionType][dirCode]
     }
+    if (!params.skipHistory) {
+      const engName =
+        resolvedEngine === 'nb3_mocap_strip'
+          ? 'NB3 动捕'
+          : resolvedEngine === 'keyframe_image'
+            ? 'AI 静图'
+            : 'AI 视频'
+      const createdEntry = createHistorySnapshot(dir, manifest, {
+        kind: 'action_dir',
+        actionType: params.actionType,
+        direction: dirCode,
+        cols: params.cols,
+        rows: params.rows,
+        frameCount: params.frameCount,
+        label: params.label?.trim() || `${dirCode} · ${engName}`,
+        sourcePngPath: stripAbs,
+        sourceVideoPath: savedVideoFile && fs.existsSync(videoAbs) ? videoAbs : undefined,
+        chromaHex: resolvedChroma,
+        walkEngine: resolvedEngine,
+        videoResolution: params.videoResolution ?? manifest.config.videoResolution,
+        context: {
+          actionFps: manifest.actionFps?.[params.actionType],
+          actionCanvasScale: manifest.config.actionCanvasScales?.[params.actionType],
+          choreography: manifest.config.actionChoreographies?.[params.actionType],
+          startNorm: params.startNorm ?? prevRef?.startNorm,
+          periodNorm: params.periodNorm ?? prevRef?.periodNorm,
+          matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+            ? { [dirCode]: Boolean(manifest.processConfig.matchAnchorColorDirs[dirCode]) }
+            : undefined,
+          sourceMasterInteractionId: manifest.masterInteractionId,
+        },
+      })
+      if (createdEntry) av.actionDirs![params.actionType]![dirCode] = createdEntry.id
+    }
     return writeManifestToDir(dir, manifest)
   }
 
@@ -1523,6 +2252,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         processHash: params.processHash,
         frameSize: params.frameSize,
       }
+      if (manifest.activeVersions?.master) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, manifest.activeVersions.master)
+      }
     } else if (params.kind === 'anchor' && params.direction) {
       const dirCode = assertValidDirection(params.direction)
       const rel = `baked/anchors/${dirCode}.png`
@@ -1532,6 +2264,12 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         file: rel,
         processHash: params.processHash,
         frameSize: params.frameSize,
+      }
+      if (manifest.activeVersions?.anchors?.[dirCode]) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, manifest.activeVersions.anchors[dirCode]!)
+      }
+      if (manifest.activeVersions?.turnaroundBatch) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, manifest.activeVersions.turnaroundBatch)
       }
     } else if (params.kind === 'action_dir' && params.actionType && params.direction) {
       const dirCode = assertValidDirection(params.direction)
@@ -1543,6 +2281,20 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       ref.bakedFile = rel
       ref.bakedProcessHash = params.processHash
       ref.bakedFrameSize = params.frameSize
+      if (manifest.activeVersions?.actionDirs?.[params.actionType]?.[dirCode]) {
+        syncActiveVersionSnapshotInPlace(
+          dir,
+          manifest,
+          manifest.activeVersions.actionDirs[params.actionType]![dirCode]!
+        )
+      }
+      if (manifest.activeVersions?.actionBatches?.[params.actionType]) {
+        syncActiveVersionSnapshotInPlace(
+          dir,
+          manifest,
+          manifest.activeVersions.actionBatches[params.actionType]!
+        )
+      }
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -1551,7 +2303,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const { dir } = getProjectDir(id)
     const manifest = readManifestFromDir(dir)
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
-    archiveTurnaroundBatchInManifest(dir, manifest, label)
+    const av = ensureActiveVersions(manifest)
+    const entry = archiveTurnaroundBatchInManifest(dir, manifest, label)
+    if (entry) av.turnaroundBatch = entry.id
     return writeManifestToDir(dir, manifest)
   }
 
@@ -1563,7 +2317,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const { dir } = getProjectDir(id)
     const manifest = readManifestFromDir(dir)
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
-    archiveActionBatchInManifest(dir, manifest, actionType, label)
+    const av = ensureActiveVersions(manifest)
+    const entry = archiveActionBatchInManifest(dir, manifest, actionType, label)
+    if (entry) av.actionBatches![actionType] = entry.id
     return writeManifestToDir(dir, manifest)
   }
 
@@ -1621,6 +2377,21 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     } else {
       if (fs.existsSync(absPath)) fs.unlinkSync(absPath)
       delete manifest.assets.overrides[params.actionType][dirCode]![fIdx]
+    }
+    // Mirror non-versioned frame touch-ups into active version's folder (`count + 0`)
+    if (manifest.activeVersions?.actionDirs?.[params.actionType]?.[dirCode]) {
+      syncActiveVersionSnapshotInPlace(
+        dir,
+        manifest,
+        manifest.activeVersions.actionDirs[params.actionType]![dirCode]!
+      )
+    }
+    if (manifest.activeVersions?.actionBatches?.[params.actionType]) {
+      syncActiveVersionSnapshotInPlace(
+        dir,
+        manifest,
+        manifest.activeVersions.actionBatches[params.actionType]!
+      )
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -1741,6 +2512,19 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const snap = manifest.history.find((h) => h.id === snapshotId)
     if (!snap) throw new Error(`未找到历史快照：${snapshotId}`)
 
+    const currentActiveId = getActiveVersionIdForSlot(
+      manifest,
+      snap.kind,
+      snap.actionType,
+      snap.direction
+    )
+    if (currentActiveId === snap.id) {
+      return manifest
+    }
+    const hasTrackedActive = Boolean(
+      currentActiveId && manifest.history.some((h) => h.id === currentActiveId)
+    )
+
     const safeSnapId = sanitizeId(snap.id, 'snap')
     const snapDir = assertInsideDir(dir, path.join(dir, 'history', safeSnapId))
     const ctx = snap.context
@@ -1750,8 +2534,11 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       if (!fs.existsSync(anchorsSrcDir)) {
         throw new Error('历史转向批次文件已损坏或缺失。')
       }
-      // Archive current turnaround state first, then swap target into active (removing unstarred duplicate from history!)
-      archiveTurnaroundBatchInManifest(dir, manifest)
+      if (hasTrackedActive) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, currentActiveId!)
+      } else {
+        archiveTurnaroundBatchInManifest(dir, manifest)
+      }
 
       const dirsToRestore = snap.directions?.length ? snap.directions : [...DIRECTIONS_8]
       if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
@@ -1811,14 +2598,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       if (ctx?.configPatch) {
         manifest.config = { ...manifest.config, ...ctx.configPatch }
       }
-      if (!snap.starred) {
-        manifest.history = manifest.history.filter((h) => h.id !== snap.id)
-        try {
-          fs.rmSync(snapDir, { recursive: true, force: true })
-        } catch {
-          // ignore
-        }
-      }
+      setActiveVersionIdForSlot(manifest, 'turnaround_batch', snap.id)
       return writeManifestToDir(dir, manifest)
     }
 
@@ -1830,8 +2610,11 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       const act = snap.actionType
       const actSeg = sanitizeActionSegment(act)
 
-      // Archive current action batch first (using descriptive engine+dir label), then swap target into active!
-      archiveActionBatchInManifest(dir, manifest, act)
+      if (hasTrackedActive) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, currentActiveId!)
+      } else {
+        archiveActionBatchInManifest(dir, manifest, act)
+      }
 
       const dirsToRestore = snap.directions?.length ? snap.directions : [...DIRECTIONS_8]
       if (!manifest.assets.actions[act]) manifest.assets.actions[act] = {}
@@ -1946,15 +2729,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
           matchAnchorColorDirs: { ...ctx.matchAnchorColorDirs },
         }
       }
-      if (!snap.starred) {
-        manifest.history = manifest.history.filter((h) => h.id !== snap.id)
-        try {
-          fs.rmSync(snapDir, { recursive: true, force: true })
-        } catch {
-          // ignore
-        }
-      }
-
+      setActiveVersionIdForSlot(manifest, 'action_batch', snap.id, act)
       return writeManifestToDir(dir, manifest)
     }
 
@@ -1967,7 +2742,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     if (snap.kind === 'master') {
       const masterPath = path.join(dir, 'master.png')
-      if (fs.existsSync(masterPath)) {
+      if (hasTrackedActive) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, currentActiveId!)
+      } else if (fs.existsSync(masterPath)) {
         const curBakedAbs = manifest.assets.bakedMaster?.file
           ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
           : undefined
@@ -2041,7 +2818,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       const dirCode = assertValidDirection(snap.direction)
       const rel = `anchors/${dirCode}.png`
       const absPath = assertInsideDir(dir, path.join(dir, rel))
-      if (fs.existsSync(absPath)) {
+      if (hasTrackedActive) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, currentActiveId!)
+      } else if (fs.existsSync(absPath)) {
         const curBaked = manifest.assets.bakedAnchors?.[dirCode]
         const curBakedAbs = curBaked?.file
           ? assertInsideDir(dir, path.join(dir, curBaked.file))
@@ -2112,7 +2891,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       const videoAbs = assertInsideDir(dir, path.join(dir, videoRel))
       const prevRef = manifest.assets.actions[act]?.[dirCode]
 
-      if (fs.existsSync(stripAbs)) {
+      if (hasTrackedActive) {
+        syncActiveVersionSnapshotInPlace(dir, manifest, currentActiveId!)
+      } else if (fs.existsSync(stripAbs)) {
         const curBakedAbs = prevRef?.bakedFile
           ? assertInsideDir(dir, path.join(dir, prevRef.bakedFile))
           : undefined
@@ -2228,15 +3009,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       }
     }
 
-    if (!snap.starred) {
-      manifest.history = manifest.history.filter((h) => h.id !== snap.id)
-      try {
-        fs.rmSync(snapDir, { recursive: true, force: true })
-      } catch {
-        // ignore
-      }
-    }
-
+    setActiveVersionIdForSlot(manifest, snap.kind, snap.id, snap.actionType, snap.direction)
     return writeManifestToDir(dir, manifest)
   }
 
@@ -2251,9 +3024,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const bakedMasterAbs = manifest.assets.bakedMaster?.file
       ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
       : undefined
-    createHistorySnapshot(dir, manifest, {
+    const created = createHistorySnapshot(dir, manifest, {
       kind: 'master',
-      label: label?.trim() || '手动留档当前正面定妆',
+      label: label?.trim() || '手动快照 · 正面定妆',
       sourcePngPath: masterPath,
       sourceBakedPngPath: bakedMasterAbs,
       bakedProcessHash: manifest.assets.bakedMaster?.processHash,
@@ -2271,6 +3044,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         },
       },
     })
+    if (created) setActiveVersionIdForSlot(manifest, 'master', created.id)
     return writeManifestToDir(dir, manifest)
   }
 
@@ -2278,6 +3052,10 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const { dir } = getProjectDir(id)
     const manifest = readManifestFromDir(dir)
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    const target = manifest.history.find((h) => h.id === snapshotId)
+    if (target && isActiveHistoryEntry(manifest, target)) {
+      throw new Error('当前正在使用的版本不能删除，请先切换到其他版本后再删除。')
+    }
 
     manifest.history = manifest.history.filter((h) => h.id !== snapshotId)
     try {

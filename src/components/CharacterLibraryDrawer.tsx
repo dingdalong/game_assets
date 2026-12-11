@@ -19,6 +19,7 @@ import {
 import {
   ACTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
+  type ProjectActiveVersions,
   type ProjectHistoryEntry,
   type ProjectHistoryKind,
   type SavedProjectSummary,
@@ -34,6 +35,7 @@ interface CharacterLibraryDrawerProps {
   activeMasterPreviewUrl?: string | null
   lastSavedAt?: string | null
   activeHistory: ProjectHistoryEntry[]
+  activeVersions?: ProjectActiveVersions
   syncTargetDir: string
   busy: boolean
   onSelectProject: (id: string) => Promise<void>
@@ -83,6 +85,7 @@ export function CharacterLibraryDrawer({
   activeMasterPreviewUrl,
   lastSavedAt,
   activeHistory,
+  activeVersions,
   syncTargetDir,
   busy,
   onSelectProject,
@@ -532,7 +535,7 @@ export function CharacterLibraryDrawer({
               )}
 
               <div className="rounded-xl border border-indigo-500/25 bg-indigo-950/25 px-3 py-2 text-[11px] leading-relaxed text-indigo-200">
-                下方列表按部位独立留档（定妆 10 版 / 转向批次 6 批 / 单向锚点 6 版 / 动作批次 8 批 / 单向动作 6 版），含完整工作流上下文与烘焙缓存；点星标锁存的版本永不自动淘汰。
+                下方为固定版本库（定妆 10 版 / 转向批次 6 批 / 单向锚点 6 版 / 动作批次 8 批 / 单向动作 6 版）：切换版本只挪动「当前生效 ✓」指针，不会新增副本；滤镜与后期参数仅更新缓存。点星标锁存的版本永不自动淘汰。
               </div>
 
               <div className="flex flex-wrap gap-1.5">
@@ -563,10 +566,29 @@ export function CharacterLibraryDrawer({
                   当前分类暂无历史留档。当你重新生成定妆图、单向重刷锚点或重刷动作时，旧版本会自动出现在这里。
                 </div>
               ) : (
-                filteredHistory.map((snap) => (
+                filteredHistory.map((snap) => {
+                  const isActiveSnap =
+                    (snap.kind === 'master' && activeVersions?.master === snap.id) ||
+                    (snap.kind === 'turnaround_batch' && activeVersions?.turnaroundBatch === snap.id) ||
+                    (snap.kind === 'anchor' &&
+                      snap.direction &&
+                      activeVersions?.anchors?.[snap.direction] === snap.id) ||
+                    (snap.kind === 'action_batch' &&
+                      snap.actionType &&
+                      activeVersions?.actionBatches?.[snap.actionType] === snap.id) ||
+                    (snap.kind === 'action_dir' &&
+                      snap.actionType &&
+                      snap.direction &&
+                      activeVersions?.actionDirs?.[snap.actionType]?.[snap.direction] === snap.id)
+
+                  return (
                   <div
                     key={snap.id}
-                    className="rounded-xl border border-slate-800 bg-[#0B0E14] p-3"
+                    className={`rounded-xl border p-3 ${
+                      isActiveSnap
+                        ? 'border-emerald-400/50 bg-emerald-950/20'
+                        : 'border-slate-800 bg-[#0B0E14]'
+                    }`}
                   >
                     <div className="flex items-start gap-3">
                       <img
@@ -575,7 +597,20 @@ export function CharacterLibraryDrawer({
                         className="h-14 w-16 shrink-0 rounded-lg border border-slate-700/80 object-contain pixel-crisp pixel-checker-sm"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-white">{snap.label}</div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                          {typeof snap.versionNumber === 'number' && (
+                            <span
+                              className={`shrink-0 rounded px-1 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                                isActiveSnap
+                                  ? 'bg-emerald-500/25 text-emerald-200'
+                                  : 'bg-slate-800 text-slate-300'
+                              }`}
+                            >
+                              v{snap.versionNumber}
+                            </span>
+                          )}
+                          <span className="truncate">{snap.label}</span>
+                        </div>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
                           <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
                             {HISTORY_KIND_LABELS[snap.kind]}
@@ -627,36 +662,46 @@ export function CharacterLibraryDrawer({
                           />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        disabled={busy || Boolean(workingId)}
-                        onClick={() =>
-                          void runAction(`restore_${snap.id}`, async () => {
-                            await onRestoreHistory(snap.id)
-                          })
-                        }
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-45"
-                      >
-                        {workingId === `restore_${snap.id}` ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3 w-3" />
-                        )}
-                        采纳此版
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || Boolean(workingId)}
-                        onClick={() =>
-                          void runAction(`del_h_${snap.id}`, () => onDeleteHistory(snap.id))
-                        }
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-800 bg-[#111622] px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-45"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                      {isActiveSnap ? (
+                        <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/18 px-2.5 py-1 text-[11px] font-semibold text-emerald-200">
+                          <Check className="h-3 w-3" />
+                          当前生效
+                        </span>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy || Boolean(workingId)}
+                            onClick={() =>
+                              void runAction(`restore_${snap.id}`, async () => {
+                                await onRestoreHistory(snap.id)
+                              })
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-45"
+                          >
+                            {workingId === `restore_${snap.id}` ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="h-3 w-3" />
+                            )}
+                            切换此版
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || Boolean(workingId)}
+                            onClick={() =>
+                              void runAction(`del_h_${snap.id}`, () => onDeleteHistory(snap.id))
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-800 bg-[#111622] px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-45"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
-                ))
+                  )
+                })
               )}
             </div>
           </div>

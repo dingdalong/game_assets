@@ -209,39 +209,53 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
       processConfig: { ...TEST_PROCESS_CONFIG, outputMode: 'hd_smooth', targetSize: 128 },
     })
 
-    // 1. Step 1 Master v1 + baked cache, then overwrite with v2 -> restore v1
+    // 1. Step 1 Master v1 + baked cache (cache write MUST NOT add a new version!), then v2 -> switch back to v1 (`count + 0`)
     const masterV1 = makePngBuffer(64, 64, [0, 255, 0, 255], [220, 40, 40, 255])
     const masterV1Baked = makePngBuffer(64, 64, [0, 0, 0, 0], [220, 40, 40, 255])
-    store.saveProjectMaster(created.id, { imageDataUrl: toDataUrl(masterV1), skipHistory: true })
-    store.saveBakedAsset(created.id, {
+    const afterM1 = store.saveProjectMaster(created.id, { imageDataUrl: toDataUrl(masterV1), label: '正面定妆 v1' })
+    expect(afterM1.history.filter((h) => h.kind === 'master')).toHaveLength(1)
+    const v1MasterId = afterM1.activeVersions?.master!
+    const afterM1Bake = store.saveBakedAsset(created.id, {
       kind: 'master',
       imageDataUrl: toDataUrl(masterV1Baked),
       processHash: 'hash_master_v1',
       frameSize: 64,
     })
+    // Pure cache write NEVER adds a version!
+    expect(afterM1Bake.history.filter((h) => h.kind === 'master')).toHaveLength(1)
 
     const masterV2 = makePngBuffer(64, 64, [255, 0, 255, 255], [40, 120, 240, 255])
-    store.saveProjectMaster(created.id, { imageDataUrl: toDataUrl(masterV2), label: '定妆 v1 留档' })
+    store.saveProjectMaster(created.id, { imageDataUrl: toDataUrl(masterV2), label: '正面定妆 v2' })
     store.updateProjectMetadata(created.id, {
       bible: makeBible('Valkyrie v2'),
       chromaHex: '#FF00FF',
       masterInteractionId: 'inter_master_v2',
     })
     const afterV2 = store.loadProject(created.id)!
-    const masterSnapV1 = afterV2.history.find((h) => h.kind === 'master')!
-    expect(masterSnapV1).toBeDefined()
+    const masterList = afterV2.history.filter((h) => h.kind === 'master')
+    expect(masterList).toHaveLength(2)
+    const masterSnapV1 = masterList.find((h) => h.id === v1MasterId)!
+    const v2MasterId = afterV2.activeVersions?.master!
+    expect(v2MasterId).not.toBe(v1MasterId)
     expect(masterSnapV1.context?.masterInteractionId).toBe('inter_master_v1')
     expect(masterSnapV1.context?.bible?.name).toBe('Valkyrie v1')
     expect(masterSnapV1.bakedProcessHash).toBe('hash_master_v1')
+    // Deleting the currently active version is blocked
+    expect(() => store.deleteHistorySnapshot(created.id, v2MasterId)).toThrow(/当前正在使用的版本不能删除/)
 
+    // Switch pointer back to v1 -> version count stays EXACTLY 2 (`+0`!), full v1 context + baked cache return!
     const restoredMaster = store.restoreHistorySnapshot(created.id, masterSnapV1.id)
+    expect(restoredMaster.activeVersions?.master).toBe(v1MasterId)
     expect(restoredMaster.masterInteractionId).toBe('inter_master_v1')
     expect(restoredMaster.bible?.name).toBe('Valkyrie v1')
     expect(restoredMaster.chromaHex).toBe('#00FF00')
     expect(restoredMaster.assets.bakedMaster?.processHash).toBe('hash_master_v1')
-    // Swapped-out v2 was auto-archived and promoted v1 was cleanly popped (zero duplicate bloat!)
-    expect(restoredMaster.history.filter((h) => h.kind === 'master')).toHaveLength(1)
-    expect(restoredMaster.history.find((h) => h.kind === 'master')?.context?.bible?.name).toBe('Valkyrie v2')
+    expect(restoredMaster.history.filter((h) => h.kind === 'master')).toHaveLength(2)
+    // Switch back to v2 -> STILL exactly 2 versions (`+0`!) and v2 context returns intact!
+    const backToV2 = store.restoreHistorySnapshot(created.id, v2MasterId)
+    expect(backToV2.history.filter((h) => h.kind === 'master')).toHaveLength(2)
+    expect(backToV2.activeVersions?.master).toBe(v2MasterId)
+    expect(backToV2.bible?.name).toBe('Valkyrie v2')
 
     // 2. Step 2 Turnaround batch snapshot & restore
     const anchorDirs: Direction8[] = ['S', 'SE', 'E', 'NE', 'N']
@@ -264,7 +278,7 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
     expect(turnSnap).toBeDefined()
     expect(new Set(turnSnap.directions)).toEqual(new Set(anchorDirs))
 
-    // Overwrite anchors with magenta v2
+    // Overwrite anchors with magenta v2 and register Turnaround Take 2
     for (const d of anchorDirs) {
       store.saveProjectAnchor(created.id, {
         direction: d,
@@ -272,10 +286,13 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
         skipHistory: true,
       })
     }
+    store.createTurnaroundBatchSnapshot(created.id, '粉幕转向批次 v2')
     expect(store.loadProject(created.id)!.assets.anchorChroma?.E).toBe('#FF00FF')
     const restoredTurn = store.restoreHistorySnapshot(created.id, turnSnap.id)
+    expect(restoredTurn.activeVersions?.turnaroundBatch).toBe(turnSnap.id)
     expect(restoredTurn.assets.anchorChroma?.E).toBe('#00FF00')
     expect(restoredTurn.assets.bakedAnchors?.E?.processHash).toBe('hash_anchor_E_v1')
+    expect(restoredTurn.history.filter((h) => h.kind === 'turnaround_batch')).toHaveLength(2)
 
     // 3. Step 3 Action Batch Take #1 (Omni green-screen + MP4 + baked + override + context) -> Take #2 (NB3 transparent) -> A/B restore Take #1
     const walkDirs: Direction8[] = ['S', 'E', 'N', 'W']
@@ -327,7 +344,7 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
     expect(take1.walkEngine).toBe('video_omni')
     expect(take1.hasVideo).toBe(true)
 
-    // Switch to NB3 Take #2 (transparent PNG, no video, fps 8)
+    // Switch to NB3 Take #2 (transparent PNG, no video, fps 8) and register it as v2
     for (const d of walkDirs) {
       store.saveProjectActionDir(created.id, {
         actionType: 'walk',
@@ -345,13 +362,18 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
       actionFps: { walk: 8, idle: 6, attack: 12 },
       processConfig: { ...store.loadProject(created.id)!.processConfig, matchAnchorColorDirs: {} },
     })
+    const withTake2 = store.createActionBatchSnapshot(created.id, 'walk', '行走 · NB3 动捕 Take 2')
+    const take2Id = withTake2.activeVersions?.actionBatches?.walk!
+    expect(take2Id).not.toBe(take1.id)
 
     const beforeRestore = store.loadProject(created.id)!
     expect(beforeRestore.assets.actions.walk?.E?.chromaHex).toBe('transparent')
     expect(beforeRestore.assets.actions.walk?.E?.walkEngine).toBe('nb3_mocap_strip')
+    expect(beforeRestore.history.filter((h) => h.kind === 'action_batch')).toHaveLength(2)
 
-    // Restore Take #1: verifies raw chromaHex, baked hash, video, override, fps, walkEngine, matchAnchorColorDirs ALL come back!
+    // Switch pointer to Take #1 -> count stays EXACTLY 2 (`+0`!) and ALL Take #1 data returns!
     const restoredTake1 = store.restoreHistorySnapshot(created.id, take1.id)
+    expect(restoredTake1.activeVersions?.actionBatches?.walk).toBe(take1.id)
     expect(restoredTake1.config.walkEngine).toBe('video_omni')
     expect(restoredTake1.actionFps.walk).toBe(12)
     expect(restoredTake1.processConfig.matchAnchorColorDirs?.NW).toBe(true)
@@ -360,17 +382,16 @@ describe('Full-context versioning, dual-track baked cache, star protection & leg
     expect(restoredTake1.assets.actions.walk?.E?.videoFile).toBeTruthy()
     expect(restoredTake1.assets.actions.walk?.E?.startNorm).toBe(0.15)
     expect(restoredTake1.assets.overrides.walk?.E?.[1]).toBeTruthy()
-    // And Take #2 (NB3) swapped into history while promoted Take #1 popped out -> ZERO duplicate bloat across repeated A/B toggles!
-    const batchTakes = restoredTake1.history.filter((h) => h.kind === 'action_batch')
-    expect(batchTakes).toHaveLength(1)
-    expect(batchTakes[0].walkEngine).toBe('nb3_mocap_strip')
+    expect(restoredTake1.history.filter((h) => h.kind === 'action_batch')).toHaveLength(2)
 
-    // Toggle back to Take #2 -> still exactly 1 Take in history (Take #1), zero duplicates!
-    const toggledBack = store.restoreHistorySnapshot(created.id, batchTakes[0].id)
-    const takesAfterToggle = toggledBack.history.filter((h) => h.kind === 'action_batch')
-    expect(takesAfterToggle).toHaveLength(1)
-    expect(takesAfterToggle[0].walkEngine).toBe('video_omni')
+    // Toggle back to Take #2 and back to Take #1 repeatedly -> ALWAYS 2 versions (`count + 0`)!
+    const toggledBack = store.restoreHistorySnapshot(created.id, take2Id)
+    expect(toggledBack.history.filter((h) => h.kind === 'action_batch')).toHaveLength(2)
+    expect(toggledBack.activeVersions?.actionBatches?.walk).toBe(take2Id)
     expect(toggledBack.config.walkEngine).toBe('nb3_mocap_strip')
+    const toggledAgain = store.restoreHistorySnapshot(created.id, take1.id)
+    expect(toggledAgain.history.filter((h) => h.kind === 'action_batch')).toHaveLength(2)
+    expect(toggledAgain.activeVersions?.actionBatches?.walk).toBe(take1.id)
   })
 
   it('enforces per-slot retention limits while protecting starred entries from eviction', () => {

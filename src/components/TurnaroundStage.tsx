@@ -84,7 +84,9 @@ interface TurnaroundStageProps {
   onCalibrateAllAnchors?: () => Promise<void>
   onOpenAnchorCalibrator?: (dir: Direction8) => void
   turnaroundBatchHistory?: ProjectHistoryEntry[]
+  activeTurnaroundVersionId?: string | null
   anchorHistoryByDir?: Partial<Record<Direction8, ProjectHistoryEntry[]>>
+  activeAnchorVersionIds?: Partial<Record<Direction8, string>>
   onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
   onToggleHistoryStar?: (snapshotId: string) => Promise<void>
   onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
@@ -134,7 +136,9 @@ export function TurnaroundStage({
   onCalibrateAllAnchors,
   onOpenAnchorCalibrator,
   turnaroundBatchHistory = [],
+  activeTurnaroundVersionId = null,
   anchorHistoryByDir = {},
+  activeAnchorVersionIds = {},
   onRestoreHistoryVersion,
   onToggleHistoryStar,
   onDeleteHistoryVersion,
@@ -291,8 +295,9 @@ export function TurnaroundStage({
             {!demoMode && turnaroundBatchHistory.length > 0 && onRestoreHistoryVersion && (
               <VersionPickerPopover
                 entries={turnaroundBatchHistory}
+                activeVersionId={activeTurnaroundVersionId}
                 triggerLabel="转向批次"
-                panelTitle="8 方位转向候选批次"
+                panelTitle="8 方位转向版本库"
                 showQuickCompare
                 quickCompareLabel="切上一批"
                 disabled={busy}
@@ -815,8 +820,9 @@ export function TurnaroundStage({
                         onRestoreHistoryVersion && (
                           <VersionPickerPopover
                             entries={anchorHistoryByDir[slot]!}
+                            activeVersionId={activeAnchorVersionIds[slot]}
                             triggerLabel="历史"
-                            panelTitle={`${slot} 方向锚点候选版本`}
+                            panelTitle={`${slot} 方向锚点版本库`}
                             compact
                             disabled={busy || isRegen}
                             onSelectVersion={onRestoreHistoryVersion}

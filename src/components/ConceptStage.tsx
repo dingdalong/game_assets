@@ -118,6 +118,8 @@ interface ConceptStageProps {
   onDeleteCharacterVariant?: (variantId: string) => Promise<void>
   onForkCharacterVariant?: (variantId: string, newName?: string) => Promise<void>
   masterHistory?: ProjectHistoryEntry[]
+  activeMasterVersionId?: string | null
+  onCreateManualMasterSnapshot?: () => Promise<void>
   onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
   onToggleHistoryStar?: (snapshotId: string) => Promise<void>
   onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
@@ -188,6 +190,8 @@ export function ConceptStage({
   onDeleteCharacterVariant,
   onForkCharacterVariant,
   masterHistory = [],
+  activeMasterVersionId = null,
+  onCreateManualMasterSnapshot,
   onRestoreHistoryVersion,
   onToggleHistoryStar,
   onDeleteHistoryVersion,
@@ -1164,10 +1168,12 @@ export function ConceptStage({
               {!demoMode && masterHistory.length > 0 && onRestoreHistoryVersion && (
                 <VersionPickerPopover
                   entries={masterHistory}
+                  activeVersionId={activeMasterVersionId}
                   triggerLabel="定妆版本"
-                  panelTitle="正面定妆候选版本"
+                  panelTitle="正面定妆版本库"
                   showQuickCompare
                   quickCompareLabel="切上一版"
+                  onCreateManualSnapshot={onCreateManualMasterSnapshot}
                   disabled={busy}
                   onSelectVersion={onRestoreHistoryVersion}
                   onToggleStar={onToggleHistoryStar}

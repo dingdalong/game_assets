@@ -182,7 +182,10 @@ interface AnimationStudioStageProps {
   onGenerateDirections: (dirs: Direction8[]) => Promise<void>
   actionHistorySnapshots?: ProjectHistoryEntry[]
   actionBatchHistory?: ProjectHistoryEntry[]
+  activeActionBatchVersionId?: string | null
   actionDirHistoryByDir?: Partial<Record<Direction8, ProjectHistoryEntry[]>>
+  activeActionDirVersionIds?: Partial<Record<Direction8, string>>
+  onCreateManualActionBatchSnapshot?: () => Promise<void>
   onRestoreActionHistoryBatch?: (snapshotIds: string[]) => Promise<void>
   onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
   onToggleHistoryStar?: (snapshotId: string) => Promise<void>
@@ -502,7 +505,10 @@ export function AnimationStudioStage({
   onGenerateDirections,
   actionHistorySnapshots = [],
   actionBatchHistory = [],
+  activeActionBatchVersionId = null,
   actionDirHistoryByDir = {},
+  activeActionDirVersionIds = {},
+  onCreateManualActionBatchSnapshot,
   onRestoreActionHistoryBatch,
   onRestoreHistoryVersion,
   onToggleHistoryStar,
@@ -1812,10 +1818,12 @@ export function AnimationStudioStage({
             {!demoMode && actionBatchHistory.length > 0 && onRestoreHistoryVersion ? (
               <VersionPickerPopover
                 entries={actionBatchHistory}
+                activeVersionId={activeActionBatchVersionId}
                 triggerLabel="批次版本"
-                panelTitle={`「${actionLabelShort}」候选批次`}
+                panelTitle={`「${actionLabelShort}」批次版本库`}
                 showQuickCompare
                 quickCompareLabel="切上一批"
+                onCreateManualSnapshot={onCreateManualActionBatchSnapshot}
                 disabled={busy}
                 onSelectVersion={onRestoreHistoryVersion}
                 onToggleStar={onToggleHistoryStar}
@@ -3806,8 +3814,9 @@ export function AnimationStudioStage({
                               onRestoreHistoryVersion && (
                                 <VersionPickerPopover
                                   entries={actionDirHistoryByDir[dir]!}
+                                  activeVersionId={activeActionDirVersionIds[dir]}
                                   triggerLabel="历史"
-                                  panelTitle={`「${actionLabelShort} · ${dir}」候选版本`}
+                                  panelTitle={`「${actionLabelShort} · ${dir}」版本库`}
                                   compact
                                   alignStart
                                   disabled={busy || isRunning}

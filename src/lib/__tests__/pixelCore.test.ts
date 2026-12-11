@@ -1224,24 +1224,29 @@ Frame Time: 0.1
       expect(created.id).toBe('cyber_ronin')
       expect(store.listProjects()).toHaveLength(1)
 
-      // 1. Save master v1 (red), then overwrite with master v2 (blue) -> v1 must auto-snapshot into history!
+      // 1. Save master v1 (red), then overwrite with master v2 (blue) -> Fixed Version Library stores BOTH v1 & v2 and points activeVersions.master to v2!
       const redUrl = makePngDataUrl(220, 20, 20)
       const blueUrl = makePngDataUrl(20, 60, 220)
-      store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
+      const afterV1 = store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
+      expect(afterV1.history).toHaveLength(1)
+      const v1Id = afterV1.activeVersions?.master
+      expect(v1Id).toBeTruthy()
       const afterV2 = store.saveProjectMaster(created.id, {
         imageDataUrl: blueUrl,
-        label: '重绘定妆前留档',
+        label: '定妆 v2',
       })
-      expect(afterV2.history).toHaveLength(1)
+      expect(afterV2.history).toHaveLength(2)
       expect(afterV2.history[0].kind).toBe('master')
+      expect(afterV2.activeVersions?.master).toBe(afterV2.history[0].id)
 
       // Confirm active master.png is blue
       const activeMasterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
       expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[2]).toBe(220)
 
-      // 2. Restore v1 (red) -> lossless swap: active master becomes red AND v2 (blue) replaces v1 in history (zero duplicates!)
-      const afterRestore = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
-      expect(afterRestore.history).toHaveLength(1)
+      // 2. Switch to v1 (red) -> moves active pointer only (`count + 0`, ZERO duplicate entries!)
+      const afterRestore = store.restoreHistorySnapshot(created.id, v1Id!)
+      expect(afterRestore.history).toHaveLength(2)
+      expect(afterRestore.activeVersions?.master).toBe(v1Id)
       expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[0]).toBe(220)
 
       // 3. Rolling retention guard: never exceeds 40 snapshots on disk
@@ -1719,28 +1724,30 @@ Frame Time: 0.1
       // Manual snapshot before any master exists throws a clear error
       expect(() => store.createManualMasterSnapshot(created.id)).toThrow(/尚未生成正面定妆图/)
 
-      // Save master v1 (red) + anchor S (red), take manual snapshot, then overwrite with v2 (blue)
+      // Save master v1 (red) + anchor S (red), take manual snapshot (v2), then overwrite with v3 (blue)
       const redUrl = makePngDataUrl(210, 30, 30)
       const blueUrl = makePngDataUrl(30, 70, 210)
       store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
       store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: redUrl, skipHistory: true })
       const afterManual = store.createManualMasterSnapshot(created.id, '满意版手动留档')
-      expect(afterManual.history).toHaveLength(1)
+      expect(afterManual.history).toHaveLength(2)
       expect(afterManual.history[0].kind).toBe('master')
       expect(afterManual.history[0].label).toBe('满意版手动留档')
+      const manualSnapId = afterManual.history[0].id
 
-      const afterV2 = store.saveProjectMaster(created.id, {
+      store.saveProjectMaster(created.id, {
         imageDataUrl: blueUrl,
-        label: '重新生成正面定妆图前留档',
+        label: '重新生成正面定妆',
       })
       store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: blueUrl, skipHistory: true })
-      // Subsequent metadata update must preserve history entries untouched
+      // Subsequent metadata update must preserve history entries untouched (`count + 0`)
       const afterMeta = store.updateProjectMetadata(created.id, { name: 'Valkyrie Renamed' })
-      expect(afterMeta.history).toHaveLength(2)
+      expect(afterMeta.history).toHaveLength(3)
 
-      // Restoring master snapshot v1 (red) swaps v2 into history (zero duplicate entries) and syncs BOTH master.png AND anchors/S.png to red!
-      const restored = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
-      expect(restored.history).toHaveLength(2)
+      // Switching back to red snapshot moves active pointer (`count + 0`) and syncs BOTH master.png AND anchors/S.png to red!
+      const restored = store.restoreHistorySnapshot(created.id, manualSnapId)
+      expect(restored.history).toHaveLength(3)
+      expect(restored.activeVersions?.master).toBe(manualSnapId)
       const masterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
       const southAnchorPath = store.resolveProjectAssetFile(created.id, 'anchors/S.png')!.absPath
       expect(PNG.sync.read(fs.readFileSync(masterPath)).data[0]).toBe(210)

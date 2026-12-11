@@ -46,6 +46,7 @@ import {
   type ModularPartSlot,
   type MotionClipMeta,
   type PixelProcessConfig,
+  type ProjectActiveVersions,
   type ProjectHistoryEntry,
   type ProjectManifest,
   type PropIconAsset,
@@ -330,6 +331,7 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null)
   const [activeProjectName, setActiveProjectName] = useState<string>(DEMO_PRESETS[0].bible.name)
   const [activeHistory, setActiveHistory] = useState<ProjectHistoryEntry[]>([])
+  const [activeVersions, setActiveVersions] = useState<ProjectActiveVersions>({})
   const [activeVariants, setActiveVariants] = useState<CharacterVariantAsset[]>([])
   const [saveState, setSaveState] = useState<SaveIndicatorState>('demo')
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
@@ -1138,6 +1140,7 @@ export default function App() {
       setActiveProjectId(manifest.id)
       setActiveProjectName(manifest.name)
       setActiveHistory(manifest.history || [])
+      setActiveVersions(manifest.activeVersions || {})
       setActiveVariants(manifest.variants || [])
       setLastSavedAt(manifest.updatedAt)
       setSaveState('saved')
@@ -1217,12 +1220,30 @@ export default function App() {
 
   // Load initial backend status, 3D motion catalog, workspace config, saved projects & restore last character
   // Guarded with `cancelled` so React <StrictMode> dev double-mount NEVER triggers duplicate 40MB hydrations!
+  // Retries transient startup/hot-restart errors (~2.5s) before ever falling back to Demo mode so a 1s dev
+  // API restart never kicks the user out of their saved character!
   useEffect(() => {
     let cancelled = false
 
+    const retryStartup = async <T,>(fn: () => Promise<T>, maxAttempts = 5, delayMs = 600): Promise<T> => {
+      let lastErr: unknown
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (cancelled) throw new Error('cancelled')
+        try {
+          return await fn()
+        } catch (err) {
+          lastErr = err
+          if (attempt < maxAttempts) {
+            await new Promise((r) => window.setTimeout(r, delayMs))
+          }
+        }
+      }
+      throw lastErr
+    }
+
     void (async () => {
       try {
-        const s = await fetchStudioStatus()
+        const s = await retryStartup(() => fetchStudioStatus())
         if (cancelled) return
         setStatus(s)
         setModels({ batchImageSize: '1K', ...s.models })
@@ -1234,13 +1255,14 @@ export default function App() {
       }
     })()
 
-    void refreshMotionLibrary()
+    void retryStartup(() => refreshMotionLibrary(), 3, 600).catch(() => {})
 
     void (async () => {
       try {
-        const [wsCfg, projects, packs, bodies, parts, composites, sceneList, propsList, uiList] =
+        const wsCfg = await retryStartup(() => fetchStudioWorkspaceConfig())
+        if (cancelled) return
+        const [projects, packs, bodies, parts, composites, sceneList, propsList, uiList] =
           await Promise.all([
-            fetchStudioWorkspaceConfig(),
             refreshSavedProjects(),
             apiListStylePacks().catch(() => [] as StylePackSummary[]),
             apiListModularBodies().catch(() => [] as ModularBaseBody[]),
@@ -1460,6 +1482,7 @@ export default function App() {
     setActiveProjectId(null)
     setActiveProjectName(preset.bible.name)
     setActiveHistory([])
+    setActiveVersions({})
     setActiveVariants([])
     setSaveState('demo')
     setLastSavedAt(null)
@@ -2722,6 +2745,7 @@ export default function App() {
 
   const applySavedManifestMeta = (manifest: ProjectManifest) => {
     setActiveHistory(manifest.history || [])
+    setActiveVersions(manifest.activeVersions || {})
     if (manifest.variants) setActiveVariants(manifest.variants)
     setLastSavedAt(manifest.updatedAt)
     setSaveState('saved')
@@ -2916,6 +2940,7 @@ export default function App() {
         } else {
           setActiveProjectId(null)
           setActiveHistory([])
+          setActiveVersions({})
           setActiveVariants([])
           setSaveState('demo')
           await loadDemoCharacter(
@@ -2937,17 +2962,43 @@ export default function App() {
     if (!activeProjectId) return
     setErrorBanner(null)
     try {
-      const updated = await apiCreateManualMasterSnapshot(activeProjectId, '手动留档当前正面定妆')
+      const updated = await apiCreateManualMasterSnapshot(activeProjectId, '手动快照 · 正面定妆')
+      activeManifestRef.current = updated
       applySavedManifestMeta(updated)
       notify({
         level: 'success',
-        title: '已手动留档当前正面定妆',
-        detail: `当前角色共有 ${updated.history.length} 条留档，随时可一键回滚。`,
+        title: '已将当前正面定妆存为新版本',
+        detail: `可在顶部「定妆版本」下拉随时切换对比（版本总数 ${updated.history.filter((h) => h.kind === 'master').length}）。`,
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
-      notify({ level: 'error', title: '手动留档失败', detail: msg })
+      notify({ level: 'error', title: '存为新版本失败', detail: msg })
+    }
+  }
+
+  const handleCreateManualActionBatchSnapshot = async () => {
+    if (!activeProjectId) return
+    setErrorBanner(null)
+    try {
+      const actMeta = motionCatalog.find((m) => m.id === activeAction)
+      const actLabel = actMeta?.labelZh || (ACTION_LABELS_ZH[activeAction] || activeAction).split(' ')[0]
+      const updated = await apiCreateActionBatchSnapshot(
+        activeProjectId,
+        activeAction,
+        `手动快照 · ${actLabel}`
+      )
+      activeManifestRef.current = updated
+      applySavedManifestMeta(updated)
+      notify({
+        level: 'success',
+        title: `已将当前「${actLabel}」存为新批次版本`,
+        detail: '已包含所有方向的原图、视频、手动像素修补与烘焙缓存。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '存为新批次版本失败', detail: msg })
     }
   }
 
@@ -2963,8 +3014,8 @@ export default function App() {
       await refreshSavedProjects()
       notify({
         level: 'success',
-        title: `已采纳版本${snap ? `：${snap.label}` : ''}`,
-        detail: '切换前的当前版本与完整工作流上下文已自动留档，随时可切回对比。',
+        title: `已切换到${snap?.versionNumber ? ` v${snap.versionNumber}` : ''}${snap ? ` · ${snap.label}` : '所选版本'}`,
+        detail: '当前版本列表不会新增冗余副本，随时可自由切换回任意版本。',
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -3428,7 +3479,7 @@ export default function App() {
           const afterMaster = await apiSaveProjectMaster(projId, {
             imageDataUrl: res.imageDataUrl,
             previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
-            label: '重新生成正面定妆图前留档',
+            label: res.bible.name ? `正面定妆 · ${res.bible.name}` : '正面定妆',
           })
           archivedPrevious =
             hadExistingMaster &&
@@ -3633,7 +3684,7 @@ export default function App() {
           await apiSaveProjectMaster(projId, {
             imageDataUrl: res.imageDataUrl,
             previewDataUrl: previewPx ? pixelBufferToDataUrl(previewPx) : undefined,
-            label: `局部微调「${instruction.slice(0, 14)}」前留档`,
+            label: `微调定妆「${instruction.slice(0, 14)}」`,
           })
           await apiSaveProjectAnchor(projId, {
             direction: 'S',
@@ -3889,11 +3940,14 @@ export default function App() {
         const projId = await ensurePersistentProject()
         if (projId) {
           let latest: ProjectManifest | null = null
-          if (existingAnchorCount >= 2 && willOverwriteExistingAnchors && freshDirs.length > 1) {
-            latest = await apiCreateTurnaroundBatchSnapshot(
-              projId,
-              `${opts?.modeLabel || '重刷 8 向锚点'}前批次留档`
-            )
+          // Only pre-archive if the previous turnaround set wasn't indexed yet in activeVersions
+          if (
+            existingAnchorCount >= 2 &&
+            willOverwriteExistingAnchors &&
+            freshDirs.length > 1 &&
+            !activeManifestRef.current?.activeVersions?.turnaroundBatch
+          ) {
+            latest = await apiCreateTurnaroundBatchSnapshot(projId, '8 方位转向批次（旧版）')
           }
           await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
           for (const dir of freshDirs) {
@@ -3902,12 +3956,19 @@ export default function App() {
               latest = await apiSaveProjectAnchor(projId, {
                 direction: dir,
                 imageDataUrl: url,
-                label: `${opts?.modeLabel || '重新生成转向锚点'} (${dir}) 前留档`,
+                label: `${opts?.modeLabel || '批量转向'} · ${dir}`,
               })
             }
           }
           if (res.bible) {
             latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
+          }
+          // Register the newly generated turnaround batch as a fixed version (`vN`) and point activeVersions to it!
+          if (freshDirs.length > 1) {
+            latest = await apiCreateTurnaroundBatchSnapshot(
+              projId,
+              opts?.modeLabel || `8 方位转向 (${Object.keys(nextAnchorUrls).length}向)`
+            )
           }
           if (latest) {
             setAnchorChromaMap(latest.assets.anchorChroma || {})
@@ -4038,12 +4099,12 @@ export default function App() {
           let latest = await apiSaveProjectAnchor(projId, {
             direction: dir,
             imageDataUrl: res.imageDataUrl,
-            label: `单向重刷 ${dir} 锚点前留档`,
+            label: `单向重刷 · ${dir}`,
           })
           if (dir === 'S') {
             latest = await apiSaveProjectMaster(projId, {
               imageDataUrl: res.imageDataUrl,
-              label: '单向重刷南向 S 前留档',
+              label: '单向重刷南向 S',
             })
           }
           if (res.bible) {
@@ -4162,12 +4223,12 @@ export default function App() {
           let latest = await apiSaveProjectAnchor(projId, {
             direction: dir,
             imageDataUrl: res.imageDataUrl,
-            label: `单向微调 ${dir}「${instruction.trim().slice(0, 12)}」前留档`,
+            label: `局部微调 ${dir}「${instruction.trim().slice(0, 12)}」`,
           })
           if (dir === 'S') {
             latest = await apiSaveProjectMaster(projId, {
               imageDataUrl: res.imageDataUrl,
-              label: `单向微调南向 S「${instruction.trim().slice(0, 12)}」前留档`,
+              label: `微调南向 S「${instruction.trim().slice(0, 12)}」`,
             })
           }
           if (res.bible) {
@@ -4263,11 +4324,8 @@ export default function App() {
       if (activeProjectIdRef.current) {
         const projId = activeProjectIdRef.current
         let latest: ProjectManifest | null = null
-        if (prevAnchorCount >= 2) {
-          latest = await apiCreateTurnaroundBatchSnapshot(
-            projId,
-            `导入外部 ${cols} 向转向图前批次留档`
-          )
+        if (prevAnchorCount >= 2 && !activeManifestRef.current?.activeVersions?.turnaroundBatch) {
+          latest = await apiCreateTurnaroundBatchSnapshot(projId, '8 方位转向批次（旧版）')
         }
         await apiSaveProjectTurnaround(projId, dataUrl)
         for (const d of dirs) {
@@ -4275,10 +4333,11 @@ export default function App() {
             latest = await apiSaveProjectAnchor(projId, {
               direction: d,
               imageDataUrl: nextUrls[d]!,
-              label: `导入外部转向图 (${d}) 前留档`,
+              label: `外部导入转向 · ${d}`,
             })
           }
         }
+        latest = await apiCreateTurnaroundBatchSnapshot(projId, `导入外部 ${cols} 向转向图`)
         if (latest) {
           setAnchorChromaMap(latest.assets.anchorChroma || {})
           activeManifestRef.current = latest
@@ -4339,50 +4398,50 @@ export default function App() {
       return { ...prev, [action]: nextAct }
     })
 
-    // Snapshot the full existing action Take BEFORE overwriting multiple directions or switching engines,
-    // so the user can always A/B switch across N complete Takes (zero data loss, zero broken context!).
-    if (activeProjectIdRef.current) {
-      const manifestActionMap = activeManifestRef.current?.assets.actions?.[action] || {}
-      const existingActionDirs = DIRECTIONS_8.filter(
-        (d) =>
-          Boolean(rawActionFrames[action]?.[d]?.length) ||
-          Boolean(bakedActionsCache[action]?.[d]?.frames?.length) ||
-          Boolean(manifestActionMap[d])
-      )
-      const willOverwriteExisting = targetDirs.some((d) => existingActionDirs.includes(d))
-      const engineSwitched = targetDirs.some((d) => {
-        const prevEngine = manifestActionMap[d]?.walkEngine
-        return Boolean(prevEngine && prevEngine !== currentRunEngine)
-      })
-      if (
-        existingActionDirs.length >= 2 &&
-        willOverwriteExisting &&
-        (targetDirs.length > 1 || engineSwitched)
-      ) {
-        try {
-          const prevEngines = new Set(
-            existingActionDirs
-              .map((d) => manifestActionMap[d]?.walkEngine)
-              .filter(Boolean)
-          )
-          const prevEngineTag =
-            prevEngines.size === 1
-              ? prevEngines.has('nb3_mocap_strip')
-                ? 'NB3 动捕'
-                : prevEngines.has('keyframe_image')
-                  ? 'AI 静图'
-                  : 'AI 视频'
-              : '混合引擎'
-          const batchSnapManifest = await apiCreateActionBatchSnapshot(
-            activeProjectIdRef.current,
-            action,
-            `${actionNameZh} · ${prevEngineTag} (${existingActionDirs.length}向)`
-          )
-          activeManifestRef.current = batchSnapManifest
-          applySavedManifestMeta(batchSnapManifest)
-        } catch {
-          // Non-fatal: per-direction history snapshots still protect individual strips
-        }
+    // Ensure any pre-existing un-indexed batch is registered ONCE before overwriting multiple dirs / switching engine;
+    // then AFTER this generation finishes, register the newly generated batch as fixed version `vN`!
+    const manifestActionMapBefore = activeManifestRef.current?.assets.actions?.[action] || {}
+    const existingActionDirsBefore = DIRECTIONS_8.filter(
+      (d) =>
+        Boolean(rawActionFrames[action]?.[d]?.length) ||
+        Boolean(bakedActionsCache[action]?.[d]?.frames?.length) ||
+        Boolean(manifestActionMapBefore[d])
+    )
+    const willOverwriteExisting = targetDirs.some((d) => existingActionDirsBefore.includes(d))
+    const engineSwitched = targetDirs.some((d) => {
+      const prevEngine = manifestActionMapBefore[d]?.walkEngine
+      return Boolean(prevEngine && prevEngine !== currentRunEngine)
+    })
+    if (
+      activeProjectIdRef.current &&
+      existingActionDirsBefore.length >= 2 &&
+      willOverwriteExisting &&
+      (targetDirs.length > 1 || engineSwitched) &&
+      !activeManifestRef.current?.activeVersions?.actionBatches?.[action]
+    ) {
+      try {
+        const prevEngines = new Set(
+          existingActionDirsBefore
+            .map((d) => manifestActionMapBefore[d]?.walkEngine)
+            .filter(Boolean)
+        )
+        const prevEngineTag =
+          prevEngines.size === 1
+            ? prevEngines.has('nb3_mocap_strip')
+              ? 'NB3 动捕'
+              : prevEngines.has('keyframe_image')
+                ? 'AI 静图'
+                : 'AI 视频'
+            : '混合引擎'
+        const batchSnapManifest = await apiCreateActionBatchSnapshot(
+          activeProjectIdRef.current,
+          action,
+          `${actionNameZh} · ${prevEngineTag} (${existingActionDirsBefore.length}向)`
+        )
+        activeManifestRef.current = batchSnapManifest
+        applySavedManifestMeta(batchSnapManifest)
+      } catch {
+        // Non-fatal
       }
     }
 
@@ -4558,7 +4617,7 @@ export default function App() {
             periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
             walkEngine: currentRunEngine,
             videoResolution: isOmni ? config.videoResolution || '720p' : undefined,
-            label: `重新生成「${activeMeta?.labelZh || action} · ${dir}」前留档`,
+            label: `${activeMeta?.labelZh || action} · ${dir} (${currentRunEngine === 'nb3_mocap_strip' ? 'NB3 动捕' : currentRunEngine === 'keyframe_image' ? 'AI 静图' : 'AI 视频'})`,
           })
           const detectedChroma = updated.assets.actions?.[action]?.[dir]?.chromaHex
           if (detectedChroma) {
@@ -4627,6 +4686,36 @@ export default function App() {
       })
 
       await Promise.all(workers)
+
+      // Register the newly generated multi-dir batch (or engine-switched Take) as a fixed version `vN` and point activeVersions to it!
+      if (
+        activeProjectIdRef.current &&
+        succeededDirs.length > 0 &&
+        (succeededDirs.length >= 2 || engineSwitched)
+      ) {
+        try {
+          const newEngineTag =
+            currentRunEngine === 'nb3_mocap_strip'
+              ? 'NB3 动捕'
+              : currentRunEngine === 'keyframe_image'
+                ? 'AI 静图'
+                : 'AI 视频'
+          const totalAfterDirs = DIRECTIONS_8.filter(
+            (d) =>
+              succeededDirs.includes(d) ||
+              Boolean(activeManifestRef.current?.assets.actions?.[action]?.[d])
+          ).length
+          const newBatchManifest = await apiCreateActionBatchSnapshot(
+            activeProjectIdRef.current,
+            action,
+            `${actionNameZh} · ${newEngineTag} (${totalAfterDirs}向)`
+          )
+          activeManifestRef.current = newBatchManifest
+          applySavedManifestMeta(newBatchManifest)
+        } catch {
+          // Non-fatal
+        }
+      }
 
       // If user ran single-direction trial on the hero dir (e.g. 'E'), auto-lock its fresh peak frame for next 7 dirs
       if (
@@ -4988,7 +5077,7 @@ export default function App() {
         frameCount: rawFrames.length,
         startNorm: windowMeta.startNorm,
         periodNorm: windowMeta.periodNorm,
-        label: `视频重剪「${activeAction} · ${dir}」前留档`,
+        label: `视频重抽帧 · ${dir} (${rawFrames.length}帧)`,
       })
         .then((updated) => {
           const detectedChroma = updated.assets.actions?.[activeAction]?.[dir]?.chromaHex
@@ -6471,6 +6560,8 @@ export default function App() {
             onGenerateMaster={handleGenerateMaster}
             onEditMaster={handleEditMaster}
             masterHistory={masterHistory}
+            activeMasterVersionId={activeVersions.master}
+            onCreateManualMasterSnapshot={handleCreateManualSnapshot}
             onRestoreHistoryVersion={handleRestoreHistory}
             onToggleHistoryStar={handleToggleHistoryStar}
             onDeleteHistoryVersion={handleDeleteHistory}
@@ -6515,7 +6606,9 @@ export default function App() {
             onCalibrateAllAnchors={handleCalibrateAllAnchors}
             onOpenAnchorCalibrator={(dir) => setCalibratorTarget({ scope: 'anchors', direction: dir })}
             turnaroundBatchHistory={turnaroundBatchHistory}
+            activeTurnaroundVersionId={activeVersions.turnaroundBatch}
             anchorHistoryByDir={anchorHistoryByDir}
+            activeAnchorVersionIds={activeVersions.anchors}
             onRestoreHistoryVersion={handleRestoreHistory}
             onToggleHistoryStar={handleToggleHistoryStar}
             onDeleteHistoryVersion={handleDeleteHistory}
@@ -6573,7 +6666,10 @@ export default function App() {
             onGenerateDirections={handleGenerateDirections}
             actionHistorySnapshots={activeActionHistorySnapshots}
             actionBatchHistory={activeActionBatchHistory}
+            activeActionBatchVersionId={activeVersions.actionBatches?.[activeAction]}
             actionDirHistoryByDir={activeActionDirHistoryByDir}
+            activeActionDirVersionIds={activeVersions.actionDirs?.[activeAction]}
+            onCreateManualActionBatchSnapshot={handleCreateManualActionBatchSnapshot}
             onRestoreActionHistoryBatch={handleRestoreActionHistoryBatch}
             onRestoreHistoryVersion={handleRestoreHistory}
             onToggleHistoryStar={handleToggleHistoryStar}
@@ -6620,6 +6716,7 @@ export default function App() {
         activeMasterPreviewUrl={rawMasterDataUrl}
         lastSavedAt={lastSavedAt}
         activeHistory={activeHistory}
+        activeVersions={activeVersions}
         syncTargetDir={syncExportConfig.targetDir}
         busy={busy}
         onSelectProject={handleSelectSavedProject}

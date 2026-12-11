@@ -936,6 +936,8 @@ export interface ProjectSnapshotContext {
 export interface ProjectHistoryEntry {
   id: string
   kind: ProjectHistoryKind
+  /** Monotonic human-friendly version number within its slot (v1, v2, v3...) */
+  versionNumber?: number
   label: string
   createdAt: string
   starred?: boolean
@@ -1116,6 +1118,14 @@ export interface CharacterVariantAsset {
   createdAt: string
 }
 
+export interface ProjectActiveVersions {
+  master?: string
+  turnaroundBatch?: string
+  anchors?: Partial<Record<Direction8, string>>
+  actionBatches?: Record<ActionType, string>
+  actionDirs?: Record<ActionType, Partial<Record<Direction8, string>>>
+}
+
 export interface ProjectManifest {
   version: 2
   id: string
@@ -1136,6 +1146,10 @@ export interface ProjectManifest {
   assets: ProjectAssetIndex
   /** Saved character master portrait variants: VN facial expressions & faction palette swaps */
   variants?: CharacterVariantAsset[]
+  /** Active version pointer per slot (switching versions moves this pointer without creating duplicates!) */
+  activeVersions?: ProjectActiveVersions
+  /** Monotonic per-slot version counters (v1, v2, v3...) so numbers stay stable even after deleting old versions */
+  versionCounters?: Record<string, number>
   history: ProjectHistoryEntry[]
   lastQaReport?: QAFrameReport | null
   lastSyncedAt?: string
