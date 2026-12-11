@@ -4,6 +4,7 @@ import { FolderPlus, Palette, Sparkles } from 'lucide-react'
 import { Navigate, useLocation, useNavigate, useOutletContext, useParams } from 'react-router'
 import App from '@/App'
 import { useTRPC } from '@/app/trpc'
+import { EmptyState } from '@/components/EmptyState'
 import type { StudioModule } from '@/components/HeaderBar'
 import { Button } from '@/components/ui/button'
 import type { AppShellContext } from './AppShell'
@@ -189,6 +190,23 @@ export function LegacyWorkshopHost() {
   const onInvalidGame = useCallback(() => {
     navigate('/', { replace: true })
   }, [navigate])
+
+  // Demo mode only exposes the new CharacterWorkshop; other workshops guide API Key setup
+  if (isDemo) {
+    return (
+      <main
+        id="studio-main"
+        className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6"
+      >
+        <EmptyState
+          variant="demo-key-guide"
+          onAction={openSettings}
+          secondaryActionLabel="进入角色工坊演示"
+          onSecondaryAction={() => navigate('/demo/character/master')}
+        />
+      </main>
+    )
+  }
 
   // Gracefully redirect invalid workshop names under `/g/:gameId/:workshop`
   if (

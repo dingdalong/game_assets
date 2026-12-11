@@ -1,28 +1,14 @@
 import { trpcClient } from '@/app/trpc'
 import type {
-  ActionType,
-  AssetChromaSource,
   AssetManageAction,
   AssetManageResult,
   AssetUpscaleResult,
   AssetUpscaleTargetSize,
   BundleInventoryResponse,
-  CalibrateSpritesRequest,
-  CalibrateSpritesResponse,
-  CharacterBible,
-  CharacterCalibrationMap,
-  CharacterConfig,
-  CharacterVariantAsset,
-  CharacterVariantKind,
-  ChromaKeyColor,
   CrossAssetStyleAudit,
-  Direction8,
-  FrameOffset,
   GameProject,
   GameProjectSummary,
   GeminiImageSize,
-  MasterConceptResult,
-  MasterEntryAuditReport,
   ModelSettings,
   ModularBaseBody,
   ModularBodyType,
@@ -31,18 +17,12 @@ import type {
   ModularCompositeRecord,
   ModularEquipmentPart,
   ModularPartSlot,
-  MotionClipMeta,
-  MotionLoopMode,
   NineSliceMargins,
   PerspectiveMode,
-  PixelProcessConfig,
-  ProjectManifest,
   PropIconAsset,
   PropIconCategory,
   PropIconReadabilityAudit,
   PropRarityTier,
-  QAFrameReport,
-  SavedProjectSummary,
   SceneAspectRatio,
   SceneAutoTileMode,
   SceneDecomposeResult,
@@ -69,15 +49,11 @@ import type {
   StyleTechSpecs,
   SyncExportFilePayload,
   SyncExportResult,
-  TurnaroundResult,
   UiAsset,
   UiAssetCategory,
   UiAssetReadabilityAudit,
   UiOutputMode,
   UpscalableAssetKind,
-  GeminiVideoResolution,
-  WalkEngineMode,
-  WalkStripResult,
 } from '@shared/types'
 
 let activeApiGameId: string | null = null
@@ -88,27 +64,6 @@ export function setActiveApiGameId(gameId: string | null): void {
 
 export function getActiveApiGameId(): string | null {
   return activeApiGameId
-}
-
-/**
- * Build a character asset URL scoped to the active Game Project (`?gameId=...&v=...`)
- * so `<img>` tags and offscreen canvas loaders always hit the right isolated game folder.
- */
-export function buildProjectAssetUrl(
-  projectId: string,
-  relPath: string,
-  version?: string | number | null,
-  gameIdOverride?: string | null
-): string {
-  const cleanRel = relPath.replace(/^\/+/, '')
-  const params = new URLSearchParams()
-  const gid = gameIdOverride !== undefined ? gameIdOverride : activeApiGameId
-  if (gid) params.set('gameId', gid)
-  if (version !== undefined && version !== null && String(version)) {
-    params.set('v', String(version))
-  }
-  const qs = params.toString()
-  return `/api/projects/${encodeURIComponent(projectId)}/asset/${cleanRel}${qs ? `?${qs}` : ''}`
 }
 
 async function requestJson<T>(url: string, method: string, body?: unknown): Promise<T> {
@@ -147,180 +102,6 @@ export async function saveStudioSettings(params: {
   return trpcClient.system.saveSettings.mutate(params)
 }
 
-export async function apiRegenerateBible(params: {
-  config: CharacterConfig
-  masterImageDataUrl?: string | null
-  models?: Partial<ModelSettings>
-}): Promise<{ bible: CharacterBible; estimatedCostUsd: number }> {
-  return postJson<{ bible: CharacterBible; estimatedCostUsd: number }>(
-    '/api/generate/bible',
-    params
-  )
-}
-
-export async function apiGenerateMaster(params: {
-  config: CharacterConfig
-  existingBible?: CharacterBible | null
-  models?: Partial<ModelSettings>
-}): Promise<MasterConceptResult> {
-  return postJson<MasterConceptResult>('/api/generate/master', params)
-}
-
-export async function apiEditMaster(params: {
-  previousInteractionId?: string
-  currentMasterDataUrl: string
-  editInstruction: string
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-  maskDataUrl?: string | null
-  markupDataUrl?: string | null
-}): Promise<{
-  interactionId: string
-  imageDataUrl: string
-  bible?: CharacterBible
-  chromaHex?: ChromaKeyColor
-  estimatedCostUsd: number
-}> {
-  return postJson('/api/generate/edit-master', params)
-}
-
-export async function apiGenerateTurnaround(params: {
-  masterDataUrl: string
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-  targetDirections?: Direction8[]
-  existingAnchors?: Partial<Record<Direction8, string>>
-}): Promise<TurnaroundResult> {
-  return postJson<TurnaroundResult>('/api/generate/turnaround', params)
-}
-
-export async function apiGenerateSingleAnchor(params: {
-  masterDataUrl: string
-  backAnchorDataUrl?: string | null
-  direction: Direction8
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-}): Promise<{
-  interactionId: string
-  imageDataUrl: string
-  bible?: CharacterBible
-  estimatedCostUsd: number
-}> {
-  return postJson('/api/generate/direction-anchor', params)
-}
-
-export async function apiEditSingleAnchor(params: {
-  currentAnchorDataUrl: string
-  masterDataUrl: string
-  backAnchorDataUrl?: string | null
-  direction: Direction8
-  editInstruction: string
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-  maskDataUrl?: string | null
-  markupDataUrl?: string | null
-}): Promise<{
-  interactionId: string
-  imageDataUrl: string
-  bible?: CharacterBible
-  estimatedCostUsd: number
-}> {
-  return postJson('/api/generate/edit-anchor', params)
-}
-
-export async function apiGenerateWalkStrip(params: {
-  masterDataUrl: string
-  anchorDataUrl: string
-  referenceAnchors?: Partial<Record<Direction8, string>>
-  heroAttackFrameDataUrl?: string | null
-  heroAttackDirection?: Direction8 | null
-  direction: Direction8
-  actionType?: ActionType
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-}): Promise<WalkStripResult> {
-  return postJson<WalkStripResult>('/api/generate/walk-strip', params)
-}
-
-export async function apiGenerateWalkBatch(params: {
-  masterDataUrl: string
-  anchors: Partial<Record<Direction8, string>>
-  directions: Direction8[]
-  actionType?: ActionType
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  models?: Partial<ModelSettings>
-}): Promise<{
-  results: WalkStripResult[]
-  errors: { direction: Direction8; message: string; isQuotaError?: boolean }[]
-  skippedDirections?: Direction8[]
-  abortedByQuota?: boolean
-  quotaWarning?: string
-}> {
-  return postJson('/api/generate/walk-batch', params)
-}
-
-export async function apiAuditMasterEntry(params: {
-  masterImageDataUrl: string
-  bible?: CharacterBible | null
-  models?: Partial<ModelSettings>
-  skipVisionAudit?: boolean
-}): Promise<{ report: MasterEntryAuditReport; estimatedCostUsd: number }> {
-  return postJson<{ report: MasterEntryAuditReport; estimatedCostUsd: number }>(
-    '/api/generate/audit-master',
-    params
-  )
-}
-
-export async function apiEvaluateQA(params: {
-  sheetDataUrl: string
-  bible: CharacterBible
-  models?: Partial<ModelSettings>
-}): Promise<QAFrameReport> {
-  return postJson<QAFrameReport>('/api/generate/qa', params)
-}
-
-export async function fetchMotionLibrary(): Promise<MotionClipMeta[]> {
-  const resp = await fetch('/api/motions')
-  if (!resp.ok) throw new Error(`加载 3D 动作库失败 (${resp.status})`)
-  const data = (await resp.json()) as { motions?: MotionClipMeta[] }
-  return Array.isArray(data.motions) ? data.motions : []
-}
-
-export async function uploadCustomMotion(params: {
-  id?: string
-  labelZh: string
-  filename: string
-  fileBase64: string
-  clipName?: string
-  loopMode: MotionLoopMode
-  recommendedFps: number
-  yawOffsetDeg: number
-  preserveVerticalArc?: boolean
-  promptHint?: string
-  description?: string
-}): Promise<MotionClipMeta> {
-  const data = await postJson<{ motion: MotionClipMeta }>('/api/motions/upload', params)
-  return data.motion
-}
-
-export async function deleteCustomMotionApi(id: string): Promise<void> {
-  const resp = await fetch(`/api/motions/${encodeURIComponent(id)}`, { method: 'DELETE' })
-  if (!resp.ok) {
-    const data = (await resp.json().catch(() => ({}))) as { error?: string }
-    throw new Error(data.error || `删除自定义动作失败 (${resp.status})`)
-  }
-}
 
 // --- Studio Workspace Config & Folder-Based Character Asset Persistence ---
 
@@ -334,299 +115,6 @@ export async function saveStudioWorkspaceConfig(
   return trpcClient.system.updateStudioConfig.mutate(patch)
 }
 
-export async function fetchSavedProjects(): Promise<SavedProjectSummary[]> {
-  const data = await requestJson<{ projects: SavedProjectSummary[] }>('/api/projects', 'GET')
-  return Array.isArray(data.projects) ? data.projects : []
-}
-
-export async function apiCreateProject(params: {
-  id?: string
-  name: string
-  tags?: string[]
-  config: CharacterConfig
-  bible?: CharacterBible | null
-  chromaHex?: ChromaKeyColor
-  masterInteractionId?: string
-  processConfig: PixelProcessConfig
-  pinnedActions?: ActionType[]
-  actionFps?: Record<ActionType, number>
-}): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>('/api/projects', params)
-  return data.project
-}
-
-export async function apiLoadProject(id: string): Promise<ProjectManifest> {
-  const data = await requestJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}`,
-    'GET'
-  )
-  return data.project
-}
-
-export async function apiUpdateProjectMeta(
-  id: string,
-  patch: {
-    name?: string
-    tags?: string[]
-    config?: CharacterConfig
-    bible?: CharacterBible | null
-    chromaHex?: ChromaKeyColor
-    masterInteractionId?: string
-    processConfig?: PixelProcessConfig
-    pinnedActions?: ActionType[]
-    actionFps?: Record<ActionType, number>
-    actionOffsets?: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
-    calibrations?: CharacterCalibrationMap
-    lastQaReport?: QAFrameReport | null
-    previewDataUrl?: string
-  }
-): Promise<ProjectManifest> {
-  const data = await requestJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}`,
-    'PATCH',
-    patch
-  )
-  return data.project
-}
-
-export async function apiCalibrateSprites(
-  params: CalibrateSpritesRequest & { models?: Partial<ModelSettings> }
-): Promise<CalibrateSpritesResponse> {
-  return postJson<CalibrateSpritesResponse>('/api/calibrate-sprites', params)
-}
-
-export async function apiDuplicateProject(id: string, name?: string): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/duplicate`,
-    { name }
-  )
-  return data.project
-}
-
-export async function apiDeleteProject(id: string): Promise<void> {
-  await requestJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, 'DELETE')
-}
-
-export async function apiGenerateCharacterVariant(
-  projectId: string,
-  params: {
-    kind: CharacterVariantKind
-    label?: string
-    prompt: string
-    masterDataUrl?: string
-    headRatio?: number
-    models?: Partial<ModelSettings>
-  }
-): Promise<{
-  project: ProjectManifest
-  variant: CharacterVariantAsset
-  estimatedCostUsd: number
-}> {
-  return postJson<{
-    project: ProjectManifest
-    variant: CharacterVariantAsset
-    estimatedCostUsd: number
-  }>(`/api/projects/${encodeURIComponent(projectId)}/variants/generate`, params)
-}
-
-export async function apiDeleteCharacterVariant(
-  projectId: string,
-  variantId: string
-): Promise<ProjectManifest> {
-  const data = await requestJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(projectId)}/variants/${encodeURIComponent(variantId)}`,
-    'DELETE'
-  )
-  return data.project
-}
-
-export async function apiForkCharacterVariant(
-  projectId: string,
-  variantId: string,
-  name?: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(projectId)}/variants/${encodeURIComponent(variantId)}/fork`,
-    { name }
-  )
-  return data.project
-}
-
-export async function apiSaveProjectMaster(
-  id: string,
-  params: {
-    imageDataUrl: string
-    previewDataUrl?: string
-    label?: string
-    skipHistory?: boolean
-  }
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/master`,
-    params
-  )
-  return data.project
-}
-
-export async function apiSaveProjectTurnaround(
-  id: string,
-  sheetDataUrl: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/turnaround`,
-    { sheetDataUrl }
-  )
-  return data.project
-}
-
-export async function apiSaveProjectAnchor(
-  id: string,
-  params: {
-    direction: Direction8
-    imageDataUrl: string
-    chromaHex?: AssetChromaSource
-    label?: string
-    skipHistory?: boolean
-  }
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/anchor`,
-    params
-  )
-  return data.project
-}
-
-export async function apiSaveProjectActionDir(
-  id: string,
-  params: {
-    actionType: ActionType
-    direction: Direction8
-    stripDataUrl: string
-    cols: number
-    rows: number
-    frameCount: number
-    videoDataUrl?: string
-    startNorm?: number
-    periodNorm?: number
-    chromaHex?: AssetChromaSource
-    walkEngine?: WalkEngineMode
-    videoResolution?: GeminiVideoResolution
-    label?: string
-    skipHistory?: boolean
-  }
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/action-dir`,
-    params
-  )
-  return data.project
-}
-
-export async function apiSaveProjectBaked(
-  id: string,
-  params: {
-    kind: 'master' | 'anchor' | 'action_dir'
-    direction?: Direction8
-    actionType?: ActionType
-    imageDataUrl: string
-    processHash: string
-    frameSize: number
-    cols?: number
-    rows?: number
-    frameCount?: number
-  }
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/baked`,
-    params
-  )
-  return data.project
-}
-
-export async function apiSaveProjectOverride(
-  id: string,
-  params: {
-    actionType: ActionType
-    direction: Direction8
-    frameIdx: number
-    imageDataUrl: string | null
-  }
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/override`,
-    params
-  )
-  return data.project
-}
-
-export async function apiCreateManualMasterSnapshot(
-  id: string,
-  label?: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/snapshot`,
-    { label }
-  )
-  return data.project
-}
-
-export async function apiCreateTurnaroundBatchSnapshot(
-  id: string,
-  label?: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/turnaround-batch`,
-    { label }
-  )
-  return data.project
-}
-
-export async function apiCreateActionBatchSnapshot(
-  id: string,
-  actionType: ActionType,
-  label?: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/action-batch`,
-    { actionType, label }
-  )
-  return data.project
-}
-
-export async function apiToggleProjectHistoryStar(
-  id: string,
-  snapshotId: string,
-  starred?: boolean
-): Promise<ProjectManifest> {
-  const data = await requestJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`,
-    'PATCH',
-    { starred }
-  )
-  return data.project
-}
-
-export async function apiRestoreProjectHistory(
-  id: string,
-  snapshotId: string
-): Promise<ProjectManifest> {
-  const data = await postJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}/restore`,
-    {}
-  )
-  return data.project
-}
-
-export async function apiDeleteProjectHistory(
-  id: string,
-  snapshotId: string
-): Promise<ProjectManifest> {
-  const data = await requestJson<{ project: ProjectManifest }>(
-    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`,
-    'DELETE'
-  )
-  return data.project
-}
 
 export async function apiSyncExportToDisk(params: {
   projectId?: string | null

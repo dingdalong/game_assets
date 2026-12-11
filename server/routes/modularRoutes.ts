@@ -278,11 +278,11 @@ export function createModularRouter(): Router {
           let srcUrl = sourceImageDataUrl || ''
           let srcLabel = '上传参考图'
           if (!srcUrl && projectId) {
-            const masterFile = ctx.stores.characters.resolveProjectAssetFile(projectId, 'master.png')
+            const masterFile = ctx.stores.characters.resolveActiveFile(projectId, 'master')
             if (masterFile && fs.existsSync(masterFile.absPath)) {
               const buf = fs.readFileSync(masterFile.absPath)
               srcUrl = `data:image/png;base64,${buf.toString('base64')}`
-              const proj = ctx.stores.characters.loadProject(projectId)
+              const proj = ctx.stores.characters.get(projectId)
               srcLabel = proj?.name ? `角色「${proj.name}」` : `角色 ${projectId}`
             }
           }
@@ -472,10 +472,7 @@ export function createModularRouter(): Router {
 
           let resolvedCurrentMaster = currentMasterDataUrl || null
           if (!resolvedCurrentMaster && currentProjectId && mode === 'swap_slot') {
-            const masterFile = ctx.stores.characters.resolveProjectAssetFile(
-              currentProjectId,
-              'master.png'
-            )
+            const masterFile = ctx.stores.characters.resolveActiveFile(currentProjectId, 'master')
             if (masterFile && fs.existsSync(masterFile.absPath)) {
               resolvedCurrentMaster = `data:image/png;base64,${fs.readFileSync(masterFile.absPath).toString('base64')}`
             }

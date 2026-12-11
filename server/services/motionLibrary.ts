@@ -189,23 +189,35 @@ export function getMotionEntry(id: string): { meta: MotionClipMeta; clip: Skelet
   return { meta: toPublicMeta(rec), clip }
 }
 
-export function getMotionBinary(
+export function getMotionAssetFile(
   id: string
-): { bytes: Buffer; mimeType: string; filename: string } | null {
+): { absPath: string; mimeType: string; filename: string } | null {
   const rec = getAllRecords().find((r) => r.id === id)
   if (!rec || !fs.existsSync(rec.absPath)) return null
   return {
-    bytes: fs.readFileSync(rec.absPath),
+    absPath: rec.absPath,
     mimeType: rec.format === 'bvh' ? 'text/plain; charset=utf-8' : 'model/gltf-binary',
     filename: path.basename(rec.file),
   }
 }
 
-export function registerCustomMotion(params: {
+export function getMotionBinary(
+  id: string
+): { bytes: Buffer; mimeType: string; filename: string } | null {
+  const asset = getMotionAssetFile(id)
+  if (!asset) return null
+  return {
+    bytes: fs.readFileSync(asset.absPath),
+    mimeType: asset.mimeType,
+    filename: asset.filename,
+  }
+}
+
+export function registerCustomMotionFromBuffer(params: {
   id?: string
   labelZh: string
   filename: string
-  fileBase64: string
+  buffer: Buffer
   clipName?: string
   loopMode?: MotionLoopMode
   recommendedFps?: number
@@ -217,7 +229,7 @@ export function registerCustomMotion(params: {
   const {
     labelZh,
     filename,
-    fileBase64,
+    buffer: buf,
     clipName,
     loopMode = 'loop',
     recommendedFps = 10,
@@ -234,10 +246,7 @@ export function registerCustomMotion(params: {
     throw new Error('仅支持上传 .glb、内嵌 .gltf 或 .bvh 格式的 3D 骨骼动作文件。')
   }
 
-  // Strip optional data URL prefix if sent directly from FileReader
-  const rawB64 = fileBase64.includes(',') ? fileBase64.slice(fileBase64.indexOf(',') + 1) : fileBase64
-  const buf = Buffer.from(rawB64, 'base64')
-  if (buf.length === 0) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
     throw new Error('上传的文件内容为空。')
   }
   if (buf.length > MAX_UPLOAD_BYTES) {
@@ -300,6 +309,26 @@ export function registerCustomMotion(params: {
   saveCustomIndex(nextIndex)
 
   return toPublicMeta({ ...newMeta, absPath, format: parsed.format })
+}
+
+export function registerCustomMotion(params: {
+  id?: string
+  labelZh: string
+  filename: string
+  fileBase64: string
+  clipName?: string
+  loopMode?: MotionLoopMode
+  recommendedFps?: number
+  yawOffsetDeg?: number
+  preserveVerticalArc?: boolean
+  promptHint?: string
+  description?: string
+}): MotionClipMeta {
+  const { fileBase64, ...rest } = params
+  // Strip optional data URL prefix if sent directly from FileReader
+  const rawB64 = fileBase64.includes(',') ? fileBase64.slice(fileBase64.indexOf(',') + 1) : fileBase64
+  const buffer = Buffer.from(rawB64, 'base64')
+  return registerCustomMotionFromBuffer({ ...rest, buffer })
 }
 
 export function deleteCustomMotion(id: string): boolean {

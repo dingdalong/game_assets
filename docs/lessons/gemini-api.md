@@ -38,7 +38,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-009 Gemini Omni 1.2 Flash 视频走步必须先将 `1:1` 锚点扩边至 `16:9`，并用速度感知 SSM 窗口抽单周期
 
-直接将 `1:1` 锚点传给 `16:9` 视频模型会导致角色横向拉伸或裁切长武器，而仅靠单帧距离 `D[i][i+P]` 找循环周期会命中正弦对称点（`sin(π-x)===sin(x)`，位置相同但运动方向相反）或半步周期导致回弹卡顿；输入视频前必须先用纯色背景将锚点居中留边扩至 `1280×720`（`padSquareAnchorTo16x9PngBuffer`），抽帧时使用 5 帧速度感知接缝误差并限制完整步态周期下限（`minPeriod >= 34%`），修改后需用合成双腿周期单测与实跑 5 方向 8 帧条验证。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts)
+直接将 `1:1` 锚点传给 `16:9` 视频模型会导致角色横向拉伸或裁切长武器，而仅靠单帧距离 `D[i][i+P]` 找循环周期会命中正弦对称点（`sin(π-x)===sin(x)`，位置相同但运动方向相反）或半步周期导致回弹卡顿；输入视频前必须先用纯色背景将锚点居中留边扩至 `1280×720`（`padSquareAnchorTo16x9PngBuffer`），抽帧时使用 5 帧速度感知接缝误差并限制完整步态周期下限（`minPeriod >= 34%`），修改后需用合成双腿周期单测与实跑 5 方向 8 帧条验证。 [videoActionPipeline.ts](../../server/services/videoActionPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -78,7 +78,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-021 Gemini Omni 动作引导须默认用无材质 OpenPose 防背面素模夺舍，且招式样板仅传单帧并配首帧自检
 
-向 `gemini-omni-1.2-flash` 传入带体积光影的 3D 灰白素模（`clay_mannequin`）作为动作参考时，背面大披风/长袍角色在大幅度攻击转体瞬间暴露出首帧未画的躯干与腿部，模型会直接把灰白素模与关节球贴到角色身上；同时若在多图参考中并排传入 2 张多格横条图（三视图横条 + 多帧攻击横条），第 0 帧偶发会被三视图最左侧的 `S` 正面抢走。全动作参考模板默认统一使用无材质 `OpenPose` 骨架 + `512px` 三视图 + 遮挡显露一致性锁；战斗动作跨向统一特效时仅传 1 张 `512×512` 主方向峰值帧，并在解码后用本地 `evaluateFirstFrameAnchorDrift` 做 \$0 首帧朝向自检与至多 1 次自动纠偏重试，改动后须实机重刷背面 `NW / N / NE` 目检 0 素模与 0 首帧跑偏。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [motionTemplates.ts](../../server/services/motionTemplates.ts)
+向 `gemini-omni-1.2-flash` 传入带体积光影的 3D 灰白素模（`clay_mannequin`）作为动作参考时，背面大披风/长袍角色在大幅度攻击转体瞬间暴露出首帧未画的躯干与腿部，模型会直接把灰白素模与关节球贴到角色身上；同时若在多图参考中并排传入 2 张多格横条图（三视图横条 + 多帧攻击横条），第 0 帧偶发会被三视图最左侧的 `S` 正面抢走。全动作参考模板默认统一使用无材质 `OpenPose` 骨架 + `512px` 三视图 + 遮挡显露一致性锁；战斗动作跨向统一特效时仅传 1 张 `512×512` 主方向峰值帧，并在解码后用本地 `evaluateFirstFrameAnchorDrift` 做 \$0 首帧朝向自检与至多 1 次自动纠偏重试，改动后须实机重刷背面 `NW / N / NE` 目检 0 素模与 0 首帧跑偏。 [videoActionPipeline.ts](../../server/services/videoActionPipeline.ts) · [motionTemplates.ts](../../server/services/motionTemplates.ts)
 
 Verified · Seen: 1× (2026-12-11)
 

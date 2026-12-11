@@ -177,6 +177,14 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
               queryKey: ['workshop', stableScope.gameId, job.target.workshop],
             })
           }
+          if (job.target?.workshop === 'character' || job.kind.startsWith('character.')) {
+            void queryClient.invalidateQueries({
+              queryKey: trpc.character.list.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.character.get.queryKey(),
+            })
+          }
         }
 
         // Notify via Sonner once per job completion event

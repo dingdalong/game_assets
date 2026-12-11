@@ -195,9 +195,9 @@ export function createStyleRouter(): Router {
           const imgs: string[] = Array.isArray(referenceImages) ? [...referenceImages] : []
           const resolvedGameId = bodyGameId || extractGameIdFromRequest(req)
           if (projectId && resolvedGameId && imgs.length === 0 && loadGameProject(resolvedGameId)) {
-            const masterFile = getGameScopedStores(resolvedGameId).characters.resolveProjectAssetFile(
+            const masterFile = getGameScopedStores(resolvedGameId).characters.resolveActiveFile(
               projectId,
-              'master.png'
+              'master'
             )
             if (masterFile && fs.existsSync(masterFile.absPath)) {
               const buf = fs.readFileSync(masterFile.absPath)

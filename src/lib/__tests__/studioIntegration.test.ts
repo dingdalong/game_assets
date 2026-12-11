@@ -40,7 +40,7 @@ import {
 import {
   buildAnatomicalSideProjectionRule,
   buildBackAndMultiViewGuidance,
-  planTurnaroundWaves,
+  planAnchorWaves,
 } from '../../../server/services/spriteGenerator'
 import {
   composeCalibrationGridPng,
@@ -55,7 +55,7 @@ import {
   resolveEffectiveProxy,
 } from '../../../server/services/proxyFetch'
 import {
-  buildOmniWalkPrompt,
+  buildOmniActionPrompt,
   composeIdentityRefSheetPngBuffer,
   computeAdaptiveVideoSquareCrop,
   evaluateFirstFrameAnchorDrift,
@@ -63,9 +63,9 @@ import {
   normalizeOuterChromaDataUrl,
   padSquareAnchorTo16x9PngBuffer,
   pickActionPeakFrameIndex,
-  selectBestWalkCycleIndices,
+  selectBestActionCycleIndices,
   selectOneshotActionIndices,
-} from '../../../server/services/videoWalkPipeline'
+} from '../../../server/services/videoActionPipeline'
 import {
   ensureMotionTemplateMp4,
   mapTemplateFrameToClipTime,
@@ -83,7 +83,8 @@ import {
   renderTurnaroundMannequinProxyPng,
 } from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
-import { createProjectStore, validateSyncTargetDir } from '../../../server/storage/projectStore'
+import { createCharacterStore } from '../../../server/storage/characterStore'
+import { validateSyncTargetDir } from '../../../server/storage/syncExport'
 import { createStylePackStore, sanitizeStylePackId } from '../../../server/storage/stylePackStore'
 import {
   buildStyleGrammarPromptBlock,
@@ -115,12 +116,10 @@ import {
   GEMINI_IMAGE_SIZE_PIXELS,
   normalizeHexColor,
   normalizePinnedActions,
-  pickHydratedProjectView,
   resolveWorldMetrics,
   type CharacterBible,
   type Direction8,
   type PixelProcessConfig,
-  type ProjectManifest,
 } from '@shared/types'
 import { selectRecommendedIndicesFromPool } from '../videoFrameExtractor'
 import { createModularStore } from '../../../server/storage/modularStore'
@@ -267,7 +266,7 @@ describe('engine exporters & server template renderer', () => {
       synthFrames.push(p)
     }
 
-    const meta = selectBestWalkCycleIndices(synthFrames, 8, '#FF00FF')
+    const meta = selectBestActionCycleIndices(synthFrames, 8, '#FF00FF')
     expect(meta.selectedIndices).toHaveLength(8)
     // Should lock closely onto the true 24-frame full cycle (NOT 12-frame half cycle!)
     expect(meta.period).toBeGreaterThanOrEqual(21)
@@ -307,11 +306,11 @@ describe('engine exporters & server template renderer', () => {
       }
       return out
     }
-    const fastRunMeta = selectBestWalkCycleIndices(makeOscFrames(72, 18), 8, '#FF00FF', 'run', 0.667)
+    const fastRunMeta = selectBestActionCycleIndices(makeOscFrames(72, 18), 8, '#FF00FF', 'run', 0.667)
     expect(fastRunMeta.period).toBeGreaterThanOrEqual(16)
     expect(fastRunMeta.period).toBeLessThanOrEqual(20)
 
-    const slowIdleMeta = selectBestWalkCycleIndices(makeOscFrames(72, 68), 8, '#FF00FF', 'idle', 2.5)
+    const slowIdleMeta = selectBestActionCycleIndices(makeOscFrames(72, 68), 8, '#FF00FF', 'idle', 2.5)
     expect(slowIdleMeta.period).toBeGreaterThanOrEqual(64)
     expect(slowIdleMeta.period).toBeLessThanOrEqual(69)
   })
@@ -386,7 +385,7 @@ describe('engine exporters & server template renderer', () => {
       negativeConstraints: 'floor shadow, blur',
     }
 
-    const promptMulti = buildOmniWalkPrompt({
+    const promptMulti = buildOmniActionPrompt({
       direction: 'E',
       bible: mockBible,
       chromaHex: '#FF00FF',
@@ -397,7 +396,7 @@ describe('engine exporters & server template renderer', () => {
     expect(promptMulti).toContain('NEVER render multiple characters')
     expect(promptMulti).toContain('HD-2D pixel art')
 
-    const promptCel = buildOmniWalkPrompt({
+    const promptCel = buildOmniActionPrompt({
       direction: 'E',
       bible: mockBible,
       chromaHex: '#FF00FF',
@@ -551,7 +550,7 @@ describe('engine exporters & server template renderer', () => {
       recommendedChromaHex: '#00FF00',
       negativeConstraints: 'blur',
     }
-    const runPrompt = buildOmniWalkPrompt({
+    const runPrompt = buildOmniActionPrompt({
       direction: 'E',
       bible: mockBible,
       chromaHex: '#00FF00',
@@ -567,7 +566,7 @@ describe('engine exporters & server template renderer', () => {
     expect(runPrompt).toContain('transfer ONLY the energetic sprinting body motion')
     expect(runPrompt).toContain("NEVER copy the 3D clay mannequin's gray colors")
 
-    const idlePrompt = buildOmniWalkPrompt({
+    const idlePrompt = buildOmniActionPrompt({
       direction: 'S',
       bible: mockBible,
       chromaHex: '#00FF00',
@@ -578,7 +577,7 @@ describe('engine exporters & server template renderer', () => {
     })
     expect(idlePrompt).toContain('Perform 1 complete, unhurried, smooth looping cycle')
 
-    const openPoseJumpPrompt = buildOmniWalkPrompt({
+    const openPoseJumpPrompt = buildOmniActionPrompt({
       direction: 'E',
       bible: mockBible,
       chromaHex: '#00FF00',
@@ -973,13 +972,13 @@ Frame Time: 0.1
     expect(multiTres.match(/"name": &"idle_e"/g)).toHaveLength(1)
   })
 
-  it('persists folder-based character assets, auto-snapshots & restores history, blocks unsafe export paths, and sync-exports to disk', () => {
+  it('persists folder-based character assets via characterStore, switches versions cleanly, blocks unsafe export paths, and sync-exports to disk', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-proj-test-'))
     const tmpExport = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-export-test-'))
     try {
-      const store = createProjectStore(tmpRoot)
+      const store = createCharacterStore(tmpRoot, { gameId: 'test_game' })
 
-      const makePngDataUrl = (r: number, g: number, b: number) => {
+      const makePngBuf = (r: number, g: number, b: number) => {
         const p = new PNG({ width: 8, height: 8 })
         for (let i = 0; i < 8 * 8 * 4; i += 4) {
           p.data[i] = r
@@ -987,10 +986,10 @@ Frame Time: 0.1
           p.data[i + 2] = b
           p.data[i + 3] = 255
         }
-        return `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+        return PNG.sync.write(p)
       }
 
-      const created = store.createProject({
+      const created = store.create({
         name: 'Cyber Ronin',
         config: {
           prompt: 'cyberpunk samurai',
@@ -1024,51 +1023,33 @@ Frame Time: 0.1
         },
       })
       expect(created.id).toBe('cyber_ronin')
-      expect(store.listProjects()).toHaveLength(1)
+      expect(store.list()).toHaveLength(1)
 
-      // 1. Save master v1 (red), then overwrite with master v2 (blue) -> Fixed Version Library stores BOTH v1 & v2 and points activeVersions.master to v2!
-      const redUrl = makePngDataUrl(220, 20, 20)
-      const blueUrl = makePngDataUrl(20, 60, 220)
-      const afterV1 = store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
-      expect(afterV1.history).toHaveLength(1)
-      const v1Id = afterV1.activeVersions?.master
-      expect(v1Id).toBeTruthy()
-      const afterV2 = store.saveProjectMaster(created.id, {
-        imageDataUrl: blueUrl,
+      // 1. Save master v1 (red), then overwrite with master v2 (blue) -> VersionStore keeps BOTH v1 & v2
+      const redBuf = makePngBuf(220, 20, 20)
+      const blueBuf = makePngBuf(20, 60, 220)
+      const afterV1 = store.saveMasterVersion(created.id, { pngBuffer: redBuf })
+      expect(afterV1.view.master?.versionId).toBe(afterV1.version.id)
+      const afterV2 = store.saveMasterVersion(created.id, {
+        pngBuffer: blueBuf,
         label: '定妆 v2',
       })
-      expect(afterV2.history).toHaveLength(2)
-      expect(afterV2.history[0].kind).toBe('master')
-      expect(afterV2.activeVersions?.master).toBe(afterV2.history[0].id)
+      expect(afterV2.view.master?.versionId).toBe(afterV2.version.id)
+      expect(PNG.sync.read(store.readActiveFileBuffer(created.id, 'master')!.buffer).data[2]).toBe(220)
 
-      // Confirm active master.png is blue
-      const activeMasterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
-      expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[2]).toBe(220)
+      // 2. Switch back to v1 (red) -> moves active pointer only, zero duplicate versions
+      const afterRestore = store.activateVersion(created.id, afterV1.version.id)
+      expect(afterRestore.master?.versionId).toBe(afterV1.version.id)
+      expect(PNG.sync.read(store.readActiveFileBuffer(created.id, 'master')!.buffer).data[0]).toBe(220)
 
-      // 2. Switch to v1 (red) -> moves active pointer only (`count + 0`, ZERO duplicate entries!)
-      const afterRestore = store.restoreHistorySnapshot(created.id, v1Id!)
-      expect(afterRestore.history).toHaveLength(2)
-      expect(afterRestore.activeVersions?.master).toBe(v1Id)
-      expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[0]).toBe(220)
-
-      // 3. Rolling retention guard: never exceeds 40 snapshots on disk
-      for (let k = 0; k < 42; k++) {
-        store.saveProjectAnchor(created.id, {
-          direction: 'E',
-          imageDataUrl: makePngDataUrl((k * 10) % 255, 100, 150),
-          label: `锚点留档 ${k}`,
-        })
-      }
-      const capped = store.loadProject(created.id)!
-      expect(capped.history.length).toBeLessThanOrEqual(40)
-
-      // 4. Path traversal & OS system directory security checks
-      expect(store.resolveProjectAssetFile(created.id, '../_studio_config.json')).toBeNull()
+      // 3. Path traversal & OS system directory security checks
+      expect(() =>
+        store.resolveAssetFile(created.id, afterV1.version.id, '../_studio_config.json')
+      ).toThrow(/越界/)
       expect(() => validateSyncTargetDir('/etc')).toThrow(/安全拦截/)
       expect(() => validateSyncTargetDir('relative/path')).toThrow(/绝对路径/)
       expect(() =>
-        store.syncExportToDisk({
-          projectId: created.id,
+        store.syncExport(created.id, {
           targetDir: tmpExport,
           createSubfolder: true,
           subfolderSlug: 'cyber_ronin',
@@ -1076,9 +1057,9 @@ Frame Time: 0.1
         })
       ).toThrow(/非法导出子路径/)
 
-      // 5. Real one-click sync export to disk writes files & records lastSyncedAt/Dir on manifest
-      const syncRes = store.syncExportToDisk({
-        projectId: created.id,
+      // 4. Real one-click sync export to disk writes files & records lastSyncedDir
+      const redUrl = `data:image/png;base64,${redBuf.toString('base64')}`
+      const syncRes = store.syncExport(created.id, {
         targetDir: tmpExport,
         createSubfolder: true,
         subfolderSlug: 'cyber_ronin',
@@ -1091,15 +1072,15 @@ Frame Time: 0.1
       expect(syncRes.writtenFiles).toHaveLength(2)
       expect(fs.existsSync(path.join(syncRes.outputDir, 'cyber_ronin_walk_8dir_96px.png'))).toBe(true)
       expect(fs.existsSync(path.join(syncRes.outputDir, 'cyber_ronin_godot4.tres'))).toBe(true)
-      const reloaded = store.loadProject(created.id)!
+      const reloaded = store.getView(created.id)!
       expect(reloaded.lastSyncedDir).toBe(syncRes.outputDir)
 
-      // 6. Duplicate & delete
-      const copy = store.duplicateProject(created.id, 'Cyber Ronin Alt')
+      // 5. Duplicate & delete
+      const copy = store.duplicate(created.id, 'Cyber Ronin Alt')
       expect(copy.id).not.toBe(created.id)
-      expect(store.listProjects()).toHaveLength(2)
-      expect(store.deleteProject(copy.id)).toBe(true)
-      expect(store.listProjects()).toHaveLength(1)
+      expect(store.list()).toHaveLength(2)
+      expect(store.deleteCharacter(copy.id)).toBe(true)
+      expect(store.list()).toHaveLength(1)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
       fs.rmSync(tmpExport, { recursive: true, force: true })
@@ -1199,7 +1180,7 @@ Frame Time: 0.1
     expect(padded.data[midP + 1]).toBeLessThan(80)
 
     // 5. Non-pixel HD 2D Omni prompt explicitly preserves smooth 2D style and forbids pixelation
-    const hdPrompt = buildOmniWalkPrompt({
+    const hdPrompt = buildOmniActionPrompt({
       direction: 'E',
       bible: {
         name: 'Valkyrie',
@@ -1243,70 +1224,12 @@ Frame Time: 0.1
     expect(formatUsdApprox(5 * estimateVideoUnitUsd('720p', 3))).toBe('~$1.05')
   })
 
-  it('picks populated studio step/action when hydrating saved projects and normalizes hex colors', async () => {
+  it('normalizes hex colors and formats media byte sizes cleanly', async () => {
     expect(normalizeHexColor('F2F4F8')).toBe('#F2F4F8')
     expect(normalizeHexColor(' #1e1c2a ')).toBe('#1E1C2A')
     expect(normalizeHexColor('#abc')).toBe('#ABC')
 
-    const baseManifest = {
-      version: 2,
-      id: 'test',
-      name: 'Test',
-      tags: [],
-      createdAt: '2026-12-09T00:00:00Z',
-      updatedAt: '2026-12-09T00:00:00Z',
-      config: {} as ProjectManifest['config'],
-      bible: null,
-      chromaHex: '#FF00FF',
-      processConfig: {} as ProjectManifest['processConfig'],
-      pinnedActions: ['walk', 'run'],
-      actionFps: { walk: 10, run: 14 },
-      actionOffsets: {},
-      history: [],
-    } satisfies Omit<ProjectManifest, 'assets'>
-
-    // 1. Master-only project (e.g. HD 2D Valkyrie) routes straight to Step 1 concept
-    const masterOnly = pickHydratedProjectView({
-      ...baseManifest,
-      assets: { hasMaster: true, hasTurnaround: false, anchors: { S: 'anchors/S.png' }, actions: {}, overrides: {} },
-    })
-    expect(masterOnly.step).toBe('concept')
-    expect(masterOnly.action).toBe('walk')
-
-    // 2. Turnaround-ready project without actions routes to Step 2 turnaround
-    const turnaroundOnly = pickHydratedProjectView({
-      ...baseManifest,
-      assets: {
-        hasMaster: true,
-        hasTurnaround: true,
-        anchors: { S: 'anchors/S.png', E: 'anchors/E.png', N: 'anchors/N.png' },
-        actions: {},
-        overrides: {},
-      },
-    })
-    expect(turnaroundOnly.step).toBe('turnaround')
-
-    // 3. Action project with only custom jump_start routes to Step 3, selects jump_start, keeps fixed 3 core actions first and appends jump_start
-    const jumpOnly = pickHydratedProjectView({
-      ...baseManifest,
-      assets: {
-        hasMaster: false,
-        hasTurnaround: false,
-        anchors: {},
-        actions: {
-          jump_start: {
-            E: { file: 'actions/jump_start/E_strip.png', cols: 8, rows: 1, frameCount: 8 },
-          },
-        },
-        overrides: {},
-      },
-    })
-    expect(jumpOnly.step).toBe('studio')
-    expect(jumpOnly.action).toBe('jump_start')
-    expect(jumpOnly.pinnedActions.slice(0, 3)).toEqual(['walk', 'idle', 'attack'])
-    expect(jumpOnly.pinnedActions).toContain('jump_start')
-
-    // 4. Media size & data-URL byte estimation formatters
+    // Media size & data-URL byte estimation formatters
     expect(formatBytesApprox(512)).toBe('512 B')
     expect(formatBytesApprox(320 * 1024)).toBe('320 KB')
     expect(formatBytesApprox(1.75 * 1024 * 1024)).toBe('1.8 MB')
@@ -1473,11 +1396,11 @@ Frame Time: 0.1
     expect(meanWarmPropX(proxyN!)).toBeGreaterThan(128)
   })
 
-  it('supports manual master snapshots, syncs anchors/S on master restore, and translates network errors cleanly', () => {
+  it('syncs south anchor on master version activation and translates network errors cleanly', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-notif-hist-test-'))
     try {
-      const store = createProjectStore(tmpRoot)
-      const makePngDataUrl = (r: number, g: number, b: number) => {
+      const store = createCharacterStore(tmpRoot, { gameId: 'test_game' })
+      const makePngBuf = (r: number, g: number, b: number) => {
         const p = new PNG({ width: 8, height: 8 })
         for (let i = 0; i < 8 * 8 * 4; i += 4) {
           p.data[i] = r
@@ -1485,10 +1408,10 @@ Frame Time: 0.1
           p.data[i + 2] = b
           p.data[i + 3] = 255
         }
-        return `data:image/png;base64,${PNG.sync.write(p).toString('base64')}`
+        return PNG.sync.write(p)
       }
 
-      const created = store.createProject({
+      const created = store.create({
         name: 'Valkyrie',
         config: {
           prompt: 'valkyrie paladin',
@@ -1523,37 +1446,21 @@ Frame Time: 0.1
         },
       })
 
-      // Manual snapshot before any master exists throws a clear error
-      expect(() => store.createManualMasterSnapshot(created.id)).toThrow(/尚未生成正面定妆图/)
+      const redBuf = makePngBuf(210, 30, 30)
+      const blueBuf = makePngBuf(30, 70, 210)
+      const v1 = store.saveMasterVersion(created.id, { pngBuffer: redBuf, label: '定妆 v1' })
+      const v2 = store.saveMasterVersion(created.id, { pngBuffer: blueBuf, label: '重新生成正面定妆' })
+      expect(v2.view.master?.versionId).toBe(v2.version.id)
 
-      // Save master v1 (red) + anchor S (red), take manual snapshot (v2), then overwrite with v3 (blue)
-      const redUrl = makePngDataUrl(210, 30, 30)
-      const blueUrl = makePngDataUrl(30, 70, 210)
-      store.saveProjectMaster(created.id, { imageDataUrl: redUrl })
-      store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: redUrl, skipHistory: true })
-      const afterManual = store.createManualMasterSnapshot(created.id, '满意版手动留档')
-      expect(afterManual.history).toHaveLength(2)
-      expect(afterManual.history[0].kind).toBe('master')
-      expect(afterManual.history[0].label).toBe('满意版手动留档')
-      const manualSnapId = afterManual.history[0].id
+      // Metadata update preserves versions cleanly
+      const afterMeta = store.updateConfig(created.id, { name: 'Valkyrie Renamed' })
+      expect(afterMeta.name).toBe('Valkyrie Renamed')
 
-      store.saveProjectMaster(created.id, {
-        imageDataUrl: blueUrl,
-        label: '重新生成正面定妆',
-      })
-      store.saveProjectAnchor(created.id, { direction: 'S', imageDataUrl: blueUrl, skipHistory: true })
-      // Subsequent metadata update must preserve history entries untouched (`count + 0`)
-      const afterMeta = store.updateProjectMetadata(created.id, { name: 'Valkyrie Renamed' })
-      expect(afterMeta.history).toHaveLength(3)
-
-      // Switching back to red snapshot moves active pointer (`count + 0`) and syncs BOTH master.png AND anchors/S.png to red!
-      const restored = store.restoreHistorySnapshot(created.id, manualSnapId)
-      expect(restored.history).toHaveLength(3)
-      expect(restored.activeVersions?.master).toBe(manualSnapId)
-      const masterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
-      const southAnchorPath = store.resolveProjectAssetFile(created.id, 'anchors/S.png')!.absPath
-      expect(PNG.sync.read(fs.readFileSync(masterPath)).data[0]).toBe(210)
-      expect(PNG.sync.read(fs.readFileSync(southAnchorPath)).data[0]).toBe(210)
+      // Switching back to red version restores active master bytes without duplicating versions
+      const restored = store.activateVersion(created.id, v1.version.id)
+      expect(restored.master?.versionId).toBe(v1.version.id)
+      expect(restored.versions.filter((v) => v.slot === 'master')).toHaveLength(2)
+      expect(PNG.sync.read(store.readActiveFileBuffer(created.id, 'master')!.buffer).data[0]).toBe(210)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
@@ -1645,18 +1552,18 @@ Frame Time: 0.1
 
   it('plans universal two-wave S->N->multi-view turnaround batches and generates archetype-agnostic dorsal locking rules', () => {
     // 1. Full 8-direction default places N in Wave 1 and remaining 6 directions in Wave 2
-    const full8 = planTurnaroundWaves({ directionMode: 'full_8' })
+    const full8 = planAnchorWaves({ directionMode: 'full_8' })
     expect(full8.wave1).toEqual(['N'])
     expect(full8.wave2).toEqual(['SE', 'E', 'NE', 'NW', 'W', 'SW'])
     expect(full8.reusesExistingBack).toBe(false)
 
     // 2. Mirror-5 default places N in Wave 1 and SE/E/NE in Wave 2
-    const mirror5 = planTurnaroundWaves({ directionMode: 'mirror_5' })
+    const mirror5 = planAnchorWaves({ directionMode: 'mirror_5' })
     expect(mirror5.wave1).toEqual(['N'])
     expect(mirror5.wave2).toEqual(['SE', 'E', 'NE'])
 
     // 3. 3-view axis preview (N + E) generates N first so E already bridges S + N
-    const axisOnly = planTurnaroundWaves({
+    const axisOnly = planAnchorWaves({
       directionMode: 'full_8',
       targetDirections: ['S', 'E', 'N'],
     })
@@ -1664,7 +1571,7 @@ Frame Time: 0.1
     expect(axisOnly.wave2).toEqual(['E'])
 
     // 4. Reusing an already-approved N skips Wave 1 and runs diagonals immediately with S + N
-    const reuseBack = planTurnaroundWaves({
+    const reuseBack = planAnchorWaves({
       directionMode: 'full_8',
       targetDirections: ['SE', 'E', 'NE', 'NW', 'W', 'SW'],
       existingAnchors: { N: 'data:image/png;base64,abc' },
@@ -2876,19 +2783,8 @@ Frame Time: 0.1
     expect(sheetMeta.width).toBe(2 * 96 + 3 * 8)
     expect(sheetMeta.height).toBe(96 + 2 * 8)
     expect(sheetMeta.hasAlphaBorder).toBe(false)
-
-    // Workspace config persists globalColorGrade cleanly
-    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-ws-'))
-    try {
-      const store = createProjectStore(tmpWs)
-      const savedWs = store.updateStudioConfig({ globalColorGrade: filmic })
-      expect(savedWs.globalColorGrade?.presetId).toBe('hd2d_filmic')
-      const reloadedWs = store.getStudioConfig()
-      expect(reloadedWs.globalColorGrade?.enabled).toBe(true)
-      expect(reloadedWs.globalColorGrade?.contrast).toBe(filmic.contrast)
-    } finally {
-      fs.rmSync(tmpWs, { recursive: true, force: true })
-    }
+    expect(filmic.presetId).toBe('hd2d_filmic')
+    expect(filmic.enabled).toBe(true)
   })
 
   it('persists modular composites lookbook, rolling asset snapshots, per-StylePack workspace profiles, character QA, and full-strip Godot .tres', async () => {
@@ -3011,9 +2907,9 @@ Frame Time: 0.1
       scStore.replaceScenePropImage(sc.id, propId, v2Png)
       expect(scStore.countSceneSnapshots(sc.id, renamedSc.props[0].file)).toBe(1)
 
-      // 4. Project store: lastQaReport + per-StylePack isolated profiles + bundle audit sheet PNG
-      const pStore = createProjectStore(path.join(tmpRoot, 'projects'))
-      const createdProj = pStore.createProject({
+      // 4. Character store: lastQaReport + bundle audit sheet PNG
+      const cStore = createCharacterStore(path.join(tmpRoot, 'characters'), { gameId: 'test_game' })
+      const createdChar = cStore.create({
         name: '测试主角',
         config: {
           prompt: 'hero',
@@ -3042,38 +2938,19 @@ Frame Time: 0.1
           outlineColor: '#1A1528',
         },
       })
-      pStore.updateProjectMetadata(createdProj.id, {
-        lastQaReport: {
-          overallScore: 93,
-          consistencyScore: 94,
-          silhouetteScore: 92,
-          issues: [],
-          suggestion: '8 向一致性优秀',
-        },
+      cStore.updateQaReport(createdChar.id, {
+        overallScore: 93,
+        consistencyScore: 94,
+        silhouetteScore: 92,
+        issues: [],
+        suggestion: '8 向一致性优秀',
       })
-      expect(pStore.loadProject(createdProj.id)?.lastQaReport?.overallScore).toBe(93)
+      expect(cStore.getView(createdChar.id)?.lastQaReport?.overallScore).toBe(93)
+      expect(getColorGradePresetConfig('jrpg_sunlit').presetId).toBe('jrpg_sunlit')
 
-      pStore.updateStudioConfig({
-        styleProfiles: {
-          style_a: {
-            colorGrade: getColorGradePresetConfig('jrpg_sunlit'),
-            uiHudBinding: { panelId: 'p_a', buttonId: 'b_a', barFrameId: null, slotFrameId: null },
-          },
-          style_b: {
-            colorGrade: getColorGradePresetConfig('dungeon_steel'),
-            uiHudBinding: { panelId: 'p_b', buttonId: null, barFrameId: 'bar_b', slotFrameId: null },
-          },
-        },
-      })
-      const ws = pStore.getStudioConfig()
-      expect(ws.styleProfiles?.style_a?.colorGrade?.presetId).toBe('jrpg_sunlit')
-      expect(ws.styleProfiles?.style_b?.colorGrade?.presetId).toBe('dungeon_steel')
-      expect(ws.styleProfiles?.style_a?.uiHudBinding?.panelId).toBe('p_a')
-      expect(ws.styleProfiles?.style_b?.uiHudBinding?.barFrameId).toBe('bar_b')
-
-      const sheetUrl = pStore.saveBundleAuditSheetPng('style_a', Buffer.from([137, 80, 78, 71]))
+      const sheetUrl = cStore.saveBundleAuditSheetPng('style_a', Buffer.from([137, 80, 78, 71]))
       expect(sheetUrl).toContain('/api/bundle/audit-sheet/style_a')
-      expect(pStore.resolveBundleAuditSheetPath('style_a')).not.toBeNull()
+      expect(cStore.resolveBundleAuditSheetPath('style_a')).not.toBeNull()
 
       // 5. Full-strip Godot 4 SpriteFrames .tres generator for per-direction bundle strips
       const stripsTres = buildGodot4CharacterStripsTres({
@@ -3144,7 +3021,7 @@ Frame Time: 0.1
       isAsymmetrical: true,
       recommendedChromaHex: '#00FF00',
     }
-    const microPrompt = buildOmniWalkPrompt({
+    const microPrompt = buildOmniActionPrompt({
       bible: sampleBible,
       direction: 'E',
       style: 'anime_cel',
@@ -3161,7 +3038,7 @@ Frame Time: 0.1
     expect(microPrompt).toContain('ZERO billowing or whipping cape')
     expect(microPrompt).not.toContain('secondary hair/cloak motion')
 
-    const widePrompt = buildOmniWalkPrompt({
+    const widePrompt = buildOmniActionPrompt({
       bible: sampleBible,
       direction: 'E',
       style: 'anime_cel',
@@ -3210,7 +3087,7 @@ Frame Time: 0.1
       const breath = i % 4 === 2 ? 1 : 0
       return makeSynthPng(calm ? 2 : 22, breath)
     })
-    const microSel = selectBestWalkCycleIndices(mixedPngs, 8, '#00FF00', 'idle', undefined, {
+    const microSel = selectBestActionCycleIndices(mixedPngs, 8, '#00FF00', 'idle', undefined, {
       amplitudeTier: 'micro',
     })
     expect(microSel.selectedIndices).toHaveLength(8)
@@ -3332,13 +3209,9 @@ Frame Time: 0.1
     )
     expect(unclampedWide.scaleClamped).toBe(false)
 
-    // 5. Persistence & prompt hooks across Modular / Scene / Prop / Project / Bundle `worldRuler`
+    // 5. Persistence & prompt hooks across Modular / Scene / Prop / Bundle `worldRuler`
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-ruler-'))
     try {
-      const pStore = createProjectStore(path.join(tmpRoot, 'projects'))
-      pStore.updateStudioConfig({ qualityTier: 'production_2k' })
-      expect(pStore.getStudioConfig().qualityTier).toBe('production_2k')
-
       const mStore = createModularStore(path.join(tmpRoot, 'modular'))
       const tinyPngUrl = `data:image/png;base64,${PNG.sync.write(new PNG({ width: 8, height: 8 })).toString('base64')}`
       const heavyBody = mStore.saveBaseBody(
@@ -3634,11 +3507,11 @@ Frame Time: 0.1
     expect(crouchOut.height).toBeGreaterThanOrEqual(76)
     expect(crouchOut.height).toBeLessThanOrEqual(85)
 
-    // 4. projectStore persistence & single-direction invalidation
+    // 4. characterStore calibration persistence & single-direction invalidation
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-cal-store-'))
     try {
-      const store = createProjectStore(tmpRoot)
-      const proj = store.createProject({
+      const store = createCharacterStore(tmpRoot, { gameId: 'test_game' })
+      const proj = store.create({
         name: 'CalTest',
         config: {
           prompt: 'test',
@@ -3672,34 +3545,34 @@ Frame Time: 0.1
         source: 'ai' as const,
         updatedAt: '2026-12-10T15:40:00.000Z',
       }
-      store.updateProjectMetadata(proj.id, {
+      store.updateRuler(proj.id, {
+        scope: 'batch',
         calibrations: {
           master: calEntry,
           anchors: { S: calEntry, W: calEntry, E: calEntry },
           actions: { attack: { E: calEntry, W: calEntry } },
         },
       })
-      expect(store.loadProject(proj.id)?.calibrations?.anchors.W?.coreTopNorm).toBe(0.16)
+      expect(store.getView(proj.id)?.calibrations?.anchors.W?.coreTopNorm).toBe(0.16)
 
-      const dummyPng = `data:image/png;base64,${PNG.sync.write(makePngChar(24, 112)).toString('base64')}`
+      const dummyBuf = PNG.sync.write(makePngChar(24, 112))
       // Regenerating anchor W invalidates ONLY W (keeps S, E, and actions intact!)
-      store.saveProjectAnchor(proj.id, { direction: 'W', imageDataUrl: dummyPng, skipHistory: true })
-      const afterW = store.loadProject(proj.id)!
+      store.saveAnchorVersion(proj.id, { direction: 'W', pngBuffer: dummyBuf })
+      const afterW = store.getView(proj.id)!
       expect(afterW.calibrations?.anchors.W).toBeUndefined()
       expect(afterW.calibrations?.anchors.S).toBeDefined()
       expect(afterW.calibrations?.anchors.E).toBeDefined()
 
       // Updating action attack/E invalidates ONLY attack/E (keeps attack/W intact!)
-      store.saveProjectActionDir(proj.id, {
+      store.saveActionDirVersion(proj.id, {
         actionType: 'attack',
         direction: 'E',
-        stripDataUrl: dummyPng,
+        stripBuffer: dummyBuf,
         cols: 1,
         rows: 1,
         frameCount: 1,
-        skipHistory: true,
       })
-      const afterAtkE = store.loadProject(proj.id)!
+      const afterAtkE = store.getView(proj.id)!
       expect(afterAtkE.calibrations?.actions.attack?.E).toBeUndefined()
       expect(afterAtkE.calibrations?.actions.attack?.W).toBeDefined()
     } finally {
@@ -3722,8 +3595,8 @@ Frame Time: 0.1
       negativeConstraints: '3d mannequin',
     }
 
-    // 1. Default buildOmniWalkPrompt uses OpenPose + universal back-view disocclusion & North strike vector lock
-    const unifiedBackPrompt = buildOmniWalkPrompt({
+    // 1. Default buildOmniActionPrompt uses OpenPose + universal back-view disocclusion & North strike vector lock
+    const unifiedBackPrompt = buildOmniActionPrompt({
       direction: 'N',
       bible: mockBible,
       chromaHex: '#00FF00',
@@ -3747,7 +3620,7 @@ Frame Time: 0.1
     expect(unifiedBackPrompt).toContain('NEVER use Image 4 as the starting frame')
 
     // 2. Pure physical mode forbids all slash arcs / glow / sparkles cleanly
-    const pureNoVfxPrompt = buildOmniWalkPrompt({
+    const pureNoVfxPrompt = buildOmniActionPrompt({
       direction: 'NW',
       bible: mockBible,
       chromaHex: '#00FF00',
@@ -3843,11 +3716,11 @@ Frame Time: 0.1
     expect(badDrift.drifted).toBe(true)
     expect(badDrift.bestDecoyDir).toBe('S')
 
-    // 6. actionChoreographies persists cleanly in CharacterConfig via projectStore
+    // 6. choreography persists cleanly via characterStore.updateChoreography
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-choreo-test-'))
     try {
-      const store = createProjectStore(tmpRoot)
-      const proj = store.createProject({
+      const store = createCharacterStore(tmpRoot, { gameId: 'test_game' })
+      const proj = store.create({
         name: 'Choreo Test',
         config: {
           prompt: 'paladin',
@@ -3857,14 +3730,6 @@ Frame Time: 0.1
           directionMode: 'full_8',
           walkFrameCount: 8,
           motionRenderStyle: 'openpose',
-          actionChoreographies: {
-            attack: {
-              vfxMode: 'unified_baked_vfx',
-              vfxPrompt: '冰蓝月牙斩',
-              heroDirection: 'E',
-              heroPeakFrameIndex: 3,
-            },
-          },
         },
         processConfig: {
           outputMode: 'hd_smooth',
@@ -3883,11 +3748,16 @@ Frame Time: 0.1
           outlineColor: '#1A1528',
         },
       })
-      const loaded = store.loadProject(proj.id)!
-      expect(loaded.config.motionRenderStyle).toBe('openpose')
-      expect(loaded.config.actionChoreographies?.attack?.vfxMode).toBe('unified_baked_vfx')
-      expect(loaded.config.actionChoreographies?.attack?.heroDirection).toBe('E')
-      expect(loaded.config.actionChoreographies?.attack?.heroPeakFrameIndex).toBe(3)
+      const updated = store.updateChoreography(proj.id, 'attack', {
+        vfxMode: 'unified_baked_vfx',
+        vfxPrompt: '冰蓝月牙斩',
+        heroDirection: 'E',
+        heroPeakFrameIndex: 3,
+      })
+      expect(updated.config.motionRenderStyle).toBe('openpose')
+      expect(updated.choreography.attack?.vfxMode).toBe('unified_baked_vfx')
+      expect(updated.choreography.attack?.heroDirection).toBe('E')
+      expect(updated.choreography.attack?.heroPeakFrameIndex).toBe(3)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }

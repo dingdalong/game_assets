@@ -14,7 +14,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-005 非正方形精灵总表 `<canvas>` 预览禁止混用固定 `width` 与 `max-h`
 
-给 8×4 / 8×6 / 8×8 精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 3 步动画工坊核对总表渲染宽高比与原始像素比一致。 [AnimationStudioStage.tsx](../../src/components/AnimationStudioStage.tsx)
+给 8×4 / 8×6 / 8×8 精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 3 步动画工坊核对总表渲染宽高比与原始像素比一致。 [CharacterExportTab.tsx](../../src/workshops/character/inspector/CharacterExportTab.tsx)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -22,7 +22,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-007 去背必须做多轮前沿紫边剥离，且内嵌孔清理需设高色差门槛保护内部宝石
 
-暗色描边与 `#FF00FF` 洋红背景抗锯齿混合会产生深紫边缘块（如 `#6F257E`/`#870E95`），单纯靠 RGB 距离泛洪去不掉；但若直接放宽内部色偏阈值又会误挖角色胸甲内受保护的紫/粉色宝石（如 `#CC44AA`）。去背应结合带 `|R-B|` 绯红保护的多轮前沿剥离，以及仅针对高色键纯度微孔的内嵌清理门槛（`d <= tol * 0.95 || (d <= max(95, tol * 1.5) && excess >= 145)`），修改后必须同时通过受保护内嵌宝石测试与实图 48 色紫边零残留校验。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+暗色描边与 `#FF00FF` 洋红背景抗锯齿混合会产生深紫边缘块（如 `#6F257E`/`#870E95`），单纯靠 RGB 距离泛洪去不掉；但若直接放宽内部色偏阈值又会误挖角色胸甲内受保护的紫/粉色宝石（如 `#CC44AA`）。去背应结合带 `|R-B|` 绯红保护的多轮前沿剥离，以及仅针对高色键纯度微孔的内嵌清理门槛（`d <= tol * 0.95 || (d <= max(95, tol * 1.5) && excess >= 145)`），修改后必须同时通过受保护内嵌宝石测试与实图 48 色紫边零残留校验。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -30,7 +30,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-008 跨方向身高对齐须按方向组归一化「头顶到脚底」核心身高，避开长武器干扰
 
-全方向共用同一缩放系数且按全图总包围盒测高时，高举的长枪/法杖会把人物拉矮，且各方向 AI 原生 ±10% 的比例漂移会被原样保留；应使用 `measureCoreBodySpan` 按水平行宽阈值跳过细长武器尖端（顶部 `>= 25%`、底部 `>= 7%` 兼顾高抬膝单脚落地与约 3% 细枪尾），并在 `processSpriteBatch(..., groupIds)` 中按方向组中位核心身高独立缩放，同时预留武器顶部余量防止裁切，改动后需校验 5 方向核心身高差在 ±2px 内。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
+全方向共用同一缩放系数且按全图总包围盒测高时，高举的长枪/法杖会把人物拉矮，且各方向 AI 原生 ±10% 的比例漂移会被原样保留；应使用 `measureCoreBodySpan` 按水平行宽阈值跳过细长武器尖端（顶部 `>= 25%`、底部 `>= 7%` 兼顾高抬膝单脚落地与约 3% 细枪尾），并在 `processSpriteBatch(..., groupIds)` 中按方向组中位核心身高独立缩放，同时预留武器顶部余量防止裁切，改动后需校验 5 方向核心身高差在 ±2px 内。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -38,7 +38,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-010 转向锚点色键浅色漂移（`#FF00FF` → 浅粉 / `#00FF00` → 浅薄荷绿）须先归一化底色并支持均匀边界泛洪
 
-Gemini 生成锚点图（尤其 `hd_cel` 或单向重绘）偶发底色漂浅（如 `#FF00FF` 飘成 `#FF8AF7`/`#FF9BF8`，或 `#00FF00` 飘成 `#D0FAD9` 浅薄荷绿）；若直接把漂浅锚点贴进纯色 16:9 画布喂给 Omni，视频全程会保留一块双色内框导致标准容差去背残留大片底色。应在 `generateSingleDirectionAnchor`、`padSquareAnchorTo16x9PngBuffer` 与 `composeIdentityRefSheetPngBuffer` 拼接前先执行 `normalizeOuterChromaToSolid`（结合外框均匀度 `>= 72%` 与同色系色差 `>= 18`）统一归回纯色键，并在 `removeChromaBackground` 中同步支持均匀同色系浅漂移边界泛洪，改动后需通过浅粉/浅绿漂移归一化与双色框去背单测。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+Gemini 生成锚点图（尤其 `hd_cel` 或单向重绘）偶发底色漂浅（如 `#FF00FF` 飘成 `#FF8AF7`/`#FF9BF8`，或 `#00FF00` 飘成 `#D0FAD9` 浅薄荷绿）；若直接把漂浅锚点贴进纯色 16:9 画布喂给 Omni，视频全程会保留一块双色内框导致标准容差去背残留大片底色。应在 `generateSingleDirectionAnchor`、`padSquareAnchorTo16x9PngBuffer` 与 `composeIdentityRefSheetPngBuffer` 拼接前先执行 `normalizeOuterChromaToSolid`（结合外框均匀度 `>= 72%` 与同色系色差 `>= 18`）统一归回纯色键，并在 `removeChromaBackground` 中同步支持均匀同色系浅漂移边界泛洪，改动后需通过浅粉/浅绿漂移归一化与双色框去背单测。 [videoActionPipeline.ts](../../server/services/videoActionPipeline.ts) · [pixelCore.ts](../../shared/pixelCore.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -66,7 +66,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-016 同组固定机位视频序列严禁逐帧按各自 `totalBBox` 居中对齐，须锁定组级连续相机坐标 `(anchorSrcX, anchorSrcY, scale)`
 
-即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线 `groupGroundMaxY`（仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线 `groupGroundMaxY`（仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -74,7 +74,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-018 16:9 视频抽帧严禁硬切中央 1:1 正方形裁掉宽武器/刀光，且 `measureCoreBodySpan` 须用 P55 行宽防水平挥砍误放大人物
 
-Omni 1.2 Flash 返回的 `16:9` 视频（`1280×720`）中，长枪突刺或宽幅弯月刀光常伸出中央 `720×720` 方框外（左右各有近 `200px` 完整绿幕余量）；若后端 `decodeVideoToSquareFrames` 或前端 `videoFrameExtractor.ts` 硬做 `crop=ih:ih:(iw-ih)/2:0`，会直接一刀切掉枪尖与刀光（且后端 `stitchPngFramesHorizontal` 若未跟进 `768px` 会二次邻近缩糊）。同时，在水平宽武器/刀光帧上，单个峰值行的 `maxRowWidth` 会暴涨至躯干宽的 3 倍以上，导致 `measureCoreBodySpan` 的 `headThr = maxRowWidth * 0.25` 高于角色头宽、跳过整个头部并把人物高度误放大 +33%。正确做法：前后端视频抽帧均先快探全片前景水平跨度，超出中央方框时自动扩宽对称方框至全宽并用首帧四角实采绿幕色上下补齐成 `768×768` 正方形（`stitchPngFramesHorizontal` 同步保持 `768px`），`measureCoreBodySpan` 改用非零行宽第 55 百分位（P55）作为稳健躯干参考宽，宽幅动作提供 `1× / 1.5× / 2×` 画布（攻击默认 `1.5×`，导出元数据 Godot `.tres` / Atlas JSON 按单动作真实 `frameSize` 写入），改动后需通过宽武器 16:9 自适应抽帧与 `2×` 锁高单测并在真机 `$0` 重抽现有 MP4 验证无裁切。 [videoWalkPipeline.ts](../../server/services/videoWalkPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts) · [pixelCore.ts](../../src/lib/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+Omni 1.2 Flash 返回的 `16:9` 视频（`1280×720`）中，长枪突刺或宽幅弯月刀光常伸出中央 `720×720` 方框外（左右各有近 `200px` 完整绿幕余量）；若后端 `decodeVideoToSquareFrames` 或前端 `videoFrameExtractor.ts` 硬做 `crop=ih:ih:(iw-ih)/2:0`，会直接一刀切掉枪尖与刀光（且后端 `stitchPngFramesHorizontal` 若未跟进 `768px` 会二次邻近缩糊）。同时，在水平宽武器/刀光帧上，单个峰值行的 `maxRowWidth` 会暴涨至躯干宽的 3 倍以上，导致 `measureCoreBodySpan` 的 `headThr = maxRowWidth * 0.25` 高于角色头宽、跳过整个头部并把人物高度误放大 +33%。正确做法：前后端视频抽帧均先快探全片前景水平跨度，超出中央方框时自动扩宽对称方框至全宽并用首帧四角实采绿幕色上下补齐成 `768×768` 正方形（`stitchPngFramesHorizontal` 同步保持 `768px`），`measureCoreBodySpan` 改用非零行宽第 55 百分位（P55）作为稳健躯干参考宽，宽幅动作提供 `1× / 1.5× / 2×` 画布（攻击默认 `1.5×`，导出元数据 Godot `.tres` / Atlas JSON 按单动作真实 `frameSize` 写入），改动后需通过宽武器 16:9 自适应抽帧与 `2×` 锁高单测并在真机 `$0` 重抽现有 MP4 验证无裁切。 [videoActionPipeline.ts](../../server/services/videoActionPipeline.ts) · [videoFrameExtractor.ts](../../src/lib/videoFrameExtractor.ts) · [pixelCore.ts](../../shared/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -82,7 +82,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-019 测高须用「身高上限封顶 + 躯干中轴走廊 + 持续头块防膨胀回溯」同时抗住宽枪头与宽披风；锚点校色须在同输出分辨率下执行
 
-仅按 `torsoW * 42%` 判头块时，正前/正背（`S/N` 行走）宽大飘扬披风会把 `torsoW` 撑胖到超过头宽的 2.5 倍，导致跳过真头顶把人物误放大 +18%；仅按 `rowCounts >= 25%` 判头顶时，侧身（`W`）高举的宽菱形枪头或背斜角（`NW`）宽十字护手又会抢先触发把人压矮 7%~10%。正确做法是在 `measureCoreBodySpan` 中把头部门槛、走廊半宽与脚底门槛同时用角色总高 `h` 封顶（`headMassThr = min(torsoW*0.42, h*0.105)`、`corrHalf = min(torsoW*0.72, max(torsoW*0.45, h*0.22))`、`footThr = min(refRowWidth, h*0.45)*0.07`），再在走廊内找持续 `>= 5.5%·h` 的真头块并向上做防膨胀回溯；改动测高逻辑后必须一次性审计全部 8 向锚点 × 行走 × 待机 × 攻击共 25 组素材高度，严禁只验单方向。同时，用 NB3 8 向锚点为 Omni MP4 视频帧做 Reinhard + 饱和度校色（`matchGroupFramesToAnchorColor`）时，必须在重采样到同输出像素尺度后（`quantized` 与 256px 锚点同口径）再拟合，并按方向组取面积最平静的 1~2 帧拟合、对暗墨描边（`lum < 14`）做位移保护。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+仅按 `torsoW * 42%` 判头块时，正前/正背（`S/N` 行走）宽大飘扬披风会把 `torsoW` 撑胖到超过头宽的 2.5 倍，导致跳过真头顶把人物误放大 +18%；仅按 `rowCounts >= 25%` 判头顶时，侧身（`W`）高举的宽菱形枪头或背斜角（`NW`）宽十字护手又会抢先触发把人压矮 7%~10%。正确做法是在 `measureCoreBodySpan` 中把头部门槛、走廊半宽与脚底门槛同时用角色总高 `h` 封顶（`headMassThr = min(torsoW*0.42, h*0.105)`、`corrHalf = min(torsoW*0.72, max(torsoW*0.45, h*0.22))`、`footThr = min(refRowWidth, h*0.45)*0.07`），再在走廊内找持续 `>= 5.5%·h` 的真头块并向上做防膨胀回溯；改动测高逻辑后必须一次性审计全部 8 向锚点 × 行走 × 待机 × 攻击共 25 组素材高度，严禁只验单方向。同时，用 NB3 8 向锚点为 Omni MP4 视频帧做 Reinhard + 饱和度校色（`matchGroupFramesToAnchorColor`）时，必须在重采样到同输出像素尺度后（`quantized` 与 256px 锚点同口径）再拟合，并按方向组取面积最平静的 1~2 帧拟合、对暗墨描边（`lum < 14`）做位移保护。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelEngine.ts](../../src/lib/pixelEngine.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -90,7 +90,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-020 `useDeferredValue(processConfig)` 严禁延迟加载存档、切换尺寸或输出模式，避免首帧白算旧尺寸并闪缩微图
 
-`App.tsx` 初始 `processConfig` 为默认像素 `96px`，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在 `96`，会导致系统先白跑一整遍 136 帧 `96px` 像素 K-means 量化并把 `96/256 = 37.5%` 缩微人物画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `boundStylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；同时在 `hydrateProjectFromManifest` 中并发预加载 `boundStylePack` 并在同一次状态提交落位，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [src/App.tsx](../../src/App.tsx) · [pixelCore.test.ts](../../src/lib/__tests__/pixelCore.test.ts)
+`App.tsx` 初始 `processConfig` 为默认像素 `96px`，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在 `96`，会导致系统先白跑一整遍 136 帧 `96px` 像素 K-means 量化并把 `96/256 = 37.5%` 缩微人物画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `boundStylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；同时在 `hydrateProjectFromManifest` 中并发预加载 `boundStylePack` 并在同一次状态提交落位，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [src/App.tsx](../../src/App.tsx) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -106,6 +106,6 @@ Verified · Seen: 1× (2026-12-11)
 
 ### L-027 `hd_smooth` 全彩图禁止逐像素 `rgbToHex` 哈希统计调色板，且切工坊挂载期严禁预拼 67MB 导出总表
 
-`hd_smooth` 抗锯齿高清角色每帧有数万种 24-bit 过渡色，`processSpriteBatch` 若直接走 `extractUniquePalette` 对全部 64 帧逐像素做 `rgbToHex` 字符串拼接并塞进 `Map<string, number>`，单批就会白耗 `550ms+` 与海量短命字符串；同时 `extraExportActions` 在进入第 3 步挂载时同步调用 `composeSpriteSheet` 预拼其他动作总表（如 `512px × 8×8 = 4096×4096` 占 `67MB`），会导致每次从「场景工坊」切回「角色工坊」固定卡顿 `240–300ms`。正确做法是 `extractUniquePalette` 改用 24-bit 整型键 `Map<number, number>`（仅对前 32 胜出色转 hex）且 `hd_smooth` 模式仅抽样前 4 帧步长 4；`extraExportActions` 传空占位 `masterSheet`，推迟到用户点击导出 ZIP / 同步目录时再在 `exporters.ts` 现拼；`compileRuntimeCanvases` 用 `WeakMap<PixelBuffer, number | null>` 缓存脚底 `maxY`。 [pixelCore.ts](../../src/lib/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [characterRuntime.ts](../../src/lib/characterRuntime.ts) · [src/App.tsx](../../src/App.tsx)
+`hd_smooth` 抗锯齿高清角色每帧有数万种 24-bit 过渡色，`processSpriteBatch` 若直接走 `extractUniquePalette` 对全部 64 帧逐像素做 `rgbToHex` 字符串拼接并塞进 `Map<string, number>`，单批就会白耗 `550ms+` 与海量短命字符串；同时 `extraExportActions` 在进入第 3 步挂载时同步调用 `composeSpriteSheet` 预拼其他动作总表（如 `512px × 8×8 = 4096×4096` 占 `67MB`），会导致每次从「场景工坊」切回「角色工坊」固定卡顿 `240–300ms`。正确做法是 `extractUniquePalette` 改用 24-bit 整型键 `Map<number, number>`（仅对前 32 胜出色转 hex）且 `hd_smooth` 模式仅抽样前 4 帧步长 4；`extraExportActions` 传空占位 `masterSheet`，推迟到用户点击导出 ZIP / 同步目录时再在 `exporters.ts` 现拼；`compileRuntimeCanvases` 用 `WeakMap<PixelBuffer, number | null>` 缓存脚底 `maxY`。 [pixelCore.ts](../../shared/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [characterRuntime.ts](../../src/lib/characterRuntime.ts) · [src/App.tsx](../../src/App.tsx)
 
 Verified · Seen: 1× (2026-12-11)

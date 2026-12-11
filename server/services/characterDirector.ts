@@ -1,9 +1,11 @@
 import { PNG } from 'pngjs'
 import {
+  DIRECTIONS_8,
   normalizeHexColor,
   type CharacterBible,
   type CharacterConfig,
   type ChromaKeyColor,
+  type Direction8,
   type MasterEntryAuditIssue,
   type MasterEntryAuditReport,
   type MasterEntryPixelStats,
@@ -37,6 +39,40 @@ export {
   getStylePromptText,
   MASTER_ENTRY_RULES,
   type MasterEntryRule,
+}
+
+const VALID_QA_DIRECTIONS = new Set<string>([...DIRECTIONS_8, 'ALL'])
+
+/**
+ * Safely parse a JSON object from model output (tolerates optional markdown fences
+ * or surrounding commentary and never throws SyntaxError on malformed responses).
+ */
+export function safeParseJsonObject<T extends Record<string, unknown>>(rawText: string): T | null {
+  const trimmed = String(rawText || '').trim()
+  if (!trimmed) return null
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim()
+  const tryParse = (text: string): T | null => {
+    try {
+      const val = JSON.parse(text) as unknown
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        return val as T
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+  const direct = tryParse(unfenced)
+  if (direct) return direct
+  const firstBrace = unfenced.indexOf('{')
+  const lastBrace = unfenced.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return tryParse(unfenced.slice(firstBrace, lastBrace + 1))
+  }
+  return null
 }
 
 const CHARACTER_BIBLE_SCHEMA = {
@@ -201,19 +237,21 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     input.push({ type: 'text', text: directive })
   }
 
-  const interaction = await ai.interactions.create({
-    model: settings.textModel,
-    input: toUserInput(input) as never,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: CHARACTER_BIBLE_SCHEMA,
-    } as never,
-    store: false,
-  })
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: settings.textModel,
+      input: toUserInput(input) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: CHARACTER_BIBLE_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
 
   const rawText = extractTextFromInteraction(interaction)
-  const parsed = JSON.parse(rawText) as Partial<CharacterBible>
+  const parsed = safeParseJsonObject<Partial<CharacterBible>>(rawText) ?? {}
 
   let validChroma: ChromaKeyColor =
     parsed.recommendedChromaHex === '#00FF00' || parsed.recommendedChromaHex === '#00FFFF'
@@ -328,17 +366,18 @@ export async function syncBibleFromMasterImage(
     ? `\nThe user just edited this sprite with instruction: "${editInstruction}". Make sure the updated details reflect the new image accurately.`
     : ''
 
-  const interaction = await ai.interactions.create({
-    model: settings.textModel,
-    input: toUserInput([
-      {
-        type: 'image',
-        data: compact.data,
-        mime_type: compact.mime_type,
-      },
-      {
-        type: 'text',
-        text: `Inspect this ACTUAL front-facing (South) 2D game character master sprite for "${currentBible.name}" and lock its exact visual ground truth for downstream 8-direction turnaround and animation generation.${editNote}
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: settings.textModel,
+      input: toUserInput([
+        {
+          type: 'image',
+          data: compact.data,
+          mime_type: compact.mime_type,
+        },
+        {
+          type: 'text',
+          text: `Inspect this ACTUAL front-facing (South) 2D game character master sprite for "${currentBible.name}" and lock its exact visual ground truth for downstream 8-direction anchor and animation generation.${editNote}
 
 STRICT ANATOMY RULE (DO NOT CONFUSE SCREEN SIDES WITH CHARACTER BODY SIDES!):
 - The character is facing TOWARD the viewer (South).
@@ -346,18 +385,19 @@ STRICT ANATOMY RULE (DO NOT CONFUSE SCREEN SIDES WITH CHARACTER BODY SIDES!):
 - Everything on the VIEWER'S RIGHT half of the image = characterLeftSide (the character's OWN anatomical left hand/arm/shoulder/hair/gear).
 
 Record EVERY visible detail on each side (weapons, shields, empty hands, single pauldrons, hair parting or ponytail direction, eye-patches, scars, prosthetics, cape drape, belt pouches) and extract the 6–10 true #RRGGBB hex colors actually rendered on the character. Keep side/back outfit details cohesive with the front.`,
-      },
-    ]) as never,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: MASTER_VISION_LOCK_SCHEMA,
-    } as never,
-    store: false,
-  })
+        },
+      ]) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: MASTER_VISION_LOCK_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
 
   const rawText = extractTextFromInteraction(interaction)
-  const patch = JSON.parse(rawText) as Partial<CharacterBible>
+  const patch = safeParseJsonObject<Partial<CharacterBible>>(rawText) ?? {}
 
   let verifiedChroma: ChromaKeyColor = currentBible.recommendedChromaHex
   try {
@@ -530,17 +570,18 @@ export async function syncBibleFromBackImage(
     ? `\nThe user just edited this back view with instruction: "${editInstruction}". Make sure backDesign strictly reflects this edited image.`
     : ''
 
-  const interaction = await ai.interactions.create({
-    model: settings.textModel,
-    input: toUserInput([
-      {
-        type: 'image',
-        data: compact.data,
-        mime_type: compact.mime_type,
-      },
-      {
-        type: 'text',
-        text: `Inspect this ACTUAL 180-degree back-facing (North) 2D game character sprite for "${currentBible.name}" and lock its exact visible back design for downstream back-diagonal (NW/NE), side-profile (E/W), and animation consistency.${editNote}
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: settings.textModel,
+      input: toUserInput([
+        {
+          type: 'image',
+          data: compact.data,
+          mime_type: compact.mime_type,
+        },
+        {
+          type: 'text',
+          text: `Inspect this ACTUAL 180-degree back-facing (North) 2D game character sprite for "${currentBible.name}" and lock its exact visible back design for downstream back-diagonal (NW/NE), side-profile (E/W), and animation consistency.${editNote}
 
 Existing outfit summary (keep Front details intact, lock Back details to the actual image):
 ${currentBible.outfitDetails}
@@ -550,18 +591,19 @@ Describe objectively and precisely EVERY structure visible from behind in this i
 - Outer back garment continuity, attachment at shoulders/neck, folds, splits/slits, trim, and exact hem length (e.g., whether a cape/cloak/coat covers the back continuously from collar to calf, or is split/cropped, or shows bare armor/shirt back)
 - Any back-mounted gear (backpack, quiver, wings, scabbard, straps, tail, pouches)
 - Back of legs, greaves, boots/heels.`,
-      },
-    ]) as never,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: BACK_VISION_LOCK_SCHEMA,
-    } as never,
-    store: false,
-  })
+        },
+      ]) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: BACK_VISION_LOCK_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
 
   const rawText = extractTextFromInteraction(interaction)
-  const patch = JSON.parse(rawText) as { backDesign?: string; outfitDetails?: string }
+  const patch = safeParseJsonObject<{ backDesign?: string; outfitDetails?: string }>(rawText) ?? {}
 
   return {
     ...currentBible,
@@ -600,38 +642,95 @@ export async function evaluateSpriteSheetQA(
   sheetDataUrl: string,
   bible: CharacterBible,
   settings: ModelSettings
-): Promise<QAFrameReport> {
+): Promise<{ report: QAFrameReport; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
   const rawImg = parseDataUrl(sheetDataUrl)
   // Cap QA sheet input to <=1024px so high-res HD 2D sheets (up to 4096x4096 at 512px x 8x8)
   // never inflate vision input tokens or risk request timeouts.
   const parsedImg = await compactReferencePngBase64(rawImg.data, rawImg.mime_type, 1024)
 
-  const interaction = await ai.interactions.create({
-    model: settings.textModel,
-    input: toUserInput([
-      {
-        type: 'image',
-        data: parsedImg.data,
-        mime_type: parsedImg.mime_type,
-      },
-      {
-        type: 'text',
-        text: `Inspect this 8-direction 2D game character animation sprite sheet (rows top-to-bottom are S, SW, W, NW, N, NE, E, SE; columns are animation frames) for character "${bible.name}".
+  const interaction = await withGeminiRetry(() =>
+    ai.interactions.create({
+      model: settings.textModel,
+      input: toUserInput([
+        {
+          type: 'image',
+          data: parsedImg.data,
+          mime_type: parsedImg.mime_type,
+        },
+        {
+          type: 'text',
+          text: `Inspect this 8-direction 2D game character animation sprite sheet (rows top-to-bottom are S, SW, W, NW, N, NE, E, SE; columns are animation frames) for character "${bible.name}".
 Expected character design: ${bible.englishPrompt}. Outfit: ${bible.outfitDetails}.
 Evaluate visual consistency, direction accuracy, animation smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
-      },
-    ]) as never,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: QA_SCHEMA,
-    } as never,
-    store: false,
-  })
+        },
+      ]) as never,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: QA_SCHEMA,
+      } as never,
+      store: false,
+    })
+  )
 
+  const estimatedCostUsd = estimateTextCostUsd()
   const rawText = extractTextFromInteraction(interaction)
-  return JSON.parse(rawText) as QAFrameReport
+  const parsed = safeParseJsonObject<Partial<QAFrameReport>>(rawText)
+  if (!parsed) {
+    console.warn(
+      `[characterDirector] evaluateSpriteSheetQA received malformed JSON (len=${rawText.length}), returning safe fallback report`
+    )
+    return {
+      report: {
+        overallScore: 0,
+        consistencyScore: 0,
+        silhouetteScore: 0,
+        issues: [
+          {
+            direction: 'ALL',
+            severity: 'warn',
+            message: '质检模型返回内容未能解析为标准 JSON，已自动降级兜底，请重试一次视觉质检。',
+          },
+        ],
+        suggestion: '本次视觉质检响应解析异常，建议重新运行一次 QA 获取完整评分与分方向诊断。',
+      },
+      estimatedCostUsd,
+    }
+  }
+
+  const clampScore = (v: unknown, def: number) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : def
+  }
+  const issues: QAFrameReport['issues'] = Array.isArray(parsed.issues)
+    ? parsed.issues
+        .map((it) => {
+          const rec = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>
+          const rawDir = String(rec.direction || 'ALL').trim().toUpperCase()
+          const direction = (VALID_QA_DIRECTIONS.has(rawDir) ? rawDir : 'ALL') as Direction8 | 'ALL'
+          const severity: QAFrameReport['issues'][number]['severity'] =
+            rec.severity === 'error' || rec.severity === 'warn' || rec.severity === 'info'
+              ? rec.severity
+              : 'info'
+          const message = String(rec.message || '').trim()
+          return { direction, severity, message }
+        })
+        .filter((it) => Boolean(it.message))
+    : []
+
+  return {
+    report: {
+      overallScore: clampScore(parsed.overallScore, 75),
+      consistencyScore: clampScore(parsed.consistencyScore, 75),
+      silhouetteScore: clampScore(parsed.silhouetteScore, 75),
+      issues,
+      suggestion:
+        String(parsed.suggestion || '').trim() ||
+        '已完成 8 方向动作视觉质检，可按分方向提示针对性微调异常帧。',
+    },
+    estimatedCostUsd,
+  }
 }
 
 export function inspectMasterEntryPixels(pngBuffer: Buffer): {
@@ -846,7 +945,9 @@ Return strict JSON in concise Chinese.`,
     })
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(resp)) as Partial<MasterEntryAuditReport>
+  const parsed = safeParseJsonObject<Partial<MasterEntryAuditReport>>(
+    extractTextFromInteraction(resp)
+  ) ?? {}
   const clampScore = (v: unknown, def: number) =>
     Math.max(0, Math.min(100, Math.round(Number(v) || def)))
   const artQualityScore = clampScore(parsed.artQualityScore, 80)

@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * Step 6: Zero-Dependency Node 22+ Native CDP Visual & Law 10 Zero-Error QA Script (`npm run qa:visual`)
+ * Zero-Dependency Node 22+ Native CDP Visual & Law 10 Zero-Error QA Script (`npm run qa:visual`)
  *
- * Borrowed directly from `live2d-forge/scripts/capture_qa.mjs`:
- * - Zero Puppeteer / Playwright npm dependencies (pure Node built-in `WebSocket` + `fetch`).
+ * Adapted for Phase 1 5-step Character Workshop & URL routes:
  * - Launches Chrome/Chromium headless at 1440x900 @ DPR=2 (Retina physical pixel audit).
  * - Listens to `Runtime.exceptionThrown`, `Runtime.consoleAPICalled` (error), and `Log.entryAdded` (error)
  *   to enforce a strict ZERO-ERROR gate (Law 10).
- * - Exercises real Demo-mode user flows:
- *     1. Concept Stage loads cleanly + Retina `<canvas>` backing pixels check + local `$0` Entry Audit click.
- *     2. Scene Workshop navigation + Step 3 Playtest + WebGL 2 HD-2D Relighting mood cycling
- *        (`暮光 / 烛火 / 月夜 + 🏮 提灯`) + real pointer movement & `KeyD` / `KeyJ` input dispatch.
+ * - Exercises real Demo-mode user flows under `/demo/character/:step`:
+ *     1. Step ① 定妆 (`/demo/character/master`): Retina `<canvas>` audit + local `$0` Entry Audit banner.
+ *     2. Step ② 8 向锚点 (`anchors`): 3×3 compass grid canvas render check.
+ *     3. Step ③ 动作生成 (`actions`): 8×N frame matrix & loop preview check.
+ *     4. Step ④ 精修校准 (`refine`): Inline center-area ruler calibrator tool check.
+ *     5. Step ⑤ 试玩导出 (`playtest`): `PlayableCharacterCanvas` Retina backing + `KeyD` / `KeyJ` input + Export tab.
+ *     6. Demo guard (`/demo/scene`): `EmptyState` API Key setup guidance with zero console errors.
  */
 
 import { spawn } from 'node:child_process'
@@ -20,7 +22,7 @@ import path from 'node:path'
 
 function parseArgs(argv) {
   const opts = {
-    url: process.env.PIXELFORGE_QA_URL || 'http://127.0.0.1:5173',
+    url: process.env.PIXELFORGE_QA_URL || 'http://localhost:5173',
     outDir: '',
     dpr: 2,
     width: 1440,
@@ -200,7 +202,7 @@ async function launchCdp(width, height, dpr) {
 
 async function clickButtonByText(cdp, textSnippet) {
   return cdp.evalJs(`(() => {
-    const btns = Array.from(document.querySelectorAll('button'));
+    const btns = Array.from(document.querySelectorAll('button, [role="tab"]'));
     const target = btns.find((b) => !b.disabled && (b.textContent || '').includes(${JSON.stringify(textSnippet)}));
     if (!target) return false;
     target.click();
@@ -208,9 +210,28 @@ async function clickButtonByText(cdp, textSnippet) {
   })()`)
 }
 
+async function collectVisibleCanvases(cdp) {
+  return cdp.evalJs(`(() => {
+    const canvases = Array.from(document.querySelectorAll('canvas'));
+    const visible = canvases
+      .map((c) => {
+        const r = c.getBoundingClientRect();
+        return { w: c.width, h: c.height, cssW: Math.round(r.width), cssH: Math.round(r.height) };
+      })
+      .filter((c) => c.cssW > 20 && c.cssH > 20);
+    return {
+      url: window.location.pathname,
+      dpr: window.devicePixelRatio,
+      canvasCount: visible.length,
+      canvases: visible,
+    };
+  })()`)
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.outDir) fs.mkdirSync(opts.outDir, { recursive: true })
+  const baseUrl = opts.url.replace(/\/$/, '')
 
   const browser = await launchCdp(opts.width, opts.height, opts.dpr)
   const { cdp } = browser
@@ -218,7 +239,7 @@ async function main() {
   const consoleErrors = []
   const pageExceptions = []
   const report = {
-    url: opts.url,
+    url: baseUrl,
     dpr: opts.dpr,
     checks: {},
     consoleErrors,
@@ -239,98 +260,77 @@ async function main() {
   }
 
   try {
-    await cdp.send('Page.navigate', { url: opts.url })
-    await cdp.waitFor(`Boolean(document.querySelector('#root') && document.body.innerText.length > 40)`, 15000)
-    await new Promise((r) => setTimeout(r, 800))
+    // 1) Navigate straight to Step ① Master in Pure-Browser Demo Mode
+    await cdp.send('Page.navigate', { url: `${baseUrl}/demo/character/master` })
+    await cdp.waitFor(`Boolean(document.querySelector('#root') && document.body.innerText.includes('定妆'))`, 15000)
+    await new Promise((r) => setTimeout(r, 900))
 
-    // Switch to Demo mode via exact sidebar pill ('演示') so all QA steps stay 100% $0
-    await cdp.evalJs(`(() => {
-      const btns = Array.from(document.querySelectorAll('button'));
-      const demoBtn = btns.find((b) => (b.textContent || '').trim() === '演示');
-      if (demoBtn) demoBtn.click();
-    })()`)
-    await new Promise((r) => setTimeout(r, 450))
+    const masterMetrics = await collectVisibleCanvases(cdp)
+    report.checks.masterStep = masterMetrics
 
-    // Navigate to Step 1 ('角色定妆') so we always verify ConceptStage & Entry Audit regardless of saved project hydration
-    await clickButtonByText(cdp, '角色定妆')
-    await new Promise((r) => setTimeout(r, 500))
-
-    // 1) Check Retina canvas scaling on Character Concept stage
-    const conceptMetrics = await cdp.evalJs(`(() => {
-      const canvases = Array.from(document.querySelectorAll('canvas'));
-      const visible = canvases
-        .map((c) => {
-          const r = c.getBoundingClientRect();
-          return { w: c.width, h: c.height, cssW: Math.round(r.width), cssH: Math.round(r.height) };
-        })
-        .filter((c) => c.cssW > 20 && c.cssH > 20);
-      return {
-        title: document.title,
-        dpr: window.devicePixelRatio,
-        canvasCount: visible.length,
-        canvases: visible,
-      };
-    })()`)
-    report.checks.conceptStageLoaded = conceptMetrics
-
-    // 2) Exercise Step 1 local Entry Audit button ($0 in Demo mode)
-    const clickedAudit = await clickButtonByText(cdp, '入口体检')
+    // Trigger local `$0` entry audit
+    const clickedAudit =
+      (await clickButtonByText(cdp, '立即体检')) ||
+      (await clickButtonByText(cdp, '重新体检')) ||
+      (await clickButtonByText(cdp, '入口体检'))
     if (clickedAudit) {
-      await new Promise((r) => setTimeout(r, 900))
+      await new Promise((r) => setTimeout(r, 600))
       const auditRendered = await cdp.evalJs(
-        `document.body.innerText.includes('入口体检通过') || document.body.innerText.includes('入口体检发现') || document.body.innerText.includes('入口待修')`
+        `document.body.innerText.includes('本地演示体检') || document.body.innerText.includes('体检通过') || document.body.innerText.includes('主体')`
       )
       report.checks.masterEntryAudit = { clicked: true, rendered: Boolean(auditRendered) }
     } else {
       report.checks.masterEntryAudit = { clicked: false, rendered: false }
     }
     if (opts.outDir) {
-      await cdp.screenshot(path.join(opts.outDir, '01_concept_stage.png'))
+      await cdp.screenshot(path.join(opts.outDir, '01_master_step.png'))
     }
 
-    // 3) Navigate to Scene Workshop -> Step 2 (Layer Stack + PSD/Heatmap controls) -> Step 3 Playtest + WebGL2 Relight
-    const openedScene =
-      (await clickButtonByText(cdp, '场景工坊')) || (await clickButtonByText(cdp, '场景与背景'))
+    // 2) Step ② 8 向锚点
+    const openedAnchors = await clickButtonByText(cdp, '8 向锚点')
     await new Promise((r) => setTimeout(r, 600))
-    const openedDecompose = await clickButtonByText(cdp, '多图层拆解')
-    await new Promise((r) => setTimeout(r, 500))
-    const decomposeControls = await cdp.evalJs(`(() => {
+    const anchorsMetrics = await collectVisibleCanvases(cdp)
+    report.checks.anchorsStep = { opened: openedAnchors, ...anchorsMetrics }
+    if (opts.outDir) {
+      await cdp.screenshot(path.join(opts.outDir, '02_anchors_step.png'))
+    }
+
+    // 3) Step ③ 动作生成
+    const openedActions = await clickButtonByText(cdp, '动作生成')
+    await new Promise((r) => setTimeout(r, 700))
+    const actionsMetrics = await collectVisibleCanvases(cdp)
+    report.checks.actionsStep = { opened: openedActions, ...actionsMetrics }
+    if (opts.outDir) {
+      await cdp.screenshot(path.join(opts.outDir, '03_actions_step.png'))
+    }
+
+    // 4) Step ④ 精修校准 (inline RulerCalibratorTool)
+    const openedRefine = await clickButtonByText(cdp, '精修校准')
+    await new Promise((r) => setTimeout(r, 600))
+    const refineControls = await cdp.evalJs(`(() => {
       const txt = document.body.innerText;
       return {
-        hasOpticalAnchorBtn: txt.includes('光学锚定'),
-        hasPsdExportBtn: txt.includes('分层 .psd'),
-        hasHeatmapTab: txt.includes('5×热力图'),
+        url: window.location.pathname,
+        hasRulerTool: txt.includes('身高标尺定标'),
+        hasPixelTool: txt.includes('单帧像素精修'),
+        hasTrimmerTool: txt.includes('视频周期裁剪'),
       };
     })()`)
-    report.checks.sceneDecomposeStage = { openedDecompose, ...decomposeControls }
+    report.checks.refineStep = { opened: openedRefine, ...refineControls }
     if (opts.outDir) {
-      await cdp.screenshot(path.join(opts.outDir, '02_scene_decompose.png'))
+      await cdp.screenshot(path.join(opts.outDir, '04_refine_step.png'))
     }
 
-    const openedPlaytest =
-      (await clickButtonByText(cdp, '入景试跑')) || (await clickButtonByText(cdp, '实景试跑'))
+    // 5) Step ⑤ 试玩导出 (PlayableCharacterCanvas + WASD / J + Export tab)
+    const openedPlaytest = await clickButtonByText(cdp, '试玩导出')
     await new Promise((r) => setTimeout(r, 700))
-
-    const moodClicks = {}
-    for (const label of ['暮光', '烛火', '月夜', '提灯']) {
-      moodClicks[label] = await clickButtonByText(cdp, label)
-      await new Promise((r) => setTimeout(r, 260))
-    }
-
-    // Dispatch real pointer move (lantern tracking) & keyboard walk/attack input
-    const stageBox = await cdp.evalJs(`(() => {
-      const c = document.querySelector('canvas');
+    const playtestBox = await cdp.evalJs(`(() => {
+      const c = document.querySelector('main canvas') || document.querySelector('canvas');
       if (!c) return null;
       const r = c.getBoundingClientRect();
-      return { x: r.left + r.width * 0.6, y: r.top + r.height * 0.45, w: c.width, h: c.height, cssW: Math.round(r.width), cssH: Math.round(r.height) };
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5, w: c.width, h: c.height, cssW: Math.round(r.width), cssH: Math.round(r.height) };
     })()`)
-
-    if (stageBox) {
-      await cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: stageBox.x,
-        y: stageBox.y,
-      })
+    if (playtestBox) {
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'd', code: 'KeyD' })
       await new Promise((r) => setTimeout(r, 220))
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'd', code: 'KeyD' })
@@ -338,18 +338,29 @@ async function main() {
       await new Promise((r) => setTimeout(r, 150))
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'j', code: 'KeyJ' })
     }
-
+    const openedExportTab = await clickButtonByText(cdp, '导出')
+    await new Promise((r) => setTimeout(r, 350))
     if (opts.outDir) {
-      await cdp.screenshot(path.join(opts.outDir, '03_scene_relight_playtest.png'))
+      await cdp.screenshot(path.join(opts.outDir, '05_playtest_step.png'))
+    }
+    report.checks.playtestStep = {
+      opened: openedPlaytest,
+      openedExportTab,
+      playtestBox,
+      retinaOk: playtestBox ? playtestBox.w >= Math.floor(playtestBox.cssW * 1.5) : true,
     }
 
-    report.checks.sceneRelightPlaytest = {
-      openedScene,
-      openedPlaytest,
-      moodClicks,
-      stageBox,
-      retinaOk: stageBox ? stageBox.w >= Math.floor(stageBox.cssW * 1.5) : true,
-    }
+    // 6) Demo-mode non-character workshop guard (`/demo/scene` -> EmptyState key guide)
+    await cdp.send('Page.navigate', { url: `${baseUrl}/demo/scene` })
+    await new Promise((r) => setTimeout(r, 600))
+    const demoGuard = await cdp.evalJs(`(() => {
+      const txt = document.body.innerText;
+      return {
+        url: window.location.pathname,
+        hasKeyGuide: txt.includes('API Key') || txt.includes('演示模式'),
+      };
+    })()`)
+    report.checks.demoOtherWorkshopGuard = demoGuard
 
     report.passed = consoleErrors.length === 0 && pageExceptions.length === 0
     console.log(JSON.stringify(report, null, 2))

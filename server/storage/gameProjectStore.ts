@@ -12,18 +12,19 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type {
-  ColorGradeConfig,
-  CrossAssetStyleAudit,
-  GameProject,
-  GameProjectSummary,
-  PaperDollRigConfig,
-  StudioWorkspaceConfig,
-  StylePackRefInfo,
-  UiHudThemeBinding,
+import {
+  normalizeStyleCapabilities,
+  type ColorGradeConfig,
+  type CrossAssetStyleAudit,
+  type GameProject,
+  type GameProjectSummary,
+  type PaperDollRigConfig,
+  type StudioWorkspaceConfig,
+  type StylePackRefInfo,
+  type UiHudThemeBinding,
 } from '../../shared/types.js'
+import { createCharacterStore } from './characterStore.js'
 import { createModularStore } from './modularStore.js'
-import { createProjectStore } from './projectStore.js'
 import { createPropStore } from './propStore.js'
 import { createSceneStore } from './sceneStore.js'
 import {
@@ -66,7 +67,7 @@ export interface UpdateGameProjectPatch {
 export interface GameScopedStores {
   gameId: string
   gameDir: string
-  characters: ReturnType<typeof createProjectStore>
+  characters: ReturnType<typeof createCharacterStore>
   modular: ReturnType<typeof createModularStore>
   scenes: ReturnType<typeof createSceneStore>
   props: ReturnType<typeof createPropStore>
@@ -139,7 +140,23 @@ export function createGameProjectStore(
     const stores: GameScopedStores = {
       gameId: safeId,
       gameDir: dir,
-      characters: createProjectStore(path.join(dir, 'characters'), { gameId: safeId }),
+      characters: createCharacterStore(path.join(dir, 'characters'), {
+        gameId: safeId,
+        resolveCapabilities: () => {
+          const game = readGameFromDir(dir)
+          if (!game) return null
+          const pack = styleStore.loadStylePack(game.stylePackId, findGamesReferencingStylePack)
+          if (!pack) return null
+          return {
+            capabilities: normalizeStyleCapabilities(
+              pack.fusion.artRoute,
+              pack.capabilities,
+              pack.techSpecs.defaultSpriteSize
+            ),
+            defaultSpriteSize: pack.techSpecs.defaultSpriteSize,
+          }
+        },
+      }),
       modular: createModularStore(path.join(dir, 'modular'), { gameId: safeId }),
       scenes: createSceneStore(path.join(dir, 'scenes'), { gameId: safeId }),
       props: createPropStore(path.join(dir, 'props'), { gameId: safeId }),
@@ -174,7 +191,7 @@ export function createGameProjectStore(
   const toSummary = (game: GameProject): GameProjectSummary => {
     const stylePack = styleStore.loadStylePack(game.stylePackId, findGamesReferencingStylePack)
     const stores = getScopedStores(game.id)
-    const characters = stores.characters.listProjects()
+    const characters = stores.characters.list()
     const bodies = stores.modular.listBaseBodies()
     const parts = stores.modular.listEquipmentParts()
     const scenes = stores.scenes.listScenes()

@@ -9,6 +9,7 @@ import {
   type SpriteCalibrationAnchor,
 } from '../../shared/types.js'
 import { estimateTextCostUsd } from '../config.js'
+import { safeParseJsonObject } from './characterDirector.js'
 import {
   createGeminiClient,
   extractTextFromInteraction,
@@ -449,7 +450,7 @@ export async function calibrateSpritesWithGemini(
       ? `action "${req.actionType || 'walk'}" baseline standing frames`
       : req.scope === 'master'
         ? 'front master portrait'
-        : '8-direction standing turnaround anchors'
+        : '8-direction standing anchors'
 
   const prompt = `You are a 2D game technical artist performing precision sprite-height calibration on ${decoded.length} ${scopeDesc} for "${req.characterName || 'game character'}".
 ${req.silhouetteHint ? `Character silhouette context: ${req.silhouetteHint}\n` : ''}
@@ -491,7 +492,7 @@ CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different vi
   )
 
   const rawText = extractTextFromInteraction(interaction)
-  const parsedJson = JSON.parse(rawText) as { items?: RawGeminiCalibrationEntry[] }
+  const parsedJson = safeParseJsonObject<{ items?: RawGeminiCalibrationEntry[] }>(rawText)
   const { calibrations, fallbackDirs } = sanitizeCalibrationResult(
     Array.isArray(parsedJson?.items) ? parsedJson.items : [],
     decoded

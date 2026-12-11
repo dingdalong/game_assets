@@ -10,18 +10,16 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { PNG } from 'pngjs'
 import '../server/config.js'
 import { getModelSettings } from '../server/config.js'
-import { buildCharacterBible } from '../server/services/characterDirector.js'
+import { buildCharacterBible, syncBibleFromBackImage } from '../server/services/characterDirector.js'
 import {
+  generateActionStrip,
   generateMasterConcept,
   generateSingleDirectionAnchor,
-  generateTurnaroundSheet,
-  generateWalkBatch,
-  generateWalkStrip,
+  planAnchorWaves,
 } from '../server/services/spriteGenerator.js'
-import { parseDataUrl, testGeminiConnection } from '../server/services/geminiClient.js'
+import { parseDataUrl, runGeminiBatch, testGeminiConnection } from '../server/services/geminiClient.js'
 import type {
   CharacterBible,
   CharacterConfig,
@@ -110,31 +108,7 @@ function readPngAsDataUrl(filePath: string): string {
   return `data:image/png;base64,${b64}`
 }
 
-function sliceHorizontalPng(sheetPath: string, cols: number, outPaths: string[]): void {
-  const raw = fs.readFileSync(sheetPath)
-  const png = PNG.sync.read(raw)
-  const tileW = Math.floor(png.width / cols)
-  const tileH = png.height
-
-  for (let c = 0; c < cols; c++) {
-    const tile = new PNG({ width: tileW, height: tileH })
-    const ox = Math.round((c * png.width) / cols)
-    for (let y = 0; y < tileH; y++) {
-      for (let x = 0; x < tileW; x++) {
-        const sx = Math.min(png.width - 1, ox + x)
-        const sp = (y * png.width + sx) * 4
-        const dp = (y * tileW + x) * 4
-        tile.data[dp] = png.data[sp]
-        tile.data[dp + 1] = png.data[sp + 1]
-        tile.data[dp + 2] = png.data[sp + 2]
-        tile.data[dp + 3] = png.data[sp + 3]
-      }
-    }
-    fs.writeFileSync(outPaths[c], PNG.sync.write(tile))
-  }
-}
-
-function parseArgs(): { suite: string; step: string; dir?: Direction8 } {
+function parseArgs(): { suite: string; step: string; dirs?: Direction8[]; dir?: Direction8 } {
   const args = process.argv.slice(2)
   let suite = 'hd-valkyrie'
   let step = 'all'
@@ -221,31 +195,62 @@ async function main() {
     console.log(`[${spec.id}] Saved master.png ($${master.estimatedCostUsd.toFixed(4)})`)
   }
 
-  // --- STEP 2: Turnaround Sheet (4:1 for SE, E, NE, N) ---
-  if (step === 'turnaround' || step === 'all') {
+  // --- STEP 2: Multi-direction Anchors (Wave 1: N -> Wave 2: rest) ---
+  if (step === 'anchors' || step === 'turnaround' || step === 'all') {
     if (!manifest) throw new Error('Manifest missing; run master first.')
     const masterDataUrl = readPngAsDataUrl(path.join(outDir, manifest.files.master))
-    console.log(`[${spec.id}] Step 2: Generating Turnaround Sheet (4:1 2K) via ${settings.imageModel}...`)
-    const turn = await generateTurnaroundSheet({
-      masterDataUrl,
-      config: manifest.config,
-      bible: manifest.bible,
-      chromaHex: manifest.chromaHex,
-      settings,
-    })
-    const turnPath = path.join(outDir, 'turnaround.png')
-    saveDataUrlPng(turn.sheetDataUrl, turnPath)
+    const plan = planAnchorWaves({ directionMode: manifest.config.directionMode })
+    let workingBible = manifest.bible
+    let backAnchorUrl: string | null = null
 
-    const slicePaths = turn.sheetDirections.map((d) => path.join(outDir, `anchor_${d}.png`))
-    sliceHorizontalPng(turnPath, turn.columns, slicePaths)
-    turn.sheetDirections.forEach((d) => {
-      manifest!.files.anchors[d] = `anchor_${d}.png`
-    })
+    console.log(
+      `[${spec.id}] Step 2: Generating anchors via ${settings.imageModel} (wave1=${plan.wave1.join(',') || '-'}, wave2=${plan.wave2.join(',')})...`
+    )
+    for (const dir of plan.wave1) {
+      const res = await generateSingleDirectionAnchor({
+        masterDataUrl,
+        direction: dir,
+        config: manifest.config,
+        bible: workingBible,
+        chromaHex: manifest.chromaHex,
+        settings,
+      })
+      const fname = `anchor_${dir}.png`
+      saveDataUrlPng(res.imageDataUrl, path.join(outDir, fname))
+      manifest.files.anchors[dir] = fname
+      totalCost += res.estimatedCostUsd
+      if (dir === 'N') {
+        backAnchorUrl = res.imageDataUrl
+        try {
+          workingBible = await syncBibleFromBackImage(workingBible, res.imageDataUrl, settings)
+        } catch {
+          // non-fatal
+        }
+      }
+    }
 
-    totalCost += turn.estimatedCostUsd
+    const wave2 = await runGeminiBatch(plan.wave2, (dir) =>
+      generateSingleDirectionAnchor({
+        masterDataUrl,
+        backAnchorDataUrl: backAnchorUrl,
+        direction: dir,
+        config: manifest!.config,
+        bible: workingBible,
+        chromaHex: manifest!.chromaHex,
+        settings,
+      })
+    )
+    for (const ok of wave2.succeeded) {
+      const fname = `anchor_${ok.item}.png`
+      saveDataUrlPng(ok.value.imageDataUrl, path.join(outDir, fname))
+      manifest.files.anchors[ok.item] = fname
+      totalCost += ok.value.estimatedCostUsd
+    }
+
+    manifest.bible = workingBible
     manifest.totalEstimatedCostUsd = Number(totalCost.toFixed(4))
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8')
-    console.log(`[${spec.id}] Saved turnaround.png + anchors (${turn.sheetDirections.join(', ')}) ($${turn.estimatedCostUsd.toFixed(4)})`)
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
+    console.log(`[${spec.id}] Saved anchors (${plan.allowedDirections.join(', ')})`)
   }
 
   // --- STEP 2B: Regenerate Single Direction Anchor (1:1) ---
@@ -294,11 +299,13 @@ async function main() {
     let savedCount = 0
     if (onlyDirs && onlyDirs.length === 1) {
       const singleDir = onlyDirs[0]
-      console.log(`[${spec.id}] Step 3: Regenerating single walk strip ${singleDir}...`)
-      const res = await generateWalkStrip({
+      console.log(`[${spec.id}] Step 3: Regenerating single action strip ${singleDir}...`)
+      const res = await generateActionStrip({
         masterDataUrl,
         anchorDataUrl: anchors[singleDir] || masterDataUrl,
+        referenceAnchors: anchors,
         direction: singleDir,
+        actionType: 'walk',
         config: walkConfig,
         bible: manifest.bible,
         chromaHex: manifest.chromaHex,
@@ -316,20 +323,24 @@ async function main() {
       savedCount = 1
     } else {
       console.log(
-        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical walk strips (${walkConfig.walkFrameCount} frames each) in parallel...`
+        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical action strips (${walkConfig.walkFrameCount} frames each) in parallel...`
       )
-      const batch = await generateWalkBatch({
-        masterDataUrl,
-        anchors,
-        directions: canonicalDirs,
-        config: walkConfig,
-        bible: manifest.bible,
-        chromaHex: manifest.chromaHex,
-        settings,
-        concurrency: 3,
-      })
+      const batch = await runGeminiBatch(canonicalDirs, (dir) =>
+        generateActionStrip({
+          masterDataUrl,
+          anchorDataUrl: anchors[dir] || masterDataUrl,
+          referenceAnchors: anchors,
+          direction: dir,
+          actionType: 'walk',
+          config: walkConfig,
+          bible: manifest!.bible,
+          chromaHex: manifest!.chromaHex,
+          settings,
+        })
+      )
 
-      for (const item of batch.results) {
+      for (const ok of batch.succeeded) {
+        const item = ok.value
         const fname = `walk_${item.direction}.png`
         saveDataUrlPng(item.stripDataUrl, path.join(outDir, fname))
         manifest.files.walkStrips[item.direction] = {
@@ -342,8 +353,8 @@ async function main() {
         savedCount += 1
         console.log(`[${spec.id}]   ✓ Saved ${fname} (${item.cols}x${item.rows})`)
       }
-      if (batch.errors.length > 0) {
-        console.error(`[${spec.id}]   ✗ Some walk strips failed:`, batch.errors)
+      if (batch.failed.length > 0) {
+        console.error(`[${spec.id}]   ✗ Some action strips failed:`, batch.failed)
       }
     }
 

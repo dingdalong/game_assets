@@ -25,7 +25,8 @@ import {
   type PixelProcessConfig,
   type WorldMetricsSpec,
 } from '@shared/types'
-import { apiLoadProject, buildProjectAssetUrl, getActiveApiGameId } from './api'
+import { trpcClient } from '@/app/trpc'
+import { getActiveApiGameId } from './api'
 import {
   createPixelBuffer,
   getOpaqueBBox,
@@ -457,16 +458,19 @@ export async function loadSavedCharacterRuntime(
     return runtimeCache.get(hintKey)!
   }
 
-  const manifest = await apiLoadProject(projectId)
-  const exactKey = `${gid}:${manifest.id}:${manifest.updatedAt}:${wmKey}`
+  const view = await trpcClient.character.get.query({
+    gameId: gid,
+    id: projectId,
+    recordLastOpened: false,
+  })
+  const exactKey = `${gid}:${view.id}:${view.updatedAt}:${wmKey}`
   if (runtimeCache.has(exactKey)) {
     return runtimeCache.get(exactKey)!
   }
 
-  const assetUrl = (rel: string) => buildProjectAssetUrl(manifest.id, rel, manifest.updatedAt)
-
   let rawMasterBuf: PixelBuffer | null = null
   const rawAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
+  const anchorChroma: Partial<Record<Direction8, AssetChromaSource>> = {}
   const coreActions: PreviewActionState[] = ['walk', 'idle', 'attack']
   const rawActionFrames: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {
     walk: {},
@@ -479,9 +483,9 @@ export async function loadSavedCharacterRuntime(
 
   const allTasks: Promise<void>[] = []
 
-  if (manifest.assets.hasMaster) {
+  if (view.master?.imageUrl) {
     allTasks.push(
-      loadUrlToPixelBuffer(assetUrl('master.png'))
+      loadUrlToPixelBuffer(view.master.imageUrl)
         .then((buf) => {
           rawMasterBuf = buf
         })
@@ -489,13 +493,12 @@ export async function loadSavedCharacterRuntime(
     )
   }
 
-  for (const [dir, rel] of Object.entries(manifest.assets.anchors || {}) as [
-    Direction8,
-    string,
-  ][]) {
-    if (!rel) continue
+  for (const dir of DIRECTIONS_8) {
+    const anchor = view.anchors[dir]
+    if (!anchor?.imageUrl) continue
+    if (anchor.chromaSource) anchorChroma[dir] = anchor.chromaSource
     allTasks.push(
-      loadUrlToPixelBuffer(assetUrl(rel))
+      loadUrlToPixelBuffer(anchor.imageUrl)
         .then((buf) => {
           rawAnchors[dir] = buf
         })
@@ -504,13 +507,13 @@ export async function loadSavedCharacterRuntime(
   }
 
   const resolvedMetrics =
-    worldMetrics ?? resolveWorldMetrics(null, manifest.processConfig.outputMode !== 'hd_smooth')
+    worldMetrics ?? resolveWorldMetrics(null, view.processConfig.outputMode !== 'hd_smooth')
   const heightScale =
-    typeof manifest.config.heightScale === 'number' && Number.isFinite(manifest.config.heightScale)
-      ? Math.max(0.35, Math.min(2.0, manifest.config.heightScale))
+    typeof view.config.heightScale === 'number' && Number.isFinite(view.config.heightScale)
+      ? Math.max(0.35, Math.min(2.0, view.config.heightScale))
       : 1.0
   const canonicalBodyPx = computeCanonicalBodyPx(
-    manifest.processConfig.targetSize,
+    view.processConfig.targetSize,
     resolvedMetrics,
     heightScale
   )
@@ -525,27 +528,25 @@ export async function loadSavedCharacterRuntime(
   }
 
   for (const act of coreActions) {
-    const dirMap = manifest.assets.actions?.[act] || {}
-    const scaleMult = resolveActionCanvasScale(act, manifest.config.actionCanvasScales)
-    const actTargetSize = Math.round(manifest.processConfig.targetSize * scaleMult)
-    for (const [dir, ref] of Object.entries(dirMap) as [
-      Direction8,
-      NonNullable<(typeof dirMap)[Direction8]>,
-    ][]) {
+    const dirMap = view.actions[act] || {}
+    const scaleMult = resolveActionCanvasScale(act, view.config.actionCanvasScales)
+    const actTargetSize = Math.round(view.processConfig.targetSize * scaleMult)
+    for (const dir of DIRECTIONS_8) {
+      const ref = dirMap[dir]
       if (!ref) continue
-      if (ref.chromaHex) actionChroma[act]![dir] = ref.chromaHex
+      if (ref.chromaSource) actionChroma[act]![dir] = ref.chromaSource
       const expectedHash = computeBakedProcessHash({
-        processConfig: manifest.processConfig,
+        processConfig: view.processConfig,
         canonicalBodyPx,
         targetSize: actTargetSize,
-        calibration: manifest.calibrations?.actions?.[act]?.[dir] ?? null,
-        offsets: manifest.actionOffsets?.[act]?.[dir],
-        overrideKeys: Object.keys(manifest.assets.overrides?.[act]?.[dir] || {}).map(Number),
-        matchAnchorColorDir: Boolean(manifest.processConfig.matchAnchorColorDirs?.[dir]),
+        calibration: view.calibrations?.actions?.[act]?.[dir] ?? null,
+        offsets: view.actionOffsets?.[act]?.[dir],
+        overrideKeys: Object.keys(ref.overrideUrls || {}).map(Number),
+        matchAnchorColorDir: Boolean(view.processConfig.matchAnchorColorDirs?.[dir]),
       })
-      if (ref.bakedFile && ref.bakedProcessHash === expectedHash) {
+      if (ref.bakedUrl && ref.bakedProcessHash === expectedHash) {
         allTasks.push(
-          loadAndSliceUrlToBuffers(assetUrl(ref.bakedFile), ref.cols, ref.rows)
+          loadAndSliceUrlToBuffers(ref.bakedUrl, ref.cols, ref.rows)
             .then((tiles) => {
               preBakedActions[act]![dir] = tiles.slice(0, ref.frameCount)
             })
@@ -553,32 +554,27 @@ export async function loadSavedCharacterRuntime(
         )
       } else {
         allTasks.push(
-          loadAndSliceUrlToBuffers(assetUrl(ref.file), ref.cols, ref.rows)
+          loadAndSliceUrlToBuffers(ref.stripUrl, ref.cols, ref.rows)
             .then((tiles) => {
               rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
             })
             .catch(() => {})
         )
       }
-    }
-  }
 
-  for (const act of coreActions) {
-    const dirMap = manifest.assets.overrides?.[act] || {}
-    for (const [dir, frameMap] of Object.entries(dirMap) as [
-      Direction8,
-      Record<number, string>,
-    ][]) {
-      if (!rawOverrides[act]![dir]) rawOverrides[act]![dir] = {}
-      for (const [idxStr, rel] of Object.entries(frameMap || {})) {
-        const fIdx = Number(idxStr)
-        allTasks.push(
-          loadUrlToPixelBuffer(assetUrl(rel))
-            .then((buf) => {
-              rawOverrides[act]![dir]![fIdx] = buf
-            })
-            .catch(() => {})
-        )
+      if (ref.overrideUrls && Object.keys(ref.overrideUrls).length > 0) {
+        if (!rawOverrides[act]![dir]) rawOverrides[act]![dir] = {}
+        for (const [idxStr, ovUrl] of Object.entries(ref.overrideUrls)) {
+          const fIdx = Number(idxStr)
+          if (!Number.isInteger(fIdx) || typeof ovUrl !== 'string' || !ovUrl) continue
+          allTasks.push(
+            loadUrlToPixelBuffer(ovUrl)
+              .then((buf) => {
+                rawOverrides[act]![dir]![fIdx] = buf
+              })
+              .catch(() => {})
+          )
+        }
       }
     }
   }
@@ -586,20 +582,20 @@ export async function loadSavedCharacterRuntime(
   await Promise.all(allTasks)
 
   const runtime = buildPlayableCharacterRuntime({
-    projectId: manifest.id,
-    name: manifest.name,
-    config: manifest.config,
-    processConfig: manifest.processConfig,
-    chromaHex: manifest.chromaHex,
+    projectId: view.id,
+    name: view.name,
+    config: view.config,
+    processConfig: view.processConfig,
+    chromaHex: view.chromaHex,
     worldMetrics,
     rawMasterBuf,
     rawAnchors,
     rawActionFrames,
-    actionFps: manifest.actionFps,
-    actionOffsets: manifest.actionOffsets,
+    actionFps: view.actionFps,
+    actionOffsets: view.actionOffsets,
     actionManualOverrides: rawOverrides,
-    calibrations: manifest.calibrations,
-    anchorChroma: manifest.assets.anchorChroma,
+    calibrations: view.calibrations,
+    anchorChroma,
     actionChroma,
     preBakedActions,
   })

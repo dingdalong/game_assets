@@ -445,37 +445,6 @@ export function normalizeHexColor(raw: string): string {
   return raw.trim()
 }
 
-export interface HydratedProjectView {
-  step: 'concept' | 'turnaround' | 'studio'
-  action: ActionType
-  pinnedActions: ActionType[]
-}
-
-/**
- * Pick the most meaningful studio step, pinned action tabs, and active action
- * when loading a saved project so users always land on assets that actually exist.
- */
-export function pickHydratedProjectView(manifest: ProjectManifest): HydratedProjectView {
-  const actionsWithFrames = Object.entries(manifest.assets?.actions || {})
-    .filter(([, dirMap]) => Object.keys(dirMap || {}).length > 0)
-    .map(([act]) => act)
-
-  const pinnedActions = normalizePinnedActions(manifest.pinnedActions, actionsWithFrames)
-
-  const firstPopulatedPinned = pinnedActions.find((act) => actionsWithFrames.includes(act))
-  const action = firstPopulatedPinned || actionsWithFrames[0] || pinnedActions[0] || 'walk'
-
-  const anchors = manifest.assets?.anchors || {}
-  const hasTurnaround = Boolean(
-    manifest.assets?.hasTurnaround || (anchors.S && anchors.N && anchors.E)
-  )
-
-  const step: HydratedProjectView['step'] =
-    actionsWithFrames.length > 0 ? 'studio' : hasTurnaround ? 'turnaround' : 'concept'
-
-  return { step, action, pinnedActions }
-}
-
 export type ActionCanvasScale = 1 | 1.5 | 2
 
 /**
@@ -735,7 +704,7 @@ export interface TurnaroundResult {
   estimatedCostUsd: number
 }
 
-export interface WalkCycleMeta {
+export interface ActionCycleMeta {
   decodedFrames: number
   startIdx: number
   period: number
@@ -746,7 +715,7 @@ export interface WalkCycleMeta {
   maxSilhouetteDrift?: number
 }
 
-export interface WalkStripResult {
+export interface ActionStripResult {
   direction: Direction8
   actionType?: ActionType
   interactionId: string
@@ -759,10 +728,10 @@ export interface WalkStripResult {
   /** Original generated MP4 data URL when generated via Omni video engine (enables $0 timeline re-extraction) */
   videoDataUrl?: string
   /** Automatic SSM single-cycle detection metadata when extracted from video */
-  cycleMeta?: WalkCycleMeta
+  cycleMeta?: ActionCycleMeta
   /** Framing profile actually applied when padding/decoding the video */
   framingProfile?: ActionFramingProfile
-  /** Whether multi-view turnaround / master identity reference image was attached during video generation */
+  /** Whether multi-view anchor / master identity reference image was attached during video generation */
   usedIdentityRef?: boolean
   /** Whether a built-in motion reference video template was attached during Omni video generation */
   usedMotionTemplate?: boolean
@@ -857,134 +826,73 @@ export interface StudioWorkspaceConfig {
   styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
 
+export type AssetKind = 'character' | 'scene' | 'prop' | 'ui' | 'modular' | 'style'
+
+export interface AssetRef {
+  kind: AssetKind
+  id: string
+  slot?: string
+}
+
+export interface AssetLineageEntry {
+  ref: AssetRef
+  relation: string
+  label?: string
+}
+
 export type AssetChromaSource = ChromaKeyColor | 'transparent'
 
-export interface BakedAssetRef {
+export interface VersionBakedInfo {
+  /** Relative path inside `v/<versionId>/`, e.g. `baked/<hash>.png` */
   file: string
   processHash: string
   frameSize: number
   cols?: number
   rows?: number
   frameCount?: number
+  updatedAt: string
 }
 
-export type ProjectHistoryKind =
-  | 'master'
-  | 'anchor'
-  | 'turnaround_batch'
-  | 'action_dir'
-  | 'action_batch'
-
-export interface ProjectSnapshotContext {
-  // Step 1 Master workflow context
-  masterInteractionId?: string
-  bible?: CharacterBible | null
-  chromaHex?: ChromaKeyColor
-  masterCalibration?: SpriteCalibrationAnchor
-  masterEntryAudit?: MasterEntryAuditReport | null
-  configPatch?: Partial<
-    Pick<
-      CharacterConfig,
-      | 'prompt'
-      | 'style'
-      | 'perspective'
-      | 'sourceRenderMode'
-      | 'directionMode'
-      | 'walkFrameCount'
-      | 'walkEngine'
-      | 'videoResolution'
-    >
-  >
-  // Step 2 Turnaround / Anchor workflow context
-  anchorCalibration?: SpriteCalibrationAnchor
-  anchorCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
-  anchorChroma?: Partial<Record<Direction8, AssetChromaSource>>
-  anchorBakedMeta?: Partial<Record<Direction8, { processHash: string; frameSize: number }>>
-  backBiblePatch?: { backDesign?: string; outfitDetails?: string }
-  // Step 3 Action (single-dir & batch Take) workflow context
-  actionFps?: number
-  actionCanvasScale?: ActionCanvasScale
-  choreography?: ActionChoreographySpec
-  startNorm?: number
-  periodNorm?: number
-  actionCalibration?: SpriteCalibrationAnchor
-  actionCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
-  dirOffsets?: FrameOffset[]
-  actionOffsets?: Partial<Record<Direction8, FrameOffset[]>>
-  dirMeta?: Partial<
-    Record<
-      Direction8,
-      {
-        cols: number
-        rows: number
-        frameCount: number
-        hasVideo?: boolean
-        startNorm?: number
-        periodNorm?: number
-        chromaHex?: AssetChromaSource
-        walkEngine?: WalkEngineMode
-        videoResolution?: GeminiVideoResolution
-        bakedProcessHash?: string
-        bakedFrameSize?: number
-      }
-    >
-  >
-  matchAnchorColorDirs?: Partial<Record<Direction8, boolean>>
-  hasOverrides?: boolean
-  sourceMasterInteractionId?: string
-}
-
-export interface ProjectHistoryEntry {
-  id: string
-  kind: ProjectHistoryKind
-  /** Monotonic human-friendly version number within its slot (v1, v2, v3...) */
-  versionNumber?: number
-  label: string
-  createdAt: string
-  starred?: boolean
-  batchId?: string
-  direction?: Direction8
-  actionType?: ActionType
-  directions?: Direction8[]
+export interface VersionMeta {
+  /** True detected backdrop chroma of the version's raw PNG (`transparent` or `#RRGGBB`) */
+  chromaSource?: AssetChromaSource
+  /** Optional Gemini interaction ID associated with this version */
+  interactionId?: string
   cols?: number
   rows?: number
   frameCount?: number
-  hasVideo?: boolean
-  chromaHex?: AssetChromaSource
   walkEngine?: WalkEngineMode
   videoResolution?: GeminiVideoResolution
-  bakedFile?: string
-  bakedProcessHash?: string
-  bakedFrameSize?: number
-  previewUrl: string
-  context?: ProjectSnapshotContext
-}
-
-export interface ProjectActionStripRef {
-  file: string
-  cols: number
-  rows: number
-  frameCount: number
-  videoFile?: string
   startNorm?: number
   periodNorm?: number
-  chromaHex?: AssetChromaSource
-  walkEngine?: WalkEngineMode
-  videoResolution?: GeminiVideoResolution
-  bakedFile?: string
-  bakedProcessHash?: string
-  bakedFrameSize?: number
+  hasVideo?: boolean
+  framingProfile?: ActionFramingProfile
+  variantId?: string
+  variantKind?: CharacterVariantKind
+  variantLabel?: string
+  variantPrompt?: string
+  calibration?: SpriteCalibrationAnchor
+  /** Single latest baked cache artifact stored inside `v/<versionId>/baked/` */
+  baked?: VersionBakedInfo
+  /** Per-frame override PNG paths keyed by 0-based frame index (`overrides/f<idx>.png`) */
+  overrides?: Record<number, string>
+  /** Extension fields for other asset workshops */
+  extra?: Record<string, unknown>
 }
 
-export interface ProjectAssetIndex {
-  hasMaster: boolean
-  hasTurnaround: boolean
-  anchors: Partial<Record<Direction8, string>>
-  anchorChroma?: Partial<Record<Direction8, AssetChromaSource>>
-  bakedMaster?: BakedAssetRef
-  bakedAnchors?: Partial<Record<Direction8, BakedAssetRef>>
-  actions: Record<ActionType, Partial<Record<Direction8, ProjectActionStripRef>>>
-  overrides: Record<ActionType, Partial<Record<Direction8, Record<number, string>>>>
+export interface VersionEntry<TMeta extends VersionMeta = VersionMeta> {
+  id: string
+  slot: string
+  number: number
+  label: string
+  createdAt: string
+  starred: boolean
+  jobId?: string
+  /** Logical key -> relative file path inside `v/<id>/` */
+  files: Record<string, string>
+  meta: TMeta
+  /** Present on batch versions (`anchors`, `actions:<act>`, `layers`): maps member slot -> member versionId */
+  members?: Record<string, string>
 }
 
 /**
@@ -1108,54 +1016,6 @@ export const CHARACTER_PALETTE_SWAP_PRESETS: readonly CharacterVariantPreset[] =
     prompt: 'glacier ivory and royal sapphire garments/armor, frost-silver trim, crisp ice-cyan accents',
   },
 ] as const
-
-export interface CharacterVariantAsset {
-  id: string
-  kind: CharacterVariantKind
-  label: string
-  prompt: string
-  file: string
-  imageUrl?: string
-  createdAt: string
-}
-
-export interface ProjectActiveVersions {
-  master?: string
-  turnaroundBatch?: string
-  anchors?: Partial<Record<Direction8, string>>
-  actionBatches?: Record<ActionType, string>
-  actionDirs?: Record<ActionType, Partial<Record<Direction8, string>>>
-}
-
-export interface ProjectManifest {
-  version: 2
-  id: string
-  name: string
-  tags: string[]
-  createdAt: string
-  updatedAt: string
-  config: CharacterConfig
-  bible: CharacterBible | null
-  chromaHex: ChromaKeyColor
-  masterInteractionId?: string
-  processConfig: PixelProcessConfig
-  pinnedActions: ActionType[]
-  actionFps: Record<ActionType, number>
-  actionOffsets: Record<ActionType, Partial<Record<Direction8, FrameOffset[]>>>
-  /** Persisted AI vision & manual ruler height/pivot calibrations (Single Source of Truth across workshops) */
-  calibrations?: CharacterCalibrationMap
-  assets: ProjectAssetIndex
-  /** Saved character master portrait variants: VN facial expressions & faction palette swaps */
-  variants?: CharacterVariantAsset[]
-  /** Active version pointer per slot (switching versions moves this pointer without creating duplicates!) */
-  activeVersions?: ProjectActiveVersions
-  /** Monotonic per-slot version counters (v1, v2, v3...) so numbers stay stable even after deleting old versions */
-  versionCounters?: Record<string, number>
-  history: ProjectHistoryEntry[]
-  lastQaReport?: QAFrameReport | null
-  lastSyncedAt?: string
-  lastSyncedDir?: string
-}
 
 export interface SavedProjectSummary {
   id: string

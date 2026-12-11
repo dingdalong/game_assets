@@ -5,7 +5,8 @@
  */
 
 import JSZip from 'jszip'
-import { apiLoadProject, buildProjectAssetUrl } from './api'
+import { trpcClient } from '@/app/trpc'
+import { getActiveApiGameId } from './api'
 import {
   buildColorGradeCubeLutText,
   buildGodot4ColorGradeShader,
@@ -395,19 +396,23 @@ export async function buildFullGameBundleFiles(params: {
         content: b64,
       })
 
-      // Hydrate full manifest so anchors & actions are never omitted from full-game bundle!
-      const fullManifest = await apiLoadProject(ch.id).catch(() => null)
-      if (fullManifest) {
-        const assetUrl = (rel: string) =>
-          buildProjectAssetUrl(fullManifest.id, rel, fullManifest.updatedAt)
+      // Hydrate full CharacterView so anchors & actions are never omitted from full-game bundle!
+      const activeGameId = getActiveApiGameId()
+      const fullView = activeGameId
+        ? await trpcClient.character.get
+            .query({ gameId: activeGameId, id: ch.id, recordLastOpened: false })
+            .catch(() => null)
+        : null
+      if (fullView) {
         const exportedAnchors: Partial<Record<Direction8, string>> = {}
 
-        for (const [dir, rel] of Object.entries(fullManifest.assets.anchors || {}) as [
+        for (const [dir, anchor] of Object.entries(fullView.anchors || {}) as [
           Direction8,
-          string | undefined,
+          NonNullable<(typeof fullView.anchors)[Direction8]> | undefined,
         ][]) {
-          if (!rel) continue
-          const ab64 = await fetchImageUrlToPngBase64(assetUrl(rel), {
+          const anchorUrl = anchor?.bakedUrl || anchor?.imageUrl
+          if (!anchorUrl) continue
+          const ab64 = await fetchImageUrlToPngBase64(anchorUrl, {
             colorGrade: bakeGrade,
           })
           if (!ab64) continue
@@ -428,14 +433,15 @@ export async function buildFullGameBundleFiles(params: {
           fps: number
         }> = []
 
-        for (const [act, dirMap] of Object.entries(fullManifest.assets.actions || {})) {
-          const fps = fullManifest.actionFps?.[act] || 8
+        for (const [act, dirMap] of Object.entries(fullView.actions || {})) {
+          const fps = fullView.actionFps?.[act] || 8
           for (const [dir, ref] of Object.entries(dirMap || {}) as [
             Direction8,
             NonNullable<typeof dirMap>[Direction8],
           ][]) {
-            if (!ref?.file) continue
-            const sb64 = await fetchImageUrlToPngBase64(assetUrl(ref.file), {
+            const stripUrl = ref?.bakedUrl || ref?.stripUrl
+            if (!stripUrl) continue
+            const sb64 = await fetchImageUrlToPngBase64(stripUrl, {
               colorGrade: bakeGrade,
             })
             if (!sb64) continue
@@ -466,28 +472,28 @@ export async function buildFullGameBundleFiles(params: {
 
         const charWm = resolveWorldMetrics(
           stylePack,
-          fullManifest.processConfig.outputMode !== 'hd_smooth'
+          fullView.processConfig.outputMode !== 'hd_smooth'
         )
-        const charHeightScale = fullManifest.config.heightScale ?? 1.0
-        const charTargetSize = fullManifest.processConfig.targetSize || fullManifest.config.spriteSize
+        const charHeightScale = fullView.config.heightScale ?? 1.0
+        const charTargetSize = fullView.processConfig.targetSize || fullView.config.spriteSize
         files.push({
           relativePath: `characters/${slug}/character_export.json`,
           encoding: 'utf8',
           content: `${JSON.stringify(
             {
-              id: fullManifest.id,
-              name: fullManifest.name,
-              stylePackId: fullManifest.config.stylePackId ?? null,
+              id: fullView.id,
+              name: fullView.name,
+              stylePackId: fullView.config.stylePackId ?? null,
               spriteSize: charTargetSize,
-              scaleClass: fullManifest.config.scaleClass || 'standard',
+              scaleClass: fullView.config.scaleClass || 'standard',
               heightScale: charHeightScale,
               canonicalBodyPx: computeCanonicalBodyPx(charTargetSize, charWm, charHeightScale),
-              actionCanvasScales: fullManifest.config.actionCanvasScales ?? {},
+              actionCanvasScales: fullView.config.actionCanvasScales ?? {},
               masterFile: `characters/${slug}/master.png`,
               anchors: exportedAnchors,
               actions: exportedStrips,
-              modularRecipe: fullManifest.config.modularRecipe ?? null,
-              palette: fullManifest.bible?.colorPalette ?? [],
+              modularRecipe: fullView.config.modularRecipe ?? null,
+              palette: fullView.bible?.colorPalette ?? [],
             },
             null,
             2

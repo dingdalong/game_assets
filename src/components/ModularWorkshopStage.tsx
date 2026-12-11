@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate, useParams } from 'react-router'
 import {
   ArrowRight,
   BookMarked,
@@ -134,7 +135,7 @@ interface ModularWorkshopStageProps {
     stylePackId?: string | null
     imageSize: GeminiImageSize
   }) => Promise<ModularComposeResult | null>
-  onSendComposedToCharacter: (params: {
+  onSendComposedToCharacter?: (params: {
     mode: 'new' | 'update_existing'
     targetProjectId?: string | null
     characterName: string
@@ -489,8 +490,27 @@ export function ModularWorkshopStage({
     }
   }
 
+  const navigate = useNavigate()
+  const { gameId: routeGameId } = useParams()
+
   const handleHandoffToCharacter = async (mode: 'new' | 'update_existing') => {
     if (!composeResult) return
+    const compId = composeResult.composite?.id || activeCompositeId
+    if (routeGameId) {
+      if (mode === 'update_existing' && linkedProject?.id) {
+        navigate(
+          `/g/${encodeURIComponent(routeGameId)}/character/${encodeURIComponent(linkedProject.id)}/master`
+        )
+        return
+      }
+      if (compId) {
+        navigate(
+          `/g/${encodeURIComponent(routeGameId)}/character/new?composite=${encodeURIComponent(compId)}`
+        )
+        return
+      }
+    }
+    if (!onSendComposedToCharacter) return
     const resolvedDataUrl = await ensureImageDataUrl(composeResult.imageDataUrl)
     await onSendComposedToCharacter({
       mode,

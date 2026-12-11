@@ -1,12 +1,32 @@
-import { createBrowserRouter, Navigate, useParams } from 'react-router'
-import { AppShell } from '@/shell/AppShell'
+import { createBrowserRouter, Navigate, useNavigate, useOutletContext, useParams } from 'react-router'
+import { EmptyState } from '@/components/EmptyState'
+import { AppShell, type AppShellContext } from '@/shell/AppShell'
 import { LegacyWorkshopHost, NewGameRoute } from '@/shell/LegacyWorkshopHost'
+import { CharacterWorkshop } from '@/workshops/character/CharacterWorkshop'
 import { StartupRedirect } from './startupRedirect'
 
 function GameIndexRedirect() {
   const { gameId } = useParams()
   if (!gameId) return <Navigate to="/" replace />
   return <Navigate to={`/g/${encodeURIComponent(gameId)}/character`} replace />
+}
+
+function DemoOtherWorkshopEmptyState() {
+  const navigate = useNavigate()
+  const { openSettings } = useOutletContext<AppShellContext>()
+  return (
+    <main
+      id="studio-main"
+      className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6"
+    >
+      <EmptyState
+        variant="demo-key-guide"
+        onAction={openSettings}
+        secondaryActionLabel="返回角色工坊演示"
+        onSecondaryAction={() => navigate('/demo/character/master')}
+      />
+    </main>
+  )
 }
 
 export const router = createBrowserRouter([
@@ -17,11 +37,16 @@ export const router = createBrowserRouter([
       { index: true, element: <StartupRedirect /> },
       { path: 'games/new', element: <NewGameRoute /> },
       { path: 'demo', element: <Navigate to="/demo/character/master" replace /> },
+      { path: 'demo/character/:step?', element: <CharacterWorkshop demoMode /> },
+      { path: 'demo/:workshop', element: <DemoOtherWorkshopEmptyState /> },
+      { path: 'demo/:workshop/*', element: <DemoOtherWorkshopEmptyState /> },
       { path: 'g/:gameId', element: <GameIndexRedirect /> },
+      { path: 'g/:gameId/character', element: <CharacterWorkshop /> },
+      { path: 'g/:gameId/character/new', element: <CharacterWorkshop /> },
+      { path: 'g/:gameId/character/:assetId/:step?', element: <CharacterWorkshop /> },
       {
         element: <LegacyWorkshopHost />,
         children: [
-          { path: 'demo/character/:step?', element: null },
           { path: 'styles', element: null },
           { path: 'styles/new', element: null },
           { path: 'styles/:styleId/:step?', element: null },

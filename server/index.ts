@@ -9,11 +9,12 @@ import {
   getMaskedApiKey,
   getNetworkProxyStatus,
 } from './config.js'
+import { createAssetRouter } from './assets/assetRoutes.js'
 import { recoverInterruptedOnStartup } from './jobs/jobEngine.js'
 import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
+import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
 import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
 import { createSystemRouter } from './routes/systemRoutes.js'
-import { createCharacterRouter } from './routes/characterRoutes.js'
 import { createStyleRouter } from './routes/styleRoutes.js'
 import { createModularRouter } from './routes/modularRoutes.js'
 import { createSceneRouter } from './routes/sceneRoutes.js'
@@ -21,6 +22,7 @@ import { createPropRouter } from './routes/propRoutes.js'
 import { createUiRouter } from './routes/uiRoutes.js'
 import { createBundleRouter } from './routes/bundleRoutes.js'
 import { appRouter } from './trpc/appRouter.js'
+import { createCharacterDraftFlushRouter } from './trpc/routers/character.js'
 import { createTrpcContext } from './trpc/trpc.js'
 
 const app = express()
@@ -44,10 +46,12 @@ app.use(
   })
 )
 app.use(createJobStreamRouter())
+app.use(createAssetRouter())
+app.use(createMotionAssetRouter())
+app.use(createCharacterDraftFlushRouter())
 
-// Modular Domain Routers (Sync Export / Characters / Style Lab / Modular / Scenes / Props / UI / Global Bundle)
+// Modular Domain Routers (Sync Export / Style Lab / Modular / Scenes / Props / UI / Global Bundle)
 app.use(createSystemRouter())
-app.use(createCharacterRouter())
 app.use(createStyleRouter())
 app.use(createModularRouter())
 app.use(createSceneRouter())
@@ -74,7 +78,7 @@ const server = app.listen(PORT, () => {
     `[PixelForge API] Job Engine: ready (recovered=${startupRecovery.recoveredCount} interrupted across ${startupRecovery.scannedScopes} scopes, cleaned=${startupUploadCleanup.removedCount} stale uploads)`
   )
   console.log(
-    '[PixelForge API] Endpoints: /api/trpc (tRPC) · /api/jobs/stream (SSE) · /api/uploads (Raw)'
+    '[PixelForge API] Endpoints: /api/trpc (tRPC) · /api/jobs/stream (SSE) · /api/uploads (Raw) · /api/assets (Immutable) · /api/motions (Media)'
   )
 })
 server.requestTimeout = 300_000

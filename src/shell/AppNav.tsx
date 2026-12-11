@@ -14,7 +14,6 @@ import {
   User,
 } from 'lucide-react'
 import { useLocation, useNavigate, useParams } from 'react-router'
-import { toast } from 'sonner'
 import type { JobCostSummary, JobScope } from '@shared/jobs'
 import { usePrefsStore } from '@/app/prefsStore'
 import { useTRPC } from '@/app/trpc'
@@ -174,24 +173,21 @@ export function AppNav({
   }
 
   const handleNavigateWorkshop = (workshop: WorkshopNavItem['id']) => {
-    const targetGameId = effectiveGameId ?? games[0]?.id ?? null
-    if (demoMode && workshop === 'character') {
-      navigate('/demo/character/master')
+    if (demoMode) {
+      if (workshop === 'character') {
+        navigate('/demo/character/master')
+      } else {
+        navigate(`/demo/${workshop}`)
+      }
       return
     }
+    const targetGameId = effectiveGameId ?? games[0]?.id ?? null
     if (targetGameId) {
       navigate(`/g/${encodeURIComponent(targetGameId)}/${workshop}`)
       return
     }
     if (!status?.configured) {
-      toast.info('其他工坊需要配置 Gemini API Key 后使用', {
-        description: '当前免 Key 演示模式支持完整角色工坊（后期、单帧修补、试玩与导出）。',
-        action: {
-          label: '配置 Key',
-          onClick: onOpenSettings,
-        },
-      })
-      navigate('/demo/character/master')
+      navigate(workshop === 'character' ? '/demo/character/master' : `/demo/${workshop}`)
       return
     }
     navigate('/games/new')
@@ -370,7 +366,7 @@ export function AppNav({
               type="button"
               aria-current={isStyleLabActive ? 'page' : undefined}
               aria-label={collapsed ? `风格实验室（${stylePacks.length} 套）` : undefined}
-              onClick={() => navigate('/styles')}
+              onClick={() => navigate(demoMode ? '/demo/style' : '/styles')}
               className={`relative flex w-full cursor-pointer items-center rounded-xl border text-left transition-colors ${
                 collapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-2.5 py-2'
               } ${

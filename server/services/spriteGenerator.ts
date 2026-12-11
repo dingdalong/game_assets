@@ -1,5 +1,7 @@
 import {
   DIRECTION_ANGLES_EN,
+  type ActionChoreographySpec,
+  type ActionStripResult,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -10,16 +12,13 @@ import {
   type ModelSettings,
   type SourceRenderMode,
   type StylePack,
-  type TurnaroundResult,
-  type WalkStripResult,
 } from '../../shared/types.js'
 import {
   estimateImageCostUsd,
-  estimateTextCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
-import { syncBibleFromBackImage } from './characterDirector.js'
+import { isAbortError } from '../jobs/jobContext.js'
 import {
   buildMasterEntryRulesPromptBlock,
   buildStyleGrammarPromptBlock,
@@ -30,9 +29,10 @@ import {
 import {
   createGeminiClient,
   extractImageFromInteraction,
+  isGeminiCircuitOpenError,
+  isGeminiQuotaOrCapacityError,
   parseDataUrl,
   runBackgroundInteraction,
-  runGeminiBatch,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
@@ -51,7 +51,7 @@ import {
 } from './mannequinRasterizer.js'
 import { getMotionEntry } from './motionLibrary.js'
 import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
-import { generateOmniWalkStrip } from './videoWalkPipeline.js'
+import { generateOmniActionStrip } from './videoActionPipeline.js'
 import {
   applyLocalizedEditPatch,
   buildUpperHeadLockMaskPng,
@@ -211,7 +211,7 @@ ${buildMasterEntryRulesPromptBlock()}
       generation_config: { thinking_level: getNb3ThinkingLevel('character_master') },
       response_format: transparentImageResponseFormat(settings.imageSize, '1:1'),
     },
-    { label: 'character:master' }
+    { label: 'character:master', callLabel: 'master-image' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -294,28 +294,55 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
   let interaction: unknown
   if (previousInteractionId && !hasMask && !hasMarkup) {
     try {
-      interaction = await ai.interactions.create({
-        model: IMAGE_MODEL,
-        previous_interaction_id: previousInteractionId,
-        input: textPrompt,
-        generation_config: { thinking_level: editThinking } as never,
-        response_format: format as never,
-      })
-    } catch {
-      interaction = await ai.interactions.create({
-        model: IMAGE_MODEL,
-        input: await buildImageInput(),
-        generation_config: { thinking_level: editThinking } as never,
-        response_format: format as never,
-      })
+      interaction = await runBackgroundInteraction(
+        ai as never,
+        {
+          model: IMAGE_MODEL,
+          previous_interaction_id: previousInteractionId,
+          input: textPrompt,
+          generation_config: { thinking_level: editThinking },
+          response_format: format,
+        },
+        { label: 'character:edit-master', callLabel: 'edit-master' }
+      )
+    } catch (err) {
+      // Never duplicate API calls on 429/quota, open circuit, or cancellation;
+      // only fall back to stateless image input when previous_interaction_id itself is expired/invalid.
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
+      const canFallbackStateless =
+        !isAbortError(err) &&
+        !isGeminiQuotaOrCapacityError(err) &&
+        !isGeminiCircuitOpenError(err) &&
+        (msg.includes('previous_interaction') ||
+          msg.includes('not found') ||
+          msg.includes('404') ||
+          msg.includes('expired') ||
+          msg.includes('invalid_argument'))
+      if (!canFallbackStateless) {
+        throw err
+      }
+      interaction = await runBackgroundInteraction(
+        ai as never,
+        {
+          model: IMAGE_MODEL,
+          input: await buildImageInput(),
+          generation_config: { thinking_level: editThinking },
+          response_format: format,
+        },
+        { label: 'character:edit-master-fallback', callLabel: 'edit-master-fallback' }
+      )
     }
   } else {
-    interaction = await ai.interactions.create({
-      model: IMAGE_MODEL,
-      input: await buildImageInput(),
-      generation_config: { thinking_level: editThinking } as never,
-      response_format: format as never,
-    })
+    interaction = await runBackgroundInteraction(
+      ai as never,
+      {
+        model: IMAGE_MODEL,
+        input: await buildImageInput(),
+        generation_config: { thinking_level: editThinking },
+        response_format: format,
+      },
+      { label: 'character:edit-master', callLabel: 'edit-master' }
+    )
   }
 
   const img = extractImageFromInteraction(interaction)
@@ -410,6 +437,7 @@ export async function generateCharacterExpressionVariant(params: {
   isPixelStyle?: boolean
   headRatio?: number
 }): Promise<{
+  interactionId: string
   imageDataUrl: string
   cutY: number
   untouchedMeanDiff: number
@@ -445,7 +473,7 @@ export async function generateCharacterExpressionVariant(params: {
       generation_config: { thinking_level: getNb3ThinkingLevel('expression_variant') },
       response_format: transparentImageResponseFormat(imageSize, '1:1'),
     },
-    { label: `character:expression:${params.expressionLabel}` }
+    { label: `character:expression:${params.expressionLabel}`, callLabel: 'variant-expression' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -474,6 +502,7 @@ export async function generateCharacterExpressionVariant(params: {
   }
 
   return {
+    interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: finalDataUrl,
     cutY,
     untouchedMeanDiff,
@@ -491,6 +520,7 @@ export async function generateCharacterPaletteSwap(params: {
   bible?: CharacterBible | null
   settings: ModelSettings
 }): Promise<{
+  interactionId: string
   imageDataUrl: string
   estimatedCostUsd: number
 }> {
@@ -519,7 +549,7 @@ export async function generateCharacterPaletteSwap(params: {
       generation_config: { thinking_level: getNb3ThinkingLevel('palette_swap') },
       response_format: transparentImageResponseFormat(imageSize, '1:1'),
     },
-    { label: `character:palette-swap:${params.paletteLabel}` }
+    { label: `character:palette-swap:${params.paletteLabel}`, callLabel: 'variant-palette-swap' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -528,50 +558,51 @@ export async function generateCharacterPaletteSwap(params: {
   }
 
   return {
+    interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
 
 /**
- * Pure two-wave planner for hierarchical multi-view turnaround generation.
+ * Pure two-wave planner for hierarchical multi-view anchor generation.
  * Ensures pure back view (`N`) is synthesized in Wave 1 before any back-diagonal / side view
  * (`NW`, `NE`, `E`, `W`, `SE`, `SW`), so Wave 2 always receives BOTH Front (`S`) AND Back (`N`)
  * visual references with zero extra API calls.
  */
-export function planTurnaroundWaves(params: {
+export function planAnchorWaves(params: {
   directionMode: CharacterConfig['directionMode']
   targetDirections?: Direction8[]
   existingAnchors?: Partial<Record<Direction8, string>>
 }): {
-  sheetDirections: Direction8[]
+  allowedDirections: Direction8[]
   wave1: Direction8[]
   wave2: Direction8[]
   reusesExistingBack: boolean
 } {
-  const sheetDirections: Direction8[] =
+  const allowedDirections: Direction8[] =
     params.directionMode === 'mirror_5'
       ? ['SE', 'E', 'NE', 'N']
       : ['S', 'SE', 'E', 'NE', 'N', 'NW', 'W', 'SW']
 
-  const allowedSet = new Set<Direction8>(sheetDirections)
+  const allowedSet = new Set<Direction8>(allowedDirections)
   const requested =
     Array.isArray(params.targetDirections) && params.targetDirections.length > 0
       ? params.targetDirections.filter((d) => d !== 'S' && allowedSet.has(d))
-      : sheetDirections.filter((d) => d !== 'S')
+      : allowedDirections.filter((d) => d !== 'S')
 
   // Deduplicate preserving order
   const uniqueTargets = Array.from(new Set<Direction8>(requested))
   if (uniqueTargets.includes('N')) {
     return {
-      sheetDirections,
+      allowedDirections,
       wave1: ['N'],
       wave2: uniqueTargets.filter((d) => d !== 'N'),
       reusesExistingBack: false,
     }
   }
   return {
-    sheetDirections,
+    allowedDirections,
     wave1: [],
     wave2: uniqueTargets,
     reusesExistingBack: Boolean(params.existingAnchors?.N),
@@ -609,138 +640,6 @@ export function buildBackAndMultiViewGuidance(
   }
   return `FRONT-DIAGONAL WITH BACK-SILHOUETTE LOCK:
 - Match Image 1 (approved front S) for all front-facing features, face, chest, and weapon; match Image 2 (approved back N) for any rear elements peeking behind the shoulders, waist, or legs (outer cloak/coat hem, long hair tail, wings, backpack edge: ${backSpec}).`
-}
-
-/**
- * Generate a multi-direction standing turnaround strip locked to the approved South Master.
- * Uses hierarchical 2-wave 1:1 per-direction anchor synthesis (zero extra API calls!):
- * - Wave 1: generates pure back view `N` first (when requested) and vision-locks `bible.backDesign`.
- * - Wave 2: generates remaining requested directions in parallel passing BOTH Front `S` AND Back `N`
- *   (+ true 3D clay mannequin proxy) so back-facing diagonals (NW/NE) and side profiles (E/W)
- *   stay 100% locked to the exact same back garment/hair/gear design!
- */
-export async function generateTurnaroundSheet(params: {
-  masterDataUrl: string
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  settings: ModelSettings
-  targetDirections?: Direction8[]
-  existingAnchors?: Partial<Record<Direction8, string>>
-  stylePack?: StylePack | null
-}): Promise<TurnaroundResult> {
-  const {
-    masterDataUrl,
-    config,
-    chromaHex,
-    settings,
-    targetDirections,
-    existingAnchors,
-    stylePack,
-  } = params
-  let workingBible = params.bible
-
-  const plan = planTurnaroundWaves({
-    directionMode: config.directionMode,
-    targetDirections,
-    existingAnchors,
-  })
-  const { sheetDirections, wave1, wave2 } = plan
-
-  const tileByDir: Partial<Record<Direction8, string>> = {
-    ...(existingAnchors || {}),
-    S: masterDataUrl,
-  }
-
-  let totalCostUsd = 0
-  let lastInteractionId = ''
-  const generatedDirections: Direction8[] = []
-  const anchorsByDir: Partial<Record<Direction8, string>> = {}
-
-  // Wave 1: Pure back view (N) establishes ground-truth back design for all other angles
-  for (const dir of wave1) {
-    const res = await generateSingleDirectionAnchor({
-      masterDataUrl,
-      direction: dir,
-      config,
-      bible: workingBible,
-      chromaHex,
-      settings,
-      stylePack,
-    })
-    tileByDir[dir] = res.imageDataUrl
-    anchorsByDir[dir] = res.imageDataUrl
-    generatedDirections.push(dir)
-    totalCostUsd += res.estimatedCostUsd
-    if (res.interactionId) lastInteractionId = res.interactionId
-
-    if (dir === 'N') {
-      try {
-        workingBible = await syncBibleFromBackImage(workingBible, res.imageDataUrl, settings)
-        totalCostUsd += estimateTextCostUsd()
-      } catch {
-        // Non-fatal: keep existing bible if back vision lock hits transient error
-      }
-    }
-  }
-
-  // Wave 2: Remaining directions via unified batch (process-wide concurrency governed by geminiScheduler)
-  const backAnchorDataUrl = tileByDir.N || null
-  const wave2Batch = await runGeminiBatch(
-    wave2,
-    async (dir) =>
-      generateSingleDirectionAnchor({
-        masterDataUrl,
-        backAnchorDataUrl,
-        direction: dir,
-        config,
-        bible: workingBible,
-        chromaHex,
-        settings,
-        stylePack,
-      })
-  )
-
-  for (const ok of wave2Batch.succeeded) {
-    const dir = ok.item
-    const res = ok.value
-    tileByDir[dir] = res.imageDataUrl
-    anchorsByDir[dir] = res.imageDataUrl
-    generatedDirections.push(dir)
-    totalCostUsd += res.estimatedCostUsd
-    if (res.interactionId) lastInteractionId = res.interactionId
-  }
-
-  const failedDirections = wave2Batch.failed.map((f) => ({
-    direction: f.item,
-    message: f.message,
-    isQuotaError: f.isQuotaError,
-  }))
-  const skippedDirections = wave2Batch.skipped.map((s) => s.item)
-
-  if (generatedDirections.length === 0 && failedDirections.length > 0) {
-    throw new Error(failedDirections[0].message)
-  }
-
-  const orderedTiles = sheetDirections.map((d) => tileByDir[d] || masterDataUrl)
-  const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
-  const sheetDataUrl = stitchHorizontalPngsToDataUrl(orderedTiles, cellSize)
-
-  return {
-    interactionId: lastInteractionId,
-    sheetDataUrl,
-    columns: sheetDirections.length,
-    sheetDirections,
-    anchorsByDir,
-    generatedDirections,
-    failedDirections: failedDirections.length > 0 ? failedDirections : undefined,
-    skippedDirections: skippedDirections.length > 0 ? skippedDirections : undefined,
-    abortedByQuota: wave2Batch.abortedByQuota || undefined,
-    quotaWarning: wave2Batch.abortedByQuota ? wave2Batch.abortReason : undefined,
-    bible: workingBible,
-    chromaHex,
-    estimatedCostUsd: Number(totalCostUsd.toFixed(4)),
-  }
 }
 
 /**
@@ -903,7 +802,7 @@ CRITICAL CONSISTENCY:
       generation_config: { thinking_level: getNb3ThinkingLevel('turnaround_anchor') },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
-    { label: `character:anchor:${direction}` }
+    { label: `character:anchor:${direction}`, callLabel: 'anchor-image' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1017,7 +916,7 @@ ANATOMICAL CONSISTENCY:
       },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
-    { label: `character:anchor-edit:${direction}` }
+    { label: `character:anchor-edit:${direction}`, callLabel: 'edit-anchor' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1060,7 +959,7 @@ ANATOMICAL CONSISTENCY:
  * Step B receives Step A as a direct visual reference so the model explicitly swaps opposite legs
  * instead of copy-pasting the same stride (which breaks multi-panel single-shot 4:1 strips).
  */
-async function generateContrastiveWalkKeyframe(params: {
+async function generateContrastiveActionKeyframe(params: {
   anchorDataUrl: string
   stepADataUrl?: string
   direction: Direction8
@@ -1215,7 +1114,11 @@ STRICT RULES:
       generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(keyframeSize, '1:1'),
     },
-    { label: `character:walk-kf:${direction}:${phase}` }
+    {
+      label: `character:action-kf:${direction}:${phase}`,
+      callLabel:
+        phase === 'step_a' ? 'kf-step-a' : extraEmphasis ? 'kf-step-b-retry' : 'kf-step-b',
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1250,7 +1153,7 @@ export async function generateNb3MocapStrip(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
   stylePack?: StylePack | null
-}): Promise<WalkStripResult> {
+}): Promise<ActionStripResult> {
   const {
     anchorDataUrl,
     direction,
@@ -1334,7 +1237,7 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
       generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(stripImageSize, aspectRatio),
     },
-    { label: `character:nb3-mocap:${actionType}:${direction}` }
+    { label: `character:nb3-mocap:${actionType}:${direction}`, callLabel: 'nb3-mocap-strip' }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1385,17 +1288,18 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
 }
 
 /**
- * Generate a seamless walk-cycle sprite strip for ONE direction:
+ * Generate a seamless action sprite strip for ONE direction:
  * - `nb3_mocap_strip`: 4-color 3D skinned mocap strip -> 1 NB3 native RGBA call + connected-component uniform re-stitch!
  * - `video_omni`: Gemini Omni 1.2 Flash 3D puppet video pipeline (all actions & 8-frame default)
  * - `keyframe_image`: Contrastive 1:1 Keyframe Synthesis (4f) or 3:2 grid (6f)
  */
-export async function generateWalkStrip(params: {
+export async function generateActionStrip(params: {
   masterDataUrl: string
   anchorDataUrl: string
   referenceAnchors?: Partial<Record<Direction8, string>>
   heroAttackFrameDataUrl?: string | null
   heroAttackDirection?: Direction8 | null
+  actionChoreography?: ActionChoreographySpec | null
   direction: Direction8
   actionType?: ActionType
   config: CharacterConfig
@@ -1403,13 +1307,14 @@ export async function generateWalkStrip(params: {
   chromaHex: ChromaKeyColor
   settings: ModelSettings
   stylePack?: StylePack | null
-}): Promise<WalkStripResult> {
+}): Promise<ActionStripResult> {
   const {
     masterDataUrl,
     anchorDataUrl,
     referenceAnchors,
     heroAttackFrameDataUrl,
     heroAttackDirection,
+    actionChoreography,
     direction,
     actionType = 'walk',
     config,
@@ -1437,7 +1342,7 @@ export async function generateWalkStrip(params: {
   // as well as 8-frame / explicit video_omni walk cycles use the Gemini Omni 1.2 Flash 3D puppet pipeline!
   if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType !== 'walk') {
     const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
-    const omni = await generateOmniWalkStrip({
+    const omni = await generateOmniActionStrip({
       anchorDataUrl,
       masterDataUrl,
       referenceAnchors,
@@ -1446,7 +1351,7 @@ export async function generateWalkStrip(params: {
       motionRenderStyle: config.motionRenderStyle || 'openpose',
       actionType,
       idleMotionPreset: config.idleMotionPreset || 'micro_calm',
-      actionChoreography: config.actionChoreographies?.[actionType] || null,
+      actionChoreography: actionChoreography ?? config.actionChoreographies?.[actionType] ?? null,
       heroAttackFrameDataUrl: heroAttackFrameDataUrl || null,
       heroAttackDirection: heroAttackDirection || null,
       perspective: stylePack?.techSpecs.perspective || config.perspective,
@@ -1486,7 +1391,7 @@ export async function generateWalkStrip(params: {
 
   // 4-frame walk cycle: Contrastive 1:1 Keyframe Synthesis -> [Step A, Anchor, Step B, Anchor]
   if (config.walkFrameCount === 4) {
-    const stepA = await generateContrastiveWalkKeyframe({
+    const stepA = await generateContrastiveActionKeyframe({
       anchorDataUrl,
       direction,
       phase: 'step_a',
@@ -1496,7 +1401,7 @@ export async function generateWalkStrip(params: {
       settings,
     })
 
-    let stepB = await generateContrastiveWalkKeyframe({
+    let stepB = await generateContrastiveActionKeyframe({
       anchorDataUrl,
       stepADataUrl: stepA.imageDataUrl,
       direction,
@@ -1513,7 +1418,7 @@ export async function generateWalkStrip(params: {
     // Guard against copy-paste hopping: if lower-body delta between Step A & Step B is too small,
     // automatically retry Step B once with stronger opposite-leg emphasis and pick the better swap.
     if (swapScore < 0.22) {
-      const retryB = await generateContrastiveWalkKeyframe({
+      const retryB = await generateContrastiveActionKeyframe({
         anchorDataUrl,
         stepADataUrl: stepA.imageDataUrl,
         direction,
@@ -1540,6 +1445,7 @@ export async function generateWalkStrip(params: {
 
     return {
       direction,
+      actionType,
       interactionId: stepB.interactionId || stepA.interactionId,
       stripDataUrl,
       cols: 4,
@@ -1605,16 +1511,17 @@ STRICT SPRITE SHEET RULES:
       generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(stripSize, aspectRatio),
     },
-    { label: `character:walk-strip:${direction}` }
+    { label: `character:action-strip:${direction}`, callLabel: 'action-strip-6f' }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
-    throw new Error(`${direction} 方向行走序列帧生成失败：模型未返回图像。`)
+    throw new Error(`${direction} 方向动作序列帧生成失败：模型未返回图像。`)
   }
 
   return {
     direction,
+    actionType,
     interactionId: (interaction as { id?: string }).id || '',
     stripDataUrl: toDataUrl(img.data, img.mimeType),
     cols,
@@ -1622,67 +1529,5 @@ STRICT SPRITE SHEET RULES:
     frameCount: config.walkFrameCount,
     chromaHex,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, stripSize),
-  }
-}
-
-/**
- * Execute walk strip generation across multiple canonical directions with bounded concurrency.
- */
-export async function generateWalkBatch(params: {
-  masterDataUrl: string
-  anchors: Partial<Record<Direction8, string>>
-  directions: Direction8[]
-  actionType?: ActionType
-  config: CharacterConfig
-  bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  settings: ModelSettings
-  concurrency?: number
-}): Promise<{
-  results: WalkStripResult[]
-  errors: { direction: Direction8; message: string; isQuotaError?: boolean }[]
-  skippedDirections?: Direction8[]
-  abortedByQuota?: boolean
-  quotaWarning?: string
-}> {
-  const {
-    masterDataUrl,
-    anchors,
-    directions,
-    actionType = 'walk',
-    config,
-    bible,
-    chromaHex,
-    settings,
-  } = params
-
-  const batch = await runGeminiBatch(
-    directions,
-    async (dir) => {
-      const anchorDataUrl = anchors[dir] || masterDataUrl
-      return generateWalkStrip({
-        masterDataUrl,
-        anchorDataUrl,
-        referenceAnchors: anchors,
-        direction: dir,
-        actionType,
-        config,
-        bible,
-        chromaHex,
-        settings,
-      })
-    }
-  )
-
-  return {
-    results: batch.succeeded.map((ok) => ok.value),
-    errors: batch.failed.map((f) => ({
-      direction: f.item,
-      message: f.message,
-      isQuotaError: f.isQuotaError,
-    })),
-    skippedDirections: batch.skipped.length > 0 ? batch.skipped.map((s) => s.item) : undefined,
-    abortedByQuota: batch.abortedByQuota || undefined,
-    quotaWarning: batch.abortedByQuota ? batch.abortReason : undefined,
   }
 }

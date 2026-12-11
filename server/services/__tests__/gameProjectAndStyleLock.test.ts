@@ -350,12 +350,14 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
       addOutline: false,
       outlineColor: '#1A1528',
     }
-    const char1 = stores1.characters.createProject({
+    const char1 = stores1.characters.create({
       name: '瓦尔基里',
       config: charConfig,
       processConfig: charProc,
     })
-    stores1.characters.saveProjectMaster(char1.id, { imageDataUrl: TINY_PNG_DATA_URL })
+    stores1.characters.saveMasterVersion(char1.id, {
+      pngBuffer: Buffer.from(TINY_PNG_B64, 'base64'),
+    })
     const scene1 = stores1.scenes.createScene({
       name: '晨雾庭院',
       stylePackId: hdStyle.id,
@@ -376,11 +378,11 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
     })
 
     // Game 1 sees its assets with gameId-scoped URLs; Game 2 sees 0 assets!
-    const chars1 = stores1.characters.listProjects()
+    const chars1 = stores1.characters.list()
     expect(chars1).toHaveLength(1)
     expect(chars1[0].masterUrl).toContain(`gameId=${encodeURIComponent(game1.id)}`)
     expect(stores1.scenes.loadScene(scene1.id)?.id).toBe(scene1.id)
-    expect(stores2.characters.listProjects()).toHaveLength(0)
+    expect(stores2.characters.list()).toHaveLength(0)
     expect(stores2.scenes.listScenes()).toHaveLength(0)
     expect(stores2.props.listProps()).toHaveLength(0)
     expect(stores2.ui.listUiAssets()).toHaveLength(0)

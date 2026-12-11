@@ -30,7 +30,7 @@ import {
   alignVfxStripPngBuffer,
   buildVfxSheetPrompt,
 } from '../propDirector.js'
-import { createProjectStore } from '../../storage/projectStore.js'
+import { createCharacterStore } from '../../storage/characterStore.js'
 import { createSceneStore } from '../../storage/sceneStore.js'
 import { createPropStore } from '../../storage/propStore.js'
 
@@ -205,8 +205,8 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
     ).toContain('STRICT SILHOUETTE & POSE LOCK RULES')
   })
 
-  it('persists character variants, deletes them, and forks palette swap into a standalone character project', () => {
-    const store = createProjectStore(makeTempDir('pf-stage5-proj-'))
+  it('persists character variants, deletes them, and forks palette swap into a standalone character', () => {
+    const store = createCharacterStore(makeTempDir('pf-stage5-char-'), { gameId: 'game_stage5' })
     const dummyConfig = {
       prompt: 'test hero',
       style: 'anime_cel',
@@ -231,31 +231,30 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
       chromaHex: 'auto',
     } as PixelProcessConfig
 
-    const proj = store.createProject({
+    const char = store.create({
       name: '圣骑士测试',
       config: dummyConfig,
       processConfig: dummyProcess,
     })
     const pngBuf = makePng(32, 32, () => [180, 50, 220, 255])
-    const pngDataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`
 
-    const saved = store.saveProjectVariant(proj.id, {
+    const saved = store.saveVariantVersion(char.id, {
       kind: 'palette_swap',
       label: '暗影军团',
       prompt: 'obsidian armor',
-      imageDataUrl: pngDataUrl,
+      pngBuffer: pngBuf,
     })
-    expect(saved.project.variants?.length).toBe(1)
-    expect(saved.variant.imageUrl).toContain(`/api/projects/${proj.id}/asset/variants/`)
+    expect(saved.view.variants.length).toBe(1)
+    expect(saved.variant.imageUrl).toContain(`/api/assets/character/${char.id}/v/`)
 
-    const forked = store.forkVariantToProject(proj.id, saved.variant.id)
-    expect(forked.id).not.toBe(proj.id)
+    const forked = store.forkVariant(char.id, saved.variant.id)
+    expect(forked.id).not.toBe(char.id)
     expect(forked.name).toContain('暗影军团')
-    expect(forked.assets.hasMaster).toBe(true)
-    expect(forked.assets.anchors.S).toBe('anchors/S.png')
+    expect(forked.master).not.toBeNull()
+    expect(forked.progress.hasMaster).toBe(true)
 
-    const afterDel = store.deleteProjectVariant(proj.id, saved.variant.id)
-    expect(afterDel.variants?.length).toBe(0)
+    const afterDel = store.deleteVariant(char.id, saved.variant.id)
+    expect(afterDel.variants.length).toBe(0)
   })
 
   it('persists scene auto-tile and aligns 6 soft-alpha VFX frames while preserving semi-transparent halos', () => {

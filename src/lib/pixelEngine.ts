@@ -43,12 +43,21 @@ export async function dataUrlToPixelBuffer(dataUrl: string): Promise<PixelBuffer
  * Decode an image URL directly into a PixelBuffer using off-main-thread `createImageBitmap`
  * (avoids giant base64 `data:` strings and intermediate pixel array copies).
  */
-export async function loadUrlToPixelBuffer(url: string): Promise<PixelBuffer> {
+export async function loadUrlToPixelBuffer(
+  url: string,
+  signal?: AbortSignal
+): Promise<PixelBuffer> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
   if (typeof createImageBitmap === 'function') {
     try {
-      const resp = await fetch(url)
+      const resp = await fetch(url, { signal })
       if (!resp.ok) throw new Error(`加载资产文件失败 (${resp.status})`)
       const blob = await resp.blob()
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
       const bitmap = await createImageBitmap(blob)
       try {
         const canvas = document.createElement('canvas')
@@ -62,7 +71,10 @@ export async function loadUrlToPixelBuffer(url: string): Promise<PixelBuffer> {
       } finally {
         bitmap.close()
       }
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err
+      }
       // Fall back cleanly to HTMLImageElement decode
     }
   }
@@ -76,8 +88,12 @@ export async function loadUrlToPixelBuffer(url: string): Promise<PixelBuffer> {
 export async function loadAndSliceUrlToBuffers(
   url: string,
   cols: number,
-  rows: number
+  rows: number,
+  signal?: AbortSignal
 ): Promise<PixelBuffer[]> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
   const safeCols = Math.max(1, cols)
   const safeRows = Math.max(1, rows)
   let source: CanvasImageSource
@@ -87,14 +103,20 @@ export async function loadAndSliceUrlToBuffers(
 
   if (typeof createImageBitmap === 'function' && !url.startsWith('data:')) {
     try {
-      const resp = await fetch(url)
+      const resp = await fetch(url, { signal })
       if (!resp.ok) throw new Error(`加载资产文件失败 (${resp.status})`)
       const blob = await resp.blob()
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
       bitmapToClose = await createImageBitmap(blob)
       source = bitmapToClose
       srcW = bitmapToClose.width
       srcH = bitmapToClose.height
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err
+      }
       const img = await loadImage(url)
       source = img
       srcW = img.naturalWidth

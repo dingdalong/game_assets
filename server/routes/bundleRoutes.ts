@@ -93,49 +93,46 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
   }
 
   // 1. Characters + empty draft detection inside this game
-  const projectManifests = new Map<
+  const characterViews = new Map<
     string,
-    NonNullable<ReturnType<typeof stores.characters.loadProject>>
+    NonNullable<ReturnType<typeof stores.characters.getView>>
   >()
-  for (const proj of stores.characters.listProjects()) {
-    const manifest = stores.characters.loadProject(proj.id)
-    if (!manifest) continue
-    projectManifests.set(proj.id, manifest)
+  for (const summary of stores.characters.list()) {
+    const view = stores.characters.getView(summary.id)
+    if (!view) continue
+    characterViews.set(summary.id, view)
 
-    const anchorCount = Object.keys(manifest.assets.anchors || {}).length
-    const resolved = stores.characters.resolveProjectAssetFile(proj.id, 'master.png')
-    if (!manifest.assets.hasMaster || !resolved || !fs.existsSync(resolved.absPath)) {
+    const anchorCount = Object.keys(view.anchors || {}).length
+    const resolved = stores.characters.resolveActiveFile(summary.id, 'master')
+    if (!view.master || !resolved || !fs.existsSync(resolved.absPath)) {
       if (anchorCount === 0) {
         orphanProjects.push({
-          id: proj.id,
-          name: proj.name,
+          id: summary.id,
+          name: summary.name,
           reason: '缺少正面定妆图且无任何 8 向锚点',
-          updatedAt: proj.updatedAt,
+          updatedAt: summary.updatedAt,
         })
       }
       continue
     }
 
     const m = inspectPngFileMetrics(resolved.absPath)
-    const masterHistoryCount = (manifest.history || []).filter((h) => h.kind === 'master').length
+    const masterHistoryCount = view.versions.filter((v) => v.slot === 'master').length
     registerItem(
       {
         kind: 'character_master',
         module: 'character',
-        id: proj.id,
-        name: proj.name,
+        id: summary.id,
+        name: summary.name,
         categoryLabel: '角色定妆原图',
         stylePackId: stylePack.id,
         isPixelStyle,
-        imageUrl:
-          proj.masterUrl ||
-          proj.previewUrl ||
-          `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(game.id)}`,
+        imageUrl: view.master.imageUrl || summary.masterUrl || summary.previewUrl || '',
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
         historyCount: masterHistoryCount,
-        updatedAt: proj.updatedAt,
+        updatedAt: summary.updatedAt,
       },
       resolved.absPath
     )
@@ -458,7 +455,7 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
       })
     }
     if (comp.linkedProjectId) {
-      const proj = projectManifests.get(comp.linkedProjectId)
+      const proj = characterViews.get(comp.linkedProjectId)
       if (proj) {
         addUniqueRef(compLin.children, {
           module: 'character',
@@ -478,7 +475,7 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
     }
   }
 
-  for (const manifest of projectManifests.values()) {
+  for (const manifest of characterViews.values()) {
     const recipe = manifest.config?.modularRecipe
     if (!recipe) continue
     const charKey = itemKey('character_master', manifest.id)
@@ -525,7 +522,7 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
 
   for (const part of parts) {
     if (!part.extractedFromProjectId) continue
-    const proj = projectManifests.get(part.extractedFromProjectId)
+    const proj = characterViews.get(part.extractedFromProjectId)
     if (!proj) continue
     addUniqueRef(ensureLineage(itemKey('modular_part', part.id)).parents, {
       module: 'character',
@@ -749,7 +746,7 @@ export function createBundleRouter(): Router {
           const { stores } = ctx
           let sourceDataUrl: string | null = null
           if (assetKind === 'character_master') {
-            const resolved = stores.characters.resolveProjectAssetFile(assetId, 'master.png')
+            const resolved = stores.characters.resolveActiveFile(assetId, 'master')
             if (resolved && fs.existsSync(resolved.absPath)) {
               sourceDataUrl = `data:image/png;base64,${fs.readFileSync(resolved.absPath).toString('base64')}`
             }
@@ -804,12 +801,11 @@ export function createBundleRouter(): Router {
 
           let updatedImageUrl = ''
           if (assetKind === 'character_master') {
-            const proj = stores.characters.saveProjectMaster(assetId, {
-              imageDataUrl: upscaled.imageDataUrl,
+            const saved = stores.characters.saveMasterVersion(assetId, {
+              pngBuffer: decodeBase64DataUrl(upscaled.imageDataUrl),
               label: snapLabel,
             })
-            const ver = encodeURIComponent(proj.updatedAt)
-            updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(ctx.game.id)}&v=${ver}`
+            updatedImageUrl = saved.view.master?.imageUrl || ''
           } else if (assetKind === 'modular_body') {
             const body = stores.modular.replaceBodyImage(
               assetId,
@@ -918,7 +914,7 @@ export function createBundleRouter(): Router {
         const { response } = collectBundleInventory(ctx)
         let deletedCount = 0
         for (const orphan of response.orphanProjects) {
-          if (stores.characters.deleteProject(orphan.id)) deletedCount++
+          if (stores.characters.deleteCharacter(orphan.id)) deletedCount++
         }
         const out: AssetManageResult = {
           ok: true,
@@ -952,7 +948,7 @@ export function createBundleRouter(): Router {
           return
         }
         if (assetKind === 'character_master') {
-          stores.characters.updateProjectMetadata(assetId, { name: trimmed })
+          stores.characters.rename(assetId, trimmed)
         } else if (assetKind === 'modular_body') {
           stores.modular.updateBaseBody(assetId, { name: trimmed })
         } else if (assetKind === 'modular_part') {
@@ -979,10 +975,10 @@ export function createBundleRouter(): Router {
       if (action === 'restore_latest_snapshot') {
         let restored = false
         if (assetKind === 'character_master') {
-          const manifest = stores.characters.loadProject(assetId)
-          const latestMaster = manifest?.history.find((h) => h.kind === 'master')
-          if (latestMaster) {
-            stores.characters.restoreHistorySnapshot(assetId, latestMaster.id)
+          const view = stores.characters.getView(assetId)
+          const prevMaster = view?.versions.find((v) => v.slot === 'master' && !v.isActive)
+          if (prevMaster) {
+            stores.characters.activateVersion(assetId, prevMaster.id)
             restored = true
           }
         } else if (assetKind === 'modular_body') {
@@ -1037,7 +1033,7 @@ export function createBundleRouter(): Router {
         }
 
         if (assetKind === 'character_master') {
-          stores.characters.deleteProject(assetId)
+          stores.characters.deleteCharacter(assetId)
         } else if (assetKind === 'modular_body') {
           stores.modular.deleteBaseBody(assetId)
         } else if (assetKind === 'modular_part') {
