@@ -22,7 +22,7 @@ import type {
   StylePackRefInfo,
 } from '../../../shared/types.js'
 import { resolveModelSettings } from '../../config.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   benchmarkSlotSchema,
   idSchema,

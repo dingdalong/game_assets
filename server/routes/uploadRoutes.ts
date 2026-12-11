@@ -4,19 +4,18 @@ import path from 'node:path'
 import express, { Router, type NextFunction, type Request, type Response } from 'express'
 import type { JobScope } from '../../shared/jobs.js'
 import { redactSensitiveText } from '../config.js'
-import { getJobContext } from '../jobs/jobContext.js'
 import {
-  assertInsideDir,
   atomicWriteFile,
+  getUploadsDirForScope,
   resolveInsideDir,
-  sanitizeId,
+  resolveUploadFilePath,
+  type UploadStorageOptions,
 } from '../storage/fsUtils.js'
 import { resolveHttpScope } from '../trpc/gameContext.js'
 
 const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
 const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
 const UPLOADS_DIR_NAME = '_uploads'
-const JOBS_DIR_NAME = '_jobs'
 
 export const DEFAULT_STALE_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000 // 24h
 export const DEFAULT_UPLOAD_CLEANUP_INTERVAL_MS = 60 * 60 * 1000 // 60m
@@ -167,14 +166,6 @@ const EXT_TO_RULE: Record<string, UploadTypeRule> = {
   '.meta': TEXT_EXPORT_RULE,
 }
 
-export interface UploadStorageOptions {
-  gamesRootDir?: string
-  stylesRootDir?: string
-  verifyGameExists?: (gameId: string) => boolean
-  /** Optional explicit jobId for resolving staged job inputs in `_jobs/<jobId>_inputs/`. */
-  jobId?: string
-}
-
 export interface UploadMetadataResponse {
   uploadId: string
   scope: JobScope
@@ -188,79 +179,6 @@ export interface UploadMetadataResponse {
 export interface CleanupUploadsResult {
   scannedDirs: number
   removedCount: number
-}
-
-export function getUploadsDirForScope(
-  scope: JobScope,
-  options: UploadStorageOptions = {}
-): string {
-  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
-  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
-
-  if (scope.kind === 'styles') {
-    return assertInsideDir(stylesRoot, path.join(stylesRoot, UPLOADS_DIR_NAME), {
-      errorMessage: '非法风格上传目录路径。',
-    })
-  }
-  const safeGameId = sanitizeId(scope.gameId, 'game', 48)
-  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
-    errorMessage: '非法游戏上传目录路径。',
-  })
-  return assertInsideDir(gameDir, path.join(gameDir, UPLOADS_DIR_NAME), {
-    errorMessage: '非法游戏上传目录路径。',
-  })
-}
-
-export function getJobInputsDirForScope(
-  scope: JobScope,
-  jobId: string,
-  options: UploadStorageOptions = {}
-): string {
-  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
-  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
-  const safeJobId = sanitizeId(jobId, 'job', 96)
-  const jobsDir =
-    scope.kind === 'styles'
-      ? assertInsideDir(stylesRoot, path.join(stylesRoot, JOBS_DIR_NAME), {
-          errorMessage: '非法风格任务目录路径。',
-        })
-      : (() => {
-          const safeGameId = sanitizeId(scope.gameId, 'game', 48)
-          const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
-            errorMessage: '非法游戏任务目录路径。',
-          })
-          return assertInsideDir(gameDir, path.join(gameDir, JOBS_DIR_NAME), {
-            errorMessage: '非法游戏任务目录路径。',
-          })
-        })()
-  return assertInsideDir(jobsDir, path.join(jobsDir, `${safeJobId}_inputs`), {
-    errorMessage: '非法任务输入目录路径。',
-  })
-}
-
-export function resolveUploadFilePath(
-  scope: JobScope,
-  uploadId: string,
-  options: UploadStorageOptions = {}
-): string {
-  const trimmed = String(uploadId || '').trim()
-  if (!/^[a-z0-9_-]+\.[a-z0-9]{2,8}$/i.test(trimmed)) {
-    throw new Error('非法的 uploadId 格式。')
-  }
-  const activeJobId = options.jobId ?? getJobContext()?.jobId
-  if (activeJobId) {
-    const stagedDir = getJobInputsDirForScope(scope, activeJobId, options)
-    const stagedPath = resolveInsideDir(stagedDir, trimmed, {
-      errorMessage: '上传文件路径越界，已拒绝访问。',
-    })
-    if (fs.existsSync(stagedPath)) {
-      return stagedPath
-    }
-  }
-  const dir = getUploadsDirForScope(scope, options)
-  return resolveInsideDir(dir, trimmed, {
-    errorMessage: '上传文件路径越界，已拒绝访问。',
-  })
 }
 
 function resolveUploadType(

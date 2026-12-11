@@ -23,7 +23,7 @@ import {
   modularPartInputSchema,
   type ModularJobKinds,
 } from '../../jobs/kinds/modularJobs.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   idSchema,
   modularBodyTypeSchema,

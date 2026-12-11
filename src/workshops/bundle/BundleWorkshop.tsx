@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, PackageCheck } from 'lucide-react'
 import { Navigate, useNavigate, useParams } from 'react-router'
@@ -10,6 +10,7 @@ import {
   type BundleStepId,
 } from '@shared/pipelines'
 import {
+  DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_HD_STYLE_CAPABILITIES,
   DEFAULT_PIXEL_STYLE_CAPABILITIES,
   normalizeStyleCapabilities,
@@ -38,8 +39,8 @@ import { InspectorTabs } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
 import type { BlockedDeleteInfo } from './components/AssetUpscaleCard'
 import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
 import { usePaperDollRigAutosave } from '@/workshops/shared/usePaperDollRigAutosave'
-import { useColorGradeAutosave } from './hooks/useColorGradeAutosave'
 import { BundleExportTab } from './inspector/BundleExportTab'
 import { BundleGradeTab } from './inspector/BundleGradeTab'
 import { BundleParamsTab } from './inspector/BundleParamsTab'
@@ -275,29 +276,64 @@ export function BundleWorkshop() {
   const [exportProgress, setExportProgress] = useState('')
   const [hasExportedLocal, setHasExportedLocal] = useState(false)
 
-  // Debounced + flush-on-unmount ColorGrade persistence via `trpc.bundle.updateColorGrade`
-  const persistColorGrade = useCallback(
-    async (targetGameId: string, nextGrade: ColorGradeConfig) => {
-      await trpcClient.bundle.updateColorGrade.mutate({
-        gameId: targetGameId,
-        colorGrade: nextGrade,
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.bundle.manifest.queryKey({ gameId: targetGameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.games.get.queryKey({ id: targetGameId }),
-      })
-    },
-    [queryClient]
+  // Debounced + flush-on-unmount ColorGrade persistence via shared `useDebouncedDraftAutosave`
+  const serverColorGrade = manifestQuery.data?.colorGrade ?? gameQuery.data?.game.colorGrade
+  const serverColorGradeEntry = useMemo(
+    () =>
+      gameId
+        ? {
+            id: gameId,
+            grade: serverColorGrade
+              ? { ...DEFAULT_COLOR_GRADE_CONFIG, ...serverColorGrade }
+              : { ...DEFAULT_COLOR_GRADE_CONFIG },
+          }
+        : null,
+    [gameId, serverColorGrade]
   )
 
-  const { colorGrade, saveStatus: gradeSaveStatus, updateColorGrade } = useColorGradeAutosave({
-    gameId,
-    serverColorGrade: manifestQuery.data?.colorGrade ?? gameQuery.data?.game.colorGrade,
+  const {
+    draft: colorGradeEntryDraft,
+    saveStatus: gradeSaveStatus,
+    updateDraft: updateColorGradeEntry,
+  } = useDebouncedDraftAutosave<
+    { id: string; grade: ColorGradeConfig },
+    { id: string; grade: ColorGradeConfig },
+    { gameId: string; colorGrade: ColorGradeConfig }
+  >({
+    serverView: serverColorGradeEntry,
+    resolvedId: gameId,
+    debounceMs: 420,
     disabled: demoMode || !allowGlobalLut,
-    onPersist: persistColorGrade,
+    keepaliveUrl: '/api/trpc/bundle.updateColorGrade',
+    keepaliveLabel: (snap) => `bundle.updateColorGrade(${snap.id})`,
+    buildPayload: (snap) => ({ gameId: snap.id, colorGrade: snap.grade }),
+    persist: async (snap) => {
+      await trpcClient.bundle.updateColorGrade.mutate({
+        gameId: snap.id,
+        colorGrade: snap.grade,
+      })
+      void queryClient.invalidateQueries({
+        queryKey: trpc.bundle.manifest.queryKey({ gameId: snap.id }),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: trpc.games.get.queryKey({ id: snap.id }),
+      })
+      return snap
+    },
+    mergeOnRefresh: (_server, dirty) => dirty,
   })
+
+  const colorGrade =
+    colorGradeEntryDraft?.id === gameId
+      ? colorGradeEntryDraft.grade
+      : (serverColorGradeEntry?.grade ?? DEFAULT_COLOR_GRADE_CONFIG)
+
+  const updateColorGrade = useCallback(
+    (next: ColorGradeConfig) => {
+      updateColorGradeEntry((prev) => ({ id: prev.id, grade: next }))
+    },
+    [updateColorGradeEntry]
+  )
 
   const effectiveColorGrade = useMemo<ColorGradeConfig>(
     () => (allowGlobalLut ? colorGrade : { ...colorGrade, enabled: false }),

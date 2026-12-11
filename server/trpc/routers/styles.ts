@@ -21,7 +21,7 @@ import {
   styleRefineInputSchema,
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import { idSchema, uploadIdSchema, versionIdSchema } from '../../schemas/common.js'
 import { defaultGameProjectStore } from '../../storage/gameProjectStore.js'
 import {

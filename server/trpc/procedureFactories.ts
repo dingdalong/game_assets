@@ -8,7 +8,7 @@ import { z } from 'zod'
 import type { JobScope } from '../../shared/jobs.js'
 import type { SyncExportFilePayload, SyncExportResult } from '../../shared/types.js'
 import type { JobEngine, JobKindDefinition } from '../jobs/jobEngine.js'
-import type { UploadStorageOptions } from '../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../storage/fsUtils.js'
 import { versionIdSchema } from '../schemas/common.js'
 import {
   createGameJobStarter,

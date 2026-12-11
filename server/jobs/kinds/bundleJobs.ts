@@ -36,7 +36,7 @@ import {
   type AssetScopeContext,
 } from '../../assets/registry.js'
 import { resolveModelSettings } from '../../config.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   assetRefSchema,
   bundleWorkshopKindSchema,

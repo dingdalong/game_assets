@@ -7,7 +7,22 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import type { JobScope } from '../../shared/jobs.js'
 import type { AssetLineageEntry } from '../../shared/types.js'
+import { getJobContext } from '../jobs/jobContext.js'
+
+const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
+const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
+const UPLOADS_DIR_NAME = '_uploads'
+const JOBS_DIR_NAME = '_jobs'
+
+export interface UploadStorageOptions {
+  gamesRootDir?: string
+  stylesRootDir?: string
+  verifyGameExists?: (gameId: string) => boolean
+  /** Optional explicit jobId for resolving staged job inputs in `_jobs/<jobId>_inputs/`. */
+  jobId?: string
+}
 
 export interface AssertInsideDirOptions {
   /** Allow `targetPath` to equal `rootDir` itself (default: false, strictly inside `rootDir`). */
@@ -218,4 +233,77 @@ export function resolvePngBuffer(input: {
     if (decoded.length > 0) return decoded
   }
   throw new Error('缺少有效的图像数据。')
+}
+
+export function getUploadsDirForScope(
+  scope: JobScope,
+  options: UploadStorageOptions = {}
+): string {
+  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
+
+  if (scope.kind === 'styles') {
+    return assertInsideDir(stylesRoot, path.join(stylesRoot, UPLOADS_DIR_NAME), {
+      errorMessage: '非法风格上传目录路径。',
+    })
+  }
+  const safeGameId = sanitizeId(scope.gameId, 'game', 48)
+  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
+    errorMessage: '非法游戏上传目录路径。',
+  })
+  return assertInsideDir(gameDir, path.join(gameDir, UPLOADS_DIR_NAME), {
+    errorMessage: '非法游戏上传目录路径。',
+  })
+}
+
+export function getJobInputsDirForScope(
+  scope: JobScope,
+  jobId: string,
+  options: UploadStorageOptions = {}
+): string {
+  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
+  const safeJobId = sanitizeId(jobId, 'job', 96)
+  const jobsDir =
+    scope.kind === 'styles'
+      ? assertInsideDir(stylesRoot, path.join(stylesRoot, JOBS_DIR_NAME), {
+          errorMessage: '非法风格任务目录路径。',
+        })
+      : (() => {
+          const safeGameId = sanitizeId(scope.gameId, 'game', 48)
+          const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
+            errorMessage: '非法游戏任务目录路径。',
+          })
+          return assertInsideDir(gameDir, path.join(gameDir, JOBS_DIR_NAME), {
+            errorMessage: '非法游戏任务目录路径。',
+          })
+        })()
+  return assertInsideDir(jobsDir, path.join(jobsDir, `${safeJobId}_inputs`), {
+    errorMessage: '非法任务输入目录路径。',
+  })
+}
+
+export function resolveUploadFilePath(
+  scope: JobScope,
+  uploadId: string,
+  options: UploadStorageOptions = {}
+): string {
+  const trimmed = String(uploadId || '').trim()
+  if (!/^[a-z0-9_-]+\.[a-z0-9]{2,8}$/i.test(trimmed)) {
+    throw new Error('非法的 uploadId 格式。')
+  }
+  const activeJobId = options.jobId ?? getJobContext()?.jobId
+  if (activeJobId) {
+    const stagedDir = getJobInputsDirForScope(scope, activeJobId, options)
+    const stagedPath = resolveInsideDir(stagedDir, trimmed, {
+      errorMessage: '上传文件路径越界，已拒绝访问。',
+    })
+    if (fs.existsSync(stagedPath)) {
+      return stagedPath
+    }
+  }
+  const dir = getUploadsDirForScope(scope, options)
+  return resolveInsideDir(dir, trimmed, {
+    errorMessage: '上传文件路径越界，已拒绝访问。',
+  })
 }

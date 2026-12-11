@@ -15,8 +15,8 @@ import { createJobStreamRouter } from '../../routes/jobStreamRoutes.js'
 import {
   cleanupStaleUploadsOnStartup,
   createUploadRouter,
-  resolveUploadFilePath,
 } from '../../routes/uploadRoutes.js'
+import { resolveUploadFilePath } from '../../storage/fsUtils.js'
 import { createJobsRouter } from '../../trpc/routers/jobs.js'
 import { createCallerFactory, createTrpcContext, gameProcedure, redactSensitiveText, router } from '../../trpc/trpc.js'
 import { createGeminiScheduler, GeminiCircuitOpenError } from '../geminiScheduler.js'

@@ -1,6 +1,8 @@
 /**
  * Unified debounced draft autosave hook with:
  * - Serialized in-flight persistence (prevents out-of-order writes)
+ * - Automatic dirty-flag restoration when persistence fails (so unmount/pagehide/retry won't drop edits)
+ * - Cross-asset isolation so a late failure for a previous asset never pollutes the newly active asset
  * - Automatic outgoing-asset flush when switching assets or unmounting
  * - Dirty-preserving merge when server refreshes the same asset (e.g. after a job finishes)
  * - 64KB-protected `sendKeepaliveJson` flush on browser `pagehide`
@@ -11,6 +13,72 @@ import { sendKeepaliveJson } from '@/app/keepaliveClient'
 
 export type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
 
+export interface SerializedPersistRefs<TDraft extends { id: string }> {
+  draftRef: { current: TDraft | null }
+  isDirtyRef: { current: boolean }
+  inFlightRef: { current: Promise<TDraft | null> | null }
+}
+
+/**
+ * Pure serialized persistence executor shared by `useDebouncedDraftAutosave` and unit tests:
+ * - Chains saves onto `refs.inFlightRef` so overlapping edits land strictly in order.
+ * - Restores `refs.isDirtyRef.current = true` and sets `'error'` on failure ONLY when the failed
+ *   snapshot still belongs to the currently active draft (`draftRef.current?.id === snapshot.id`),
+ *   preventing late errors from a previous asset/game from polluting the newly selected one.
+ */
+export async function runSerializedDraftPersist<
+  TDraft extends { id: string },
+  TServer extends TDraft = TDraft,
+>(params: {
+  snapshot: TDraft
+  refs: SerializedPersistRefs<TDraft>
+  persist: (draft: TDraft, opts?: { silent?: boolean }) => Promise<TServer | null | void>
+  setDraft: (next: TDraft) => void
+  setSaveStatus: (status: SaveStatus) => void
+  onPersistError?: (err: unknown) => void
+  opts?: { silent?: boolean }
+}): Promise<TDraft | null> {
+  const { snapshot, refs, persist, setDraft, setSaveStatus, onPersistError, opts } = params
+  if (!snapshot.id) return null
+
+  const previous = refs.inFlightRef.current
+  const promise = (async (): Promise<TDraft | null> => {
+    if (previous) {
+      await previous.catch(() => {})
+    }
+    if (refs.draftRef.current?.id === snapshot.id) {
+      setSaveStatus('saving')
+    }
+    try {
+      const updated = await persist(snapshot, opts)
+      if (refs.draftRef.current?.id === snapshot.id) {
+        if (updated && !refs.isDirtyRef.current) {
+          refs.draftRef.current = updated
+          setDraft(updated)
+        }
+        setSaveStatus(refs.isDirtyRef.current ? 'dirty' : 'idle')
+      }
+      return (updated ?? refs.draftRef.current) as TDraft | null
+    } catch (err) {
+      if (refs.draftRef.current?.id === snapshot.id) {
+        refs.isDirtyRef.current = true
+        setSaveStatus('error')
+      }
+      onPersistError?.(err)
+      return null
+    }
+  })()
+
+  refs.inFlightRef.current = promise
+  try {
+    return await promise
+  } finally {
+    if (refs.inFlightRef.current === promise) {
+      refs.inFlightRef.current = null
+    }
+  }
+}
+
 export interface UseDebouncedDraftAutosaveOptions<
   TDraft extends { id: string },
   TServer extends TDraft,
@@ -19,6 +87,7 @@ export interface UseDebouncedDraftAutosaveOptions<
   serverView: TServer | null
   resolvedId: string | null
   debounceMs?: number
+  disabled?: boolean
   keepaliveUrl: string
   keepaliveLabel: (draft: TDraft) => string
   buildPayload: (draft: TDraft) => TPayload | null
@@ -72,41 +141,16 @@ export function useDebouncedDraftAutosave<
   }, [])
 
   const runPersist = useCallback(
-    async (snapshot: TDraft, opts?: { silent?: boolean }): Promise<TDraft | null> => {
-      if (!snapshot.id) return null
-      const previous = inFlightSaveRef.current
-      const promise = (async (): Promise<TDraft | null> => {
-        if (previous) {
-          await previous.catch(() => {})
-        }
-        if (draftRef.current?.id === snapshot.id) {
-          setSaveStatus('saving')
-        }
-        try {
-          const updated = await optsRef.current.persist(snapshot, opts)
-          if (draftRef.current?.id === snapshot.id) {
-            if (updated && !isDirtyRef.current) {
-              draftRef.current = updated
-              setDraft(updated)
-            }
-            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
-          }
-          return (updated ?? draftRef.current) as TDraft | null
-        } catch (err) {
-          if (draftRef.current?.id === snapshot.id) {
-            setSaveStatus('error')
-          }
-          optsRef.current.onPersistError?.(err)
-          return null
-        }
-      })()
-      inFlightSaveRef.current = promise
-      const res = await promise
-      if (inFlightSaveRef.current === promise) {
-        inFlightSaveRef.current = null
-      }
-      return res
-    },
+    (snapshot: TDraft, opts?: { silent?: boolean }): Promise<TDraft | null> =>
+      runSerializedDraftPersist({
+        snapshot,
+        refs: { draftRef, isDirtyRef, inFlightRef: inFlightSaveRef },
+        persist: (snap, persistOpts) => optsRef.current.persist(snap, persistOpts),
+        setDraft,
+        setSaveStatus,
+        onPersistError: (err) => optsRef.current.onPersistError?.(err),
+        opts,
+      }),
     []
   )
 
@@ -230,6 +274,7 @@ export function useDebouncedDraftAutosave<
       const next = updater(base)
       draftRef.current = next
       setDraft(next)
+      if (optsRef.current.disabled) return
       isDirtyRef.current = true
       setSaveStatus('dirty')
       clearSaveTimer()

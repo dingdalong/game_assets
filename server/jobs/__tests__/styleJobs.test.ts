@@ -14,7 +14,7 @@ import {
   type StyleBible,
   type StyleExtractResult,
 } from '../../../shared/types.js'
-import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
+import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import { createStylePackStore, styleBenchmarkSlot } from '../../storage/stylePackStore.js'
 import { createCallerFactory, router } from '../../trpc/trpc.js'

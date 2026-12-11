@@ -15,7 +15,7 @@ import {
   propVariantInputSchema,
   type PropJobKinds,
 } from '../../jobs/kinds/propJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import { resolveUploadFilePath, type UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   idSchema,
   optionalIdSchema,

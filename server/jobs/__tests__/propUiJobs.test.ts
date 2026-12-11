@@ -15,7 +15,7 @@ import {
 import { createAssetRouter } from '../../assets/assetRoutes.js'
 import { findDownstreamLineage, getAssetRegistryEntry } from '../../assets/registry.js'
 import { estimateImageCostUsd, estimateTextCostUsd } from '../../config.js'
-import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
+import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
   PROP_BASE_SLOT,

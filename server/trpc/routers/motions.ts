@@ -7,7 +7,7 @@ import {
   type MotionClipMeta,
   type MotionLoopMode,
 } from '../../../shared/types.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import { resolveUploadFilePath, type UploadStorageOptions } from '../../storage/fsUtils.js'
 import { jobScopeSchema } from '../../schemas/common.js'
 import {
   deleteCustomMotion,

@@ -56,7 +56,7 @@ import {
   type ActionEngineMode,
 } from '../../../shared/types.js'
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   direction8Schema,
   idSchema,

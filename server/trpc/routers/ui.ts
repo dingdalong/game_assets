@@ -14,7 +14,7 @@ import {
   uiJobKinds,
   type UiJobKinds,
 } from '../../jobs/kinds/uiJobs.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   idSchema,
   optionalIdSchema,

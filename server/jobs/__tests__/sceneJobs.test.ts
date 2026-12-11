@@ -12,7 +12,7 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { estimateImageCostUsd } from '../../config.js'
-import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
+import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
   SCENE_LAYERS_BATCH_SLOT,

@@ -15,7 +15,7 @@ import {
   type StyleCapabilities,
   type StylePack,
 } from '../../shared/types.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../routes/uploadRoutes.js'
+import { resolveUploadFilePath, type UploadStorageOptions } from '../storage/fsUtils.js'
 import { toDataUrl } from '../services/geminiClient.js'
 import type { StylePackGenerationContext } from '../services/spriteGenerator.js'
 import {

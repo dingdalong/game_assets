@@ -15,15 +15,15 @@ import {
   type JobItemState,
   type JobRecord,
   type JobScope,
-  type JobState,
   type JobTarget,
 } from '../../shared/jobs.js'
 import { redactSensitiveText } from '../config.js'
-import { getJobInputsDirForScope, getUploadsDirForScope } from '../routes/uploadRoutes.js'
 import { formatGeminiError } from '../services/geminiClient.js'
 import {
   assertInsideDir,
   atomicWriteJson,
+  getJobInputsDirForScope,
+  getUploadsDirForScope,
   resolveInsideDir,
   sanitizeId,
 } from '../storage/fsUtils.js'
@@ -148,33 +148,6 @@ function collectUploadIds(value: unknown, out: Set<string>, depth = 0): void {
   }
 }
 
-interface ScopeStatsBucket {
-  totalJobs: number
-  runningJobs: number
-  totalCostUsd: number
-  runningCostUsd: number
-  byKind: Record<string, { count: number; costUsd: number }>
-  byState: Record<JobState, number>
-}
-
-function createEmptyScopeStats(): ScopeStatsBucket {
-  return {
-    totalJobs: 0,
-    runningJobs: 0,
-    totalCostUsd: 0,
-    runningCostUsd: 0,
-    byKind: {},
-    byState: {
-      running: 0,
-      succeeded: 0,
-      partial: 0,
-      failed: 0,
-      cancelled: 0,
-      interrupted: 0,
-    },
-  }
-}
-
 export class JobLockConflictError extends Error {
   readonly code = 'JOB_LOCK_CONFLICT'
   readonly conflictingJobId: string
@@ -220,13 +193,10 @@ export interface PreparedJobPlan<TPreparedInput = unknown> {
   /** Optional explicit uploadIds to stage from `_uploads/` into `_jobs/<jobId>_inputs/` on launch. */
   uploadIds?: string[]
   /**
-   * Optional side-effect hook executed ONLY AFTER lock conflict validation passes,
-   * ensuring 409 lock conflicts never mutate disk or unlink uploaded temp files.
+   * Optional synchronous side-effect hook executed ONLY AFTER lock conflict validation passes,
+   * ensuring 409 lock conflicts never mutate disk and eliminating any async gap before lock acquisition.
    */
-  commit?: () =>
-    | Promise<PreparedJobCommitPatch<TPreparedInput> | void>
-    | PreparedJobCommitPatch<TPreparedInput>
-    | void
+  commit?: () => PreparedJobCommitPatch<TPreparedInput> | void
 }
 
 export interface JobItemRunContext<TInput = unknown> {
@@ -391,7 +361,6 @@ export class JobEngine {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly registry = new Map<string, JobKindDefinition<any, any>>()
   private readonly scopeCaches = new Map<string, Map<string, JobRecord>>()
-  private readonly scopeStats = new Map<string, ScopeStatsBucket>()
   private readonly activeJobs = new Map<string, ActiveJobRuntime>()
   /** Cancelled jobs whose `def.run()` coroutine is still tearing down; holds locks until `finalizeJob`. */
   private readonly drainingJobs = new Map<string, ActiveJobRuntime>()
@@ -492,111 +461,25 @@ export class JobEngine {
       try {
         fs.mkdirSync(targetDir, { recursive: true })
         const dstPath = resolveInsideDir(targetDir, uid)
-        try {
-          fs.renameSync(srcPath, dstPath)
-        } catch (renameErr) {
-          if ((renameErr as NodeJS.ErrnoException)?.code === 'EXDEV') {
-            fs.copyFileSync(srcPath, dstPath)
-            fs.unlinkSync(srcPath)
-          } else {
-            throw renameErr
-          }
-        }
+        // Copy rather than move so the same uploaded reference image can be reused by subsequent
+        // jobs (e.g. Character Bible -> Master, or Prop generate -> mask edit); the original in
+        // `_uploads/` is swept automatically by the 24h stale-upload cleanup timer.
+        fs.copyFileSync(srcPath, dstPath)
       } catch (err) {
         console.error(`[JobEngine] Failed to stage upload "${uid}" for job ${jobId}:`, err)
       }
     }
   }
 
-  private addJobToStats(stats: ScopeStatsBucket, job: JobRecord): void {
-    stats.totalJobs++
-    stats.totalCostUsd = roundUsd(stats.totalCostUsd + job.costUsd)
-    stats.byState[job.state] = (stats.byState[job.state] ?? 0) + 1
-    if (job.state === 'running') {
-      stats.runningJobs++
-      stats.runningCostUsd = roundUsd(stats.runningCostUsd + job.costUsd)
-    }
-    const bucket = stats.byKind[job.kind] ?? { count: 0, costUsd: 0 }
-    bucket.count++
-    bucket.costUsd = roundUsd(bucket.costUsd + job.costUsd)
-    stats.byKind[job.kind] = bucket
-  }
-
-  private removeJobFromStats(stats: ScopeStatsBucket, job: JobRecord): void {
-    stats.totalJobs = Math.max(0, stats.totalJobs - 1)
-    stats.totalCostUsd = roundUsd(Math.max(0, stats.totalCostUsd - job.costUsd))
-    stats.byState[job.state] = Math.max(0, (stats.byState[job.state] ?? 0) - 1)
-    if (job.state === 'running') {
-      stats.runningJobs = Math.max(0, stats.runningJobs - 1)
-      stats.runningCostUsd = roundUsd(Math.max(0, stats.runningCostUsd - job.costUsd))
-    }
-    const bucket = stats.byKind[job.kind]
-    if (bucket) {
-      bucket.count = Math.max(0, bucket.count - 1)
-      bucket.costUsd = roundUsd(Math.max(0, bucket.costUsd - job.costUsd))
-      if (bucket.count === 0) {
-        delete stats.byKind[job.kind]
-      }
-    }
-  }
-
-  private recordStatsCostDelta(job: JobRecord, prevCost: number, nextCost: number): void {
-    const delta = nextCost - prevCost
-    if (delta === 0) return
-    const stats = this.scopeStats.get(jobScopeKey(normalizeScope(job.scope)))
-    if (!stats) return
-    stats.totalCostUsd = roundUsd(Math.max(0, stats.totalCostUsd + delta))
-    if (job.state === 'running') {
-      stats.runningCostUsd = roundUsd(Math.max(0, stats.runningCostUsd + delta))
-    }
-    const bucket = stats.byKind[job.kind] ?? { count: 1, costUsd: 0 }
-    bucket.costUsd = roundUsd(Math.max(0, bucket.costUsd + delta))
-    stats.byKind[job.kind] = bucket
-  }
-
-  private recordStatsStateTransition(job: JobRecord, prevState: JobState, nextState: JobState): void {
-    if (prevState === nextState) return
-    const stats = this.scopeStats.get(jobScopeKey(normalizeScope(job.scope)))
-    if (!stats) return
-    stats.byState[prevState] = Math.max(0, (stats.byState[prevState] ?? 0) - 1)
-    stats.byState[nextState] = (stats.byState[nextState] ?? 0) + 1
-    if (prevState === 'running' && nextState !== 'running') {
-      stats.runningJobs = Math.max(0, stats.runningJobs - 1)
-      stats.runningCostUsd = roundUsd(Math.max(0, stats.runningCostUsd - job.costUsd))
-    } else if (prevState !== 'running' && nextState === 'running') {
-      stats.runningJobs++
-      stats.runningCostUsd = roundUsd(stats.runningCostUsd + job.costUsd)
-    }
-  }
-
-  private ensureScopeStats(scope: JobScope): ScopeStatsBucket {
-    const safeScope = normalizeScope(scope)
-    const key = jobScopeKey(safeScope)
-    this.ensureScopeCache(safeScope)
-    let stats = this.scopeStats.get(key)
-    if (!stats) {
-      stats = createEmptyScopeStats()
-      const cache = this.scopeCaches.get(key)
-      if (cache) {
-        for (const job of cache.values()) {
-          this.addJobToStats(stats, job)
-        }
-      }
-      this.scopeStats.set(key, stats)
-    }
-    return stats
-  }
-
   /**
    * Enforce bounded job retention per scope:
    * - Never evicts running jobs or unhidden interrupted jobs within the 30-day window.
    * - Evicts terminal jobs older than `maxJobRetentionMs` (30d) or beyond `maxJobsPerScope` (200),
-   *   synchronously removing both `_jobs/<jobId>.json` and `_jobs/<jobId>_inputs/` and updating O(1) stats.
+   *   synchronously removing both `_jobs/<jobId>.json` and `_jobs/<jobId>_inputs/`.
    */
   private pruneScopeJobs(scope: JobScope): number {
     const safeScope = normalizeScope(scope)
     const cache = this.ensureScopeCache(safeScope)
-    const stats = this.ensureScopeStats(safeScope)
     const nowMs = this.now()
     const cutoffMs = nowMs - this.maxJobRetentionMs
 
@@ -645,7 +528,6 @@ export class JobEngine {
 
     for (const evicted of toEvict) {
       cache.delete(evicted.id)
-      this.removeJobFromStats(stats, evicted)
       try {
         const filePath = this.getJobFilePath(safeScope, evicted.id)
         if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
@@ -730,11 +612,6 @@ export class JobEngine {
     }
 
     this.scopeCaches.set(key, cache)
-    const stats = createEmptyScopeStats()
-    for (const job of cache.values()) {
-      this.addJobToStats(stats, job)
-    }
-    this.scopeStats.set(key, stats)
     return cache
   }
 
@@ -785,14 +662,11 @@ export class JobEngine {
   }
 
   private recomputeTotalCost(job: JobRecord): void {
-    const prevCost = job.costUsd
     let sum = 0
     for (const item of job.items) {
       sum += item.costUsd
     }
-    const nextCost = roundUsd(sum)
-    job.costUsd = nextCost
-    this.recordStatsCostDelta(job, prevCost, nextCost)
+    job.costUsd = roundUsd(sum)
   }
 
   private buildItemContextCallbacks(
@@ -836,10 +710,7 @@ export class JobEngine {
           target.costUsd = roundUsd(target.costUsd + usd)
           this.recomputeTotalCost(active.job)
         } else {
-          const prevCost = active.job.costUsd
-          const nextCost = roundUsd(prevCost + usd)
-          active.job.costUsd = nextCost
-          this.recordStatsCostDelta(active.job, prevCost, nextCost)
+          active.job.costUsd = roundUsd(active.job.costUsd + usd)
         }
         active.job.updatedAt = this.nowIso()
       },
@@ -972,18 +843,30 @@ export class JobEngine {
 
   costSummary(scope: JobScope): JobCostSummary {
     const safeScope = normalizeScope(scope)
-    const stats = this.ensureScopeStats(safeScope)
+    const cache = this.ensureScopeCache(safeScope)
+    let totalCostUsd = 0
+    let runningCostUsd = 0
+    let runningJobs = 0
     const byKind: Record<string, { count: number; costUsd: number }> = {}
-    for (const [kind, bucket] of Object.entries(stats.byKind)) {
-      byKind[kind] = { count: bucket.count, costUsd: roundUsd(bucket.costUsd) }
+
+    for (const job of cache.values()) {
+      totalCostUsd += job.costUsd
+      if (job.state === 'running') {
+        runningJobs++
+        runningCostUsd += job.costUsd
+      }
+      const bucket = byKind[job.kind] ?? { count: 0, costUsd: 0 }
+      bucket.count++
+      bucket.costUsd = roundUsd(bucket.costUsd + job.costUsd)
+      byKind[job.kind] = bucket
     }
 
     return {
       scope: safeScope,
-      totalCostUsd: roundUsd(stats.totalCostUsd),
-      runningCostUsd: roundUsd(stats.runningCostUsd),
-      totalJobs: stats.totalJobs,
-      runningJobs: stats.runningJobs,
+      totalCostUsd: roundUsd(totalCostUsd),
+      runningCostUsd: roundUsd(runningCostUsd),
+      totalJobs: cache.size,
+      runningJobs,
       byKind,
       lanes: this.scheduler.getLaneStats(),
     }
@@ -1032,7 +915,7 @@ export class JobEngine {
     this.assertNoLockConflict(safeScope, locks)
 
     if (commitFromPrepare) {
-      const committed = await commitFromPrepare()
+      const committed = commitFromPrepare()
       if (committed) {
         if (committed.input !== undefined) preparedInput = committed.input
         if (committed.title) title = committed.title
@@ -1150,7 +1033,6 @@ export class JobEngine {
 
     const cache = this.ensureScopeCache(params.scope)
     cache.set(job.id, job)
-    this.addJobToStats(this.ensureScopeStats(params.scope), job)
     this.persistJob(job, 'create')
 
     const controller = new AbortController()
@@ -1435,7 +1317,6 @@ export class JobEngine {
     }
 
     const finishedAt = this.nowIso()
-    const prevState = job.state
 
     if (active.cancelled || active.controller.signal.aborted || (thrown && isAbortError(thrown.error))) {
       for (const item of job.items) {
@@ -1517,7 +1398,6 @@ export class JobEngine {
     }
 
     this.recomputeTotalCost(job)
-    this.recordStatsStateTransition(job, prevState, job.state)
     job.updatedAt = finishedAt
     job.finishedAt = finishedAt
     if (job.state === 'failed' || job.state === 'partial') {
@@ -1574,9 +1454,7 @@ export class JobEngine {
         item.finishedAt = now
       }
     }
-    const prevState = job.state
     job.state = 'cancelled'
-    this.recordStatsStateTransition(job, prevState, job.state)
     job.updatedAt = now
     job.finishedAt = now
 
@@ -1661,7 +1539,6 @@ export class JobEngine {
       active.resolvePromise(cloneJobRecord(active.job))
     }
     this.scopeCaches.delete(key)
-    this.scopeStats.delete(key)
 
     const dir = this.getJobsDir(safeScope)
     if (fs.existsSync(dir)) {
@@ -1702,13 +1579,10 @@ export class JobEngine {
       // Force reload from disk so recovery always reflects persisted state
       const scopeKey = jobScopeKey(normalizeScope(scope))
       this.scopeCaches.delete(scopeKey)
-      this.scopeStats.delete(scopeKey)
       const cache = this.ensureScopeCache(scope)
       for (const job of cache.values()) {
         if (job.state !== 'running') continue
-        const prevState = job.state
         job.state = 'interrupted'
-        this.recordStatsStateTransition(job, prevState, job.state)
         job.updatedAt = now
         job.finishedAt = now
         job.error =

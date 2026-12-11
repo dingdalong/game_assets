@@ -14,7 +14,7 @@ import {
 } from '../../../shared/types.js'
 import { createJobEngine } from '../../jobs/jobEngine.js'
 import { createBundleJobKinds } from '../../jobs/kinds/bundleJobs.js'
-import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
+import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import {
   assertUpscaleResolutionAllowed,
   inspectPngMetrics,

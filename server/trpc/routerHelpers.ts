@@ -19,7 +19,7 @@ import {
   type JobEngine,
   type JobKindDefinition,
 } from '../jobs/jobEngine.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../routes/uploadRoutes.js'
+import { resolveUploadFilePath, type UploadStorageOptions } from '../storage/fsUtils.js'
 
 export const MAPPED_TRPC_ERROR_SYMBOL = Symbol.for('pixelforge.trpc.mappedError')
 

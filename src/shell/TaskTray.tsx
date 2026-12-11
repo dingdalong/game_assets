@@ -482,7 +482,7 @@ export function TaskTray({ scope, demoMode = false }: TaskTrayProps) {
             <button
               type="button"
               onClick={toggleTrayExpanded}
-              title="当前作用域服务端累计 API 花费"
+              title="当前作用域近 30 天 API 花费"
               className="hidden cursor-pointer rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 tabular-nums hover:bg-slate-800 md:inline-block"
             >
               {formatUsd(costSummary.totalCostUsd)}

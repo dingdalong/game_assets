@@ -28,7 +28,7 @@ import {
   sceneTileInputSchema,
   type SceneJobKinds,
 } from '../../jobs/kinds/sceneJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import { resolveUploadFilePath, type UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   idSchema,
   optionalUploadIdSchema,

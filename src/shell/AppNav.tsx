@@ -469,10 +469,10 @@ export function AppNav({
                 disabled={!activeJobScope}
                 aria-label={
                   runningCount > 0
-                    ? `后台任务运行中（${runningCount} 个），累计花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
-                    : `服务端累计花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
+                    ? `后台任务运行中（${runningCount} 个），近 30 天花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
+                    : `近 30 天花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
                 }
-                title="查看后台任务队列与服务端累计 API 花费"
+                title="查看后台任务队列与近 30 天 API 花费"
                 className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   runningCount > 0
                     ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20'
@@ -498,7 +498,7 @@ export function AppNav({
                 <TooltipTrigger asChild>{costBtn}</TooltipTrigger>
                 <TooltipContent side="right">
                   {activeJobScope
-                    ? `任务与花费：${formatUsd(totalCostUsd)}${runningCount > 0 ? `（${runningCount} 运行中）` : ''}`
+                    ? `任务与近 30 天花费：${formatUsd(totalCostUsd)}${runningCount > 0 ? `（${runningCount} 运行中）` : ''}`
                     : '演示模式无服务端任务'}
                 </TooltipContent>
               </Tooltip>

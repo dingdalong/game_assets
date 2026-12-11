@@ -33,7 +33,7 @@ import {
   bundleUpscaleInputSchema,
   type BundleJobKinds,
 } from '../../jobs/kinds/bundleJobs.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import { assetRefSchema } from '../../schemas/common.js'
 import { updateGameProject } from '../../storage/gameProjectStore.js'
 import { syncFilesToDisk } from '../../storage/syncExport.js'

@@ -38,7 +38,7 @@ import {
   characterVariantInputSchema,
   type CharacterJobKinds,
 } from '../../jobs/kinds/characterJobs.js'
-import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   chromaHexSchema,
   direction8Schema,

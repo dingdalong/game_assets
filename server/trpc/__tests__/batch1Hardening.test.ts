@@ -5,23 +5,23 @@ import { PNG } from 'pngjs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
-import { createJobEngine, defineJobKind, toWireJobRecord } from '../../jobs/jobEngine.js'
 import {
-  getJobInputsDirForScope,
-  getUploadsDirForScope,
-  resolveUploadFilePath,
-} from '../../routes/uploadRoutes.js'
-import {
-  resetGeminiFilesCache,
-  uploadCachedVideoForGemini,
-} from '../../services/geminiFiles.js'
+  createJobEngine,
+  defineJobKind,
+  JobLockConflictError,
+  toWireJobRecord,
+} from '../../jobs/jobEngine.js'
+import { createGeminiFilesCache } from '../../services/geminiFiles.js'
 import { createCharacterStore } from '../../storage/characterStore.js'
 import {
   assertSafeNormalizedId,
   assertSafeResourceId,
   deduplicateLineage,
+  getJobInputsDirForScope,
+  getUploadsDirForScope,
   hasUnsafeRawId,
   resolvePngBuffer,
+  resolveUploadFilePath,
 } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import { createSceneStore } from '../../storage/sceneStore.js'
@@ -53,7 +53,6 @@ function makePngBuffer(r = 255, g = 0, b = 255, a = 255): Buffer {
 
 afterEach(() => {
   vi.restoreAllMocks()
-  resetGeminiFilesCache()
   while (tmpDirs.length > 0) {
     const dir = tmpDirs.pop()!
     fs.rmSync(dir, { recursive: true, force: true })
@@ -194,8 +193,8 @@ describe('Batch 1.2: JobEngine bounded retention, O(1) costSummary, upload stagi
       referenceUploadId: uploadId,
       hugePayload: 'x'.repeat(20_000),
     })
-    // Upload was moved out of `_uploads/` into `_jobs/<job1.id>_inputs/`
-    expect(fs.existsSync(path.join(uploadsDir, uploadId))).toBe(false)
+    // Upload is copied (not moved) into `_jobs/<job1.id>_inputs/` so subsequent jobs can reuse the same uploadId
+    expect(fs.existsSync(path.join(uploadsDir, uploadId))).toBe(true)
     expect(
       fs.existsSync(
         path.join(getJobInputsDirForScope(scope, job1.id, { gamesRootDir, stylesRootDir }), uploadId)
@@ -203,13 +202,30 @@ describe('Batch 1.2: JobEngine bounded retention, O(1) costSummary, upload stagi
     ).toBe(true)
     await engine.waitForJob(scope, job1.id)
 
+    // Reusing the exact same uploadId in a second job (e.g. Character Bible -> Master, or Prop generate -> edit) succeeds!
+    fakeNow += 60_000
+    const jobReuse = await engine.start(uploadKind, scope, {
+      characterId: 'c1_reuse',
+      referenceUploadId: uploadId,
+    })
+    const jobReuseDone = await engine.waitForJob(scope, jobReuse.id)
+    expect(jobReuseDone.state).toBe('succeeded')
+    expect(
+      fs.existsSync(
+        path.join(
+          getJobInputsDirForScope(scope, jobReuse.id, { gamesRootDir, stylesRootDir }),
+          uploadId
+        )
+      )
+    ).toBe(true)
+
     // Verify wire slimming strips bulky `hugePayload` while preserving `characterId`
     const wire = toWireJobRecord(engine.get(scope, job1.id)!)
     expect((wire.input as Record<string, unknown>).characterId).toBe('c1')
     expect((wire.input as Record<string, unknown>).hugePayload).toBeUndefined()
 
-    // Create 3 more jobs -> total 4 -> oldest (job1) evicted along with its `_inputs` dir!
-    for (let idx = 2; idx <= 4; idx++) {
+    // Create 2 more jobs -> total 4 -> oldest (job1) evicted along with its `_inputs` dir!
+    for (let idx = 3; idx <= 4; idx++) {
       fakeNow += 60_000
       const j = await engine.start(uploadKind, scope, { characterId: `c${idx}` })
       await engine.waitForJob(scope, j.id)
@@ -222,7 +238,7 @@ describe('Batch 1.2: JobEngine bounded retention, O(1) costSummary, upload stagi
       fs.existsSync(getJobInputsDirForScope(scope, job1.id, { gamesRootDir, stylesRootDir }))
     ).toBe(false)
 
-    // O(1) costSummary matches retained 3 jobs ($0.15)
+    // costSummary matches retained 3 jobs ($0.15)
     const summary = engine.costSummary(scope)
     expect(summary.totalJobs).toBe(3)
     expect(summary.runningJobs).toBe(0)
@@ -237,6 +253,52 @@ describe('Batch 1.2: JobEngine bounded retention, O(1) costSummary, upload stagi
     expect(engine.list(scope)).toHaveLength(1)
     expect(engine.costSummary(scope).totalJobs).toBe(1)
     expect(engine.costSummary(scope).totalCostUsd).toBeCloseTo(0.05, 4)
+  })
+
+  it('prevents two concurrent start() calls with synchronous commit() from acquiring the same lock', async () => {
+    const tmp = makeTmpDir()
+    const engine = createJobEngine({
+      gamesRootDir: path.join(tmp, 'games'),
+      stylesRootDir: path.join(tmp, 'styles'),
+    })
+    let releaseRun!: () => void
+    const runGate = new Promise<void>((r) => {
+      releaseRun = r
+    })
+    let commitCount = 0
+    const syncCommitKind = defineJobKind({
+      kind: 'test.sync_commit',
+      input: z.object({ id: z.string() }),
+      locks: (i) => [`asset:${i.id}`],
+      prepare: (input) => ({
+        title: `Sync ${input.id}`,
+        items: [{ key: 'main', label: '主项' }],
+        commit: () => {
+          commitCount++
+          return { locks: [`asset:${input.id}`] }
+        },
+      }),
+      run: async (_input, helpers) => {
+        await helpers.runItem('main', async () => {
+          await runGate
+        })
+      },
+    })
+    engine.register(syncCommitKind)
+
+    const [r1, r2] = await Promise.allSettled([
+      engine.start(syncCommitKind, { kind: 'styles' }, { id: 'same_lock' }),
+      engine.start(syncCommitKind, { kind: 'styles' }, { id: 'same_lock' }),
+    ])
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled')
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(JobLockConflictError)
+    expect(commitCount).toBe(1)
+
+    releaseRun()
+    await engine.waitForJob({ kind: 'styles' }, (fulfilled[0] as PromiseFulfilledResult<{ id: string }>).value.id)
   })
 
   it('logs sanitized errors on item and job failures', async () => {
@@ -368,7 +430,7 @@ describe('Batch 1.3: versionStore zombie slot cleanup, orphan reaping & geminiFi
   it('isolates geminiFiles cache entries by API key fingerprint and deduplicates concurrent uploads', async () => {
     const tmp = makeTmpDir()
     const cacheFile = path.join(tmp, 'gemini-files-cache.json')
-    resetGeminiFilesCache(cacheFile)
+    const filesCache = createGeminiFilesCache(cacheFile)
 
     let uploadCounter = 0
     const mockAi = {
@@ -388,13 +450,13 @@ describe('Batch 1.3: versionStore zombie slot cleanup, orphan reaping & geminiFi
 
     // Concurrent calls under Key A deduplicate into 1 upload
     const [a1, a2] = await Promise.all([
-      uploadCachedVideoForGemini({
+      filesCache.uploadCachedVideo({
         ai: mockAi as never,
         localPath: '/tmp/fake.mp4',
         cacheKey: 'walk_E',
         apiKey: 'AIzaSyKeyAlpha1111111111111111',
       }),
-      uploadCachedVideoForGemini({
+      filesCache.uploadCachedVideo({
         ai: mockAi as never,
         localPath: '/tmp/fake.mp4',
         cacheKey: 'walk_E',
@@ -405,7 +467,7 @@ describe('Batch 1.3: versionStore zombie slot cleanup, orphan reaping & geminiFi
     expect(a1.uri).toBe(a2.uri)
 
     // Switching to Key B MUST NOT reuse Key A's file URI!
-    const b1 = await uploadCachedVideoForGemini({
+    const b1 = await filesCache.uploadCachedVideo({
       ai: mockAi as never,
       localPath: '/tmp/fake.mp4',
       cacheKey: 'walk_E',
