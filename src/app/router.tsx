@@ -4,8 +4,10 @@ import { AppShell, type AppShellContext } from '@/shell/AppShell'
 import { LegacyWorkshopHost, NewGameRoute } from '@/shell/LegacyWorkshopHost'
 import { CharacterWorkshop } from '@/workshops/character/CharacterWorkshop'
 import { ModularWorkshop } from '@/workshops/modular/ModularWorkshop'
+import { PropWorkshop } from '@/workshops/prop/PropWorkshop'
 import { SceneWorkshop } from '@/workshops/scene/SceneWorkshop'
 import { StyleWorkshop } from '@/workshops/style/StyleWorkshop'
+import { UiWorkshop } from '@/workshops/ui/UiWorkshop'
 import { StartupRedirect } from './startupRedirect'
 
 function GameIndexRedirect() {
@@ -57,6 +59,14 @@ export const router = createBrowserRouter([
       { path: 'g/:gameId/scene/new', element: <SceneWorkshop /> },
       { path: 'g/:gameId/scene/:segment1', element: <SceneWorkshop /> },
       { path: 'g/:gameId/scene/:assetId/:step', element: <SceneWorkshop /> },
+      { path: 'g/:gameId/prop', element: <PropWorkshop /> },
+      { path: 'g/:gameId/prop/new', element: <PropWorkshop /> },
+      { path: 'g/:gameId/prop/:segment1', element: <PropWorkshop /> },
+      { path: 'g/:gameId/prop/:assetId/:step', element: <PropWorkshop /> },
+      { path: 'g/:gameId/ui', element: <UiWorkshop /> },
+      { path: 'g/:gameId/ui/new', element: <UiWorkshop /> },
+      { path: 'g/:gameId/ui/:segment1', element: <UiWorkshop /> },
+      { path: 'g/:gameId/ui/:assetId/:step', element: <UiWorkshop /> },
       {
         element: <LegacyWorkshopHost />,
         children: [

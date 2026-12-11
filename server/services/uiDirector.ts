@@ -21,6 +21,7 @@ import {
   UI_CATEGORY_META,
   type GeminiImageSize,
   type ModelSettings,
+  type NineSliceMargins,
   type PixelArtStyle,
   type StylePack,
   type UiAssetCategory,
@@ -33,22 +34,26 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
+import { safeParseJsonObject } from './characterDirector.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
-  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
 } from './promptBlocks.js'
+
+function getInteractionId(interaction: unknown): string {
+  const id = (interaction as { id?: unknown } | null)?.id
+  return typeof id === 'string' ? id : ''
+}
 
 function buildFreeUiStyleBlock(style: PixelArtStyle, isPixel: boolean): string {
   return [
@@ -516,29 +521,205 @@ export function peelSvgEmbeddedBackdropPngs(svgText: string): string {
 }
 
 /**
+ * Pure Node ($0) 9-slice margin estimator for generated/uploaded UI frames.
+ * Measures the frame border rim thickness along horizontal/vertical center strips
+ * inside the tight opaque bounding box, falling back to `UI_CATEGORY_META[category].defaultMargins`
+ * if the image is too small, non-PNG, or visually uniform.
+ */
+export function estimateNineSliceMarginsFromPng(
+  pngBuf: Buffer | Uint8Array,
+  category: UiAssetCategory
+): NineSliceMargins {
+  const fallback = UI_CATEGORY_META[category].defaultMargins
+  const clampMargin = (v: number) => Number(Math.max(0.06, Math.min(0.42, v)).toFixed(3))
+
+  let png: PNG
+  try {
+    png = PNG.sync.read(Buffer.isBuffer(pngBuf) ? pngBuf : Buffer.from(pngBuf))
+  } catch {
+    return { ...fallback }
+  }
+  const { width: w, height: h, data } = png
+  if (w < 16 || h < 16) return { ...fallback }
+
+  let minX = w
+  let maxX = -1
+  let minY = h
+  let maxY = -1
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w
+    for (let x = 0; x < w; x++) {
+      if (data[(rowOff + x) * 4 + 3] >= 18) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+
+  const bw = maxX - minX + 1
+  const bh = maxY - minY + 1
+  if (bw < 16 || bh < 16) return { ...fallback }
+
+  // Sample the calm interior region (center 24% x 24% of tight bbox)
+  const cx0 = minX + Math.floor(bw * 0.38)
+  const cx1 = minX + Math.max(Math.floor(bw * 0.38) + 1, Math.ceil(bw * 0.62))
+  const cy0 = minY + Math.floor(bh * 0.38)
+  const cy1 = minY + Math.max(Math.floor(bh * 0.38) + 1, Math.ceil(bh * 0.62))
+
+  let cCount = 0
+  let cTransparent = 0
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  for (let y = cy0; y < cy1; y++) {
+    for (let x = cx0; x < cx1; x++) {
+      const o = (y * w + x) * 4
+      cCount++
+      if (data[o + 3] < 40) {
+        cTransparent++
+      } else {
+        sumR += data[o]
+        sumG += data[o + 1]
+        sumB += data[o + 2]
+      }
+    }
+  }
+  if (cCount === 0) return { ...fallback }
+
+  const hollowCenter = cTransparent / cCount >= 0.6
+  const opaqueCount = Math.max(1, cCount - cTransparent)
+  const refR = sumR / opaqueCount
+  const refG = sumG / opaqueCount
+  const refB = sumB / opaqueCount
+
+  const isInteriorPixel = (x: number, y: number): boolean => {
+    const o = (y * w + x) * 4
+    const a = data[o + 3]
+    if (hollowCenter) return a < 48
+    if (a < 48) return false
+    const diff =
+      (Math.abs(data[o] - refR) + Math.abs(data[o + 1] - refG) + Math.abs(data[o + 2] - refB)) / 3
+    return diff <= 26
+  }
+
+  // Scan middle 30% strip inward from each edge to skip corner ornaments
+  const scanSpanX0 = minX + Math.floor(bw * 0.35)
+  const scanSpanX1 = minX + Math.max(Math.floor(bw * 0.35) + 1, Math.ceil(bw * 0.65))
+  const scanSpanY0 = minY + Math.floor(bh * 0.35)
+  const scanSpanY1 = minY + Math.max(Math.floor(bh * 0.35) + 1, Math.ceil(bh * 0.65))
+
+  const scanEdge = (
+    length: number,
+    ratioAtDepth: (depth: number) => number
+  ): number | null => {
+    const maxDepth = Math.floor(length * 0.4)
+    const minDepth = Math.max(2, Math.floor(length * 0.04))
+    let sawBorder = false
+    let consecutiveInterior = 0
+    const requiredRun = Math.max(2, Math.floor(length * 0.03))
+    for (let d = 0; d <= maxDepth; d++) {
+      const interiorRatio = ratioAtDepth(d)
+      if (interiorRatio < 0.65) {
+        sawBorder = true
+        consecutiveInterior = 0
+      } else if (sawBorder && d >= minDepth) {
+        consecutiveInterior++
+        if (consecutiveInterior >= requiredRun) {
+          const borderEnd = d - requiredRun + 1
+          return clampMargin(borderEnd / length + 0.025)
+        }
+      }
+    }
+    return null
+  }
+
+  const colInteriorRatio = (x: number): number => {
+    let total = 0
+    let inside = 0
+    for (let y = scanSpanY0; y < scanSpanY1; y++) {
+      total++
+      if (isInteriorPixel(x, y)) inside++
+    }
+    return total > 0 ? inside / total : 0
+  }
+
+  const rowInteriorRatio = (y: number): number => {
+    let total = 0
+    let inside = 0
+    for (let x = scanSpanX0; x < scanSpanX1; x++) {
+      total++
+      if (isInteriorPixel(x, y)) inside++
+    }
+    return total > 0 ? inside / total : 0
+  }
+
+  const rawLeft = scanEdge(bw, (d) => colInteriorRatio(minX + d))
+  const rawRight = scanEdge(bw, (d) => colInteriorRatio(maxX - d))
+  const rawTop = scanEdge(bh, (d) => rowInteriorRatio(minY + d))
+  const rawBottom = scanEdge(bh, (d) => rowInteriorRatio(maxY - d))
+
+  if (rawLeft === null && rawRight === null && rawTop === null && rawBottom === null) {
+    return { ...fallback }
+  }
+
+  let left = rawLeft ?? rawRight ?? fallback.left
+  let right = rawRight ?? rawLeft ?? fallback.right
+  let top = rawTop ?? rawBottom ?? fallback.top
+  let bottom = rawBottom ?? rawTop ?? fallback.bottom
+
+  // Snap near-symmetric opposite borders to their max so 9-slice corners never warp unevenly
+  if (Math.abs(left - right) <= 0.06) {
+    const symX = clampMargin(Math.max(left, right))
+    left = symX
+    right = symX
+  }
+  if (Math.abs(top - bottom) <= 0.06) {
+    const symY = clampMargin(Math.max(top, bottom))
+    top = symY
+    bottom = symY
+  }
+
+  return {
+    left: clampMargin(left),
+    right: clampMargin(right),
+    top: clampMargin(top),
+    bottom: clampMargin(bottom),
+  }
+}
+
+/**
  * Generate a 9-Slice Game UI Asset via Gemini Nano Banana 3 (`v1beta`).
  * Supports BOTH:
- * - `png_rgba`: Native alpha-transparent RGBA PNG (default, crispest match for painted/cel/pixel art)
+ * - `png_rgba`: Native alpha-transparent RGBA PNG (`background: true` for cancel & `$0` resume)
  * - `svg_layering`: Official Nano Banana 3 native layered SVG (`image/svg+xml` + flattened PNG preview)
+ *   with L-015 server-side flood-fill backdrop peeling on both PNG & embedded SVG bitmaps.
  */
 export async function generateUiAsset(params: {
   category: UiAssetCategory
   outputMode?: UiOutputMode
+  aspectRatio?: '1:1' | '4:3' | '16:9' | '4:1'
   prompt: string
   paletteNote?: string
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
   suiteRefDataUrl?: string | null
   suiteRefName?: string | null
+  referenceDataUrl?: string | null
   fallbackStyle?: PixelArtStyle
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
   svgText?: string
   svgGroupCount?: number
   outputMode: UiOutputMode
   aspectRatio: '1:1' | '4:3' | '16:9' | '4:1'
+  suggestedSliceMargins: NineSliceMargins
   estimatedCostUsd: number
+  interactionId: string
 }> {
   const outputMode: UiOutputMode =
     params.outputMode === 'svg_layering' ? 'svg_layering' : 'png_rgba'
@@ -553,13 +734,8 @@ export async function generateUiAsset(params: {
   }
 
   const catMeta = UI_CATEGORY_META[params.category]
-  const aspectRatio = catMeta.aspectRatio
+  const aspectRatio = params.aspectRatio || catMeta.aspectRatio
   const imageSize = params.imageSize || '1K'
-
-  const ai = createGeminiClient(
-    undefined,
-    outputMode === 'svg_layering' ? { timeoutMs: 360_000, maxRetries: 0 } : undefined
-  )
 
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
@@ -583,6 +759,16 @@ export async function generateUiAsset(params: {
     imgIdx++
   }
 
+  if (params.referenceDataUrl) {
+    const raw = parseDataUrl(params.referenceDataUrl)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(
+      `Image ${imgIdx} is a USER UI DESIGN REFERENCE. Draw inspiration from its ornament motif, border silhouette, and material craft while strictly adhering to the 0-degree flat orthographic 9-slice engineering rules and the requested ${params.category} shape.`
+    )
+    imgIdx++
+  }
+
   const basePrompt = buildUiAssetPrompt({
     category: params.category,
     prompt: params.prompt,
@@ -598,8 +784,7 @@ export async function generateUiAsset(params: {
   input.push({ type: 'text', text: prompt })
 
   if (outputMode === 'svg_layering') {
-    const interaction = await runBackgroundInteraction(
-      ai as never,
+    const interaction = await callGemini(
       {
         model: IMAGE_MODEL,
         input: toUserInput(input),
@@ -614,7 +799,16 @@ export async function generateUiAsset(params: {
           image_size: imageSize,
         },
       },
-      { label: `ui:svg:${params.category}` }
+      {
+        lane: 'image',
+        background: true,
+        label: `ui:svg:${params.category}`,
+        callLabel: params.callLabel ?? 'ui-svg-layering',
+        signal: params.signal,
+        timeoutMs: 360_000,
+        maxWaitMs: 360_000,
+        maxRetries: 0,
+      }
     )
 
     const allOutputs = extractAllImagesFromInteraction(interaction)
@@ -633,7 +827,7 @@ export async function generateUiAsset(params: {
       throw new Error('矢量分层 UI 生成失败：模型未返回 SVG 或预览图。')
     }
 
-    // Peel opaque outer canvas backdrop (usually solid #FFFFFF) from both PNG preview & embedded SVG bitmaps
+    // L-015: Peel opaque outer canvas backdrop (usually solid #FFFFFF) from both PNG preview & embedded SVG bitmaps
     if (pngImg && pngImg.mimeType.toLowerCase().includes('png')) {
       pngImg = {
         ...pngImg,
@@ -643,6 +837,11 @@ export async function generateUiAsset(params: {
     if (svgText) {
       svgText = peelSvgEmbeddedBackdropPngs(svgText)
     }
+
+    const suggestedSliceMargins =
+      pngImg && pngImg.mimeType.toLowerCase().includes('png')
+        ? estimateNineSliceMarginsFromPng(Buffer.from(pngImg.data, 'base64'), params.category)
+        : { ...catMeta.defaultMargins }
 
     const imageDataUrl = pngImg
       ? toDataUrl(pngImg.data, pngImg.mimeType)
@@ -654,25 +853,33 @@ export async function generateUiAsset(params: {
       svgGroupCount: svgText ? countSvgGroups(svgText) : undefined,
       outputMode: 'svg_layering',
       aspectRatio,
+      suggestedSliceMargins,
       estimatedCostUsd: estimateSvgLayeringUnitUsd(imageSize),
+      interactionId: getInteractionId(interaction),
     }
   }
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('ui_raster') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('ui_raster') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: aspectRatio,
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: `ui:raster:${params.category}`,
+      callLabel: params.callLabel ?? 'ui-raster',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -680,11 +887,17 @@ export async function generateUiAsset(params: {
   const cleanedPngData = img.mimeType.toLowerCase().includes('png')
     ? peelOpaqueOuterBackdropPng(img.data)
     : img.data
+  const suggestedSliceMargins = img.mimeType.toLowerCase().includes('png')
+    ? estimateNineSliceMarginsFromPng(Buffer.from(cleanedPngData, 'base64'), params.category)
+    : { ...catMeta.defaultMargins }
+
   return {
     imageDataUrl: toDataUrl(cleanedPngData, img.mimeType),
     outputMode: 'png_rgba',
     aspectRatio,
+    suggestedSliceMargins,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    interactionId: getInteractionId(interaction),
   }
 }
 
@@ -730,8 +943,9 @@ export async function auditUiAssetReadability(params: {
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
   settings: ModelSettings
-}): Promise<{ audit: UiAssetReadabilityAudit; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ audit: UiAssetReadabilityAudit; estimatedCostUsd: number; interactionId: string }> {
   const raw = parseDataUrl(params.imageDataUrl)
   const compactUi = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
 
@@ -757,20 +971,28 @@ Score objectively (0-100):
 Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actionable Chinese suggestions.`,
   })
 
-  const resp = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const resp = await callGemini(
+    {
       model: params.settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: UI_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      lane: 'text',
+      background: false,
+      label: `ui:audit:${params.category}`,
+      callLabel: params.callLabel ?? 'ui-audit',
+      signal: params.signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(resp)) as Partial<UiAssetReadabilityAudit>
+  const parsed =
+    safeParseJsonObject<Partial<UiAssetReadabilityAudit>>(extractTextFromInteraction(resp)) ?? {}
   const clamp = (v: unknown, def: number) => Math.max(0, Math.min(100, Math.round(Number(v) || def)))
   const orthographicFlatnessScore = clamp(parsed.orthographicFlatnessScore, 88)
   const textContrastScore = clamp(parsed.textContrastScore, 86)
@@ -793,5 +1015,9 @@ Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actio
       ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
       : [],
   }
-  return { audit, estimatedCostUsd: estimateTextCostUsd() }
+  return {
+    audit,
+    estimatedCostUsd: estimateTextCostUsd(),
+    interactionId: getInteractionId(resp),
+  }
 }

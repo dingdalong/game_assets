@@ -1,7 +1,9 @@
 /**
  * Phase 4: Prop & Icon Workshop AI Director
  * Universal commercial 2D / HD-2D game prop & icon pipeline powered by Gemini Nano Banana 3 (`v1beta`)
- * and Gemini 4 Vision readability QA:
+ * and Gemini 4 Vision readability QA, fully converged on `callGemini` (`background: true` for images,
+ * `signal` forwarding, stable `callLabel` for `$0` resume & remote `interactions.cancel`, and
+ * `safeParseJsonObject` for structured QA parsing).
  *
  * 1. World Pickups & Interactable Props (`world_prop`):
  *    - Inherits game camera perspective (`topdown_34` / `isometric` / `sidescroller`) so chests, shrines,
@@ -15,9 +17,9 @@
  *    - High-contrast elemental energy / focal glyph grammar designed for 0.1s cooldown-bar recognition.
  *    - Supports both `full_bleed` (`background: 'opaque'`) square skill tiles and `transparent_emblem`
  *      (`background: 'transparent'`) floating Buff/Skill crests.
- * 4. Pixel-Aligned State Variants (`generatePropStateVariant`):
- *    - Uses Nano Banana 3 Image-to-Image (`thinking_level: 'high'`) to lock silhouette, angle, and material
- *      of Image 1 while switching state (e.g., closed chest -> open glowing chest, unlit -> activated).
+ * 4. Localized Mask Edit (`editPropIconAsset`) & Pixel-Aligned State Variants (`generatePropStateVariant`):
+ *    - Follows L-025: optional binary black/white mask passed as Image 2 + server-side `applyLocalizedEditPatch`
+ *      locking outside-mask pixels bit-identically (`untouchedMeanDiff === 0`).
  */
 
 import {
@@ -36,24 +38,28 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
+import { safeParseJsonObject } from './characterDirector.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
-  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
-import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
-import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
+import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
   getPerspectivePromptText,
 } from './promptBlocks.js'
-import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
+import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
+import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
+
+function getInteractionId(interaction: unknown): string {
+  const id = (interaction as { id?: unknown } | null)?.id
+  return typeof id === 'string' ? id : ''
+}
 
 function buildFreePropStyleBlock(
   style: PixelArtStyle,
@@ -294,29 +300,39 @@ export function alignVfxStripPngBuffer(
 }
 
 /**
- * Pure prompt builder for generating a pixel-aligned State Variant from an existing Prop/Icon
- * (e.g., closed treasure chest -> open glowing chest, dormant rune crystal -> active glowing crystal,
- * standard inventory potion -> awakened glowing tier).
+ * Pure prompt builder for localized mask/instruction editing of an existing Prop/Icon base image.
  */
-export function buildPropStateVariantPrompt(params: {
+export function buildPropLocalizedEditPrompt(params: {
   category: PropIconCategory
   framing: SkillIconFraming
-  variantPrompt: string
+  editInstruction: string
+  hasMask: boolean
+  hasReference?: boolean
   stylePack?: StylePack | null
 }): string {
   const isOpaque = params.category === 'skill_icon' && params.framing === 'full_bleed'
   const styleNote = params.stylePack
-    ? `Preserve the exact visual grammar, linework, and material finish of Style Pack "${params.stylePack.name}".`
-    : 'Preserve the exact art style, brushwork/pixel craft, and lighting of Image 1.'
+    ? `Preserve the exact visual grammar, linework, palette harmony, and material finish of Style Pack "${params.stylePack.name}".`
+    : 'Preserve the exact art style, brushwork/pixel craft, and top-left lighting of Image 1.'
+  const maskBlock = params.hasMask
+    ? `\nHARD MASK RULE (Image 2):
+- Image 2 is a pixel-aligned binary edit mask for Image 1: WHITE areas are the ONLY editable region; BLACK areas are 100% LOCKED and MUST remain pixel-identical to Image 1 (zero darkening, zero color shift, zero silhouette drift outside the white mask).
+- Seamlessly blend the edited detail inside the white mask across the boundary so lighting and contour weight stay cohesive.`
+    : `\nPRESERVATION RULE:
+- Modify ONLY what the edit instruction specifically requests; keep the remaining silhouette, framing, exposure, and material finish of Image 1 identical.`
+  const refBlock = params.hasReference
+    ? `\nDESIGN REFERENCE:
+- Use the attached reference image for visual motif/detail cues inside the edited area while strictly matching Image 1's angle and rendering style.`
+    : ''
 
-  return `PIXEL-ALIGNED PROP / ICON STATE VARIANT TASK:
-Transform Image 1 into its requested alternate gameplay state while keeping the exact same object identity, camera perspective, canvas scale, and anchor position so the game engine can toggle seamlessly between Image 1 and this state with ZERO jumping or size drift.
+  return `LOCALIZED 2D GAME PROP / ICON EDIT TASK:
+Edit Image 1 according to the targeted instruction below while keeping the exact same camera perspective, framing scale, and anchor position.
 
-REQUESTED STATE TRANSFORMATION:
-- ${params.variantPrompt.trim()}
+EDIT INSTRUCTION:
+- ${params.editInstruction.trim()}
+${maskBlock}${refBlock}
 
-ALIGNMENT & CONSISTENCY RULES:
-- Keep the base footprint, camera angle, framing scale, and primary material textures IDENTICAL to Image 1; modify ONLY the parts required by the state change (e.g. open lid, glowing runes, harvested crystals, heightened energy aura).
+CONSISTENCY RULES:
 - ${styleNote}
 - ${
     isOpaque
@@ -325,7 +341,47 @@ ALIGNMENT & CONSISTENCY RULES:
   }`
 }
 
-/** Generate a standalone World Prop, Inventory Icon, Skill Icon, or 2D Soft-Alpha VFX Sheet via Gemini Nano Banana 3 (`v1beta`). */
+/**
+ * Pure prompt builder for generating a pixel-aligned State Variant from an existing Prop/Icon
+ * (e.g., closed treasure chest -> open glowing chest, dormant rune crystal -> active glowing crystal,
+ * standard inventory potion -> awakened glowing tier, or rarity/material recolor).
+ */
+export function buildPropStateVariantPrompt(params: {
+  category: PropIconCategory
+  framing: SkillIconFraming
+  variantPrompt: string
+  hasMask?: boolean
+  hasReference?: boolean
+  stylePack?: StylePack | null
+}): string {
+  const isOpaque = params.category === 'skill_icon' && params.framing === 'full_bleed'
+  const styleNote = params.stylePack
+    ? `Preserve the exact visual grammar, linework, and material finish of Style Pack "${params.stylePack.name}".`
+    : 'Preserve the exact art style, brushwork/pixel craft, and lighting of Image 1.'
+  const maskNote = params.hasMask
+    ? '\n- Image 2 is a binary edit mask: confine the variant transformation strictly inside WHITE mask pixels and keep BLACK mask pixels identical to Image 1.'
+    : ''
+  const refNote = params.hasReference
+    ? '\n- Use the attached reference image as visual inspiration for the alternate state/material finish while locking Image 1 silhouette and perspective.'
+    : ''
+
+  return `PIXEL-ALIGNED PROP / ICON STATE VARIANT TASK:
+Transform Image 1 into its requested alternate gameplay state while keeping the exact same object identity, camera perspective, canvas scale, and anchor position so the game engine can toggle seamlessly between Image 1 and this state with ZERO jumping or size drift.
+
+REQUESTED STATE TRANSFORMATION:
+- ${params.variantPrompt.trim()}
+
+ALIGNMENT & CONSISTENCY RULES:
+- Keep the base footprint, camera angle, framing scale, and primary material textures IDENTICAL to Image 1; modify ONLY the parts required by the state change (e.g. open lid, glowing runes, harvested crystals, heightened energy aura, or requested rarity/material recolor).${maskNote}${refNote}
+- ${styleNote}
+- ${
+    isOpaque
+      ? 'Keep full-bleed opaque 1:1 square framing matching Image 1, ZERO text or UI borders.'
+      : 'Keep 100% pure native transparent RGBA background matching Image 1, ZERO cast ground shadow, ZERO text or UI borders.'
+  }`
+}
+
+/** Generate a standalone World Prop, Inventory Icon, Skill Icon, or 2D Soft-Alpha VFX Sheet via Gemini Nano Banana 3 (`v1beta`, background mode). */
 export async function generatePropIconAsset(params: {
   category: PropIconCategory
   framing?: SkillIconFraming
@@ -335,20 +391,23 @@ export async function generatePropIconAsset(params: {
   paletteNote?: string
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
+  referenceImageDataUrl?: string | null
   seriesRefDataUrl?: string | null
   seriesRefName?: string | null
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{
   imageDataUrl: string
+  interactionId: string
   sheetCols?: number
   sheetRows?: number
   frameCount?: number
   aligned?: boolean
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const isVfx = params.category === 'vfx_sheet'
   const vfxFrames = params.frameCount === 8 ? 8 : 6
   const imageSize = params.imageSize || (isVfx ? '2K' : '1K')
@@ -368,6 +427,16 @@ export async function generatePropIconAsset(params: {
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'prop_item'))
+    imgIdx++
+  }
+
+  if (params.referenceImageDataUrl) {
+    const raw = parseDataUrl(params.referenceImageDataUrl)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(
+      `Image ${imgIdx} is the USER DESIGN REFERENCE for object shape, silhouette proportions, and key motif details. Adapt its subject cleanly into the locked game art style and camera presentation specified below without copying raw background clutter.`
+    )
     imgIdx++
   }
 
@@ -395,40 +464,30 @@ export async function generatePropIconAsset(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = isVfx
-    ? await runBackgroundInteraction(
-        ai as never,
-        {
-          model: IMAGE_MODEL,
-          input: toUserInput(input),
-          response_modalities: ['text', 'image'],
-          generation_config: { thinking_level: getNb3ThinkingLevel('vfx_sheet') },
-          response_format: {
-            type: 'image',
-            mime_type: 'image/png',
-            aspect_ratio: '21:9',
-            image_size: imageSize,
-            background: 'transparent',
-          },
-        },
-        { label: `prop:vfx-sheet:${vfxFrames}f` }
-      )
-    : await withGeminiRetry(() =>
-        ai.interactions.create({
-          model: IMAGE_MODEL,
-          input: toUserInput(input) as never,
-          response_modalities: ['text', 'image'] as never,
-          generation_config: { thinking_level: getNb3ThinkingLevel('prop_single') } as never,
-          response_format: {
-            type: 'image',
-            mime_type: 'image/png',
-            aspect_ratio: '1:1',
-            image_size: imageSize,
-            background,
-          } as never,
-          store: false,
-        })
-      )
+  const interaction = await callGemini(
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: {
+        thinking_level: getNb3ThinkingLevel(isVfx ? 'vfx_sheet' : 'prop_single'),
+      },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: isVfx ? '21:9' : '1:1',
+        image_size: imageSize,
+        background: isVfx ? 'transparent' : background,
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: isVfx ? `prop:vfx-sheet:${vfxFrames}f` : `prop:base:${params.category}`,
+      callLabel: params.callLabel ?? 'prop-base',
+      signal: params.signal,
+    }
+  )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) throw new Error('生成道具/图标失败：模型未返回图像。')
@@ -450,68 +509,108 @@ export async function generatePropIconAsset(params: {
 
   return {
     imageDataUrl: finalDataUrl,
+    interactionId: getInteractionId(interaction),
     ...(isVfx ? { sheetCols: vfxFrames, sheetRows: 1, frameCount: vfxFrames, aligned } : {}),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
 
-/** Generate a pixel-aligned State Variant referencing an existing Prop/Icon asset. */
-export async function generatePropStateVariant(params: {
-  baseImageDataUrl: string
+/**
+ * Localized edit / hard-mask redraw on an existing Prop/Icon base image (`v1beta`, background mode).
+ * Strictly applies L-025 server-side `applyLocalizedEditPatch` so outside-mask pixels stay bit-identical.
+ */
+export async function editPropIconAsset(params: {
+  currentImageDataUrl: string
+  editInstruction: string
   category: PropIconCategory
   framing: SkillIconFraming
-  variantPrompt: string
   stylePack?: StylePack | null
+  referenceImageDataUrl?: string | null
+  maskDataUrl?: string | null
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
-  const imageSize = params.imageSize || '1K'
+  skipLocalizedPatch?: boolean
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
+  const isVfx = params.category === 'vfx_sheet'
+  const imageSize = params.imageSize || (isVfx ? '2K' : '1K')
   const background =
     params.category === 'skill_icon' && params.framing === 'full_bleed'
       ? 'opaque'
       : 'transparent'
 
-  const raw = parseDataUrl(params.baseImageDataUrl)
-  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
-  const prompt = buildPropStateVariantPrompt({
+  const rawOrig = parseDataUrl(params.currentImageDataUrl)
+  const compactOrig = await compactReferencePngBase64(rawOrig.data, rawOrig.mime_type, 768)
+  const input: Array<Record<string, unknown>> = [
+    { type: 'image', data: compactOrig.data, mime_type: compactOrig.mime_type },
+  ]
+
+  const hasMask = Boolean(params.maskDataUrl)
+  if (hasMask && params.maskDataUrl) {
+    const rawMask = parseDataUrl(params.maskDataUrl)
+    const compactMask = await compactReferencePngBase64(rawMask.data, rawMask.mime_type, 1024)
+    input.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
+  }
+
+  const hasReference = Boolean(params.referenceImageDataUrl)
+  if (hasReference && params.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(params.referenceImageDataUrl)
+    const compactRef = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
+    input.push({ type: 'image', data: compactRef.data, mime_type: compactRef.mime_type })
+  }
+
+  const prompt = buildPropLocalizedEditPrompt({
     category: params.category,
     framing: params.framing,
-    variantPrompt: params.variantPrompt,
+    editInstruction: params.editInstruction,
+    hasMask,
+    hasReference,
     stylePack: params.stylePack,
   })
+  input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput([
-        { type: 'image', data: compact.data, mime_type: compact.mime_type },
-        { type: 'text', text: prompt },
-      ]) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('prop_variant') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: {
+        thinking_level: getNb3ThinkingLevel(hasMask ? 'prop_variant' : 'quick_edit'),
+      },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
-        aspect_ratio: params.category === 'vfx_sheet' ? '21:9' : '1:1',
+        aspect_ratio: isVfx ? '21:9' : '1:1',
         image_size: imageSize,
         background,
-      } as never,
-      store: false,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: 'prop:edit-base',
+      callLabel: params.callLabel ?? 'prop-base-edit',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
-  if (!img) throw new Error('生成状态变体失败：模型未返回图像。')
+  if (!img) throw new Error('局部编辑道具/图标失败：模型未返回图像。')
 
   let finalDataUrl = toDataUrl(img.data, img.mimeType)
-  if (img.mimeType.toLowerCase().includes('png')) {
+  if (!params.skipLocalizedPatch && img.mimeType.toLowerCase().includes('png')) {
     try {
-      const origBuf = Buffer.from(raw.data, 'base64')
+      const origBuf = Buffer.from(rawOrig.data, 'base64')
       const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = params.maskDataUrl
+        ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
+        : null
+      const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
       const patched = applyLocalizedEditPatch({
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
-        featherPx: params.stylePack?.fusion.artRoute === 'pixel' ? 0 : 4,
+        maskPngBuffer: maskBuf,
+        featherPx: isPixel ? 0 : maskBuf ? 3 : 4,
         matchBorderColor: true,
       })
       if (patched.applied) {
@@ -524,6 +623,113 @@ export async function generatePropStateVariant(params: {
 
   return {
     imageDataUrl: finalDataUrl,
+    interactionId: getInteractionId(interaction),
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+/** Generate a pixel-aligned State / Rarity / Palette Variant referencing an existing Prop/Icon asset. */
+export async function generatePropStateVariant(params: {
+  baseImageDataUrl: string
+  category: PropIconCategory
+  framing: SkillIconFraming
+  variantPrompt: string
+  stylePack?: StylePack | null
+  referenceImageDataUrl?: string | null
+  maskDataUrl?: string | null
+  imageSize?: GeminiImageSize
+  skipLocalizedPatch?: boolean
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
+  const imageSize = params.imageSize || '1K'
+  const background =
+    params.category === 'skill_icon' && params.framing === 'full_bleed'
+      ? 'opaque'
+      : 'transparent'
+
+  const raw = parseDataUrl(params.baseImageDataUrl)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const input: Array<Record<string, unknown>> = [
+    { type: 'image', data: compact.data, mime_type: compact.mime_type },
+  ]
+
+  const hasMask = Boolean(params.maskDataUrl)
+  if (hasMask && params.maskDataUrl) {
+    const rawMask = parseDataUrl(params.maskDataUrl)
+    const compactMask = await compactReferencePngBase64(rawMask.data, rawMask.mime_type, 1024)
+    input.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
+  }
+
+  const hasReference = Boolean(params.referenceImageDataUrl)
+  if (hasReference && params.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(params.referenceImageDataUrl)
+    const compactRef = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
+    input.push({ type: 'image', data: compactRef.data, mime_type: compactRef.mime_type })
+  }
+
+  const prompt = buildPropStateVariantPrompt({
+    category: params.category,
+    framing: params.framing,
+    variantPrompt: params.variantPrompt,
+    hasMask,
+    hasReference,
+    stylePack: params.stylePack,
+  })
+  input.push({ type: 'text', text: prompt })
+
+  const interaction = await callGemini(
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('prop_variant') },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: params.category === 'vfx_sheet' ? '21:9' : '1:1',
+        image_size: imageSize,
+        background,
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: 'prop:variant',
+      callLabel: params.callLabel ?? 'prop-variant',
+      signal: params.signal,
+    }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) throw new Error('生成状态变体失败：模型未返回图像。')
+
+  let finalDataUrl = toDataUrl(img.data, img.mimeType)
+  if (!params.skipLocalizedPatch && img.mimeType.toLowerCase().includes('png')) {
+    try {
+      const origBuf = Buffer.from(raw.data, 'base64')
+      const editBuf = Buffer.from(img.data, 'base64')
+      const maskBuf = params.maskDataUrl
+        ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
+        : null
+      const patched = applyLocalizedEditPatch({
+        originalPngBuffer: origBuf,
+        editedPngBuffer: editBuf,
+        maskPngBuffer: maskBuf,
+        featherPx: params.stylePack?.fusion.artRoute === 'pixel' ? 0 : maskBuf ? 3 : 4,
+        matchBorderColor: true,
+      })
+      if (patched.applied) {
+        finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return {
+    imageDataUrl: finalDataUrl,
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -565,8 +771,9 @@ export async function auditPropIconReadability(params: {
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
   settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{ audit: PropIconReadabilityAudit; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const raw = parseDataUrl(params.imageDataUrl)
   const compactMain = await compactReferencePngBase64(raw.data, raw.mime_type, 256)
   const compactSmall = await compactReferencePngBase64(raw.data, raw.mime_type, 64)
@@ -584,7 +791,9 @@ export async function auditPropIconReadability(params: {
   input.push({
     type: 'text',
     text: `You are a Senior 2D RPG UI & Icon Art Director auditing Image 1 (256px master) and Image 2 (64px inventory/hotbar scale) of "${params.name}" (category: ${params.category})${
-      params.stylePack ? ` against Style Pack "${params.stylePack.name}"${params.styleAnchorDataUrl ? ' (Image 3 style anchor)' : ''}` : ''
+      params.stylePack
+        ? ` against Style Pack "${params.stylePack.name}"${params.styleAnchorDataUrl ? ' (Image 3 style anchor)' : ''}`
+        : ''
     }.
 Score objectively (0-100):
 1. silhouetteScore: Would a player instantly recognize this object as a solid black silhouette?
@@ -593,20 +802,28 @@ Score objectively (0-100):
 Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actionable Chinese suggestions.`,
   })
 
-  const resp = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const resp = await callGemini(
+    {
       model: params.settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: PROP_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      lane: 'text',
+      background: false,
+      label: 'prop:audit',
+      callLabel: params.callLabel ?? 'prop-audit',
+      signal: params.signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(resp)) as Partial<PropIconReadabilityAudit>
+  const parsed =
+    safeParseJsonObject<Partial<PropIconReadabilityAudit>>(extractTextFromInteraction(resp)) ?? {}
   const silhouetteScore = Math.max(0, Math.min(100, Math.round(Number(parsed.silhouetteScore) || 85)))
   const smallSizeReadabilityScore = Math.max(
     0,

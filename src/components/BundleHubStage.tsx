@@ -32,7 +32,7 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { NineSliceBox } from '@/components/UiWorkshopStage'
+import { NineSliceBox } from '@/workshops/ui/components/NineSliceBox'
 import {
   buildColorGradeCubeLutText,
   buildCssFilterFromGrade,

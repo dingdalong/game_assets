@@ -8,22 +8,11 @@ import type {
   CrossAssetStyleAudit,
   GameProject,
   GameProjectSummary,
-  GeminiImageSize,
   ModelSettings,
-  NineSliceMargins,
-  PropIconAsset,
-  PropIconCategory,
-  PropIconReadabilityAudit,
-  PropRarityTier,
-  SkillIconFraming,
   StudioStatusResponse,
   StudioWorkspaceConfig,
   SyncExportFilePayload,
   SyncExportResult,
-  UiAsset,
-  UiAssetCategory,
-  UiAssetReadabilityAudit,
-  UiOutputMode,
   UpscalableAssetKind,
 } from '@shared/types'
 
@@ -126,134 +115,6 @@ export async function apiUpdateGame(
 ): Promise<GameProject> {
   const data = await trpcClient.games.update.mutate({ id, ...patch })
   return data.game
-}
-
-// --- Phase 4: Prop & Icon Workshop APIs (World Pickups / Inventory Icons / Skill Icons) ---
-
-export async function apiListProps(filter?: {
-  stylePackId?: string
-  category?: PropIconCategory
-}): Promise<PropIconAsset[]> {
-  const sp = new URLSearchParams()
-  if (filter?.stylePackId) sp.set('stylePackId', filter.stylePackId)
-  if (filter?.category) sp.set('category', filter.category)
-  const qs = sp.toString() ? `?${sp.toString()}` : ''
-  const data = await requestJson<{ props: PropIconAsset[] }>(`/api/props${qs}`, 'GET')
-  return data.props
-}
-
-export async function apiGeneratePropIcon(params: {
-  name?: string
-  category: PropIconCategory
-  framing?: SkillIconFraming
-  rarityHint?: PropRarityTier
-  worldHeightRatio?: number
-  frameCount?: number
-  prompt: string
-  paletteNote?: string
-  stylePackId?: string | null
-  seriesRefPropId?: string | null
-  seriesRefPartId?: string | null
-  imageSize?: GeminiImageSize
-}): Promise<{ prop: PropIconAsset; estimatedCostUsd: number }> {
-  return postJson<{ prop: PropIconAsset; estimatedCostUsd: number }>('/api/props/generate', params)
-}
-
-export async function apiGeneratePropVariant(
-  id: string,
-  params: { label?: string; variantPrompt: string; imageSize?: GeminiImageSize }
-): Promise<{ prop: PropIconAsset; estimatedCostUsd: number }> {
-  return postJson<{ prop: PropIconAsset; estimatedCostUsd: number }>(
-    `/api/props/${encodeURIComponent(id)}/variant`,
-    params
-  )
-}
-
-export async function apiAuditPropIcon(
-  id: string,
-  params?: { models?: Partial<ModelSettings> }
-): Promise<{ prop: PropIconAsset; audit: PropIconReadabilityAudit; estimatedCostUsd: number }> {
-  return postJson<{ prop: PropIconAsset; audit: PropIconReadabilityAudit; estimatedCostUsd: number }>(
-    `/api/props/${encodeURIComponent(id)}/audit`,
-    params || {}
-  )
-}
-
-export async function apiUpdatePropIcon(
-  id: string,
-  patch: Partial<Pick<PropIconAsset, 'name' | 'rarityHint' | 'stylePackId' | 'worldHeightRatio'>>
-): Promise<PropIconAsset> {
-  const data = await requestJson<{ prop: PropIconAsset }>(
-    `/api/props/${encodeURIComponent(id)}`,
-    'PATCH',
-    patch
-  )
-  return data.prop
-}
-
-export async function apiDeletePropIcon(id: string): Promise<void> {
-  await requestJson<{ ok: boolean }>(`/api/props/${encodeURIComponent(id)}`, 'DELETE')
-}
-
-export async function apiDeletePropVariant(id: string, variantId: string): Promise<PropIconAsset> {
-  const data = await requestJson<{ prop: PropIconAsset }>(
-    `/api/props/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}`,
-    'DELETE'
-  )
-  return data.prop
-}
-
-// --- Phase 5: UI Workshop APIs (9-Slice Panels / Buttons / Bars / Slots + SVG Layering) ---
-
-export async function apiListUiAssets(filter?: {
-  stylePackId?: string
-  category?: UiAssetCategory
-}): Promise<UiAsset[]> {
-  const sp = new URLSearchParams()
-  if (filter?.stylePackId) sp.set('stylePackId', filter.stylePackId)
-  if (filter?.category) sp.set('category', filter.category)
-  const qs = sp.toString() ? `?${sp.toString()}` : ''
-  const data = await requestJson<{ assets: UiAsset[] }>(`/api/ui-assets${qs}`, 'GET')
-  return data.assets
-}
-
-export async function apiGenerateUiAsset(params: {
-  name?: string
-  category: UiAssetCategory
-  outputMode?: UiOutputMode
-  prompt: string
-  paletteNote?: string
-  stylePackId?: string | null
-  suiteRefAssetId?: string | null
-  imageSize?: GeminiImageSize
-}): Promise<{ asset: UiAsset; estimatedCostUsd: number }> {
-  return postJson<{ asset: UiAsset; estimatedCostUsd: number }>('/api/ui-assets/generate', params)
-}
-
-export async function apiAuditUiAsset(
-  id: string,
-  params?: { models?: Partial<ModelSettings> }
-): Promise<{ asset: UiAsset; audit: UiAssetReadabilityAudit; estimatedCostUsd: number }> {
-  return postJson<{ asset: UiAsset; audit: UiAssetReadabilityAudit; estimatedCostUsd: number }>(
-    `/api/ui-assets/${encodeURIComponent(id)}/audit`,
-    params || {}
-  )
-}
-
-export async function apiUpdateUiAsset(
-  id: string,
-  patch: Partial<Pick<UiAsset, 'name' | 'stylePackId'>> & { sliceMargins?: Partial<NineSliceMargins> }
-): Promise<UiAsset> {
-  const data = await requestJson<{ asset: UiAsset }>(
-    `/api/ui-assets/${encodeURIComponent(id)}`,
-    'PATCH',
-    patch
-  )
-  return data.asset
-}
-
-export async function apiDeleteUiAsset(id: string): Promise<void> {
-  await requestJson<{ ok: boolean }>(`/api/ui-assets/${encodeURIComponent(id)}`, 'DELETE')
 }
 
 // --- Phase 6: Global Bundle Hub, Cross-Asset Audit & Native 2K/4K Upscaling ---

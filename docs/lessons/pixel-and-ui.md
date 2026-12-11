@@ -58,7 +58,7 @@ Verified · Seen: 1× (2026-12-08)
 1. 所有 `<canvas>` 一律按 `Math.round(logicalSize * dpr)` 建物理画布；
 2. 所有展示固定导出分辨率位图（如 `128/64/32px` 图标）的 `<img>` 默认按 `getRetinaPhysicalCssSize(px, dpr)` 显示真实 `1:1` 物理像素，放大检视必须切 `pixel-crisp` 整数倍；
 3. 模拟固定 CSS 槽位（如 `64px` RPG 背包格/聚焦体检框）的高清 `<img>` 必须按 `slotCss * dpr`（如 `128px`）出图，严禁拿 `32px/64px` 缩略图拉伸填充更大预览框。
-[PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [EquipmentIconInspector.tsx](../../src/workshops/modular/components/EquipmentIconInspector.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
+[PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [EquipmentIconInspector.tsx](../../src/workshops/modular/components/EquipmentIconInspector.tsx) · [RetinaIconReadout.tsx](../../src/workshops/prop/components/RetinaIconReadout.tsx) · [BackpackGridInspector.tsx](../../src/workshops/prop/components/BackpackGridInspector.tsx) · [NineSliceBox.tsx](../../src/workshops/ui/components/NineSliceBox.tsx) · [UiWorkshop.tsx](../../src/workshops/ui/UiWorkshop.tsx)
 
 Verified · Seen: 1× (2026-12-10)
 

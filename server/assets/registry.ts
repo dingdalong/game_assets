@@ -19,7 +19,9 @@ import {
   SCENE_TILE_SLOT,
   type SceneStore,
 } from '../storage/sceneStore.js'
+import { propAssetRegistryEntry } from '../storage/propStore.js'
 import { createStyleAssetRegistryEntry } from '../storage/stylePackStore.js'
+import { uiAssetRegistryEntry } from '../storage/uiStore.js'
 import { assertInsideDir, sanitizeId } from '../storage/fsUtils.js'
 import type { VersionStore } from '../storage/versionStore.js'
 
@@ -289,3 +291,10 @@ registerAssetKind({
     },
   },
 })
+
+// ============================================================================
+// Phase 4 Registration: Prop (`games/<gameId>/props/`) & UI (`games/<gameId>/ui_assets/`)
+// ============================================================================
+
+registerAssetKind(propAssetRegistryEntry)
+registerAssetKind(uiAssetRegistryEntry)

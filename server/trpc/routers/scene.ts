@@ -4,7 +4,6 @@ import { z } from 'zod'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
 import { StepNotReadyError } from '../../../shared/pipelines.js'
 import type {
-  PropIconAsset,
   RelightMoodId,
   SceneAspectRatio,
   SceneAutoTileMode,
@@ -36,6 +35,7 @@ import {
   measureSeamlessTileScore,
 } from '../../services/sceneLayerMetrics.js'
 import { updateGameProject } from '../../storage/gameProjectStore.js'
+import type { PropView } from '../../storage/propStore.js'
 import {
   SCENE_MASTER_SLOT,
   SCENE_TILE_SLOT,
@@ -335,7 +335,7 @@ export interface SceneRecomputeAuditResult {
 }
 
 export interface ScenePromoteObjectResult {
-  prop: PropIconAsset
+  prop: PropView
   scene: SceneView
 }
 
@@ -374,15 +374,16 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
     scene: SceneView
   ): DownstreamLineageMatch[] => {
     const matches = [...findDownstream(buildScopeContext(ctx.gameId), { kind: 'scene', id: scene.id })]
-    const seen = new Set(matches.map((m) => `${m.ref.kind}:${m.ref.id}:${m.relation}`))
-    // Also surface live promoted props recorded in `scene.lineage` until `prop` joins the registry in Phase 4
+    const seenAssets = new Set(matches.map((m) => `${m.ref.kind}:${m.ref.id}`))
+    // Also surface live promoted props recorded in `scene.lineage` as a fallback when
+    // the prop registry entry is not registered in an isolated test scope.
     for (const link of scene.lineage || []) {
       if (link.ref.kind !== 'prop' || link.relation !== 'promoted_to_prop') continue
-      const existingProp = ctx.stores.props.loadProp(link.ref.id)
+      const existingProp = ctx.stores.props.getView(link.ref.id)
       if (!existingProp) continue
-      const key = `prop:${existingProp.id}:${link.relation}`
-      if (seen.has(key)) continue
-      seen.add(key)
+      const assetKey = `prop:${existingProp.id}`
+      if (seenAssets.has(assetKey)) continue
+      seenAssets.add(assetKey)
       matches.push({
         ref: { kind: 'prop', id: existingProp.id, slot: 'base' },
         name: existingProp.name,
@@ -667,12 +668,12 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
               message: `场景提取物件 "${input.objectId}" 不存在。`,
             })
           }
-          const imageDataUrl = ctx.stores.scenes.readActiveFileDataUrl(
+          const imageRead = ctx.stores.scenes.readActiveFileBuffer(
             scene.id,
             sceneObjectSlot(target.id),
             'image'
           )
-          if (!imageDataUrl) {
+          if (!imageRead) {
             throw new TRPCError({
               code: 'NOT_FOUND',
               message: '场景物件图片文件缺失，无法升格为道具。',
@@ -680,7 +681,8 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
           }
 
           const propName = input.name?.trim() || target.name
-          const prop = ctx.stores.props.createProp({
+          const objectSlot = sceneObjectSlot(target.id)
+          const prop = ctx.stores.props.create({
             name: propName,
             category: input.category ?? 'world_prop',
             framing: 'transparent_emblem',
@@ -691,7 +693,15 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
             stylePackId: ctx.stylePack.id,
             perspective: ctx.stylePack.techSpecs.perspective,
             isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
-            imageDataUrl,
+            pngBuffer: imageRead.buffer,
+            imageLabel: `升格自场景「${scene.name}」物件「${target.name}」`,
+            lineage: [
+              {
+                ref: { kind: 'scene', id: scene.id, slot: objectSlot },
+                relation: 'promoted_from',
+                label: `升格自场景「${scene.name}」物件「${target.name}」`,
+              },
+            ],
           })
 
           const updatedScene = ctx.stores.scenes.markObjectPromotedToProp(scene.id, target.id, {

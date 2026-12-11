@@ -732,10 +732,11 @@ export async function buildFullGameBundleFiles(params: {
     }
   }
 
-  // 5. Props & Icons (+ state variants + world prop scale manifest)
+  // 5. Props & Icons (+ state variants + world prop scale manifest via immutable `/api/assets/prop/...` URLs)
   let exportedPropCount = 0
   if (selection.includeProps && params.props.length > 0) {
     params.onProgress?.(`正在打包 ${params.props.length} 个道具与图标资产…`)
+    const activeGameId = getActiveApiGameId()
     const bundleWm = resolveWorldMetrics(stylePack, stylePack?.fusion.artRoute === 'pixel')
     const stdBodyPx = computeCanonicalBodyPx(
       stylePack?.techSpecs.defaultSpriteSize ?? (stylePack?.fusion.artRoute === 'pixel' ? 96 : 256),
@@ -749,7 +750,14 @@ export async function buildFullGameBundleFiles(params: {
       worldHeightRatio: number
       targetWorldHeightPx: number
     }> = []
-    for (const prop of params.props) {
+    for (const rawProp of params.props) {
+      // Hydrate latest immutable asset & variant URLs via tRPC when snapshot lacks them
+      const prop =
+        !rawProp.imageUrl && activeGameId
+          ? ((await trpcClient.prop.get
+              .query({ gameId: activeGameId, id: rawProp.id })
+              .catch(() => null)) ?? rawProp)
+          : rawProp
       if (!prop.imageUrl) continue
       const slug = slugifySegment(prop.name, prop.id)
       const folder = prop.category === 'world_prop' ? 'props/world' : 'props/icons'
@@ -767,7 +775,7 @@ export async function buildFullGameBundleFiles(params: {
           targetWorldHeightPx: Math.round(stdBodyPx * ratio),
         })
       }
-      for (const v of prop.variants) {
+      for (const v of prop.variants || []) {
         if (!v.imageUrl) continue
         const vb64 = await fetchImageUrlToPngBase64(v.imageUrl, { colorGrade: bakeGrade })
         if (!vb64) continue
@@ -796,15 +804,22 @@ export async function buildFullGameBundleFiles(params: {
     }
   }
 
-  // 6. UI 9-Slice Components (+ 4-state buttons + SVG + Godot StyleBoxTexture .tres + Unity Manifest)
+  // 6. UI 9-Slice Components (+ 4-state buttons + SVG + Godot StyleBoxTexture .tres + Unity Manifest via `/api/assets/ui/...`)
   let exportedUiCount = 0
   if (selection.includeUi && params.uiAssets.length > 0) {
     params.onProgress?.(`正在打包 ${params.uiAssets.length} 个九宫格 UI 组件与引擎主题…`)
+    const activeGameId = getActiveApiGameId()
     const unityEntries: Parameters<typeof buildUnityNineSliceManifest>[0] = []
-    for (const asset of params.uiAssets) {
+    for (const rawAsset of params.uiAssets) {
+      const asset =
+        !rawAsset.imageUrl && activeGameId
+          ? ((await trpcClient.ui.get
+              .query({ gameId: activeGameId, id: rawAsset.id })
+              .catch(() => null)) ?? rawAsset)
+          : rawAsset
       if (!asset.imageUrl) continue
       try {
-        const cropped = await getCroppedUiCanvas(asset.imageUrl)
+        const cropped = await getCroppedUiCanvas(asset.imageUrl, 1024, asset.isPixelStyle)
         const slug = slugifySegment(asset.name, asset.id)
         const texRel = `ui/textures/${asset.category}_${slug}.png`
         files.push({

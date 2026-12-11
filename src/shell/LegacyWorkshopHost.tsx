@@ -16,13 +16,9 @@ import type { StudioModule } from '@/components/HeaderBar'
 import { Button } from '@/components/ui/button'
 import type { AppShellContext } from './AppShell'
 
-type LegacyGameWorkshop = 'prop' | 'ui' | 'bundle'
+type LegacyGameWorkshop = 'bundle'
 
-const VALID_LEGACY_WORKSHOPS = new Set<LegacyGameWorkshop>([
-  'prop',
-  'ui',
-  'bundle',
-])
+const VALID_LEGACY_WORKSHOPS = new Set<LegacyGameWorkshop>(['bundle'])
 
 function isValidLegacyWorkshop(value: string | undefined): value is LegacyGameWorkshop {
   return Boolean(value && VALID_LEGACY_WORKSHOPS.has(value as LegacyGameWorkshop))
@@ -101,8 +97,8 @@ export function NewGameRoute() {
 }
 
 /**
- * Transitional layout host for unmigrated legacy workshops (`prop` / `ui` / `bundle`).
- * Character, Style Lab, Modular, and Scene workshops now run directly on their dedicated routes.
+ * Transitional layout host for the last remaining unmigrated legacy workshop (`bundle`).
+ * Character, Style Lab, Modular, Scene, Prop, and UI workshops now run directly on their dedicated routes.
  */
 export function LegacyWorkshopHost() {
   const location = useLocation()
@@ -119,13 +115,9 @@ export function LegacyWorkshopHost() {
 
   const routeGameId = !isDemo ? (params.gameId ?? null) : null
 
-  const routeModule: LegacyGameWorkshop = isBundleRoute
-    ? 'bundle'
-    : isValidLegacyWorkshop(params.workshop)
-      ? params.workshop
-      : 'prop'
+  const routeModule: LegacyGameWorkshop = 'bundle'
 
-  const routeAssetId = !isDemo && !isBundleRoute ? (params.assetId ?? null) : null
+  const routeAssetId = null
   const routeStep = params.step ?? null
 
   const onNavigateModule = useCallback(

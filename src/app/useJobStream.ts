@@ -206,6 +206,22 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
               queryKey: trpc.scene.get.queryKey(),
             })
           }
+          if (job.target?.workshop === 'prop' || job.kind.startsWith('prop.')) {
+            void queryClient.invalidateQueries({
+              queryKey: trpc.prop.list.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.prop.get.queryKey(),
+            })
+          }
+          if (job.target?.workshop === 'ui' || job.kind.startsWith('ui.')) {
+            void queryClient.invalidateQueries({
+              queryKey: trpc.ui.list.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.ui.get.queryKey(),
+            })
+          }
         }
 
         // Notify via Sonner once per job completion event

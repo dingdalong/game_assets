@@ -7,6 +7,7 @@ import {
   upscaleImageWithNanoBanana3,
 } from '../services/bundleDirector.js'
 import { updateGameProject } from '../storage/gameProjectStore.js'
+import { PROP_BASE_SLOT, propVariantSlot } from '../storage/propStore.js'
 import {
   SCENE_MASTER_SLOT,
   SCENE_TILE_SLOT,
@@ -318,33 +319,33 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
 
   // 4. Props & Icons + State Variants
   for (const prop of stores.props.listProps()) {
-    const abs = stores.props.resolveAssetPath(prop.id, prop.file)
-    if (!abs || !fs.existsSync(abs)) continue
-    const m = inspectPngFileMetrics(abs)
-    registerItem(
-      {
-        kind: 'prop',
-        module: 'prop',
-        id: prop.id,
-        name: prop.name,
-        categoryLabel: PROP_ICON_CATEGORY_META[prop.category]?.shortLabel || '道具/图标',
-        stylePackId: stylePack.id,
-        isPixelStyle,
-        imageUrl:
-          prop.imageUrl ||
-          `/api/props/${encodeURIComponent(prop.id)}/asset/${prop.file}?gameId=${encodeURIComponent(game.id)}`,
-        width: m.width,
-        height: m.height,
-        hasAlphaBorder: m.hasAlphaBorder,
-        historyCount: stores.props.countPropSnapshots(prop.id, prop.file),
-        updatedAt: prop.updatedAt,
-      },
-      abs
-    )
+    const resolvedBase = stores.props.resolveActiveFile(prop.id, PROP_BASE_SLOT)
+    if (resolvedBase && fs.existsSync(resolvedBase.absPath)) {
+      const m = inspectPngFileMetrics(resolvedBase.absPath)
+      registerItem(
+        {
+          kind: 'prop',
+          module: 'prop',
+          id: prop.id,
+          name: prop.name,
+          categoryLabel: PROP_ICON_CATEGORY_META[prop.category]?.shortLabel || '道具/图标',
+          stylePackId: stylePack.id,
+          isPixelStyle,
+          imageUrl: prop.imageUrl || '',
+          width: m.width,
+          height: m.height,
+          hasAlphaBorder: m.hasAlphaBorder,
+          historyCount: stores.props.countSlotVersions(prop.id, PROP_BASE_SLOT),
+          updatedAt: prop.updatedAt,
+        },
+        resolvedBase.absPath
+      )
+    }
     for (const variant of prop.variants || []) {
-      const vAbs = stores.props.resolveAssetPath(prop.id, variant.file)
-      if (!vAbs || !fs.existsSync(vAbs)) continue
-      const vm = inspectPngFileMetrics(vAbs)
+      const vSlot = propVariantSlot(variant.id)
+      const vResolved = stores.props.resolveActiveFile(prop.id, vSlot)
+      if (!vResolved || !fs.existsSync(vResolved.absPath)) continue
+      const vm = inspectPngFileMetrics(vResolved.absPath)
       registerItem(
         {
           kind: 'prop_variant',
@@ -355,16 +356,14 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
           categoryLabel: '道具状态变体',
           stylePackId: stylePack.id,
           isPixelStyle,
-          imageUrl:
-            variant.imageUrl ||
-            `/api/props/${encodeURIComponent(prop.id)}/asset/${variant.file}?gameId=${encodeURIComponent(game.id)}`,
+          imageUrl: variant.imageUrl || '',
           width: vm.width,
           height: vm.height,
           hasAlphaBorder: vm.hasAlphaBorder,
-          historyCount: stores.props.countPropSnapshots(prop.id, variant.file),
+          historyCount: stores.props.countSlotVersions(prop.id, vSlot),
           updatedAt: variant.createdAt || prop.updatedAt,
         },
-        vAbs
+        vResolved.absPath
       )
       const vKey = itemKey('prop_variant', variant.id, prop.id)
       const pKey = itemKey('prop', prop.id)
@@ -387,8 +386,9 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
 
   // 5. UI Assets
   for (const ui of stores.ui.listUiAssets()) {
-    const abs = stores.ui.resolveAssetPath(ui.id, ui.file)
-    if (!abs || !fs.existsSync(abs)) continue
+    const resolved = stores.ui.resolveActiveFile(ui.id)
+    if (!resolved || !fs.existsSync(resolved.absPath)) continue
+    const abs = resolved.absPath
     const m = inspectPngFileMetrics(abs)
     registerItem(
       {
@@ -399,14 +399,12 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
         categoryLabel: UI_CATEGORY_META[ui.category]?.shortLabel || 'UI 组件',
         stylePackId: stylePack.id,
         isPixelStyle,
-        imageUrl:
-          ui.imageUrl ||
-          `/api/ui-assets/${encodeURIComponent(ui.id)}/asset/${ui.file}?gameId=${encodeURIComponent(game.id)}`,
+        imageUrl: ui.imageUrl || '',
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
         hasSvg: Boolean(ui.svgUrl),
-        historyCount: stores.ui.countUiSnapshots(ui.id),
+        historyCount: stores.ui.countBaseVersions(ui.id),
         updatedAt: ui.updatedAt,
       },
       abs
@@ -763,14 +761,9 @@ export function createBundleRouter(): Router {
           } else if (assetKind === 'scene_prop' && parentId) {
             sourceDataUrl = stores.scenes.readActiveFileDataUrl(parentId, sceneObjectSlot(assetId))
           } else if (assetKind === 'prop') {
-            sourceDataUrl = stores.props.readBaseImageDataUrl(assetId)
+            sourceDataUrl = stores.props.readActiveFileDataUrl(assetId, PROP_BASE_SLOT)
           } else if (assetKind === 'prop_variant' && parentId) {
-            const prop = stores.props.loadProp(parentId)
-            const variant = prop?.variants.find((v) => v.id === assetId)
-            const full = prop && variant ? stores.props.resolveAssetPath(prop.id, variant.file) : null
-            if (full && fs.existsSync(full)) {
-              sourceDataUrl = `data:image/png;base64,${fs.readFileSync(full).toString('base64')}`
-            }
+            sourceDataUrl = stores.props.readActiveFileDataUrl(parentId, propVariantSlot(assetId))
           } else if (assetKind === 'ui') {
             sourceDataUrl = stores.ui.readBaseImageDataUrl(assetId)
           }
@@ -994,13 +987,13 @@ export function createBundleRouter(): Router {
             stores.scenes.restorePreviousSlotVersion(parentId, sceneObjectSlot(assetId))
           )
         } else if (assetKind === 'prop') {
-          restored = Boolean(stores.props.restorePropSnapshot(assetId, 'base.png'))
+          restored = Boolean(stores.props.restorePreviousSlotVersion(assetId, PROP_BASE_SLOT))
         } else if (assetKind === 'prop_variant' && parentId) {
-          const prop = stores.props.loadProp(parentId)
-          const variant = prop?.variants.find((v) => v.id === assetId)
-          if (variant) restored = Boolean(stores.props.restorePropSnapshot(parentId, variant.file))
+          restored = Boolean(
+            stores.props.restorePreviousSlotVersion(parentId, propVariantSlot(assetId))
+          )
         } else if (assetKind === 'ui') {
-          restored = Boolean(stores.ui.restoreUiSnapshot(assetId))
+          restored = Boolean(stores.ui.restorePreviousBaseVersion(assetId))
         }
         if (!restored) {
           res.status(400).json({ error: '该资产暂无可撤回的历史留档版本。' })

@@ -15,8 +15,6 @@ import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
 import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
 import { createSystemRouter } from './routes/systemRoutes.js'
-import { createPropRouter } from './routes/propRoutes.js'
-import { createUiRouter } from './routes/uiRoutes.js'
 import { createBundleRouter } from './routes/bundleRoutes.js'
 import { appRouter } from './trpc/appRouter.js'
 import { createCharacterDraftFlushRouter } from './trpc/routers/character.js'
@@ -47,10 +45,8 @@ app.use(createAssetRouter())
 app.use(createMotionAssetRouter())
 app.use(createCharacterDraftFlushRouter())
 
-// Legacy Domain Routers pending Phase 4–5 migration (Sync Export / Props / UI / Global Bundle)
+// Legacy Domain Routers pending Phase 5 migration (Sync Export / Global Bundle)
 app.use(createSystemRouter())
-app.use(createPropRouter())
-app.use(createUiRouter())
 app.use(createBundleRouter())
 
 // Production static fallback if dist/ exists

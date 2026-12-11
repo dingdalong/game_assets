@@ -4,7 +4,6 @@ import { toast } from 'sonner'
 import {
   DEFAULT_HD_STYLE_CAPABILITIES,
   normalizeStyleCapabilities,
-  resolveWorldMetrics,
   type GameProject,
   type GeminiImageSize,
   type ModelSettings,
@@ -21,15 +20,15 @@ import {
   type StylePack,
   type StylePackSummary,
   type SyncExportConfig,
+  type SyncExportFilePayload,
   type UiAsset,
   type UpscalableAssetKind,
 } from '@shared/types'
 import { queryClient } from '@/app/queryClient'
 import { trpc, trpcClient } from '@/app/trpc'
 import {
-  apiListProps,
-  apiListUiAssets,
   apiLoadGame,
+  apiSyncExportToDisk,
   fetchStudioStatus,
   fetchStudioWorkspaceConfig,
   saveStudioSettings,
@@ -49,15 +48,8 @@ import {
 } from '@/components/HeaderBar'
 import { useBundleStudio } from '@/hooks/useBundleStudio'
 import { useCharacterRuntime } from '@/hooks/useCharacterRuntime'
-import { useScenePropUiWorkshops } from '@/hooks/useScenePropUiWorkshops'
 
-// On-demand route-level code splitting for remaining legacy workshop stages (Phase 4–5)
-const PropIconWorkshopStage = lazy(() =>
-  import('@/components/PropIconWorkshopStage').then((m) => ({ default: m.PropIconWorkshopStage }))
-)
-const UiWorkshopStage = lazy(() =>
-  import('@/components/UiWorkshopStage').then((m) => ({ default: m.UiWorkshopStage }))
-)
+// On-demand route-level code splitting for remaining legacy Bundle Hub (Phase 5)
 const BundleHubStage = lazy(() =>
   import('@/components/BundleHubStage').then((m) => ({ default: m.BundleHubStage }))
 )
@@ -107,19 +99,62 @@ function createEmptySceneSnapshot(stylePackId: string | null = null): SceneProje
   }
 }
 
-function mapRouteStepToPropStep(step: string): PropStep | null {
-  if (step === 'create' || step === 'inspect' || step === 'export') return step
-  return null
-}
-
-function mapRouteStepToUiStep(step: string): UiStep | null {
-  if (step === 'create' || step === 'preview' || step === 'export') return step
-  return null
-}
-
 function mapRouteStepToBundleStep(step: string): BundleStep | null {
   if (step === 'audit' || step === 'grade' || step === 'export') return step
   return null
+}
+
+function mapPropSummaryToAsset(
+  summary: Awaited<ReturnType<typeof trpcClient.prop.list.query>>[number]
+): PropIconAsset {
+  return {
+    version: 1,
+    id: summary.id,
+    name: summary.name,
+    category: summary.category,
+    framing: summary.framing,
+    rarityHint: summary.rarityHint,
+    worldHeightRatio: summary.worldHeightRatio,
+    sheetCols: summary.sheetCols,
+    sheetRows: summary.sheetRows,
+    frameCount: summary.frameCount,
+    fps: summary.fps,
+    prompt: summary.prompt,
+    paletteNote: summary.paletteNote,
+    stylePackId: summary.stylePackId,
+    perspective: summary.perspective,
+    isPixelStyle: summary.isPixelStyle,
+    file: summary.file,
+    imageUrl: summary.imageUrl,
+    variants: summary.variants,
+    lastAudit: summary.lastAudit ?? null,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+  }
+}
+
+function mapUiSummaryToAsset(
+  summary: Awaited<ReturnType<typeof trpcClient.ui.list.query>>[number]
+): UiAsset {
+  return {
+    version: 1,
+    id: summary.id,
+    name: summary.name,
+    category: summary.category,
+    outputMode: summary.outputMode,
+    aspectRatio: summary.aspectRatio,
+    prompt: '',
+    stylePackId: summary.stylePackId,
+    isPixelStyle: summary.isPixelStyle,
+    file: 'image.png',
+    imageUrl: summary.imageUrl,
+    svgUrl: summary.svgUrl,
+    svgGroupCount: summary.svgGroupCount,
+    sliceMargins: summary.sliceMargins,
+    lastAudit: null,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+  }
 }
 
 const EMPTY_CHARACTER_STEPS: Record<StudioStep, boolean> = {
@@ -146,13 +181,25 @@ const EMPTY_SCENE_STEPS: Record<SceneStep, boolean> = {
   playtest: false,
 }
 
+const EMPTY_PROP_STEPS: Record<PropStep, boolean> = {
+  create: false,
+  inspect: false,
+  export: false,
+}
+
+const EMPTY_UI_STEPS: Record<UiStep, boolean> = {
+  create: false,
+  preview: false,
+  export: false,
+}
+
 const EMPTY_STYLE_PACKS: StylePackSummary[] = []
 const NOOP = () => {}
 
 /**
- * Transitional host for remaining unmigrated legacy workshops (Prop, UI, Bundle).
- * Character, Style Lab, Modular, and Scene workshops now run on dedicated modern routes;
- * Prop / UI / Bundle consume read-only character/style/modular/scene snapshots via tRPC.
+ * Transitional host for the last remaining unmigrated legacy workshop (Bundle Hub).
+ * Character, Style Lab, Modular, Scene, Prop, and UI workshops now run on dedicated modern routes;
+ * Bundle Hub consumes read-only cross-workshop snapshots via tRPC.
  */
 export default function App({
   routeGameId,
@@ -167,12 +214,6 @@ export default function App({
   onOpenGameDialog,
 }: LegacyAppProps) {
   const [activeModule, setActiveModuleState] = useState<StudioModule>(routeModule)
-  const [activePropStep, setActivePropStep] = useState<PropStep>(() =>
-    routeStep ? (mapRouteStepToPropStep(routeStep) ?? 'create') : 'create'
-  )
-  const [activeUiStep, setActiveUiStep] = useState<UiStep>(() =>
-    routeStep ? (mapRouteStepToUiStep(routeStep) ?? 'create') : 'create'
-  )
   const [activeBundleStep, setActiveBundleStep] = useState<BundleStep>(() =>
     routeStep ? (mapRouteStepToBundleStep(routeStep) ?? 'audit') : 'audit'
   )
@@ -184,6 +225,8 @@ export default function App({
   const [modularComposites, setModularComposites] = useState<ModularCompositeRecord[]>([])
   const [scenes, setScenes] = useState<SceneProjectSummary[]>([])
   const [activeScene, setActiveScene] = useState<SceneProject>(() => createEmptySceneSnapshot())
+  const [propAssets, setPropAssets] = useState<PropIconAsset[]>([])
+  const [uiAssets, setUiAssets] = useState<UiAsset[]>([])
   const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([])
   const [demoMode, setDemoMode] = useState(routeDemoMode)
   const [_status, setStatus] = useState<StudioStatusResponse | null>(null)
@@ -206,13 +249,6 @@ export default function App({
   const [busyLabel, setBusyLabel] = useState('')
 
   const loadedWorkspaceKeyRef = useRef<string | null>(null)
-
-  const setSettingsOpen = useCallback(
-    (open: boolean) => {
-      if (open) onOpenSettings()
-    },
-    [onOpenSettings]
-  )
 
   const setActiveModule = useCallback(
     (nextMod: StudioModule) => {
@@ -245,37 +281,46 @@ export default function App({
     [onOpenSettings]
   )
 
-  const {
-    propAssets,
-    setPropAssets,
-    uiAssets,
-    setUiAssets,
-    syncFilesToEngineDir,
-    refreshProps,
-    refreshUiAssets,
-    handleGeneratePropIcon,
-    handleGeneratePropVariant,
-    handleAuditPropIcon,
-    handleUpdatePropIcon,
-    handleDeletePropIcon,
-    handleDeletePropVariant,
-    handleSyncExportProps,
-    handleGenerateUiAsset,
-    handleAuditUiAsset,
-    handleUpdateUiAsset,
-    handleDeleteUiAsset,
-    handleSyncExportUi,
-    completedPropSteps,
-    completedUiSteps,
-  } = useScenePropUiWorkshops({
-    models,
-    modularParts,
-    syncExportConfig,
-    setErrorBanner,
-    setBusy,
-    setBusyLabel,
-    setSettingsOpen,
-  })
+  const syncFilesToEngineDir = useCallback(
+    async (params: {
+      files: SyncExportFilePayload[]
+      subfolderSlug: string
+      busyLabel: string
+      noun: string
+      warningDetail: string
+    }) => {
+      if (!syncExportConfig.targetDir.trim()) {
+        onOpenSettings()
+        toast.warning('请先配置本地游戏工程导出目录', {
+          description: params.warningDetail,
+        })
+        return null
+      }
+      setBusy(true)
+      setBusyLabel(params.busyLabel)
+      try {
+        const res = await apiSyncExportToDisk({
+          targetDir: syncExportConfig.targetDir,
+          createSubfolder: syncExportConfig.createSubfolder,
+          subfolderSlug: params.subfolderSlug,
+          files: params.files,
+        })
+        toast.success(`已同步 ${res.writtenFiles.length} 个${params.noun}文件到工程目录`, {
+          description: res.outputDir,
+        })
+        return res
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setErrorBanner(msg)
+        toast.error(`同步导出${params.noun}失败`, { description: msg })
+        return null
+      } finally {
+        setBusy(false)
+        setBusyLabel('')
+      }
+    },
+    [syncExportConfig, onOpenSettings]
+  )
 
   const afterAssetMutationRefreshRef = useRef<
     (kind?: UpscalableAssetKind, id?: string) => Promise<void>
@@ -286,8 +331,6 @@ export default function App({
     handleUpdateColorGrade,
     paperDollRig,
     handleUpdatePaperDollRig,
-    uiHudBinding,
-    handleUpdateUiHudBinding,
     bundleInventory,
     inventoryLoading,
     refreshBundleInventory,
@@ -402,6 +445,44 @@ export default function App({
     [activeGame?.id, routeGameId]
   )
 
+  const refreshPropsReadOnly = useCallback(
+    async (targetGameId?: string | null) => {
+      const gid = targetGameId ?? activeGame?.id ?? routeGameId
+      if (!gid) {
+        setPropAssets([])
+        return [] as PropIconAsset[]
+      }
+      try {
+        const list = await trpcClient.prop.list.query({ gameId: gid })
+        const mapped = list.map(mapPropSummaryToAsset)
+        setPropAssets(mapped)
+        return mapped
+      } catch {
+        return [] as PropIconAsset[]
+      }
+    },
+    [activeGame?.id, routeGameId]
+  )
+
+  const refreshUiReadOnly = useCallback(
+    async (targetGameId?: string | null) => {
+      const gid = targetGameId ?? activeGame?.id ?? routeGameId
+      if (!gid) {
+        setUiAssets([])
+        return [] as UiAsset[]
+      }
+      try {
+        const list = await trpcClient.ui.list.query({ gameId: gid })
+        const mapped = list.map(mapUiSummaryToAsset)
+        setUiAssets(mapped)
+        return mapped
+      } catch {
+        return [] as UiAsset[]
+      }
+    },
+    [activeGame?.id, routeGameId]
+  )
+
   const selectSceneSnapshot = useCallback(
     async (sceneId: string, targetGameId?: string | null) => {
       const gid = targetGameId ?? activeGame?.id ?? routeGameId
@@ -442,8 +523,14 @@ export default function App({
       refreshSavedProjects(gameId),
       trpcClient.modular.overview.query({ gameId }).catch(() => null),
       trpcClient.scene.list.query({ gameId }).catch(() => [] as SceneProjectSummary[]),
-      apiListProps().catch(() => [] as PropIconAsset[]),
-      apiListUiAssets().catch(() => [] as UiAsset[]),
+      trpcClient.prop.list
+        .query({ gameId })
+        .then((list) => list.map(mapPropSummaryToAsset))
+        .catch(() => [] as PropIconAsset[]),
+      trpcClient.ui.list
+        .query({ gameId })
+        .then((list) => list.map(mapUiSummaryToAsset))
+        .catch(() => [] as UiAsset[]),
     ])
     if (isCancelled()) return
 
@@ -537,6 +624,8 @@ export default function App({
           refreshSavedProjects(routeGameId),
           refreshModularReadOnly(routeGameId),
           refreshScenesReadOnly(routeGameId),
+          refreshPropsReadOnly(routeGameId),
+          refreshUiReadOnly(routeGameId),
         ])
         return
       }
@@ -559,23 +648,14 @@ export default function App({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeGameId, routeDemoMode])
 
-  // Sync URL module and step into stage state
+  // Sync URL module and step into Bundle Hub state
   useEffect(() => {
     setActiveModuleState(routeModule)
 
-    if (routeStep) {
-      if (routeModule === 'prop') {
-        const mapped = mapRouteStepToPropStep(routeStep)
-        if (mapped) setActivePropStep(mapped)
-      } else if (routeModule === 'ui') {
-        const mapped = mapRouteStepToUiStep(routeStep)
-        if (mapped) setActiveUiStep(mapped)
-      } else if (routeModule === 'bundle') {
-        const mapped = mapRouteStepToBundleStep(routeStep)
-        if (mapped) setActiveBundleStep(mapped)
-      }
+    if (routeStep && routeModule === 'bundle') {
+      const mapped = mapRouteStepToBundleStep(routeStep)
+      if (mapped) setActiveBundleStep(mapped)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeModule, routeStep])
 
   const activeCapabilities: StyleCapabilities = useMemo(() => {
@@ -588,16 +668,6 @@ export default function App({
     }
     return DEFAULT_HD_STYLE_CAPABILITIES
   }, [activeGameStylePack])
-
-  const activeWorldMetrics = useMemo(
-    () => resolveWorldMetrics(activeGameStylePack, activeCapabilities.outputMode !== 'hd_smooth'),
-    [activeGameStylePack, activeCapabilities.outputMode]
-  )
-
-  const handleImageSizeChange = (nextSize: GeminiImageSize) => {
-    setModels((prev) => ({ ...prev, imageSize: nextSize }))
-    void saveStudioSettings({ models: { imageSize: nextSize } }).catch(() => {})
-  }
 
   const handleQualityTierChange = (tier: StudioQualityTier) => {
     setQualityTier(tier)
@@ -633,8 +703,8 @@ export default function App({
         refreshSavedProjects(),
         refreshModularReadOnly(),
         refreshScenesReadOnly(),
-        refreshProps(),
-        refreshUiAssets(),
+        refreshPropsReadOnly(),
+        refreshUiReadOnly(),
       ])
       return
     }
@@ -660,21 +730,27 @@ export default function App({
         await selectSceneSnapshot(id)
       }
     } else if (kind === 'prop' || kind === 'prop_variant') {
-      await refreshProps()
+      await refreshPropsReadOnly()
+      if (gid) {
+        void queryClient.invalidateQueries({
+          queryKey: trpc.prop.list.queryKey({ gameId: gid }),
+        })
+        void queryClient.invalidateQueries({ queryKey: trpc.prop.get.queryKey() })
+      }
     } else if (kind === 'ui') {
-      await refreshUiAssets()
+      await refreshUiReadOnly()
+      if (gid) {
+        void queryClient.invalidateQueries({
+          queryKey: trpc.ui.list.queryKey({ gameId: gid }),
+        })
+        void queryClient.invalidateQueries({ queryKey: trpc.ui.get.queryKey() })
+      }
     }
   }
 
   const handleJumpToAsset = (module: StudioModule, assetId?: string) => {
     setActiveModuleState(module)
     onNavigateModule(module, assetId ? { assetId } : undefined)
-    if (!assetId) return
-    if (module === 'prop') {
-      setActivePropStep('create')
-    } else if (module === 'ui') {
-      setActiveUiStep('create')
-    }
   }
 
   const totalStudioAssetsCount =
@@ -730,25 +806,19 @@ export default function App({
           modularBodyCount={modularBodies.length}
           modularPartCount={modularParts.length}
           activeSceneStep="concept"
-          onSceneStepChange={() => onNavigateModule('scene')}
+          onSceneStepChange={() => handleModuleChange('scene')}
           completedSceneSteps={EMPTY_SCENE_STEPS}
           scenes={scenes}
           activeSceneId={activeScene.id || null}
           onSelectScene={(id) => onNavigateModule('scene', { assetId: id })}
           onCreateNewScene={NOOP}
-          activePropStep={activePropStep}
-          onPropStepChange={(s) => {
-            handleModuleChange('prop')
-            setActivePropStep(s)
-          }}
-          completedPropSteps={completedPropSteps}
+          activePropStep="create"
+          onPropStepChange={() => handleModuleChange('prop')}
+          completedPropSteps={EMPTY_PROP_STEPS}
           propCount={propAssets.length}
-          activeUiStep={activeUiStep}
-          onUiStepChange={(s) => {
-            handleModuleChange('ui')
-            setActiveUiStep(s)
-          }}
-          completedUiSteps={completedUiSteps}
+          activeUiStep="create"
+          onUiStepChange={() => handleModuleChange('ui')}
+          completedUiSteps={EMPTY_UI_STEPS}
           uiAssetCount={uiAssets.length}
           activeBundleStep={activeBundleStep}
           onBundleStepChange={(s) => {
@@ -832,61 +902,6 @@ export default function App({
                   </button>
                 </div>
               </section>
-            )}
-
-            {!needsGameOnboarding && activeModule === 'prop' && (
-              <PropIconWorkshopStage
-                activeStep={activePropStep}
-                onStepChange={setActivePropStep}
-                activeStylePack={activeGameStylePack}
-                propsList={propAssets}
-                modularParts={modularParts}
-                scenes={scenes}
-                activeScene={activeScene}
-                activeCharacterRuntime={activeCharacterRuntime}
-                worldMetrics={activeWorldMetrics}
-                imageSize={models.imageSize}
-                onImageSizeChange={handleImageSizeChange}
-                demoMode={demoMode}
-                busy={busy}
-                busyLabel={busyLabel}
-                onGenerateProp={handleGeneratePropIcon}
-                onGenerateVariant={handleGeneratePropVariant}
-                onAuditProp={handleAuditPropIcon}
-                onUpdateProp={handleUpdatePropIcon}
-                onDeleteProp={handleDeletePropIcon}
-                onDeleteVariant={handleDeletePropVariant}
-                onSyncExportProps={handleSyncExportProps}
-              />
-            )}
-
-            {!needsGameOnboarding && activeModule === 'ui' && (
-              <UiWorkshopStage
-                activeStep={activeUiStep}
-                onStepChange={setActiveUiStep}
-                activeStylePack={activeGameStylePack}
-                capabilities={activeCapabilities}
-                onOpenStyleLab={openActiveGameStyleInLab}
-                uiAssets={uiAssets}
-                propAssets={propAssets}
-                modularParts={modularParts}
-                activeScene={activeScene}
-                activeCharacterRuntime={activeCharacterRuntime}
-                activeCharacterPreviewUrl={activeCharacterPreviewUrl}
-                worldMetrics={activeWorldMetrics}
-                imageSize={models.imageSize}
-                onImageSizeChange={handleImageSizeChange}
-                demoMode={demoMode}
-                busy={busy}
-                busyLabel={busyLabel}
-                onGenerateUi={handleGenerateUiAsset}
-                onAuditUi={handleAuditUiAsset}
-                onUpdateUi={handleUpdateUiAsset}
-                onDeleteUi={handleDeleteUiAsset}
-                onSyncExportUi={handleSyncExportUi}
-                hudBinding={uiHudBinding}
-                onHudBindingChange={handleUpdateUiHudBinding}
-              />
             )}
 
             {!needsGameOnboarding && activeModule === 'bundle' && (

@@ -2414,10 +2414,17 @@ Frame Time: 0.1
         stylePackId: stylePack.id,
         imageDataUrl: dummyUrl,
       })
-      expect(created.imageUrl).toContain(`/api/props/${created.id}/asset/base.png`)
+      expect(created.imageUrl).toContain(`/api/assets/prop/${created.id}/v/`)
+      expect(created.imageUrl).toContain('/image.png')
       expect(store.listProps()).toHaveLength(1)
       expect(store.resolveAssetPath(created.id, '../secret.json')).toBeNull()
       expect(store.resolveAssetPath(created.id, 'base.png')).not.toBeNull()
+      expect(() =>
+        store.resolveAssetFile(created.id, created.activeBaseVersionId!, '../secret.json')
+      ).toThrow()
+      expect(
+        store.resolveAssetFile(created.id, created.activeBaseVersionId!, 'image.png')
+      ).not.toBeNull()
 
       const withVar = store.addVariant(created.id, {
         label: '打开态',
@@ -2425,7 +2432,7 @@ Frame Time: 0.1
         imageDataUrl: dummyUrl,
       })
       expect(withVar.variants).toHaveLength(1)
-      expect(withVar.variants[0].imageUrl).toContain('/variants/')
+      expect(withVar.variants[0].imageUrl).toContain(`/api/assets/prop/${created.id}/v/`)
 
       const renamed = store.updateProp(created.id, { name: '秘银宝藏箱', rarityHint: 'legendary' })
       expect(renamed.name).toBe('秘银宝藏箱')
@@ -2553,11 +2560,20 @@ Frame Time: 0.1
         svgText: '<svg xmlns="http://www.w3.org/2000/svg"><g id="frame"></g><g id="bg"></g></svg>',
         svgGroupCount: 2,
       })
-      expect(created.imageUrl).toContain(`/api/ui-assets/${created.id}/asset/base.png`)
-      expect(created.svgUrl).toContain(`/api/ui-assets/${created.id}/asset/vector.svg`)
+      expect(created.activeVersionId).toBeTruthy()
+      expect(created.imageUrl).toContain(
+        `/api/assets/ui/${created.id}/v/${created.activeVersionId}/image.png`
+      )
+      expect(created.svgUrl).toContain(
+        `/api/assets/ui/${created.id}/v/${created.activeVersionId}/vector.svg`
+      )
       expect(created.svgGroupCount).toBe(2)
-      expect(store.resolveAssetPath(created.id, '../ui.json')).toBeNull()
-      expect(store.resolveAssetPath(created.id, 'vector.svg')).not.toBeNull()
+      expect(() =>
+        store.resolveAssetFile(created.id, created.activeVersionId!, '../asset.json')
+      ).toThrow()
+      expect(
+        store.resolveAssetFile(created.id, created.activeVersionId!, 'vector.svg')
+      ).not.toBeNull()
 
       const updated = store.updateUiAsset(created.id, {
         sliceMargins: { left: 0.18, right: 0.18, top: 0.22, bottom: 0.22 },
