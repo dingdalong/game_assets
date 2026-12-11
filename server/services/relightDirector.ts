@@ -7,12 +7,14 @@
  */
 
 import { PNG } from 'pngjs'
+import { clampU8 } from '../../shared/pixelCore.js'
 import type { GeminiImageSize, SceneAspectRatio } from '../../shared/types.js'
 import { estimateImageCostUsd, getNb3ThinkingLevel, IMAGE_MODEL } from '../config.js'
 import { isAbortError } from '../jobs/jobContext.js'
 import {
   callGemini,
   extractImageFromInteraction,
+  getInteractionId,
   parseDataUrl,
   runGeminiBatch,
   toUserInput,
@@ -38,17 +40,6 @@ export interface RelightMapsAuditReport {
   issues: RelightMapsAuditIssue[]
   suggestions: string[]
   auditedAt: string
-}
-
-function getInteractionId(interaction: unknown): string {
-  const id = (interaction as { id?: unknown } | null)?.id
-  return typeof id === 'string' ? id : ''
-}
-
-function clampU8(v: number): number {
-  if (v <= 0) return 0
-  if (v >= 255) return 255
-  return Math.round(v)
 }
 
 export function buildRelightMapPrompt(params: {

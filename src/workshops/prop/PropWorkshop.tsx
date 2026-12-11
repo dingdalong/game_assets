@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Gem, KeyRound, Loader2, Plus } from 'lucide-react'
+import { Gem, Loader2, Plus } from 'lucide-react'
 import {
   Navigate,
   useLocation,
@@ -21,7 +21,6 @@ import {
   PROP_ICON_CATEGORY_META,
   PROP_ICON_PRESETS,
   resolveWorldMetrics,
-  type GeminiImageSize,
   type PropIconAsset,
   type PropIconCategory,
   type SyncExportConfig,
@@ -30,37 +29,46 @@ import {
 } from '@shared/types'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
-import { Button } from '@/components/ui/button'
 import { formatErrorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
+import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useAssetVersionMutations } from '@/workshops/shared/useAssetVersionMutations'
+import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
+import { useMaskUpload } from '@/workshops/shared/useMaskUpload'
+import {
+  useDefaultImageSize,
+  useNewAssetAutoCreate,
+} from '@/workshops/shared/useWorkshopRouteGuards'
+import {
+  WorkshopDraftSaveFooter,
+  WorkshopNewAssetScreen,
+  WorkshopNoKeyBanner,
+} from '@/workshops/shared/WorkshopChrome'
+import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import type { ScaleBackdropChoice } from './components/WorldScaleChecker'
-import { usePropJobs } from './hooks/usePropJobs'
 import { PropExportTab } from './inspector/PropExportTab'
 import { PropIconSizesTab } from './inspector/PropIconSizesTab'
 import {
   PropParamsTab,
   type ReferenceUploadDraft,
 } from './inspector/PropParamsTab'
-import { PropVersionsTab } from './inspector/PropVersionsTab'
 import {
   buildUnifiedIconEntries,
-  dataUrlToBlob,
+  formatPropSlotLabel,
   PROP_CATEGORY_ORDER,
   type ScenePropSourceEntry,
 } from './propHelpers'
 import { CreateStep } from './steps/CreateStep'
 import { ExportStep } from './steps/ExportStep'
 import { InspectStep } from './steps/InspectStep'
-
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
 
 function createFallbackProp(stylePackId: string | null = null, isPixelStyle = false): PropIconAsset {
   const now = new Date().toISOString()
@@ -229,26 +237,40 @@ export function PropWorkshop() {
 
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
-  const jobsState = usePropJobs(gameId, resolvedPropId, demoMode)
+  const rawJobs = useAssetJobs({
+    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    workshop: 'prop',
+    assetId: resolvedPropId,
+  })
+  const jobsState = useMemo(
+    () => ({
+      activeJobs: rawJobs.activeJobs,
+      runningJobsByPropId: rawJobs.runningJobsByAssetId,
+      generateJob: rawJobs.findActive('prop.generate'),
+      variantJob: rawJobs.findActive('prop.variant'),
+      auditJob: rawJobs.findActive('prop.audit'),
+      cancelJob: rawJobs.cancelJob,
+      retryJob: rawJobs.retryJob,
+    }),
+    [rawJobs]
+  )
 
   // ---------------- Local UI & Draft States ----------------
 
   const serverView = propGetQuery.data ?? null
 
   const [categoryFilter, setCategoryFilter] = useState<PropIconCategory | 'all'>('all')
-  const [draftProp, setDraftProp] = useState<PropIconAsset | null>(null)
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId | undefined>(undefined)
   const [activeVariantId, setActiveVariantId] = useState<string | null>(null)
 
-  const [imageSize, setImageSize] = useState<GeminiImageSize>('1K')
+  const [imageSize, setImageSize] = useDefaultImageSize(statusQuery.data?.models?.imageSize)
   const [seriesRefKey, setSeriesRefKey] = useState<string>('')
   const [referenceUpload, setReferenceUpload] = useState<ReferenceUploadDraft | null>(null)
   const [uploadingReference, setUploadingReference] = useState(false)
   const [uploadingAsset, setUploadingAsset] = useState(false)
   const [submittingJob, setSubmittingJob] = useState(false)
   const [savingRatio, setSavingRatio] = useState(false)
-  const [creatingNewError, setCreatingNewError] = useState<string | null>(null)
+  const uploadMask = useMaskUpload(gameId)
 
   // Revoke object URL when reference upload changes or unmounts
   const prevRefPreviewRef = useRef<string | null>(null)
@@ -268,67 +290,32 @@ export function PropWorkshop() {
     }
   }, [])
 
-  // Sync default imageSize once from server model settings
-  const initializedImageSizeRef = useRef(false)
-  useEffect(() => {
-    if (initializedImageSizeRef.current) return
-    const srvSize = statusQuery.data?.models?.imageSize
-    if (srvSize === '1K' || srvSize === '2K' || srvSize === '4K') {
-      initializedImageSizeRef.current = true
-      setImageSize(srvSize)
-    }
-  }, [statusQuery.data?.models?.imageSize])
-
   // ---------------- `/g/:gameId/prop/new` Auto-Create Handler ----------------
 
-  const creatingNewRef = useRef(false)
-  useEffect(() => {
-    if (!isNewRoute || !gameId) {
-      creatingNewRef.current = false
-      return
-    }
-    if (creatingNewRef.current) return
-    creatingNewRef.current = true
-    setCreatingNewError(null)
-
-    void (async () => {
-      try {
-        const defaultCat: PropIconCategory =
-          categoryFilter === 'all' ? 'inventory_icon' : categoryFilter
-        const created = await trpcClient.prop.create.mutate({
-          gameId,
-          name: `新道具 ${propSummaries.length + 1}`,
-          category: defaultCat,
-        })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.prop.list.queryKey({ gameId }),
-        })
-        toast.success(`已新建道具「${created.name}」`)
-        navigate(
-          `/g/${encodeURIComponent(gameId)}/prop/${encodeURIComponent(created.id)}/create`,
-          { replace: true }
-        )
-      } catch (err) {
-        const msg = formatErrorMessage(err)
-        setCreatingNewError(msg)
-        toast.error('新建道具失败', { description: msg })
-      }
-    })()
-  }, [isNewRoute, gameId, categoryFilter, navigate, queryClient, propSummaries.length])
+  const { creatingNewError } = useNewAssetAutoCreate({
+    active: Boolean(isNewRoute && gameId),
+    errorTitle: '新建道具失败',
+    create: async () => {
+      if (!gameId) return
+      const defaultCat: PropIconCategory =
+        categoryFilter === 'all' ? 'inventory_icon' : categoryFilter
+      const created = await trpcClient.prop.create.mutate({
+        gameId,
+        name: `新道具 ${propSummaries.length + 1}`,
+        category: defaultCat,
+      })
+      await queryClient.invalidateQueries({
+        queryKey: trpc.prop.list.queryKey({ gameId }),
+      })
+      toast.success(`已新建道具「${created.name}」`)
+      navigate(
+        `/g/${encodeURIComponent(gameId)}/prop/${encodeURIComponent(created.id)}/create`,
+        { replace: true }
+      )
+    },
+  })
 
   // ---------------- Draft Editing & Debounced Auto-Save ----------------
-
-  const draftRef = useRef<PropIconAsset | null>(null)
-  const isDirtyRef = useRef(false)
-  const saveTimerRef = useRef<number | null>(null)
-  const inFlightSaveRef = useRef<Promise<void> | null>(null)
-
-  const clearSaveTimer = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-  }, [])
 
   const invalidatePropCaches = useCallback(
     async (propId?: string | null) => {
@@ -349,180 +336,74 @@ export function PropWorkshop() {
     [gameId, queryClient]
   )
 
-  const persistPropSnapshot = useCallback(
-    async (snapshot: PropIconAsset) => {
-      if (!gameId || !snapshot.id) return
-      const previous = inFlightSaveRef.current
-      const promise = (async () => {
-        if (previous) {
-          await previous.catch(() => {})
-        }
-        if (draftRef.current?.id === snapshot.id) {
-          setSaveStatus('saving')
-        }
-        try {
-          const updated = await trpcClient.prop.update.mutate(
-            buildPropUpdatePayload(gameId, snapshot)
-          )
-          queryClient.setQueryData(
-            trpc.prop.get.queryKey({ gameId, id: updated.id }),
-            (prev: typeof serverView | undefined) =>
-              prev
-                ? { ...updated, downstreamReferences: prev.downstreamReferences }
-                : { ...updated, downstreamReferences: [] }
-          )
-          void queryClient.invalidateQueries({
-            queryKey: trpc.prop.list.queryKey({ gameId }),
-          })
-          if (draftRef.current?.id === updated.id) {
-            if (!isDirtyRef.current) {
-              draftRef.current = updated
-              setDraftProp(updated)
-            }
-            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
-          }
-        } catch (err) {
-          if (draftRef.current?.id === snapshot.id) {
-            setSaveStatus('error')
-          }
-          toast.error('保存道具草稿失败', { description: formatErrorMessage(err) })
-        }
-      })()
-      inFlightSaveRef.current = promise
-      await promise
-      if (inFlightSaveRef.current === promise) {
-        inFlightSaveRef.current = null
-      }
+  const {
+    draft: draftProp,
+    setDraft: setDraftProp,
+    draftRef,
+    saveStatus,
+    patchDraft: handlePatchDraft,
+    flushPendingDraft,
+    clearPendingDirty,
+  } = useDebouncedDraftAutosave<PropIconAsset, NonNullable<typeof serverView>, ReturnType<typeof buildPropUpdatePayload>>({
+    serverView,
+    resolvedId: resolvedPropId,
+    keepaliveUrl: '/api/trpc/prop.update',
+    keepaliveLabel: (snap) => `prop.update(${snap.id})`,
+    buildPayload: (snap) => (gameId ? buildPropUpdatePayload(gameId, snap) : null),
+    persist: async (snapshot) => {
+      if (!gameId || !snapshot.id) return null
+      const updated = await trpcClient.prop.update.mutate(
+        buildPropUpdatePayload(gameId, snapshot)
+      )
+      queryClient.setQueryData(
+        trpc.prop.get.queryKey({ gameId, id: updated.id }),
+        (prev: typeof serverView | undefined) =>
+          prev
+            ? { ...updated, downstreamReferences: prev.downstreamReferences }
+            : { ...updated, downstreamReferences: [] }
+      )
+      void queryClient.invalidateQueries({
+        queryKey: trpc.prop.list.queryKey({ gameId }),
+      })
+      return {
+        ...updated,
+        downstreamReferences: serverView?.downstreamReferences ?? [],
+      } as NonNullable<typeof serverView>
     },
-    [gameId, queryClient]
-  )
-
-  const flushPendingDraft = useCallback(async () => {
-    clearSaveTimer()
-    if (isDirtyRef.current && draftRef.current?.id) {
-      const snap = draftRef.current
-      isDirtyRef.current = false
-      await persistPropSnapshot(snap)
-    } else if (inFlightSaveRef.current) {
-      await inFlightSaveRef.current
-    }
-  }, [clearSaveTimer, persistPropSnapshot])
-
-  // Hydrate draft whenever serverView changes (flush outgoing prop before resetting dirty flag)
-  useEffect(() => {
-    if (!serverView) {
-      if (!resolvedPropId) {
-        if (isDirtyRef.current && draftRef.current?.id) {
-          const outgoing = draftRef.current
-          clearSaveTimer()
-          isDirtyRef.current = false
-          void persistPropSnapshot(outgoing)
-        } else {
-          isDirtyRef.current = false
-        }
-        draftRef.current = null
-        setDraftProp(null)
-        setSaveStatus('idle')
-        setActiveVariantId(null)
-      }
-      return
-    }
-
-    const switchedProp = draftRef.current?.id !== serverView.id
-    if (switchedProp) {
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id) {
-        const outgoing = draftRef.current
-        isDirtyRef.current = false
-        void persistPropSnapshot(outgoing)
-      } else {
-        isDirtyRef.current = false
-      }
-      draftRef.current = serverView
-      setDraftProp(serverView)
-      setSaveStatus('idle')
+    onPersistError: (err) => {
+      toast.error('保存道具草稿失败', { description: formatErrorMessage(err) })
+    },
+    onAssetClear: () => setActiveVariantId(null),
+    onAssetSwitch: () => {
       setActiveVariantId(null)
       setReferenceUpload(null)
-      return
-    }
-
-    // Keep activeVariantId valid if a variant was deleted
-    setActiveVariantId((cur) =>
-      cur && serverView.variants.some((v) => v.id === cur) ? cur : null
-    )
-
-    if (!isDirtyRef.current) {
-      draftRef.current = serverView
-      setDraftProp(serverView)
-    } else if (draftRef.current) {
-      const merged: PropIconAsset = {
-        ...serverView,
-        name: draftRef.current.name,
-        category: draftRef.current.category,
-        framing: draftRef.current.framing,
-        rarityHint: draftRef.current.rarityHint,
-        worldHeightRatio: draftRef.current.worldHeightRatio,
-        frameCount: draftRef.current.frameCount,
-        sheetCols: draftRef.current.sheetCols,
-        sheetRows: draftRef.current.sheetRows,
-        fps: draftRef.current.fps,
-        prompt: draftRef.current.prompt,
-        paletteNote: draftRef.current.paletteNote,
-      }
-      draftRef.current = merged
-      setDraftProp(merged)
-    }
-  }, [serverView, resolvedPropId, clearSaveTimer, persistPropSnapshot])
-
-  // Flush dirty edits on unmount and browser `pagehide`
-  useEffect(() => {
-    const flushOnPageHide = () => {
-      if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
-      const payload = buildPropUpdatePayload(gameId, draftRef.current)
-      clearSaveTimer()
-      sendKeepaliveJson('/api/trpc/prop.update', payload, {
-        label: `prop.update(${draftRef.current.id})`,
-      })
-    }
-
-    window.addEventListener('pagehide', flushOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushOnPageHide)
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id && gameId) {
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void trpcClient.prop.update.mutate(buildPropUpdatePayload(gameId, snap)).catch((err) => {
-          console.warn('[PropWorkshop] Failed to flush prop draft on unmount:', err)
-        })
-      }
-    }
-  }, [clearSaveTimer, gameId])
+    },
+    onSameAssetRefresh: (next) => {
+      setActiveVariantId((cur) => (cur && next.variants.some((v) => v.id === cur) ? cur : null))
+    },
+    mergeOnRefresh: (server, dirty) => ({
+      ...server,
+      name: dirty.name,
+      category: dirty.category,
+      framing: dirty.framing,
+      rarityHint: dirty.rarityHint,
+      worldHeightRatio: dirty.worldHeightRatio,
+      frameCount: dirty.frameCount,
+      sheetCols: dirty.sheetCols,
+      sheetRows: dirty.sheetRows,
+      fps: dirty.fps,
+      prompt: dirty.prompt,
+      paletteNote: dirty.paletteNote,
+    }),
+    onUnmountPersist: async (snap) => {
+      if (!gameId) return
+      await trpcClient.prop.update.mutate(buildPropUpdatePayload(gameId, snap))
+    },
+  })
 
   const activeProp: PropIconAsset = useMemo(
     () => draftProp ?? serverView ?? createFallbackProp(stylePackId, isPixelStyle),
     [draftProp, serverView, stylePackId, isPixelStyle]
-  )
-
-  const handlePatchDraft = useCallback(
-    (patch: Partial<PropIconAsset>) => {
-      const base: PropIconAsset | null = draftRef.current ?? serverView
-      if (!base) return
-      const next: PropIconAsset = { ...base, ...patch }
-      draftRef.current = next
-      setDraftProp(next)
-      isDirtyRef.current = true
-      setSaveStatus('dirty')
-      clearSaveTimer()
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null
-        if (!isDirtyRef.current || !draftRef.current?.id) return
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void persistPropSnapshot(snap)
-      }, 600)
-    },
-    [serverView, clearSaveTimer, persistPropSnapshot]
   )
 
   const handleApplyPreset = useCallback(
@@ -766,8 +647,7 @@ export function PropWorkshop() {
     async (nextName: string) => {
       if (!gameId || !activeProp.id) return
       try {
-        clearSaveTimer()
-        isDirtyRef.current = false
+        clearPendingDirty()
         await trpcClient.prop.rename.mutate({
           gameId,
           id: activeProp.id,
@@ -779,36 +659,26 @@ export function PropWorkshop() {
         toast.error('重命名失败', { description: formatErrorMessage(err) })
       }
     },
-    [gameId, activeProp.id, clearSaveTimer, invalidatePropCaches]
+    [gameId, activeProp.id, clearPendingDirty, invalidatePropCaches]
   )
 
-  const handleDeleteProp = useCallback(
-    async (id: string) => {
-      if (!gameId) return
-      try {
-        await trpcClient.prop.delete.mutate({ gameId, id })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.prop.list.queryKey({ gameId }),
-        })
-        toast.info('已删除道具资产')
-        if (id === resolvedPropId) {
-          const remaining = propSummaries.filter((p) => p.id !== id)
-          if (remaining.length > 0) {
-            navigate(
-              `/g/${encodeURIComponent(gameId)}/prop/${encodeURIComponent(remaining[0].id)}/create`,
-              { replace: true }
-            )
-          } else {
-            navigate(`/g/${encodeURIComponent(gameId)}/prop`, { replace: true })
-          }
-        }
-      } catch (err) {
-        toast.error('无法删除道具', { description: formatErrorMessage(err) })
-        throw err
-      }
-    },
-    [gameId, resolvedPropId, propSummaries, queryClient, navigate]
-  )
+  const handleDeleteProp = useAssetDeleteAction({
+    enabled: Boolean(gameId),
+    items: propSummaries,
+    activeId: resolvedPropId,
+    deleteAsset: (id) => trpcClient.prop.delete.mutate({ gameId: gameId!, id }),
+    invalidate: () =>
+      queryClient.invalidateQueries({ queryKey: trpc.prop.list.queryKey({ gameId: gameId! }) }),
+    buildFallbackPath: (next) =>
+      next
+        ? `/g/${encodeURIComponent(gameId!)}/prop/${encodeURIComponent(next.id)}/create`
+        : `/g/${encodeURIComponent(gameId!)}/prop`,
+    navigate,
+    successToast: () => '已删除道具资产',
+    successToastKind: 'info',
+    errorTitle: '无法删除道具',
+    rethrowOnError: true,
+  })
 
   const handleSaveHeightRatio = useCallback(
     async (propId: string, ratio: number) => {
@@ -932,59 +802,31 @@ export function PropWorkshop() {
     [gameId, activeProp.id, activeVariantId, invalidatePropCaches]
   )
 
-  const handleActivateVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeProp.id) return
-      try {
-        await flushPendingDraft()
-        await trpcClient.prop.activateVersion.mutate({
-          gameId,
+  const { handleActivateVersion, handleToggleStarVersion, handleDeleteVersion } =
+    useAssetVersionMutations({
+      enabled: Boolean(gameId && activeProp.id),
+      beforeActivate: flushPendingDraft,
+      activate: (entry) =>
+        trpcClient.prop.activateVersion.mutate({
+          gameId: gameId!,
           id: activeProp.id,
           versionId: entry.id,
-        })
-        await invalidatePropCaches(activeProp.id)
-        toast.success(`已切换生效版本「${entry.label}」`)
-      } catch (err) {
-        toast.error('切换版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeProp.id, flushPendingDraft, invalidatePropCaches]
-  )
-
-  const handleToggleStarVersion = useCallback(
-    async (entry: VersionPanelEntry, starred: boolean) => {
-      if (!gameId || !activeProp.id) return
-      try {
-        await trpcClient.prop.starVersion.mutate({
-          gameId,
+        }),
+      star: (entry, starred) =>
+        trpcClient.prop.starVersion.mutate({
+          gameId: gameId!,
           id: activeProp.id,
           versionId: entry.id,
           starred,
-        })
-        await invalidatePropCaches(activeProp.id)
-      } catch (err) {
-        toast.error('星标保护操作失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeProp.id, invalidatePropCaches]
-  )
-
-  const handleDeleteVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeProp.id) return
-      try {
-        await trpcClient.prop.deleteVersion.mutate({
-          gameId,
+        }),
+      remove: (entry) =>
+        trpcClient.prop.deleteVersion.mutate({
+          gameId: gameId!,
           id: activeProp.id,
           versionId: entry.id,
-        })
-        await invalidatePropCaches(activeProp.id)
-      } catch (err) {
-        toast.error('删除版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeProp.id, invalidatePropCaches]
-  )
+        }),
+      onAfterMutate: () => invalidatePropCaches(activeProp.id),
+    })
 
   const handleSyncSingleFiles = useCallback(
     async (
@@ -1092,15 +934,7 @@ export function PropWorkshop() {
       setSubmittingJob(true)
       try {
         await flushPendingDraft()
-        let maskUploadId: string | undefined
-        if (opts.maskDataUrl) {
-          const blob = await dataUrlToBlob(opts.maskDataUrl)
-          const uploaded = await uploadFile(blob, gameId, {
-            filename: 'prop_mask.png',
-            contentType: 'image/png',
-          })
-          maskUploadId = uploaded.uploadId
-        }
+        const maskUploadId = (await uploadMask(opts.maskDataUrl, 'prop_mask.png')) ?? undefined
         await trpcClient.prop.generate.mutate({
           gameId,
           propId: activeProp.id,
@@ -1117,7 +951,7 @@ export function PropWorkshop() {
         setSubmittingJob(false)
       }
     },
-    [gameId, activeProp.id, referenceUpload?.uploadId, serverView?.activeBaseVersionId, imageSize, flushPendingDraft]
+    [gameId, activeProp.id, referenceUpload?.uploadId, serverView?.activeBaseVersionId, imageSize, flushPendingDraft, uploadMask]
   )
 
   const handleGenerateVariant = useCallback(
@@ -1210,6 +1044,17 @@ export function PropWorkshop() {
     })
   }, [filteredSummaries, jobsState.runningJobsByPropId, resolvedPropId, downstreamRefsForActive])
 
+  const variantLabelById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const v of activeProp.variants) map[v.id] = v.label
+    return map
+  }, [activeProp.variants])
+
+  const formatPropVersionSlot = useCallback(
+    (slot: string) => formatPropSlotLabel(slot, variantLabelById),
+    [variantLabelById]
+  )
+
   const categoryCounts = useMemo(() => {
     const counts: Record<PropIconCategory | 'all', number> = {
       all: propSummaries.length,
@@ -1272,29 +1117,14 @@ export function PropWorkshop() {
   // `/g/:gameId/prop/new` spinner / error
   if (isNewRoute) {
     return (
-      <main
-        id="studio-main"
-        className="flex flex-1 items-center justify-center bg-[#0B0E14] p-8 text-xs text-slate-400"
-      >
-        {creatingNewError ? (
-          <div className="space-y-3 text-center">
-            <p className="text-rose-300">新建道具失败：{creatingNewError}</p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => navigate(`/g/${encodeURIComponent(gameId)}/prop`, { replace: true })}
-            >
-              返回道具工坊
-            </Button>
-          </div>
-        ) : (
-          <div className="inline-flex items-center gap-2">
-            <Loader2 className="size-4 animate-spin text-rose-400" aria-hidden="true" />
-            <span>正在新建道具资产…</span>
-          </div>
-        )}
-      </main>
+      <WorkshopNewAssetScreen
+        error={creatingNewError}
+        errorPrefix="新建道具失败"
+        loadingLabel="正在新建道具资产…"
+        backLabel="返回道具工坊"
+        spinnerClassName="text-rose-400"
+        onBack={() => navigate(`/g/${encodeURIComponent(gameId)}/prop`, { replace: true })}
+      />
     )
   }
 
@@ -1391,12 +1221,13 @@ export function PropWorkshop() {
         />
       }
       versionsContent={
-        <PropVersionsTab
-          prop={activeProp}
+        <WorkshopVersionsTab
           entries={allVersions}
           activeBySlot={activeBySlot}
+          formatSlotLabel={formatPropVersionSlot}
           disabled={Boolean(jobsState.generateJob || jobsState.variantJob)}
           disabledReason="任务运行中，完成后可切换版本"
+          emptyText="当前道具暂无历史版本。生成主图、局部遮罩修改、上传底图或生成变体后会自动留存独立版本。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}
@@ -1413,20 +1244,10 @@ export function PropWorkshop() {
         />
       }
       footer={
-        <div className="flex items-center justify-between gap-2 text-[10px]">
-          <span className="truncate text-slate-400">
-            {saveStatus === 'saving'
-              ? '正在自动保存草稿…'
-              : saveStatus === 'dirty'
-                ? '草稿有未同步改动…'
-                : saveStatus === 'error'
-                  ? '草稿保存异常'
-                  : '草稿已同步本地'}
-          </span>
-          {serverView?.lastSyncedAt && (
-            <span className="shrink-0 font-mono text-emerald-300/85">已同步引擎</span>
-          )}
-        </div>
+        <WorkshopDraftSaveFooter
+          saveStatus={saveStatus}
+          lastSyncedAt={serverView?.lastSyncedAt}
+        />
       }
     />
   ) : undefined
@@ -1452,23 +1273,10 @@ export function PropWorkshop() {
     >
       {/* No API Key Banner */}
       {demoMode && (
-        <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-            <span>
-              当前未配置 Gemini API Key：可免费使用剪影盲测、RPG 背包格模拟、实景身高比对、VFX 播放与图集导出；配置 Key 后可调用 AI 生成与体检。
-            </span>
-          </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={openSettings}
-            className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
-          >
-            配置 API Key
-          </Button>
-        </div>
+        <WorkshopNoKeyBanner
+          message="当前未配置 Gemini API Key：可免费使用剪影盲测、RPG 背包格模拟、实景身高比对、VFX 播放与图集导出；配置 Key 后可调用 AI 生成与体检。"
+          onOpenSettings={openSettings}
+        />
       )}
 
       {/* Center Content: Empty State vs Loading vs Active Step */}

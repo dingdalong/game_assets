@@ -28,7 +28,7 @@ import {
   processSpriteBatch,
   type PixelBuffer,
 } from '@shared/pixelCore'
-import { buildProcessed8DirAction } from '@/lib/pixelEngine'
+import { buildProcessed8DirAction, padAnchorFootAligned as padAnchorBase } from '@/lib/pixelEngine'
 import {
   resolveAnimatedDirections,
   type PlayableActionPool,
@@ -100,19 +100,8 @@ export interface UseProcessedCharacterResult {
   }
 }
 
-function padAnchorFootAligned(candidate: PixelBuffer, targetSize: number): PixelBuffer {
-  if (candidate.width === targetSize && candidate.height === targetSize) return candidate
-  if (candidate.width > targetSize || candidate.height > targetSize) return candidate
-  const out = createPixelBuffer(targetSize, targetSize)
-  const ox = Math.floor((targetSize - candidate.width) / 2)
-  const oy = targetSize - candidate.height
-  for (let y = 0; y < candidate.height; y++) {
-    const dstRow = ((oy + y) * targetSize + ox) * 4
-    const srcRow = y * candidate.width * 4
-    out.data.set(candidate.data.subarray(srcRow, srcRow + candidate.width * 4), dstRow)
-  }
-  return out
-}
+const padAnchorFootAligned = (candidate: PixelBuffer, targetSize: number): PixelBuffer =>
+  padAnchorBase(candidate, targetSize, { skipIfLarger: true })
 
 /**
  * Core reactive pixel-derivation pipeline for the Character Workshop.

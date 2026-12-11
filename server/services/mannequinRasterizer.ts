@@ -13,6 +13,7 @@ import { DIRECTION_YAW_DEG, PERSPECTIVE_PITCH_DEG, type SkeletonClip } from '../
 import {
   matchClipToMannequinRig,
   parseMannequinMeshGlb,
+  shadeStudioCameraNormal,
   skinMannequinFrame,
   type LoadedMannequinMesh,
   type MannequinColorMode,
@@ -47,9 +48,24 @@ export function loadSharedMannequinMesh(): LoadedMannequinMesh | null {
   }
 }
 
-function blendPx(png: PNG, x: number, y: number, r: number, g: number, b: number, alpha: number): void {
+export function blendPx(
+  png: PNG,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number,
+  alpha = 1
+): void {
   if (x < 0 || y < 0 || x >= png.width || y >= png.height) return
   const p = (y * png.width + x) * 4
+  if (alpha >= 0.999) {
+    png.data[p] = r
+    png.data[p + 1] = g
+    png.data[p + 2] = b
+    png.data[p + 3] = 255
+    return
+  }
   const inv = 1 - alpha
   png.data[p] = Math.round(r * alpha + png.data[p] * inv)
   png.data[p + 1] = Math.round(g * alpha + png.data[p + 1] * inv)
@@ -57,7 +73,7 @@ function blendPx(png: PNG, x: number, y: number, r: number, g: number, b: number
   png.data[p + 3] = 255
 }
 
-function drawFloorEllipseAlpha(
+export function drawFloorEllipseAlpha(
   png: PNG,
   cx: number,
   cy: number,
@@ -67,7 +83,7 @@ function drawFloorEllipseAlpha(
   g: number,
   b: number,
   alpha: number,
-  ringOnly: boolean
+  ringOnly = false
 ): void {
   if (alpha <= 0.005) return
   const minX = Math.max(0, Math.floor(cx - rx - 1))
@@ -90,6 +106,133 @@ function drawFloorEllipseAlpha(
         const fade = (1 - d2) * (1 - d2 * 0.45)
         blendPx(png, x, y, r, g, b, alpha * fade)
       }
+    }
+  }
+}
+
+function rasterizeTrianglesWithZBuffer(
+  data: Uint8Array | Buffer,
+  zBuf: Float32Array,
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  sx: Float32Array,
+  sy: Float32Array,
+  sz: Float32Array,
+  vr: Float32Array,
+  vg: Float32Array,
+  vb: Float32Array,
+  indices: Uint32Array | number[],
+  doubleSided = false
+): void {
+  const triCount = indices.length / 3
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices[t * 3]
+    const i1 = indices[t * 3 + 1]
+    const i2 = indices[t * 3 + 2]
+    let area = (sx[i1] - sx[i0]) * (sy[i2] - sy[i0]) - (sy[i1] - sy[i0]) * (sx[i2] - sx[i0])
+    let a0 = i0
+    let a1 = i1
+    let a2 = i2
+    if (area >= -1e-4) {
+      if (!doubleSided || area <= 1e-4) continue
+      a1 = i2
+      a2 = i1
+      area = -area
+    }
+
+    const px0 = sx[a0]
+    const py0 = sy[a0]
+    const px1 = sx[a1]
+    const py1 = sy[a1]
+    const px2 = sx[a2]
+    const py2 = sy[a2]
+    const minX = Math.max(0, Math.floor(Math.min(px0, px1, px2)))
+    const maxX = Math.min(width - 1, Math.ceil(Math.max(px0, px1, px2)))
+    const minY = Math.max(0, Math.floor(Math.min(py0, py1, py2)))
+    const maxY = Math.min(height - 1, Math.ceil(Math.max(py0, py1, py2)))
+    if (minX > maxX || minY > maxY) continue
+
+    const invArea = 1 / area
+    const z0 = sz[a0]
+    const z1 = sz[a1]
+    const z2 = sz[a2]
+    const r0 = vr[a0]
+    const g0 = vg[a0]
+    const b0 = vb[a0]
+    const r1 = vr[a1]
+    const g1 = vg[a1]
+    const b1 = vb[a1]
+    const r2 = vr[a2]
+    const g2 = vg[a2]
+    const b2 = vb[a2]
+    const dx12 = px2 - px1
+    const dy12 = py2 - py1
+    const dx20 = px0 - px2
+    const dy20 = py0 - py2
+    const dx01 = px1 - px0
+    const dy01 = py1 - py0
+
+    for (let py = minY; py <= maxY; py++) {
+      const cy = py + 0.5
+      const rowOff = py * width
+      let e0 = dx12 * (cy - py1) - dy12 * (minX + 0.5 - px1)
+      let e1 = dx20 * (cy - py2) - dy20 * (minX + 0.5 - px2)
+      let e2 = dx01 * (cy - py0) - dy01 * (minX + 0.5 - px0)
+      for (let px = minX; px <= maxX; px++) {
+        if (e0 <= 1e-4 && e1 <= 1e-4 && e2 <= 1e-4) {
+          const w0 = e0 * invArea
+          const w1 = e1 * invArea
+          const w2 = e2 * invArea
+          const z = w0 * z0 + w1 * z1 + w2 * z2
+          const idx = rowOff + px
+          if (z > zBuf[idx]) {
+            zBuf[idx] = z
+            mask[idx] = 1
+            const p = idx * 4
+            data[p] = (w0 * r0 + w1 * r1 + w2 * r2 + 0.5) | 0
+            data[p + 1] = (w0 * g0 + w1 * g1 + w2 * g2 + 0.5) | 0
+            data[p + 2] = (w0 * b0 + w1 * b1 + w2 * b2 + 0.5) | 0
+          }
+        }
+        e0 -= dy12
+        e1 -= dy20
+        e2 -= dy01
+      }
+    }
+  }
+}
+
+function smoothSilhouetteEdges(
+  data: Uint8Array | Buffer,
+  mask: Uint8Array,
+  width: number,
+  height: number
+): void {
+  const copy = new Uint8ClampedArray(data)
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * width
+    for (let x = 1; x < width - 1; x++) {
+      const idx = rowOff + x
+      const m = mask[idx]
+      if (
+        m === mask[idx - 1] &&
+        m === mask[idx + 1] &&
+        m === mask[idx - width] &&
+        m === mask[idx + width]
+      ) {
+        continue
+      }
+      const p = idx * 4
+      const pl = (idx - 1) * 4
+      const pr = (idx + 1) * 4
+      const pu = (idx - width) * 4
+      const pd = (idx + width) * 4
+      data[p] = (copy[p] * 4 + copy[pl] + copy[pr] + copy[pu] + copy[pd]) >> 3
+      data[p + 1] =
+        (copy[p + 1] * 4 + copy[pl + 1] + copy[pr + 1] + copy[pu + 1] + copy[pd + 1]) >> 3
+      data[p + 2] =
+        (copy[p + 2] * 4 + copy[pl + 2] + copy[pr + 2] + copy[pu + 2] + copy[pd + 2]) >> 3
     }
   }
 }
@@ -186,115 +329,30 @@ export function renderSkinnedMannequinFrame(params: {
     )
   }
 
-  // 3. Z-Buffer Scanline Gouraud Triangle Rasterization
+  // 3. Z-Buffer Scanline Gouraud Triangle Rasterization + 1-pass silhouette AA smoothing
   const zBuf = new Float32Array(width * height)
   zBuf.fill(-1e9)
   const mask = new Uint8Array(width * height)
 
   for (const prim of frame.primitives) {
-    const { sx, sy, sz, vr, vg, vb, indices } = prim
-    const triCount = indices.length / 3
-
-    for (let t = 0; t < triCount; t++) {
-      const i0 = indices[t * 3]
-      const i1 = indices[t * 3 + 1]
-      const i2 = indices[t * 3 + 2]
-
-      const x0 = sx[i0]
-      const y0 = sy[i0]
-      const x1 = sx[i1]
-      const y1 = sy[i1]
-      const x2 = sx[i2]
-      const y2 = sy[i2]
-
-      // Signed 2x area in screen coordinates (Y down): glTF CCW front-facing triangles have area < 0
-      const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
-      if (area >= -1e-4) continue
-
-      const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)))
-      const maxX = Math.min(width - 1, Math.ceil(Math.max(x0, x1, x2)))
-      const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)))
-      const maxY = Math.min(height - 1, Math.ceil(Math.max(y0, y1, y2)))
-      if (minX > maxX || minY > maxY) continue
-
-      const invArea = 1 / area
-      const z0 = sz[i0]
-      const z1 = sz[i1]
-      const z2 = sz[i2]
-      const r0 = vr[i0]
-      const g0 = vg[i0]
-      const b0 = vb[i0]
-      const r1 = vr[i1]
-      const g1 = vg[i1]
-      const b1 = vb[i1]
-      const r2 = vr[i2]
-      const g2 = vg[i2]
-      const b2 = vb[i2]
-
-      const dx12 = x2 - x1
-      const dy12 = y2 - y1
-      const dx20 = x0 - x2
-      const dy20 = y0 - y2
-      const dx01 = x1 - x0
-      const dy01 = y1 - y0
-
-      for (let py = minY; py <= maxY; py++) {
-        const cy = py + 0.5
-        const rowOff = py * width
-        let e0 = dx12 * (cy - y1) - dy12 * (minX + 0.5 - x1)
-        let e1 = dx20 * (cy - y2) - dy20 * (minX + 0.5 - x2)
-        let e2 = dx01 * (cy - y0) - dy01 * (minX + 0.5 - x0)
-
-        for (let px = minX; px <= maxX; px++) {
-          if (e0 <= 1e-4 && e1 <= 1e-4 && e2 <= 1e-4) {
-            const w0 = e0 * invArea
-            const w1 = e1 * invArea
-            const w2 = e2 * invArea
-            const z = w0 * z0 + w1 * z1 + w2 * z2
-            const idx = rowOff + px
-            if (z > zBuf[idx]) {
-              zBuf[idx] = z
-              mask[idx] = 1
-              const p = idx * 4
-              data[p] = (w0 * r0 + w1 * r1 + w2 * r2 + 0.5) | 0
-              data[p + 1] = (w0 * g0 + w1 * g1 + w2 * g2 + 0.5) | 0
-              data[p + 2] = (w0 * b0 + w1 * b1 + w2 * b2 + 0.5) | 0
-            }
-          }
-          e0 -= dy12
-          e1 -= dy20
-          e2 -= dy01
-        }
-      }
-    }
+    rasterizeTrianglesWithZBuffer(
+      data,
+      zBuf,
+      mask,
+      width,
+      height,
+      prim.sx,
+      prim.sy,
+      prim.sz,
+      prim.vr,
+      prim.vg,
+      prim.vb,
+      prim.indices,
+      false
+    )
   }
 
-  // 4. Lightweight 1-pass silhouette edge smoothing (eliminates jagged outer triangle edges in ~1.5ms)
-  const copy = new Uint8ClampedArray(data)
-  for (let y = 1; y < height - 1; y++) {
-    const rowOff = y * width
-    for (let x = 1; x < width - 1; x++) {
-      const idx = rowOff + x
-      const m = mask[idx]
-      if (
-        m === mask[idx - 1] &&
-        m === mask[idx + 1] &&
-        m === mask[idx - width] &&
-        m === mask[idx + width]
-      ) {
-        continue
-      }
-      const p = idx * 4
-      const pl = (idx - 1) * 4
-      const pr = (idx + 1) * 4
-      const pu = (idx - width) * 4
-      const pd = (idx + width) * 4
-      data[p] = (copy[p] * 4 + copy[pl] + copy[pr] + copy[pu] + copy[pd]) >> 3
-      data[p + 1] = (copy[p + 1] * 4 + copy[pl + 1] + copy[pr + 1] + copy[pu + 1] + copy[pd + 1]) >> 3
-      data[p + 2] = (copy[p + 2] * 4 + copy[pl + 2] + copy[pr + 2] + copy[pu + 2] + copy[pd + 2]) >> 3
-    }
-  }
-
+  smoothSilhouetteEdges(data, mask, width, height)
   return png
 }
 
@@ -722,13 +780,6 @@ export function renderAnchorMannequinProxyPng(params: {
   const sinP = Math.sin(pitchRad)
   const invRefH = 1 / refHeight
 
-  const KEY_LX = -0.4
-  const KEY_LY = 0.56
-  const KEY_LZ = 0.725
-  const FILL_LX = 0.68
-  const FILL_LY = 0.16
-  const FILL_LZ = 0.715
-
   const zBuf = new Float32Array(width * height)
   zBuf.fill(-1e9)
   const mask = new Uint8Array(width * height)
@@ -743,77 +794,21 @@ export function renderAnchorMannequinProxyPng(params: {
     indices: Uint32Array | number[],
     doubleSided = false
   ) => {
-    const triCount = indices.length / 3
-    for (let t = 0; t < triCount; t++) {
-      const i0 = indices[t * 3]
-      const i1 = indices[t * 3 + 1]
-      const i2 = indices[t * 3 + 2]
-      const x0 = sx[i0]
-      const y0 = sy[i0]
-      const x1 = sx[i1]
-      const y1 = sy[i1]
-      const x2 = sx[i2]
-      const y2 = sy[i2]
-
-      let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
-      let a0 = i0
-      let a1 = i1
-      let a2 = i2
-      if (area >= -1e-4) {
-        if (!doubleSided || area <= 1e-4) continue
-        a1 = i2
-        a2 = i1
-        area = -area
-      }
-
-      const px0 = sx[a0]
-      const py0 = sy[a0]
-      const px1 = sx[a1]
-      const py1 = sy[a1]
-      const px2 = sx[a2]
-      const py2 = sy[a2]
-      const minX = Math.max(0, Math.floor(Math.min(px0, px1, px2)))
-      const maxX = Math.min(width - 1, Math.ceil(Math.max(px0, px1, px2)))
-      const minY = Math.max(0, Math.floor(Math.min(py0, py1, py2)))
-      const maxY = Math.min(height - 1, Math.ceil(Math.max(py0, py1, py2)))
-      if (minX > maxX || minY > maxY) continue
-
-      const invArea = 1 / area
-      const dx12 = px2 - px1
-      const dy12 = py2 - py1
-      const dx20 = px0 - px2
-      const dy20 = py0 - py2
-      const dx01 = px1 - px0
-      const dy01 = py1 - py0
-
-      for (let py = minY; py <= maxY; py++) {
-        const cy = py + 0.5
-        const rowOff = py * width
-        let e0 = dx12 * (cy - py1) - dy12 * (minX + 0.5 - px1)
-        let e1 = dx20 * (cy - py2) - dy20 * (minX + 0.5 - px2)
-        let e2 = dx01 * (cy - py0) - dy01 * (minX + 0.5 - px0)
-        for (let px = minX; px <= maxX; px++) {
-          if (e0 <= 1e-4 && e1 <= 1e-4 && e2 <= 1e-4) {
-            const w0 = e0 * invArea
-            const w1 = e1 * invArea
-            const w2 = e2 * invArea
-            const z = w0 * sz[a0] + w1 * sz[a1] + w2 * sz[a2]
-            const idx = rowOff + px
-            if (z > zBuf[idx]) {
-              zBuf[idx] = z
-              mask[idx] = 1
-              const p = idx * 4
-              data[p] = (w0 * vr[a0] + w1 * vr[a1] + w2 * vr[a2] + 0.5) | 0
-              data[p + 1] = (w0 * vg[a0] + w1 * vg[a1] + w2 * vg[a2] + 0.5) | 0
-              data[p + 2] = (w0 * vb[a0] + w1 * vb[a1] + w2 * vb[a2] + 0.5) | 0
-            }
-          }
-          e0 -= dy12
-          e1 -= dy20
-          e2 -= dy01
-        }
-      }
-    }
+    rasterizeTrianglesWithZBuffer(
+      data,
+      zBuf,
+      mask,
+      width,
+      height,
+      sx,
+      sy,
+      sz,
+      vr,
+      vg,
+      vb,
+      indices,
+      doubleSided
+    )
   }
 
   const projectVertex = (
@@ -837,20 +832,12 @@ export function renderAnchorMannequinProxyPng(params: {
     const clampedCz = cz < -0.45 ? -0.45 : cz > 0.45 ? 0.45 : cz
     const persp = 1 / (1 - clampedCz * 0.12)
 
-    const rnx = wnx * cosY + wnz * sinY
-    const rnz = -wnx * sinY + wnz * cosY
-    let cnx = rnx
-    let cny = wny * cosP - rnz * sinP
-    let cnz = wny * sinP + rnz * cosP
-    const nLen = Math.hypot(cnx, cny, cnz) || 1
-    cnx /= nLen
-    cny /= nLen
-    cnz /= nLen
-
-    const ndotlKey = Math.max(0, cnx * KEY_LX + cny * KEY_LY + cnz * KEY_LZ)
-    const ndotlFill = Math.max(0, cnx * FILL_LX + cny * FILL_LY + cnz * FILL_LZ)
-    const hemi = 0.38 + 0.13 * cny
-    const diffuse = Math.min(1.12, hemi + ndotlKey * 0.58 + ndotlFill * 0.18)
+    const { diffuse } = shadeStudioCameraNormal(wnx, wny, wnz, cosY, sinY, cosP, sinP, {
+      hemiBase: 0.38,
+      keyWeight: 0.58,
+      fillWeight: 0.18,
+      maxDiffuse: 1.12,
+    })
 
     return {
       x: centerX + rx * unitPx * persp,
@@ -969,31 +956,7 @@ export function renderAnchorMannequinProxyPng(params: {
   }
 
   // 3. Lightweight 1-pass silhouette AA smoothing
-  const copy = new Uint8ClampedArray(data)
-  for (let y = 1; y < height - 1; y++) {
-    const rowOff = y * width
-    for (let x = 1; x < width - 1; x++) {
-      const idx = rowOff + x
-      const m = mask[idx]
-      if (
-        m === mask[idx - 1] &&
-        m === mask[idx + 1] &&
-        m === mask[idx - width] &&
-        m === mask[idx + width]
-      ) {
-        continue
-      }
-      const p = idx * 4
-      const pl = (idx - 1) * 4
-      const pr = (idx + 1) * 4
-      const pu = (idx - width) * 4
-      const pd = (idx + width) * 4
-      data[p] = (copy[p] * 4 + copy[pl] + copy[pr] + copy[pu] + copy[pd]) >> 3
-      data[p + 1] = (copy[p + 1] * 4 + copy[pl + 1] + copy[pr + 1] + copy[pu + 1] + copy[pd + 1]) >> 3
-      data[p + 2] = (copy[p + 2] * 4 + copy[pl + 2] + copy[pr + 2] + copy[pu + 2] + copy[pd + 2]) >> 3
-    }
-  }
-
+  smoothSilhouetteEdges(data, mask, width, height)
   return png
 }
 

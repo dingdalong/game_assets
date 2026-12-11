@@ -5,6 +5,7 @@ import {
 } from '@shared/types'
 import type { ModularStepId } from '@shared/pipelines'
 import { ExportPanel, type ExportActionItem } from '@/components/ExportPanel'
+import { downloadTextFile as downloadText, triggerBlobDownload as downloadBlob } from '@/lib/download'
 import {
   downloadEquipmentIconPng,
   exportIconPackZipBlob,
@@ -29,21 +30,6 @@ export interface ModularExportTabProps {
   paperDollRig: PaperDollRigConfig
   iconRarity: IconRarityFrame
   isPixelStyle: boolean
-}
-
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function downloadText(content: string, filename: string, mime = 'text/plain;charset=utf-8') {
-  downloadBlob(new Blob([content], { type: mime }), filename)
 }
 
 export function ModularExportTab({

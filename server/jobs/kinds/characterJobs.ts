@@ -43,8 +43,6 @@ import {
   DIRECTIONS_8,
   isCombatVfxAction,
   MIRROR_SOURCE,
-  normalizeStyleCapabilities,
-  stylePackToLegacyCharacterStyle,
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
@@ -58,7 +56,14 @@ import {
   type WalkEngineMode,
 } from '../../../shared/types.js'
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  direction8Schema,
+  idSchema,
+  modelSettingsOverrideSchema,
+  optionalUploadIdSchema,
+  optionalVersionIdSchema,
+} from '../../schemas/common.js'
 import {
   auditMasterEntry,
   buildCharacterBible,
@@ -67,7 +72,7 @@ import {
   syncBibleFromBackImage,
   syncBibleFromMasterImage,
 } from '../../services/characterDirector.js'
-import { formatGeminiError, parseDataUrl, toDataUrl } from '../../services/geminiClient.js'
+import { formatGeminiError, toDataUrl } from '../../services/geminiClient.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { calibrateSpritesWithGemini } from '../../services/spriteCalibrator.js'
 import {
@@ -83,35 +88,26 @@ import {
 } from '../../services/spriteGenerator.js'
 import { normalizeHeroAttackKeyframePngBuffer } from '../../services/videoActionPipeline.js'
 import type { CharacterStore } from '../../storage/characterStore.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  getStudioConfig,
-  loadGameProject,
-} from '../../storage/gameProjectStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
+import { decodeDataUrl as dataUrlToBuffer } from '../../storage/fsUtils.js'
+import { getStudioConfig } from '../../storage/gameProjectStore.js'
+import { lockCharacterConfigToStylePack } from '../../trpc/gameContext.js'
 import { isAbortError } from '../jobContext.js'
 import {
   defineJobKind,
   jobEngine,
   type JobEngine,
 } from '../jobEngine.js'
+import {
+  isResumedInteraction,
+  readUploadAsDataUrl,
+  readVersionOrActiveImageDataUrl,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
-const direction8Schema = z.enum(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
+export { lockCharacterConfigToStylePack }
 
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: z.enum(['1K', '2K', '4K']).optional(),
-    batchImageSize: z.enum(['1K', '2K', '4K']).optional(),
-  })
-  .optional()
-
-const characterIdSchema = z.string().trim().min(1, '缺少角色 ID。').max(64)
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
+const characterIdSchema = idSchema('角色 ID')
 
 export interface ResolvedCharacterJobGameContext {
   gameId: string
@@ -162,51 +158,18 @@ const DEFAULT_SERVICES: CharacterJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedCharacterJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl = readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-  const stores = getGameScopedStores(game.id)
+  const base = resolveBaseGameJobContext(gameId)
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    characterStore: stores.characters,
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    characterStore: base.stores.characters,
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('角色任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
-
-export function lockCharacterConfigToStylePack(
-  config: CharacterConfig,
-  stylePack: StylePack
-): CharacterConfig {
-  return {
-    ...config,
-    stylePackId: stylePack.id,
-    style: stylePackToLegacyCharacterStyle(stylePack),
-    perspective: stylePack.techSpecs.perspective,
-    sourceRenderMode: stylePack.techSpecs.sourceRenderMode,
-    spriteSize: stylePack.techSpecs.defaultSpriteSize,
-  }
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, '角色任务')
 
 function pngBufferToPixelBuffer(pngBuf: Buffer): PixelBuffer {
   const png = PNG.sync.read(pngBuf)
@@ -223,33 +186,6 @@ function pixelBufferToPngBuffer(buf: PixelBuffer): Buffer {
   return PNG.sync.write(png)
 }
 
-function dataUrlToBuffer(dataUrl: string): Buffer {
-  const parsed = parseDataUrl(dataUrl)
-  return Buffer.from(parsed.data, 'base64')
-}
-
-function inferImageMimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase()
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  return 'image/png'
-}
-
-function readUploadAsDataUrl(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions?: UploadStorageOptions
-): string | null {
-  if (!uploadId) return null
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buf = fs.readFileSync(filePath)
-  return toDataUrl(buf.toString('base64'), inferImageMimeFromPath(filePath))
-}
-
 function readCharacterVersionImageDataUrl(
   store: CharacterStore,
   characterId: string,
@@ -257,29 +193,7 @@ function readCharacterVersionImageDataUrl(
   fallbackSlot: Parameters<CharacterStore['resolveActiveFile']>[1],
   fileKey = 'image'
 ): { dataUrl: string; buffer: Buffer; versionId: string } | null {
-  if (versionId) {
-    const vStore = store.getVersionStore(characterId)
-    const entry = vStore?.get(versionId)
-    if (entry) {
-      const rel = entry.files[fileKey] || entry.files.image || entry.files.strip || 'image.png'
-      const resolved = store.resolveAssetFile(characterId, entry.id, rel)
-      if (resolved) {
-        const buffer = fs.readFileSync(resolved.absPath)
-        return {
-          versionId: entry.id,
-          buffer,
-          dataUrl: toDataUrl(buffer.toString('base64'), resolved.mimeType),
-        }
-      }
-    }
-  }
-  const active = store.readActiveFileBuffer(characterId, fallbackSlot, fileKey)
-  if (!active) return null
-  return {
-    versionId: active.versionId,
-    buffer: active.buffer,
-    dataUrl: toDataUrl(active.buffer.toString('base64'), active.mimeType),
-  }
+  return readVersionOrActiveImageDataUrl(store, characterId, versionId, fallbackSlot, { fileKey })
 }
 
 function requireCharacterView(store: CharacterStore, characterId: string): CharacterView {
@@ -295,10 +209,6 @@ function resolveActionLabelZh(actionType: ActionType): string {
   if (motionEntry?.meta.labelZh) return motionEntry.meta.labelZh
   const builtIn = ACTION_LABELS_ZH[actionType]
   return builtIn ? builtIn.split(' ')[0] : actionType
-}
-
-function isResumedInteraction(prevId: string | undefined, returnedId: string | undefined): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
 }
 
 function resolveActionEngine(config: CharacterConfig, actionType: ActionType): WalkEngineMode {
@@ -366,6 +276,89 @@ function composeServerActionQaSheet(params: {
 // Factory for All 10 Character Job Kinds
 // ============================================================================
 
+export const characterBibleInputSchema = z.object({
+  characterId: characterIdSchema,
+  useActiveMaster: z.boolean().optional(),
+  referenceUploadId: optionalUploadIdSchema,
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterMasterInputSchema = z.object({
+  characterId: characterIdSchema,
+  referenceUploadId: optionalUploadIdSchema,
+  regenerateBible: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterEditMasterInputSchema = z.object({
+  characterId: characterIdSchema,
+  editInstruction: z.string().trim().min(1, '请填写定妆图修改指令。').max(1000),
+  maskUploadId: optionalUploadIdSchema,
+  markupUploadId: optionalUploadIdSchema,
+  baseVersionId: optionalVersionIdSchema,
+  usePreviousInteraction: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterAuditMasterInputSchema = z.object({
+  characterId: characterIdSchema,
+  masterVersionId: optionalVersionIdSchema,
+  skipVisionAudit: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterAnchorsInputSchema = z.object({
+  characterId: characterIdSchema,
+  directions: z.array(direction8Schema).optional(),
+  autoCalibrate: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterEditAnchorInputSchema = z.object({
+  characterId: characterIdSchema,
+  direction: direction8Schema,
+  mode: z.enum(['regenerate', 'edit']).default('edit'),
+  editInstruction: z.string().trim().max(1000).optional(),
+  maskUploadId: optionalUploadIdSchema,
+  markupUploadId: optionalUploadIdSchema,
+  baseVersionId: optionalVersionIdSchema,
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterActionsInputSchema = z.object({
+  characterId: characterIdSchema,
+  actionType: z.string().trim().min(1, '缺少动作类型。').max(48),
+  directions: z.array(direction8Schema).optional(),
+  autoCalibrate: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterCalibrateInputSchema = z.object({
+  characterId: characterIdSchema,
+  scope: z.enum(['master', 'anchors', 'action']),
+  actionType: z.string().trim().min(1).max(48).optional(),
+  directions: z.array(direction8Schema).optional(),
+  overrideManual: z.boolean().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterQaInputSchema = z.object({
+  characterId: characterIdSchema,
+  actionType: z.string().trim().min(1).max(48).optional(),
+  sheetUploadId: optionalUploadIdSchema,
+  models: modelSettingsOverrideSchema,
+})
+
+export const characterVariantInputSchema = z.object({
+  characterId: characterIdSchema,
+  kind: z.enum(['expression', 'palette_swap']).default('expression'),
+  label: z.string().trim().max(48).optional(),
+  prompt: z.string().trim().min(1, '请输入表情差分或阵营换色描述。').max(1000),
+  headRatio: z.number().min(0.2).max(0.7).optional(),
+  masterVersionId: optionalVersionIdSchema,
+  models: modelSettingsOverrideSchema,
+})
+
 export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
   const uploadOptions = deps.uploadOptions
@@ -375,20 +368,14 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. character.bible
   // --------------------------------------------------------------------------
-  const bibleInputSchema = z.object({
-    characterId: characterIdSchema,
-    useActiveMaster: z.boolean().optional(),
-    referenceUploadId: optionalUploadIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-  type BiblePrepared = z.infer<typeof bibleInputSchema> & {
+  type BiblePrepared = z.infer<typeof characterBibleInputSchema> & {
     masterVersionId?: string
   }
 
-  const bibleJob = defineJobKind<z.infer<typeof bibleInputSchema>, BiblePrepared>({
+  const bibleJob = defineJobKind<z.infer<typeof characterBibleInputSchema>, BiblePrepared>({
     kind: 'character.bible',
     step: 'master',
-    input: bibleInputSchema,
+    input: characterBibleInputSchema,
     locks: (input) => [`character:${input.characterId}/bible`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -451,18 +438,12 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. character.master
   // --------------------------------------------------------------------------
-  const masterInputSchema = z.object({
-    characterId: characterIdSchema,
-    referenceUploadId: optionalUploadIdSchema,
-    regenerateBible: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
-  type MasterPrepared = z.infer<typeof masterInputSchema>
+  type MasterPrepared = z.infer<typeof characterMasterInputSchema>
 
-  const masterJob = defineJobKind<z.infer<typeof masterInputSchema>, MasterPrepared>({
+  const masterJob = defineJobKind<z.infer<typeof characterMasterInputSchema>, MasterPrepared>({
     kind: 'character.master',
     step: 'master',
-    input: masterInputSchema,
+    input: characterMasterInputSchema,
     locks: (input) => [`character:${input.characterId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -566,23 +547,17 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 3. character.editMaster
   // --------------------------------------------------------------------------
-  const editMasterInputSchema = z.object({
-    characterId: characterIdSchema,
-    editInstruction: z.string().trim().min(1, '请填写定妆图修改指令。').max(1000),
-    maskUploadId: optionalUploadIdSchema,
-    markupUploadId: optionalUploadIdSchema,
-    baseVersionId: optionalVersionIdSchema,
-    usePreviousInteraction: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
-  type EditMasterPrepared = z.infer<typeof editMasterInputSchema> & {
+  type EditMasterPrepared = z.infer<typeof characterEditMasterInputSchema> & {
     pinnedMasterVersionId: string
   }
 
-  const editMasterJob = defineJobKind<z.infer<typeof editMasterInputSchema>, EditMasterPrepared>({
+  const editMasterJob = defineJobKind<
+    z.infer<typeof characterEditMasterInputSchema>,
+    EditMasterPrepared
+  >({
     kind: 'character.editMaster',
     step: 'master',
-    input: editMasterInputSchema,
+    input: characterEditMasterInputSchema,
     locks: (input) => [`character:${input.characterId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -697,20 +672,17 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 4. character.auditMaster
   // --------------------------------------------------------------------------
-  const auditMasterInputSchema = z.object({
-    characterId: characterIdSchema,
-    masterVersionId: optionalVersionIdSchema,
-    skipVisionAudit: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
-  type AuditMasterPrepared = z.infer<typeof auditMasterInputSchema> & {
+  type AuditMasterPrepared = z.infer<typeof characterAuditMasterInputSchema> & {
     pinnedMasterVersionId: string
   }
 
-  const auditMasterJob = defineJobKind<z.infer<typeof auditMasterInputSchema>, AuditMasterPrepared>({
+  const auditMasterJob = defineJobKind<
+    z.infer<typeof characterAuditMasterInputSchema>,
+    AuditMasterPrepared
+  >({
     kind: 'character.auditMaster',
     step: 'master',
-    input: auditMasterInputSchema,
+    input: characterAuditMasterInputSchema,
     locks: (input) => [`character:${input.characterId}/audit`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -765,12 +737,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 5. character.anchors (Wave 1: N + back sync -> Wave 2: parallel rest)
   // --------------------------------------------------------------------------
-  const anchorsInputSchema = z.object({
-    characterId: characterIdSchema,
-    directions: z.array(direction8Schema).optional(),
-    autoCalibrate: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
   type AnchorsPrepared = {
     characterId: string
     directions: Direction8[]
@@ -779,10 +745,10 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const anchorsJob = defineJobKind<z.infer<typeof anchorsInputSchema>, AnchorsPrepared>({
+  const anchorsJob = defineJobKind<z.infer<typeof characterAnchorsInputSchema>, AnchorsPrepared>({
     kind: 'character.anchors',
     step: 'anchors',
-    input: anchorsInputSchema,
+    input: characterAnchorsInputSchema,
     locks: (input) =>
       input.directions.length === 1
         ? [`character:${input.characterId}/anchors/${input.directions[0]}`]
@@ -1043,25 +1009,18 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 6. character.editAnchor
   // --------------------------------------------------------------------------
-  const editAnchorInputSchema = z.object({
-    characterId: characterIdSchema,
-    direction: direction8Schema,
-    mode: z.enum(['regenerate', 'edit']).default('edit'),
-    editInstruction: z.string().trim().max(1000).optional(),
-    maskUploadId: optionalUploadIdSchema,
-    markupUploadId: optionalUploadIdSchema,
-    baseVersionId: optionalVersionIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-  type EditAnchorPrepared = z.infer<typeof editAnchorInputSchema> & {
+  type EditAnchorPrepared = z.infer<typeof characterEditAnchorInputSchema> & {
     pinnedMasterVersionId: string
     pinnedAnchorVersionId?: string
   }
 
-  const editAnchorJob = defineJobKind<z.infer<typeof editAnchorInputSchema>, EditAnchorPrepared>({
+  const editAnchorJob = defineJobKind<
+    z.infer<typeof characterEditAnchorInputSchema>,
+    EditAnchorPrepared
+  >({
     kind: 'character.editAnchor',
     step: 'anchors',
-    input: editAnchorInputSchema,
+    input: characterEditAnchorInputSchema,
     locks: (input) => [`character:${input.characterId}/anchors/${input.direction}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -1240,13 +1199,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 7. character.actions (Hero-Direction-First + Server Peak Frame + Auto-Calibrate)
   // --------------------------------------------------------------------------
-  const actionsInputSchema = z.object({
-    characterId: characterIdSchema,
-    actionType: z.string().trim().min(1, '缺少动作类型。').max(48),
-    directions: z.array(direction8Schema).optional(),
-    autoCalibrate: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
   type ActionsPrepared = {
     characterId: string
     actionType: ActionType
@@ -1258,10 +1210,10 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const actionsJob = defineJobKind<z.infer<typeof actionsInputSchema>, ActionsPrepared>({
+  const actionsJob = defineJobKind<z.infer<typeof characterActionsInputSchema>, ActionsPrepared>({
     kind: 'character.actions',
     step: 'actions',
-    input: actionsInputSchema,
+    input: characterActionsInputSchema,
     locks: (input) =>
       input.directions.length === 1
         ? [`character:${input.characterId}/actions/${input.actionType}/${input.directions[0]}`]
@@ -1674,7 +1626,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       if (remainingDirs.length > 0 && !helpers.isCancelled()) {
         if (stage1HeroDir || (resolvedHeroDir && resolvedHeroPeakDataUrl)) {
           const refBytes = resolvedHeroPeakDataUrl
-            ? Buffer.from(parseDataUrl(resolvedHeroPeakDataUrl).data, 'base64').length
+            ? dataUrlToBuffer(resolvedHeroPeakDataUrl).length
             : 0
           console.log(
             `[characterJobs] Hero-first Stage 2 dispatching: action=${input.actionType}, dirs=[${remainingDirs.join(',')}], heroRef=${resolvedHeroDir && resolvedHeroPeakDataUrl ? `${resolvedHeroDir} (512x512, ${refBytes}B)` : 'none'}`
@@ -1797,20 +1749,15 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 8. character.calibrate
   // --------------------------------------------------------------------------
-  const calibrateInputSchema = z.object({
-    characterId: characterIdSchema,
-    scope: z.enum(['master', 'anchors', 'action']),
-    actionType: z.string().trim().min(1).max(48).optional(),
-    directions: z.array(direction8Schema).optional(),
-    overrideManual: z.boolean().optional(),
-    models: modelSettingsOverrideSchema,
-  })
-  type CalibratePrepared = z.infer<typeof calibrateInputSchema>
+  type CalibratePrepared = z.infer<typeof characterCalibrateInputSchema>
 
-  const calibrateJob = defineJobKind<z.infer<typeof calibrateInputSchema>, CalibratePrepared>({
+  const calibrateJob = defineJobKind<
+    z.infer<typeof characterCalibrateInputSchema>,
+    CalibratePrepared
+  >({
     kind: 'character.calibrate',
     step: 'refine',
-    input: calibrateInputSchema,
+    input: characterCalibrateInputSchema,
     locks: (input) => [`character:${input.characterId}/calibrate`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -1988,20 +1935,14 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 9. character.qa
   // --------------------------------------------------------------------------
-  const qaInputSchema = z.object({
-    characterId: characterIdSchema,
-    actionType: z.string().trim().min(1).max(48).optional(),
-    sheetUploadId: optionalUploadIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-  type QaPrepared = z.infer<typeof qaInputSchema> & {
+  type QaPrepared = z.infer<typeof characterQaInputSchema> & {
     resolvedActionType: ActionType
   }
 
-  const qaJob = defineJobKind<z.infer<typeof qaInputSchema>, QaPrepared>({
+  const qaJob = defineJobKind<z.infer<typeof characterQaInputSchema>, QaPrepared>({
     kind: 'character.qa',
     step: 'refine',
-    input: qaInputSchema,
+    input: characterQaInputSchema,
     locks: (input) => [`character:${input.characterId}/qa`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -2085,24 +2026,15 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 10. character.variant
   // --------------------------------------------------------------------------
-  const variantInputSchema = z.object({
-    characterId: characterIdSchema,
-    kind: z.enum(['expression', 'palette_swap']).default('expression'),
-    label: z.string().trim().max(48).optional(),
-    prompt: z.string().trim().min(1, '请输入表情差分或阵营换色描述。').max(1000),
-    headRatio: z.number().min(0.2).max(0.7).optional(),
-    masterVersionId: optionalVersionIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-  type VariantPrepared = z.infer<typeof variantInputSchema> & {
+  type VariantPrepared = z.infer<typeof characterVariantInputSchema> & {
     pinnedMasterVersionId: string
     cleanLabel: string
   }
 
-  const variantJob = defineJobKind<z.infer<typeof variantInputSchema>, VariantPrepared>({
+  const variantJob = defineJobKind<z.infer<typeof characterVariantInputSchema>, VariantPrepared>({
     kind: 'character.variant',
     step: 'master',
-    input: variantInputSchema,
+    input: characterVariantInputSchema,
     locks: (input) => [`character:${input.characterId}/variants`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)

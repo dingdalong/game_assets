@@ -38,7 +38,6 @@ import {
 } from '@shared/pipelines'
 import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -49,15 +48,20 @@ import { InspectorTabs } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
 import { formatErrorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useStyleJobs } from './hooks/useStyleJobs'
+import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useAssetVersionMutations } from '@/workshops/shared/useAssetVersionMutations'
+import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
+import { useNewAssetAutoCreate } from '@/workshops/shared/useWorkshopRouteGuards'
+import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import { StyleBindingTab } from './inspector/StyleBindingTab'
 import { StyleCapabilitiesTab } from './inspector/StyleCapabilitiesTab'
 import { StyleParamsTab, type StyleReferenceItem } from './inspector/StyleParamsTab'
-import { StyleVersionsTab } from './inspector/StyleVersionsTab'
-import { BenchmarkStep } from './steps/BenchmarkStep'
+import { BenchmarkStep, type BenchmarkSlotJobStatus } from './steps/BenchmarkStep'
 import { ConfigureStep, type ExtractCharacterOption } from './steps/ConfigureStep'
 import { LockStep, type LineupCharacterOption } from './steps/LockStep'
 import {
+  BENCHMARK_SLOT_BY_ID,
   applyBibleFieldPatch,
   applyBlacklistTagAdd,
   applyBlacklistTagRemove,
@@ -66,6 +70,7 @@ import {
   buildRevertedOverrides,
   countPackOverrides,
   downscaleImageFileToPngBlob,
+  formatStyleVersionSlotLabel,
   getEditableRouteDefaultCapabilities,
   orderStylePacksAsTree,
   type OverrideRevertSection,
@@ -74,7 +79,25 @@ import {
 const STYLES_SCOPE = { kind: 'styles' } as const
 
 type RouteFilter = 'all' | StyleArtRoute
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
+
+function buildStyleUpdatePayload(snapshot: StylePack) {
+  return snapshot.parentStylePackId
+    ? {
+        id: snapshot.id,
+        name: snapshot.name.trim() || '未命名风格包',
+        sourceSummary: snapshot.sourceSummary,
+        overrides: snapshot.overrides || {},
+      }
+    : {
+        id: snapshot.id,
+        name: snapshot.name.trim() || '未命名风格包',
+        fusion: snapshot.fusion,
+        techSpecs: snapshot.techSpecs,
+        bible: snapshot.bible,
+        capabilities: snapshot.capabilities,
+        sourceSummary: snapshot.sourceSummary,
+      }
+}
 
 export interface StyleWorkshopProps {
   /** Explicitly force read-only demo guidance mode (e.g. when mounted under `/demo/style`) */
@@ -139,64 +162,66 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
   // ---------------- Background Jobs (`{ kind: 'styles' }`) ----------------
 
-  const jobsState = useStyleJobs(routeStyleId, !isDemoRoute)
+  const rawJobs = useAssetJobs({
+    scope: !isDemoRoute ? { kind: 'styles' } : null,
+    workshop: 'style',
+    assetId: routeStyleId,
+  })
+  const jobsState = useMemo(() => {
+    const benchmarkJob = rawJobs.findActive('style.benchmark')
+    const latestBenchmark =
+      benchmarkJob ?? rawJobs.assetJobs.find((j) => j.kind === 'style.benchmark') ?? null
+    const slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>> = {}
+    if (latestBenchmark) {
+      for (const item of latestBenchmark.items) {
+        if (!(item.key in BENCHMARK_SLOT_BY_ID)) continue
+        if (latestBenchmark.state === 'running' || item.state === 'failed') {
+          slotJobStates[item.key as StyleBenchmarkSlot] = {
+            state: item.state,
+            error: item.error,
+            progressMessage: item.progressMessage,
+          }
+        }
+      }
+    }
+    return {
+      activeJobs: rawJobs.activeJobs,
+      runningJobsByStyleId: rawJobs.runningJobsByAssetId,
+      extractJob: rawJobs.findActive('style.extract'),
+      refineJob: rawJobs.findActive('style.refine'),
+      benchmarkJob,
+      slotJobStates,
+      cancelJob: rawJobs.cancelJob,
+    }
+  }, [rawJobs])
 
   // ---------------- `/styles/new` Auto-Create Handler ----------------
 
-  const creatingNewRef = useRef(false)
-  const [creatingNewError, setCreatingNewError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!isNewRoute) {
-      creatingNewRef.current = false
-      return
-    }
-    if (creatingNewRef.current) return
-    creatingNewRef.current = true
-    setCreatingNewError(null)
-
-    void (async () => {
-      try {
-        const existingCount = stylesListQuery.data?.length ?? 0
-        const created = await trpcClient.styles.create.mutate({
-          name: `游戏风格包 ${existingCount + 1}`,
-        })
-        await queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
-        queryClient.setQueryData(
-          trpc.styles.get.queryKey({ id: created.id, recordLastOpened: true }),
-          created
-        )
-        toast.success(`已新建风格包「${created.name}」`)
-        navigate(`/styles/${encodeURIComponent(created.id)}/configure`, { replace: true })
-      } catch (err) {
-        const msg = formatErrorMessage(err)
-        setCreatingNewError(msg)
-        toast.error('新建风格包失败', { description: msg })
-      }
-    })()
-  }, [isNewRoute, navigate, queryClient, stylesListQuery.data?.length])
+  const { creatingNewError } = useNewAssetAutoCreate({
+    active: isNewRoute,
+    errorTitle: '新建风格包失败',
+    create: async () => {
+      const existingCount = stylesListQuery.data?.length ?? 0
+      const created = await trpcClient.styles.create.mutate({
+        name: `游戏风格包 ${existingCount + 1}`,
+      })
+      await queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
+      queryClient.setQueryData(
+        trpc.styles.get.queryKey({ id: created.id, recordLastOpened: true }),
+        created
+      )
+      toast.success(`已新建风格包「${created.name}」`)
+      navigate(`/styles/${encodeURIComponent(created.id)}/configure`, { replace: true })
+    },
+  })
 
   // ---------------- Draft Editing & Debounced Auto-Save ----------------
 
   const serverView = styleGetQuery.data ?? null
-  const [draftPack, setDraftPack] = useState<StylePack | null>(null)
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [routeFilter, setRouteFilter] = useState<RouteFilter>('all')
   const [mutatingAction, setMutatingAction] = useState(false)
   const [uploadingRef, setUploadingRef] = useState(false)
-
-  const draftRef = useRef<StylePack | null>(null)
-  const isDirtyRef = useRef(false)
-  const saveTimerRef = useRef<number | null>(null)
-  const inFlightSaveRef = useRef<Promise<StylePack | null> | null>(null)
   const prevAiJobActiveRef = useRef(false)
-
-  const clearSaveTimer = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-  }, [])
 
   const syncServerViewToCaches = useCallback(
     (updated: NonNullable<typeof serverView>) => {
@@ -214,193 +239,76 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   )
 
   const persistPackSnapshot = useCallback(
-    async (snapshot: StylePack, opts: { silent?: boolean } = {}): Promise<StylePack | null> => {
+    async (
+      snapshot: StylePack,
+      opts: { silent?: boolean } = {}
+    ): Promise<NonNullable<typeof serverView> | null> => {
       if (!snapshot.id) return null
-      setSaveStatus('saving')
-      const promise = (async () => {
-        try {
-          const updated = snapshot.parentStylePackId
-            ? await trpcClient.styles.update.mutate({
-                id: snapshot.id,
-                name: snapshot.name.trim() || '未命名风格包',
-                sourceSummary: snapshot.sourceSummary,
-                overrides: snapshot.overrides || {},
-              })
-            : await trpcClient.styles.update.mutate({
-                id: snapshot.id,
-                name: snapshot.name.trim() || '未命名风格包',
-                fusion: snapshot.fusion,
-                techSpecs: snapshot.techSpecs,
-                bible: snapshot.bible,
-                capabilities: snapshot.capabilities,
-                sourceSummary: snapshot.sourceSummary,
-              })
-
-          syncServerViewToCaches(updated)
-          // Only clear dirty flag if no newer edits happened while saving
-          if (draftRef.current?.id === updated.id && !isDirtyRef.current) {
-            draftRef.current = updated
-            setDraftPack(updated)
-          }
-          setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
-          if (!opts.silent) {
-            toast.success(`风格包「${updated.name}」已保存`, {
-              description:
-                (updated.referencedGames?.length ?? 0) > 0 ||
-                (updated.childStylePacks?.length ?? 0) > 0
-                  ? '已自动同步到关联游戏项目与未覆写的派生子风格（$0）。'
-                  : '本地保存完成（$0）。',
-            })
-          }
-          return updated
-        } catch (err) {
-          setSaveStatus('error')
-          toast.error('保存风格包失败', { description: formatErrorMessage(err) })
-          return null
-        } finally {
-          inFlightSaveRef.current = null
-        }
-      })()
-      inFlightSaveRef.current = promise
-      return promise
+      const updated = await trpcClient.styles.update.mutate(buildStyleUpdatePayload(snapshot))
+      syncServerViewToCaches(updated)
+      if (!opts.silent) {
+        toast.success(`风格包「${updated.name}」已保存`, {
+          description:
+            (updated.referencedGames?.length ?? 0) > 0 ||
+            (updated.childStylePacks?.length ?? 0) > 0
+              ? '已自动同步到关联游戏项目与未覆写的派生子风格（$0）。'
+              : '本地保存完成（$0）。',
+        })
+      }
+      return updated
     },
     [syncServerViewToCaches]
   )
 
-  const flushDraftNow = useCallback(
-    async (opts: { silent?: boolean } = {}): Promise<StylePack | null> => {
-      clearSaveTimer()
-      if (inFlightSaveRef.current) {
-        await inFlightSaveRef.current
-      }
-      if (!isDirtyRef.current || !draftRef.current) {
-        return draftRef.current
-      }
-      const snapshot = draftRef.current
-      isDirtyRef.current = false
-      return persistPackSnapshot(snapshot, opts)
+  const {
+    draft: draftPack,
+    draftRef,
+    saveStatus,
+    updateDraft: updateDraftLocal,
+    flushPendingDraft: flushDraftNow,
+    clearPendingDirty,
+    resetFromServer,
+  } = useDebouncedDraftAutosave<StylePack, NonNullable<typeof serverView>, ReturnType<typeof buildStyleUpdatePayload>>({
+    serverView,
+    resolvedId: routeStyleId,
+    debounceMs: 650,
+    keepaliveUrl: '/api/trpc/styles.update',
+    keepaliveLabel: (snap) => `styles.update(${snap.id})`,
+    buildPayload: buildStyleUpdatePayload,
+    buildKeepaliveFallback: (snap) => ({
+      id: snap.id,
+      name: snap.name.trim() || '未命名风格包',
+      ...(snap.parentStylePackId ? {} : { fusion: snap.fusion, techSpecs: snap.techSpecs }),
+    }),
+    persist: persistPackSnapshot,
+    onPersistError: (err) => {
+      toast.error('保存风格包失败', { description: formatErrorMessage(err) })
     },
-    [clearSaveTimer, persistPackSnapshot]
-  )
-
-  // Hydrate draft from serverView whenever style switches or server refreshes cleanly
-  useEffect(() => {
-    if (!serverView) return
-    const prevDraft = draftRef.current
-    if (!prevDraft || prevDraft.id !== serverView.id) {
-      if (prevDraft && isDirtyRef.current) {
-        const prevSnapshot = prevDraft
-        isDirtyRef.current = false
-        clearSaveTimer()
-        void persistPackSnapshot(prevSnapshot, { silent: true })
-      }
-      draftRef.current = serverView
-      isDirtyRef.current = false
-      setDraftPack(serverView)
-      setSaveStatus('idle')
-      return
-    }
-
-    if (!isDirtyRef.current) {
-      draftRef.current = serverView
-      setDraftPack(serverView)
-    } else {
-      // Preserve local unsaved edits while merging server-side benchmark/audit/binding updates
-      const merged: StylePack = {
-        ...prevDraft,
-        status: serverView.status,
-        benchmarks: serverView.benchmarks,
-        lastAudit: serverView.lastAudit,
-        referencedGames: serverView.referencedGames,
-        childStylePacks: serverView.childStylePacks,
-        ancestorChain: serverView.ancestorChain,
-        inheritedBenchmarkSlots: serverView.inheritedBenchmarkSlots,
-        updatedAt: serverView.updatedAt,
-      }
-      draftRef.current = merged
-      setDraftPack(merged)
-    }
-  }, [serverView, clearSaveTimer, persistPackSnapshot])
+    mergeOnRefresh: (server, dirty) => ({
+      ...dirty,
+      status: server.status,
+      benchmarks: server.benchmarks,
+      lastAudit: server.lastAudit,
+      referencedGames: server.referencedGames,
+      childStylePacks: server.childStylePacks,
+      ancestorChain: server.ancestorChain,
+      inheritedBenchmarkSlots: server.inheritedBenchmarkSlots,
+      updatedAt: server.updatedAt,
+    }),
+  })
 
   // When an extract or refine job finishes, accept fresh server Bible/Fusion immediately
   const hasActiveTextMutatingJob = Boolean(jobsState.extractJob || jobsState.refineJob)
   useEffect(() => {
     if (prevAiJobActiveRef.current && !hasActiveTextMutatingJob) {
-      isDirtyRef.current = false
-      clearSaveTimer()
       if (serverView) {
-        draftRef.current = serverView
-        setDraftPack(serverView)
-        setSaveStatus('idle')
+        resetFromServer(serverView)
+      } else {
+        clearPendingDirty()
       }
     }
     prevAiJobActiveRef.current = hasActiveTextMutatingJob
-  }, [hasActiveTextMutatingJob, serverView, clearSaveTimer])
-
-  // Flush dirty draft on `pagehide` (keepalive with 60KB cap) and SPA unmount
-  useEffect(() => {
-    const flushOnPageHide = () => {
-      if (!isDirtyRef.current || !draftRef.current?.id) return
-      const snapshot = draftRef.current
-      clearSaveTimer()
-      const payload = snapshot.parentStylePackId
-        ? {
-            id: snapshot.id,
-            name: snapshot.name.trim() || '未命名风格包',
-            sourceSummary: snapshot.sourceSummary,
-            overrides: snapshot.overrides || {},
-          }
-        : {
-            id: snapshot.id,
-            name: snapshot.name.trim() || '未命名风格包',
-            fusion: snapshot.fusion,
-            techSpecs: snapshot.techSpecs,
-            bible: snapshot.bible,
-            capabilities: snapshot.capabilities,
-            sourceSummary: snapshot.sourceSummary,
-          }
-      const fallbackPayload = {
-        id: snapshot.id,
-        name: snapshot.name.trim() || '未命名风格包',
-        ...(snapshot.parentStylePackId ? {} : { fusion: snapshot.fusion, techSpecs: snapshot.techSpecs }),
-      }
-      sendKeepaliveJson('/api/trpc/styles.update', payload, {
-        fallbackPayload,
-        label: `styles.update(${snapshot.id})`,
-      })
-    }
-
-    window.addEventListener('pagehide', flushOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushOnPageHide)
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current) {
-        const snapshot = draftRef.current
-        isDirtyRef.current = false
-        void persistPackSnapshot(snapshot, { silent: true })
-      }
-    }
-  }, [clearSaveTimer, persistPackSnapshot])
-
-  const updateDraftLocal = useCallback(
-    (updater: (prev: StylePack) => StylePack) => {
-      setDraftPack((prev) => {
-        const base = prev ?? serverView
-        if (!base) return prev
-        const next = updater(base)
-        draftRef.current = next
-        isDirtyRef.current = true
-        setSaveStatus('dirty')
-        clearSaveTimer()
-        saveTimerRef.current = window.setTimeout(() => {
-          saveTimerRef.current = null
-          void flushDraftNow({ silent: true })
-        }, 650)
-        return next
-      })
-    },
-    [serverView, clearSaveTimer, flushDraftNow]
-  )
+  }, [hasActiveTextMutatingJob, serverView, resetFromServer, clearPendingDirty])
 
   const activePack: StylePack | null =
     draftPack && (!serverView || draftPack.id === serverView.id) ? draftPack : serverView
@@ -491,11 +399,15 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   }, [flushDraftNow, stylesListQuery.data?.length, syncServerViewToCaches, navigate, buildStepHref])
 
   const handleSaveManual = useCallback(async () => {
-    clearSaveTimer()
     if (!draftRef.current) return
-    isDirtyRef.current = false
-    await persistPackSnapshot(draftRef.current, { silent: false })
-  }, [clearSaveTimer, persistPackSnapshot])
+    clearPendingDirty()
+    try {
+      const updated = await persistPackSnapshot(draftRef.current, { silent: false })
+      if (updated) resetFromServer(updated)
+    } catch (err) {
+      toast.error('保存风格包失败', { description: formatErrorMessage(err) })
+    }
+  }, [clearPendingDirty, draftRef, persistPackSnapshot, resetFromServer])
 
   const handleDerivePack = useCallback(async () => {
     if (!activePack) return
@@ -539,10 +451,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     setMutatingAction(true)
     try {
       const detached = await trpcClient.styles.detach.mutate({ id: activePack.id })
-      draftRef.current = detached
-      isDirtyRef.current = false
-      setDraftPack(detached)
-      setSaveStatus('idle')
+      resetFromServer(detached)
       syncServerViewToCaches(detached)
       toast.success(`「${detached.name}」已脱离继承`, {
         description: '完整参数与继承标杆图已固化为独立风格。',
@@ -552,42 +461,36 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     } finally {
       setMutatingAction(false)
     }
-  }, [activePack, flushDraftNow, syncServerViewToCaches])
+  }, [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches])
 
-  const handleDeletePackById = useCallback(
-    async (idToDelete: string) => {
+  const handleDeletePackById = useAssetDeleteAction({
+    enabled: true,
+    items: stylesListQuery.data ?? [],
+    activeId: routeStyleId,
+    deleteAsset: async (idToDelete) => {
       setMutatingAction(true)
       try {
         if (draftRef.current?.id === idToDelete) {
-          clearSaveTimer()
-          isDirtyRef.current = false
+          clearPendingDirty()
         }
         await trpcClient.styles.delete.mutate({ id: idToDelete })
-        await queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
-        toast.info('已删除风格包')
-        if (idToDelete === routeStyleId) {
-          const remaining = (stylesListQuery.data ?? []).filter((s) => s.id !== idToDelete)
-          if (remaining.length > 0) {
-            navigate(buildStepHref(remaining[0].id, 'configure'), { replace: true })
-          } else {
-            navigate('/styles', { replace: true })
-          }
-        }
-      } catch (err) {
-        toast.error('删除风格包失败', { description: formatErrorMessage(err) })
-        throw err
       } finally {
         setMutatingAction(false)
       }
     },
-    [clearSaveTimer, queryClient, routeStyleId, stylesListQuery.data, navigate, buildStepHref]
-  )
+    invalidate: () => queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() }),
+    buildFallbackPath: (next) => (next ? buildStepHref(next.id, 'configure') : '/styles'),
+    navigate,
+    successToast: () => '已删除风格包',
+    successToastKind: 'info',
+    errorTitle: '删除风格包失败',
+    rethrowOnError: true,
+  })
 
   const handleRevertOverrideSection = useCallback(
     async (section: OverrideRevertSection) => {
       if (!activePack || !activePack.parentStylePackId) return
-      clearSaveTimer()
-      isDirtyRef.current = false
+      clearPendingDirty()
       const nextOverrides = buildRevertedOverrides(activePack, section)
       setMutatingAction(true)
       try {
@@ -596,9 +499,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           name: activePack.name.trim() || '未命名风格包',
           overrides: nextOverrides,
         })
-        draftRef.current = updated
-        setDraftPack(updated)
-        setSaveStatus('idle')
+        resetFromServer(updated)
         syncServerViewToCaches(updated)
         toast.success('已恢复继承父风格参数')
       } catch (err) {
@@ -607,7 +508,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         setMutatingAction(false)
       }
     },
-    [activePack, clearSaveTimer, syncServerViewToCaches]
+    [activePack, clearPendingDirty, resetFromServer, syncServerViewToCaches]
   )
 
   const handleToggleLock = useCallback(async () => {
@@ -620,10 +521,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         id: activePack.id,
         locked: nextLocked,
       })
-      draftRef.current = updated
-      isDirtyRef.current = false
-      setDraftPack(updated)
-      setSaveStatus('idle')
+      resetFromServer(updated)
       syncServerViewToCaches(updated)
       toast.success(nextLocked ? '已锁定为正式风格基准' : '已解锁回到草稿状态')
     } catch (err) {
@@ -633,7 +531,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     } finally {
       setMutatingAction(false)
     }
-  }, [activePack, flushDraftNow, syncServerViewToCaches])
+  }, [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches])
 
   // ---------------- Reference Upload / Remove ----------------
 
@@ -781,56 +679,31 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
   // ---------------- Version Store Operations ----------------
 
-  const handleActivateVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!activePack) return
-      try {
-        const updated = await trpcClient.styles.activateVersion.mutate({
-          id: activePack.id,
+  const { handleActivateVersion, handleToggleStarVersion, handleDeleteVersion } =
+    useAssetVersionMutations({
+      enabled: Boolean(activePack),
+      activate: (entry) =>
+        trpcClient.styles.activateVersion.mutate({
+          id: activePack!.id,
           versionId: entry.id,
-        })
-        syncServerViewToCaches(updated)
-        toast.success(`已切换生效版本：${entry.label}`)
-      } catch (err) {
-        toast.error('切换版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [activePack, syncServerViewToCaches]
-  )
-
-  const handleToggleStarVersion = useCallback(
-    async (entry: VersionPanelEntry, nextStarred: boolean) => {
-      if (!activePack) return
-      try {
-        const updated = await trpcClient.styles.starVersion.mutate({
-          id: activePack.id,
+        }),
+      star: (entry, starred) =>
+        trpcClient.styles.starVersion.mutate({
+          id: activePack!.id,
           versionId: entry.id,
-          starred: nextStarred,
-        })
-        syncServerViewToCaches(updated)
-      } catch (err) {
-        toast.error('更新星标失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [activePack, syncServerViewToCaches]
-  )
-
-  const handleDeleteVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!activePack) return
-      try {
-        const updated = await trpcClient.styles.deleteVersion.mutate({
-          id: activePack.id,
+          starred,
+        }),
+      remove: (entry) =>
+        trpcClient.styles.deleteVersion.mutate({
+          id: activePack!.id,
           versionId: entry.id,
-        })
-        syncServerViewToCaches(updated)
-        toast.info('已删除历史版本')
-      } catch (err) {
-        toast.error('删除版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [activePack, syncServerViewToCaches]
-  )
+        }),
+      onAfterMutate: (_action, updated) => {
+        if (updated) syncServerViewToCaches(updated as NonNullable<typeof serverView>)
+      },
+      activateSuccessMessage: (entry) => `已切换生效版本：${entry.label}`,
+      deleteSuccessMessage: () => '已删除历史版本',
+    })
 
   // ---------------- Derived View Data ----------------
 
@@ -1275,11 +1148,13 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         />
       }
       versionsContent={
-        <StyleVersionsTab
+        <WorkshopVersionsTab
           entries={serverView?.versions ?? []}
           activeBySlot={serverView?.activeVersions}
+          formatSlotLabel={formatStyleVersionSlotLabel}
           disabled={hasRunningPackJob || mutatingAction}
           disabledReason={hasRunningPackJob ? '风格生成任务运行中' : undefined}
+          emptyText="暂无试样或参考图版本记录。在第 2 步生成风格试样后，每个槽位会自动保留独立历史版本，切换仅移动指针不丢图。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}

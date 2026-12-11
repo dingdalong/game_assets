@@ -6,6 +6,7 @@
 
 import type { Direction8, PerspectiveMode } from '@shared/types'
 import type { SkeletonClip } from '@shared/skeletonCore'
+import { tryCompileWebGLShader } from './webglUtils'
 import {
   createMannequinSkinScratch,
   matchClipToMannequinRig,
@@ -73,16 +74,7 @@ function compileShader(
   type: number,
   source: string
 ): WebGLShader | null {
-  const sh = gl.createShader(type)
-  if (!sh) return null
-  gl.shaderSource(sh, source)
-  gl.compileShader(sh)
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    console.warn('[mannequinWebGL] Shader compile error:', gl.getShaderInfoLog(sh))
-    gl.deleteShader(sh)
-    return null
-  }
-  return sh
+  return tryCompileWebGLShader(gl, type, source, 'mannequinWebGL')
 }
 
 class SharedMannequinWebGLRenderer {

@@ -124,11 +124,62 @@ describe('useJobStream · handleJobStreamEvent', () => {
     const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey)
     expect(invalidatedKeys).toContainEqual(trpc.bundle.manifest.queryKey({ gameId: 'game_sse_1' }))
     expect(invalidatedKeys).toContainEqual(trpc.scene.list.queryKey({ gameId: 'game_sse_1' }))
-    expect(invalidatedKeys).toContainEqual(trpc.scene.get.queryKey())
+    expect(invalidatedKeys).toContainEqual(
+      trpc.scene.get.queryKey({ gameId: 'game_sse_1', id: 'sc_1' })
+    )
     // Dead query key ['workshop', gameId, workshop] must never be emitted
     expect(
       invalidatedKeys.some((k) => Array.isArray(k) && k[0] === 'workshop')
     ).toBe(false)
+  })
+
+  it('invalidates targeted asset query on mid-batch job.item.updated (state === succeeded)', () => {
+    const queryClient = new QueryClient()
+    const listQueryKey = trpc.jobs.list.queryKey({ scope: GAME_SCOPE })
+    const costQueryKey = trpc.jobs.costSummary.queryKey({ scope: GAME_SCOPE })
+
+    const anchorsJob = makeJob({
+      id: 'job_anchors_1',
+      kind: 'character.anchors',
+      state: 'running',
+      target: { workshop: 'character', assetId: 'hero_1' },
+      items: [
+        { key: 'N', label: 'N 背面', state: 'running', costUsd: 0, interactions: {}, cancellable: true },
+        { key: 'E', label: 'E 侧面', state: 'queued', costUsd: 0, interactions: {}, cancellable: true },
+      ],
+    })
+    queryClient.setQueryData(listQueryKey, [anchorsJob])
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.item.updated',
+        scope: GAME_SCOPE,
+        jobId: 'job_anchors_1',
+        costUsd: 0.04,
+        item: {
+          key: 'N',
+          label: 'N 背面',
+          state: 'succeeded',
+          costUsd: 0.04,
+          versionId: 'v_n_1',
+          interactions: {},
+          cancellable: true,
+        },
+        timestamp: '2026-12-11T10:06:00.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey)
+    expect(invalidatedKeys).toContainEqual(trpc.character.list.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(
+      trpc.character.get.queryKey({ gameId: 'game_sse_1', id: 'hero_1' })
+    )
   })
 
   it('invalidates modular.list and modular.get alongside other workshops when bundle.upscale finishes', () => {

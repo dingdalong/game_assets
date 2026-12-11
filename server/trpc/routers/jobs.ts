@@ -1,18 +1,8 @@
 import { z } from 'zod'
 import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
+import { jobScopeSchema } from '../../schemas/common.js'
 import { resolveTrpcJobScope } from '../gameContext.js'
-import { mapRouterError as mapJobEngineError } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
-
-const jobScopeSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('game'),
-    gameId: z.string().trim().min(1, '缺少 gameId'),
-  }),
-  z.object({
-    kind: z.literal('styles'),
-  }),
-])
 
 const jobIdSchema = z.string().trim().min(1, '缺少任务 ID').max(128)
 
@@ -35,46 +25,21 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
           limit: z.number().int().min(1).max(500).optional(),
         })
       )
-      .query(({ input }) => {
-        const scope = resolveScope(input.scope)
-        return engine.list(scope, {
+      .query(({ input }) =>
+        engine.list(resolveScope(input.scope), {
           includeHidden: input.includeHidden,
           limit: input.limit ?? 100,
           wire: true,
         })
-      }),
+      ),
 
     cancel: publicProcedure
-      .input(
-        z.object({
-          scope: jobScopeSchema,
-          jobId: jobIdSchema,
-        })
-      )
-      .mutation(({ input }) => {
-        const scope = resolveScope(input.scope)
-        try {
-          return engine.cancel(scope, input.jobId)
-        } catch (err) {
-          mapJobEngineError(err)
-        }
-      }),
+      .input(z.object({ scope: jobScopeSchema, jobId: jobIdSchema }))
+      .mutation(({ input }) => engine.cancel(resolveScope(input.scope), input.jobId)),
 
     retry: publicProcedure
-      .input(
-        z.object({
-          scope: jobScopeSchema,
-          jobId: jobIdSchema,
-        })
-      )
-      .mutation(async ({ input }) => {
-        const scope = resolveScope(input.scope)
-        try {
-          return await engine.retry(scope, input.jobId)
-        } catch (err) {
-          mapJobEngineError(err)
-        }
-      }),
+      .input(z.object({ scope: jobScopeSchema, jobId: jobIdSchema }))
+      .mutation(({ input }) => engine.retry(resolveScope(input.scope), input.jobId)),
 
     hide: publicProcedure
       .input(
@@ -84,25 +49,13 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
           hidden: z.boolean().default(true),
         })
       )
-      .mutation(({ input }) => {
-        const scope = resolveScope(input.scope)
-        try {
-          return engine.hide(scope, input.jobId, input.hidden)
-        } catch (err) {
-          mapJobEngineError(err)
-        }
-      }),
+      .mutation(({ input }) =>
+        engine.hide(resolveScope(input.scope), input.jobId, input.hidden)
+      ),
 
     costSummary: publicProcedure
-      .input(
-        z.object({
-          scope: jobScopeSchema,
-        })
-      )
-      .query(({ input }) => {
-        const scope = resolveScope(input.scope)
-        return engine.costSummary(scope)
-      }),
+      .input(z.object({ scope: jobScopeSchema }))
+      .query(({ input }) => engine.costSummary(resolveScope(input.scope))),
   })
 }
 

@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import {
   estimateImageUnitUsd,
   estimateSvgLayeringUnitUsd,
@@ -335,6 +334,8 @@ export async function buildUiKitExportFiles(params: {
   return [...baseFiles, ...extraFiles]
 }
 
+import { packFilesToZipBlob } from '@/lib/download'
+
 export async function exportUiKitZipBlob(params: {
   assets: UiAsset[]
   maxDim?: 256 | 512 | 1024
@@ -343,20 +344,10 @@ export async function exportUiKitZipBlob(params: {
   includeCssVariables?: boolean
 }): Promise<Blob> {
   const files = await buildUiKitExportFiles(params)
-  return packageSyncFilesToZipBlob(files)
+  return packFilesToZipBlob(files)
 }
 
-export async function packageSyncFilesToZipBlob(files: SyncExportFilePayload[]): Promise<Blob> {
-  const zip = new JSZip()
-  for (const f of files) {
-    if (f.encoding === 'base64') {
-      zip.file(f.relativePath, f.content, { base64: true })
-    } else {
-      zip.file(f.relativePath, f.content)
-    }
-  }
-  return zip.generateAsync({ type: 'blob' })
-}
+export const packageSyncFilesToZipBlob = packFilesToZipBlob
 
 export async function exportSingleCroppedPngBlob(
   asset: UiAsset,
@@ -426,22 +417,4 @@ export function buildSingleAssetUnityManifestJson(
   return `${JSON.stringify(manifest, null, 2)}\n`
 }
 
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
-}
-
-export function triggerUrlDownload(url: string, filename: string): void {
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-}
+export { triggerBlobDownload, triggerUrlDownload } from '@/lib/download'

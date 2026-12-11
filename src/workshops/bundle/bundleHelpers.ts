@@ -375,13 +375,4 @@ export function slugifyBundleName(raw: string | null | undefined, fallback = 'pi
   return cleaned || fallback
 }
 
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
+export { triggerBlobDownload } from '@/lib/download'

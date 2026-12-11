@@ -195,8 +195,8 @@ export function createGameProjectStore(
     const bodies = stores.modular.listBaseBodies()
     const parts = stores.modular.listEquipmentParts()
     const scenes = stores.scenes.list()
-    const props = stores.props.listProps()
-    const uiAssets = stores.ui.listUiAssets()
+    const props = stores.props.list()
+    const uiAssets = stores.ui.list()
 
     const previewUrl =
       characters.find((c) => c.previewUrl)?.previewUrl ||

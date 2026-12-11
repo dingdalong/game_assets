@@ -1,14 +1,13 @@
 import fs from 'node:fs'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import type { JobRecord, JobScope } from '../../../shared/jobs.js'
+import type { JobScope } from '../../../shared/jobs.js'
 import type {
   RelightMoodId,
   SceneAspectRatio,
   SceneAutoTileMode,
   SceneLayerRole,
   SceneReadabilityAudit,
-  SyncExportResult,
 } from '../../../shared/types.js'
 import {
   findDownstreamLineage,
@@ -16,13 +15,29 @@ import {
   type DownstreamLineageMatch,
 } from '../../assets/registry.js'
 import { getModelSettings } from '../../config.js'
+import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
 import {
-  jobEngine,
-  type JobEngine,
-  type JobKindDefinition,
-} from '../../jobs/jobEngine.js'
-import { sceneJobKinds, type SceneJobKinds } from '../../jobs/kinds/sceneJobs.js'
+  sceneAutotileInputSchema,
+  sceneDecomposeLayersInputSchema,
+  sceneExtractObjectsInputSchema,
+  sceneFixSeamInputSchema,
+  sceneJobKinds,
+  sceneMasterInputSchema,
+  sceneRelightInputSchema,
+  sceneResplitLayerInputSchema,
+  sceneTileInputSchema,
+  type SceneJobKinds,
+} from '../../jobs/kinds/sceneJobs.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  idSchema,
+  optionalUploadIdSchema,
+  propCategorySchema,
+  propRaritySchema,
+  sceneAspectRatioSchema,
+  sceneAutoTileModeSchema,
+  uploadIdSchema,
+} from '../../schemas/common.js'
 import { toDataUrl } from '../../services/geminiClient.js'
 import { evaluateSceneLayersAudit } from '../../services/sceneDirector.js'
 import {
@@ -45,40 +60,22 @@ import {
   type SceneView,
 } from '../../storage/sceneStore.js'
 import {
+  createGameJobProcedure,
+  createGameSyncExportProcedure,
+  createGameVersionProcedures,
+} from '../procedureFactories.js'
+import {
   consumeUploadedBuffer,
-  mapRouterError as mapSceneError,
-  resolveSyncExportFiles,
-  syncExportFileSchema,
+  formatLineageProtectionError,
 } from '../routerHelpers.js'
 import { gameProcedure, router, type GameTrpcContext } from '../trpc.js'
 
-const sceneIdSchema = z.string().trim().min(1, '缺少场景 ID。').max(64)
-const layerIdSchema = z.string().trim().min(1, '缺少图层 ID。').max(64)
-const objectIdSchema = z.string().trim().min(1, '缺少物件 ID。').max(64)
-const versionIdSchema = z.string().trim().min(1, '缺少版本 ID。').max(128)
-const uploadIdSchema = z.string().trim().min(1, '缺少上传文件 ID。').max(128)
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
+const sceneIdSchema = idSchema('场景 ID')
+const layerIdSchema = idSchema('图层 ID')
+const objectIdSchema = idSchema('物件 ID')
 
-const sceneAspectRatioSchema = z.enum(['16:9', '1:1'])
-const sceneAutoTileModeSchema = z.enum(['island_3x3', 'platform_3tile'])
-const tileRollAxisSchema = z.enum(['both', 'x', 'y'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
 const relightMoodSchema = z.enum(['off', 'golden', 'candle', 'moon'])
-const relightJobMoodSchema = z.enum(['pbr', 'off', 'golden', 'candle', 'moon'])
 const sceneLayerRoleSchema = z.enum(['ground_base', 'background', 'midground', 'foreground', 'prop'])
-const propCategorySchema = z.enum(['world_prop', 'inventory_icon', 'skill_icon', 'vfx_sheet'])
-const propRaritySchema = z.enum(['none', 'common', 'rare', 'epic', 'legendary'])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
 
 const relightSettingsPatchSchema = z.object({
   moodId: relightMoodSchema.optional(),
@@ -105,15 +102,6 @@ const sceneLayerUpdateSchema = z.object({
   inpaintHint: z.string().max(300).optional(),
   semanticColorHex: z.string().max(16).optional(),
 })
-
-function formatLineageProtectionError(downstream: DownstreamLineageMatch[]): string {
-  const names = downstream
-    .map((d) => `「${d.name}」`)
-    .slice(0, 3)
-    .join('、')
-  const suffix = downstream.length > 3 ? ` 等 ${downstream.length} 项` : ''
-  return `删除保护：该场景正被下游资产 ${names}${suffix} 引用，无法直接删除；请先移除相关引用，或确认强制删除。`
-}
 
 /**
  * Pure local `$0` recomposite + L-017 pixel overlap/alignment audit helper.
@@ -272,11 +260,6 @@ export interface SceneUploadAssetResult {
   uploadId?: string
 }
 
-export interface SceneJobStartResult {
-  jobId: string
-  job: JobRecord
-}
-
 export interface SceneRouterDeps {
   engine?: JobEngine
   kinds?: SceneJobKinds
@@ -321,33 +304,11 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
     return matches
   }
 
-  const startJob = async <TInput, TPrepared>(
-    kindDef: JobKindDefinition<TInput, TPrepared>,
-    gameId: string,
-    input: TInput
-  ): Promise<SceneJobStartResult> => {
-    try {
-      const job = await engine.start(kindDef, { kind: 'game', gameId }, input)
-      return { jobId: job.id, job: job as JobRecord }
-    } catch (err) {
-      mapSceneError(err)
-    }
-  }
-
   return router({
-    // --- Queries ---
-
-    list: gameProcedure.query(({ ctx }): SceneSummary[] => {
-      return ctx.stores.scenes.list()
-    }),
+    list: gameProcedure.query(({ ctx }): SceneSummary[] => ctx.stores.scenes.list()),
 
     get: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          recordLastOpened: z.boolean().optional(),
-        })
-      )
+      .input(z.object({ id: sceneIdSchema, recordLastOpened: z.boolean().optional() }))
       .query(({ ctx, input }): SceneDetailResponse => {
         let scene = ctx.stores.scenes.getView(input.id)
         if (!scene) {
@@ -370,14 +331,11 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         if (input.recordLastOpened !== false && ctx.game.lastOpenedSceneId !== scene.id) {
           updateGameProject(ctx.game.id, { lastOpenedSceneId: scene.id })
         }
-        const downstreamReferences = resolveSceneDownstream(ctx, scene)
         return {
           ...scene,
-          downstreamReferences,
+          downstreamReferences: resolveSceneDownstream(ctx, scene),
         }
       }),
-
-    // --- CRUD & Non-AI $0 Mutations ---
 
     create: gameProcedure
       .input(
@@ -395,44 +353,40 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): SceneView => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          let created = ctx.stores.scenes.create({
-            id: input.id,
-            name: input.name,
-            stylePackId: ctx.stylePack.id,
-            perspective: ctx.stylePack.techSpecs.perspective,
-            aspectRatio: input.aspectRatio,
-            sceneHeightHeroes: input.sceneHeightHeroes,
-            tileSpanUnits: input.tileSpanUnits,
-            masterPrompt: input.masterPrompt,
-            tilePrompt: input.tilePrompt,
-            relightMood: input.relightMood,
-            relightSettings: input.relightSettings
-              ? ({
-                  moodId: (input.relightSettings.moodId ??
-                    input.relightMood ??
-                    'off') as RelightMoodId,
-                  ...input.relightSettings,
-                } as SceneRelightSettings)
-              : undefined,
-          })
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        let created = ctx.stores.scenes.create({
+          id: input.id,
+          name: input.name,
+          stylePackId: ctx.stylePack.id,
+          perspective: ctx.stylePack.techSpecs.perspective,
+          aspectRatio: input.aspectRatio,
+          sceneHeightHeroes: input.sceneHeightHeroes,
+          tileSpanUnits: input.tileSpanUnits,
+          masterPrompt: input.masterPrompt,
+          tilePrompt: input.tilePrompt,
+          relightMood: input.relightMood,
+          relightSettings: input.relightSettings
+            ? ({
+                moodId: (input.relightSettings.moodId ??
+                  input.relightMood ??
+                  'off') as RelightMoodId,
+                ...input.relightSettings,
+              } as SceneRelightSettings)
+            : undefined,
+        })
 
-          if (input.initialMasterUploadId) {
-            const buf = consumeUploadedBuffer(scope, input.initialMasterUploadId, uploadOptions)
-            created = ctx.stores.scenes.saveMasterVersion(created.id, {
-              pngBuffer: buf,
-              aspectRatio: created.aspectRatio,
-              masterPrompt: created.masterPrompt,
-              label: '上传初始定调图',
-            }).view
-          }
-
-          updateGameProject(ctx.game.id, { lastOpenedSceneId: created.id })
-          return created
-        } catch (err) {
-          mapSceneError(err)
+        if (input.initialMasterUploadId) {
+          const buf = consumeUploadedBuffer(scope, input.initialMasterUploadId, uploadOptions)
+          created = ctx.stores.scenes.saveMasterVersion(created.id, {
+            pngBuffer: buf,
+            aspectRatio: created.aspectRatio,
+            masterPrompt: created.masterPrompt,
+            label: '上传初始定调图',
+          }).view
         }
+
+        updateGameProject(ctx.game.id, { lastOpenedSceneId: created.id })
+        return created
       }),
 
     update: gameProcedure
@@ -454,48 +408,34 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(async ({ ctx, input }): Promise<SceneView> => {
-        try {
-          const prev = ctx.stores.scenes.getView(input.id)
-          if (!prev) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `场景 "${input.id}" 不存在。`,
-            })
-          }
-          let updated = ctx.stores.scenes.update(input.id, {
-            ...(input.name !== undefined ? { name: input.name } : {}),
-            ...(input.aspectRatio !== undefined ? { aspectRatio: input.aspectRatio } : {}),
-            ...(input.sceneHeightHeroes !== undefined
-              ? { sceneHeightHeroes: input.sceneHeightHeroes }
-              : {}),
-            ...(input.tileSpanUnits !== undefined ? { tileSpanUnits: input.tileSpanUnits } : {}),
-            ...(input.masterPrompt !== undefined ? { masterPrompt: input.masterPrompt } : {}),
-            ...(input.tilePrompt !== undefined ? { tilePrompt: input.tilePrompt } : {}),
-            ...(input.activeAutoTileMode !== undefined
-              ? { activeAutoTileMode: input.activeAutoTileMode }
-              : {}),
-            ...(input.relightMood !== undefined ? { relightMood: input.relightMood } : {}),
-            ...(input.relightSettings !== undefined
-              ? { relightSettings: input.relightSettings }
-              : {}),
-            ...(input.hasPlaytested !== undefined ? { hasPlaytested: input.hasPlaytested } : {}),
-            ...(input.layers !== undefined
-              ? { layers: input.layers as SceneLayerUpdateInput[] }
-              : {}),
+        const prev = ctx.stores.scenes.getView(input.id)
+        if (!prev) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `场景 "${input.id}" 不存在。`,
           })
-
-          if (
-            input.recomputeOnLayerOrderChange !== false &&
-            Array.isArray(input.layers) &&
-            prev.layers.map((l) => l.id).join(',') !== updated.layers.map((l) => l.id).join(',')
-          ) {
-            const recomputed = await runLocalSceneAuditRecompute(ctx.stores.scenes, updated)
-            updated = recomputed.scene
-          }
-          return updated
-        } catch (err) {
-          mapSceneError(err)
         }
+        const {
+          gameId: _gameId,
+          id,
+          recomputeOnLayerOrderChange,
+          layers,
+          ...rest
+        } = input
+        let updated = ctx.stores.scenes.update(id, {
+          ...rest,
+          ...(layers !== undefined ? { layers: layers as SceneLayerUpdateInput[] } : {}),
+        })
+
+        if (
+          recomputeOnLayerOrderChange !== false &&
+          Array.isArray(layers) &&
+          prev.layers.map((l) => l.id).join(',') !== updated.layers.map((l) => l.id).join(',')
+        ) {
+          const recomputed = await runLocalSceneAuditRecompute(ctx.stores.scenes, updated)
+          updated = recomputed.scene
+        }
+        return updated
       }),
 
     rename: gameProcedure
@@ -505,21 +445,10 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
           name: z.string().trim().min(1, '场景名称不能为空。').max(120),
         })
       )
-      .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.rename(input.id, input.name)
-        } catch (err) {
-          mapSceneError(err)
-        }
-      }),
+      .mutation(({ ctx, input }): SceneView => ctx.stores.scenes.rename(input.id, input.name)),
 
     delete: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          force: z.boolean().optional(),
-        })
-      )
+      .input(z.object({ id: sceneIdSchema, force: z.boolean().optional() }))
       .mutation(({ ctx, input }): SceneDeleteResult => {
         const existing = ctx.stores.scenes.getView(input.id)
         if (!existing) {
@@ -532,7 +461,7 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         if (downstream.length > 0 && !input.force) {
           throw new TRPCError({
             code: 'CONFLICT',
-            message: formatLineageProtectionError(downstream),
+            message: formatLineageProtectionError('场景', downstream),
           })
         }
         ctx.stores.scenes.deleteScene(existing.id)
@@ -551,21 +480,17 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(async ({ ctx, input }): Promise<SceneRecomputeAuditResult> => {
-        try {
-          const scene = ctx.stores.scenes.getView(input.id)
-          if (!scene) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `场景 "${input.id}" 不存在。`,
-            })
-          }
-          return await runLocalSceneAuditRecompute(ctx.stores.scenes, scene, {
-            applyOpticalAnchoring: Boolean(input.applyOpticalAnchoring),
-            runVisionAudit: Boolean(input.runVisionAudit),
+        const scene = ctx.stores.scenes.getView(input.id)
+        if (!scene) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `场景 "${input.id}" 不存在。`,
           })
-        } catch (err) {
-          mapSceneError(err)
         }
+        return await runLocalSceneAuditRecompute(ctx.stores.scenes, scene, {
+          applyOpticalAnchoring: Boolean(input.applyOpticalAnchoring),
+          runVisionAudit: Boolean(input.runVisionAudit),
+        })
       }),
 
     promoteObjectToProp: gameProcedure
@@ -580,65 +505,61 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): ScenePromoteObjectResult => {
-        try {
-          const scene = ctx.stores.scenes.getView(input.id)
-          if (!scene) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `场景 "${input.id}" 不存在。`,
-            })
-          }
-          const target = scene.extractedObjects.find((o) => o.id === input.objectId)
-          if (!target) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `场景提取物件 "${input.objectId}" 不存在。`,
-            })
-          }
-          const imageRead = ctx.stores.scenes.readActiveFileBuffer(
-            scene.id,
-            sceneObjectSlot(target.id),
-            'image'
-          )
-          if (!imageRead) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: '场景物件图片文件缺失，无法升格为道具。',
-            })
-          }
-
-          const propName = input.name?.trim() || target.name
-          const objectSlot = sceneObjectSlot(target.id)
-          const prop = ctx.stores.props.create({
-            name: propName,
-            category: input.category ?? 'world_prop',
-            framing: 'transparent_emblem',
-            rarityHint: input.rarityHint ?? 'none',
-            worldHeightRatio: input.worldHeightRatio,
-            prompt: target.prompt || `从场景「${scene.name}」提取的世界摆件`,
-            paletteNote: `升格自场景「${scene.name}」(${scene.id})`,
-            stylePackId: ctx.stylePack.id,
-            perspective: ctx.stylePack.techSpecs.perspective,
-            isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
-            pngBuffer: imageRead.buffer,
-            imageLabel: `升格自场景「${scene.name}」物件「${target.name}」`,
-            lineage: [
-              {
-                ref: { kind: 'scene', id: scene.id, slot: objectSlot },
-                relation: 'promoted_from',
-                label: `升格自场景「${scene.name}」物件「${target.name}」`,
-              },
-            ],
+        const scene = ctx.stores.scenes.getView(input.id)
+        if (!scene) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `场景 "${input.id}" 不存在。`,
           })
-
-          const updatedScene = ctx.stores.scenes.markObjectPromotedToProp(scene.id, target.id, {
-            propId: prop.id,
-            propName: prop.name,
-          })
-          return { prop, scene: updatedScene }
-        } catch (err) {
-          mapSceneError(err)
         }
+        const target = scene.extractedObjects.find((o) => o.id === input.objectId)
+        if (!target) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `场景提取物件 "${input.objectId}" 不存在。`,
+          })
+        }
+        const imageRead = ctx.stores.scenes.readActiveFileBuffer(
+          scene.id,
+          sceneObjectSlot(target.id),
+          'image'
+        )
+        if (!imageRead) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: '场景物件图片文件缺失，无法升格为道具。',
+          })
+        }
+
+        const propName = input.name?.trim() || target.name
+        const objectSlot = sceneObjectSlot(target.id)
+        const prop = ctx.stores.props.create({
+          name: propName,
+          category: input.category ?? 'world_prop',
+          framing: 'transparent_emblem',
+          rarityHint: input.rarityHint ?? 'none',
+          worldHeightRatio: input.worldHeightRatio,
+          prompt: target.prompt || `从场景「${scene.name}」提取的世界摆件`,
+          paletteNote: `升格自场景「${scene.name}」(${scene.id})`,
+          stylePackId: ctx.stylePack.id,
+          perspective: ctx.stylePack.techSpecs.perspective,
+          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+          pngBuffer: imageRead.buffer,
+          imageLabel: `升格自场景「${scene.name}」物件「${target.name}」`,
+          lineage: [
+            {
+              ref: { kind: 'scene', id: scene.id, slot: objectSlot },
+              relation: 'promoted_from',
+              label: `升格自场景「${scene.name}」物件「${target.name}」`,
+            },
+          ],
+        })
+
+        const updatedScene = ctx.stores.scenes.markObjectPromotedToProp(scene.id, target.id, {
+          propId: prop.id,
+          propName: prop.name,
+        })
+        return { prop, scene: updatedScene }
       }),
 
     updateObject: gameProcedure
@@ -652,31 +573,15 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.updateExtractedObject(input.id, input.objectId, {
-            ...(input.name !== undefined ? { name: input.name } : {}),
-            ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
-            ...(input.placementMode !== undefined ? { placementMode: input.placementMode } : {}),
-          })
-        } catch (err) {
-          mapSceneError(err)
-        }
+        const { gameId: _gameId, id, objectId, ...patch } = input
+        return ctx.stores.scenes.updateExtractedObject(id, objectId, patch)
       }),
 
     deleteObject: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          objectId: objectIdSchema,
-        })
-      )
-      .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.deleteExtractedObject(input.id, input.objectId)
-        } catch (err) {
-          mapSceneError(err)
-        }
-      }),
+      .input(z.object({ id: sceneIdSchema, objectId: objectIdSchema }))
+      .mutation(({ ctx, input }): SceneView =>
+        ctx.stores.scenes.deleteExtractedObject(input.id, input.objectId)
+      ),
 
     uploadAsset: gameProcedure
       .input(
@@ -693,317 +598,120 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): SceneUploadAssetResult => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const existing = ctx.stores.scenes.getView(input.id)
-          if (!existing) {
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        const existing = ctx.stores.scenes.getView(input.id)
+        if (!existing) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `场景 "${input.id}" 不存在。`,
+          })
+        }
+
+        if (input.target === 'mask') {
+          const filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)
+          if (!fs.existsSync(filePath)) {
             throw new TRPCError({
               code: 'NOT_FOUND',
-              message: `场景 "${input.id}" 不存在。`,
+              message: `遮罩上传文件 "${input.uploadId}" 不存在或已过期，请重新上传。`,
             })
           }
+          return { scene: existing, versionId: null, uploadId: input.uploadId }
+        }
 
-          if (input.target === 'mask') {
-            const filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)
-            if (!fs.existsSync(filePath)) {
-              throw new TRPCError({
-                code: 'NOT_FOUND',
-                message: `遮罩上传文件 "${input.uploadId}" 不存在或已过期，请重新上传。`,
-              })
-            }
-            return { scene: existing, versionId: null, uploadId: input.uploadId }
-          }
+        const buffer = consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
 
-          const buffer = consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
-
-          if (input.target === 'master') {
-            const saved = ctx.stores.scenes.saveMasterVersion(existing.id, {
-              pngBuffer: buffer,
-              aspectRatio: (input.aspectRatio ?? existing.aspectRatio) as SceneAspectRatio,
-              masterPrompt: input.masterPrompt ?? existing.masterPrompt,
-              label: input.label || '本地上传场景定调图',
-            })
-            return { scene: saved.view, versionId: saved.version.id }
-          }
-
-          if (input.target === 'tile') {
-            let tileSeamMetrics = existing.tileSeamMetrics ?? null
-            try {
-              tileSeamMetrics = measureSeamlessTileScore(buffer)
-            } catch {
-              // Non-fatal if non-PNG format
-            }
-            const saved = ctx.stores.scenes.saveTileVersion(existing.id, {
-              pngBuffer: buffer,
-              tilePrompt: input.tilePrompt ?? existing.tilePrompt,
-              tileSeamMetrics,
-              label: input.label || '本地上传无缝地砖',
-            })
-            return { scene: saved.view, versionId: saved.version.id }
-          }
-
-          if (input.target === 'autotile') {
-            const mode: SceneAutoTileMode = input.autoTileMode ?? 'island_3x3'
-            const saved = ctx.stores.scenes.saveAutoTileVersion(existing.id, {
-              mode,
-              prompt: input.tilePrompt ?? existing.tilePrompt ?? '本地上传自动砖',
-              cols: 3,
-              rows: mode === 'platform_3tile' ? 1 : 3,
-              pngBuffer: buffer,
-              label: input.label || '本地上传自动砖',
-            })
-            return { scene: saved.view, versionId: saved.version.id }
-          }
-
-          // target === 'layer'
-          if (!input.layerId) {
-            throw new TRPCError({
-              code: 'BAD_REQUEST',
-              message: '上传替换单层图像时必须指定 layerId。',
-            })
-          }
-          const prevLayer = existing.layers.find((l) => l.id === input.layerId)
-          let transparentRatio = prevLayer?.transparentRatio ?? 0.5
-          try {
-            transparentRatio = measurePngAlphaStats(decodePngBuffer(buffer)).transparentRatio
-          } catch {
-            // Keep fallback ratio
-          }
-          const saved = ctx.stores.scenes.saveLayerVersion(existing.id, {
-            id: input.layerId,
-            index: prevLayer?.index ?? existing.layers.length,
-            label: prevLayer?.label ?? input.layerId,
-            role: prevLayer?.role ?? 'midground',
-            isOpaque: prevLayer?.isOpaque ?? false,
-            transparentRatio,
-            parallaxSpeed: prevLayer?.parallaxSpeed ?? 1,
-            inFrontOfCharacter: prevLayer?.inFrontOfCharacter ?? false,
+        if (input.target === 'master') {
+          const saved = ctx.stores.scenes.saveMasterVersion(existing.id, {
             pngBuffer: buffer,
-            labelVersion: input.label || `本地上传替换「${prevLayer?.label ?? input.layerId}」`,
+            aspectRatio: (input.aspectRatio ?? existing.aspectRatio) as SceneAspectRatio,
+            masterPrompt: input.masterPrompt ?? existing.masterPrompt,
+            label: input.label || '本地上传场景定调图',
           })
           return { scene: saved.view, versionId: saved.version.id }
-        } catch (err) {
-          mapSceneError(err)
         }
-      }),
 
-    // --- Version Operations (including 1-click atomic historical `layers` batch restore) ---
-
-    activateVersion: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          versionId: versionIdSchema,
-        })
-      )
-      .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.activateVersion(input.id, input.versionId)
-        } catch (err) {
-          mapSceneError(err)
-        }
-      }),
-
-    starVersion: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          versionId: versionIdSchema,
-          starred: z.boolean().optional(),
-        })
-      )
-      .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.starVersion(input.id, input.versionId, input.starred)
-        } catch (err) {
-          mapSceneError(err)
-        }
-      }),
-
-    deleteVersion: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          versionId: versionIdSchema,
-        })
-      )
-      .mutation(({ ctx, input }): SceneView => {
-        try {
-          return ctx.stores.scenes.deleteVersion(input.id, input.versionId)
-        } catch (err) {
-          mapSceneError(err)
-        }
-      }),
-
-    syncExport: gameProcedure
-      .input(
-        z.object({
-          id: sceneIdSchema,
-          targetDir: z.string().trim().min(1, '请先设置导出目标目录。').max(1024),
-          createSubfolder: z.boolean().default(true),
-          subfolderSlug: z.string().trim().max(64).optional(),
-          files: z.array(syncExportFileSchema).min(1, '没有可同步导出的文件。'),
-        })
-      )
-      .mutation(({ ctx, input }): SyncExportResult => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const resolvedFiles = resolveSyncExportFiles(scope, input.files, uploadOptions)
-          return ctx.stores.scenes.syncExport(input.id, {
-            targetDir: input.targetDir,
-            createSubfolder: input.createSubfolder,
-            subfolderSlug: input.subfolderSlug,
-            files: resolvedFiles,
+        if (input.target === 'tile') {
+          let tileSeamMetrics = existing.tileSeamMetrics ?? null
+          try {
+            tileSeamMetrics = measureSeamlessTileScore(buffer)
+          } catch {
+            // Non-fatal if non-PNG format
+          }
+          const saved = ctx.stores.scenes.saveTileVersion(existing.id, {
+            pngBuffer: buffer,
+            tilePrompt: input.tilePrompt ?? existing.tilePrompt,
+            tileSeamMetrics,
+            label: input.label || '本地上传无缝地砖',
           })
-        } catch (err) {
-          mapSceneError(err)
+          return { scene: saved.view, versionId: saved.version.id }
         }
-      }),
 
-    // --- 8 Background AI Job Triggers (all return `{ jobId, job }`) ---
+        if (input.target === 'autotile') {
+          const mode: SceneAutoTileMode = input.autoTileMode ?? 'island_3x3'
+          const saved = ctx.stores.scenes.saveAutoTileVersion(existing.id, {
+            mode,
+            prompt: input.tilePrompt ?? existing.tilePrompt ?? '本地上传自动砖',
+            cols: 3,
+            rows: mode === 'platform_3tile' ? 1 : 3,
+            pngBuffer: buffer,
+            label: input.label || '本地上传自动砖',
+          })
+          return { scene: saved.view, versionId: saved.version.id }
+        }
 
-    generateMaster: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          mode: z.enum(['generate', 'edit']).optional(),
-          prompt: z.string().max(2000).optional(),
-          editInstruction: z.string().max(1500).optional(),
-          aspectRatio: sceneAspectRatioSchema.optional(),
-          sceneHeightHeroes: z.number().min(2).max(16).optional(),
-          referenceUploadId: optionalUploadIdSchema,
-          maskUploadId: optionalUploadIdSchema,
-          markupUploadId: optionalUploadIdSchema,
-          baseVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
+        if (!input.layerId) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: '上传替换单层图像时必须指定 layerId。',
+          })
+        }
+        const prevLayer = existing.layers.find((l) => l.id === input.layerId)
+        let transparentRatio = prevLayer?.transparentRatio ?? 0.5
+        try {
+          transparentRatio = measurePngAlphaStats(decodePngBuffer(buffer)).transparentRatio
+        } catch {
+          // Keep fallback ratio
+        }
+        const saved = ctx.stores.scenes.saveLayerVersion(existing.id, {
+          id: input.layerId,
+          index: prevLayer?.index ?? existing.layers.length,
+          label: prevLayer?.label ?? input.layerId,
+          role: prevLayer?.role ?? 'midground',
+          isOpaque: prevLayer?.isOpaque ?? false,
+          transparentRatio,
+          parallaxSpeed: prevLayer?.parallaxSpeed ?? 1,
+          inFrontOfCharacter: prevLayer?.inFrontOfCharacter ?? false,
+          pngBuffer: buffer,
+          labelVersion: input.label || `本地上传替换「${prevLayer?.label ?? input.layerId}」`,
         })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.master, ctx.gameId, jobInput)
+        return { scene: saved.view, versionId: saved.version.id }
       }),
 
-    generateTile: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          prompt: z.string().max(1500).optional(),
-          matchMasterScene: z.boolean().optional(),
-          masterVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.tile, ctx.gameId, jobInput)
-      }),
+    ...createGameVersionProcedures({
+      idSchema: sceneIdSchema,
+      getStore: (ctx) => ctx.stores.scenes,
+    }),
 
-    fixSeam: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          axis: tileRollAxisSchema.optional(),
-          tileVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.fixSeam, ctx.gameId, jobInput)
-      }),
+    syncExport: createGameSyncExportProcedure({
+      extraFields: { id: sceneIdSchema },
+      uploadOptions,
+      execute: ({ ctx, input, resolvedFiles }) =>
+        ctx.stores.scenes.syncExport(input.id, {
+          targetDir: input.targetDir,
+          createSubfolder: input.createSubfolder,
+          subfolderSlug: input.subfolderSlug,
+          files: resolvedFiles,
+        }),
+    }),
 
-    generateAutotile: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          mode: sceneAutoTileModeSchema.default('island_3x3'),
-          prompt: z.string().max(1500).optional(),
-          matchMasterScene: z.boolean().optional(),
-          masterVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.autotile, ctx.gameId, jobInput)
-      }),
-
-    decomposeLayers: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          layerCount: z.union([z.literal('auto'), z.number().int().min(3).max(5)]).optional(),
-          skipPartSeg: z.boolean().optional(),
-          skipVisionAudit: z.boolean().optional(),
-          masterVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.decomposeLayers, ctx.gameId, jobInput)
-      }),
-
-    resplitLayer: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          layerId: layerIdSchema,
-          userInstruction: z.string().max(1000).optional(),
-          applyOpticalAnchoring: z.boolean().optional(),
-          runVisionAudit: z.boolean().optional(),
-          masterVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.resplitLayer, ctx.gameId, jobInput)
-      }),
-
-    relight: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          layerIds: z.array(layerIdSchema).max(16).optional(),
-          moodId: relightJobMoodSchema.optional(),
-          includeMaster: z.boolean().optional(),
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.relight, ctx.gameId, jobInput)
-      }),
-
-    extractObjects: gameProcedure
-      .input(
-        z.object({
-          sceneId: sceneIdSchema,
-          mode: z.enum(['single', 'batch']).optional(),
-          objectName: z.string().trim().max(120).optional(),
-          objectHint: z.string().trim().max(500).optional(),
-          objectNames: z.array(z.string().trim().min(1).max(120)).max(12).optional(),
-          markupUploadId: optionalUploadIdSchema,
-          placementMode: z.enum(['centered', 'placed']).optional(),
-          removeFromBackdrop: z.boolean().optional(),
-          updateSceneMaster: z.boolean().optional(),
-          masterVersionId: optionalVersionIdSchema,
-          imageSize: imageSizeSchema.optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }): Promise<SceneJobStartResult> => {
-        const { gameId: _gameId, ...jobInput } = input
-        return startJob(kinds.extractObjects, ctx.gameId, jobInput)
-      }),
+    generateMaster: createGameJobProcedure(engine, kinds.master, sceneMasterInputSchema),
+    generateTile: createGameJobProcedure(engine, kinds.tile, sceneTileInputSchema),
+    fixSeam: createGameJobProcedure(engine, kinds.fixSeam, sceneFixSeamInputSchema),
+    generateAutotile: createGameJobProcedure(engine, kinds.autotile, sceneAutotileInputSchema),
+    decomposeLayers: createGameJobProcedure(engine, kinds.decomposeLayers, sceneDecomposeLayersInputSchema),
+    resplitLayer: createGameJobProcedure(engine, kinds.resplitLayer, sceneResplitLayerInputSchema),
+    relight: createGameJobProcedure(engine, kinds.relight, sceneRelightInputSchema),
+    extractObjects: createGameJobProcedure(engine, kinds.extractObjects, sceneExtractObjectsInputSchema),
   })
 }
 

@@ -1,6 +1,6 @@
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import type { JobRecord, JobScope } from '../../../shared/jobs.js'
+import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import type {
   StudioWorkspaceConfig,
@@ -12,11 +12,7 @@ import type {
   StylePackRefInfo,
   StyleTechSpecs,
 } from '../../../shared/types.js'
-import {
-  jobEngine,
-  type JobEngine,
-  type JobKindDefinition,
-} from '../../jobs/jobEngine.js'
+import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
 import {
   registerStyleJobKinds,
   styleBenchmarkInputSchema,
@@ -26,6 +22,7 @@ import {
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
 import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import { idSchema, uploadIdSchema, versionIdSchema } from '../../schemas/common.js'
 import { defaultGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
   defaultStyleStore,
@@ -38,8 +35,9 @@ import {
 import { assertSafeTrpcId } from '../gameContext.js'
 import {
   consumeUploadedFile,
+  createJobStarter,
   isPlainObject,
-  mapRouterError as mapStyleError,
+  type JobStartResult,
 } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
 
@@ -49,17 +47,8 @@ function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
   return assertSafeTrpcId(rawId, label, 'style', 48)
 }
 
-function consumeUploadedStyleBuffer(
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): { buffer: Buffer; extension: string; mimeType: string } {
-  return consumeUploadedFile(STYLES_SCOPE, uploadId, uploadOptions)
-}
-
-const styleIdInputSchema = z.string().trim().min(1, '缺少风格包 ID。').max(128)
-const versionIdInputSchema = z.string().trim().min(1, '缺少版本 ID。').max(128)
-const uploadIdInputSchema = z.string().trim().min(1, '缺少上传文件 ID。').max(128)
-const refIdInputSchema = z.string().trim().min(1, '缺少参考图 ID。').max(64)
+const styleIdInputSchema = idSchema('风格包 ID', 128)
+const refIdInputSchema = idSchema('参考图 ID')
 
 const styleFusionSchema = z.custom<StyleFusionSpec>(
   (v) => isPlainObject(v),
@@ -85,11 +74,6 @@ const styleAuditSchema = z.custom<StyleBenchmarkQA>(
   (v) => isPlainObject(v),
   'lastAudit 必须是合法的审计报告对象'
 )
-
-export interface StyleJobStartResult {
-  jobId: string
-  job: JobRecord
-}
 
 export interface DeleteStylePackResult {
   ok: true
@@ -140,32 +124,15 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
     return view
   }
 
-  const startStyleJob = async <TInput, TPrepared>(
-    kindDef: JobKindDefinition<TInput, TPrepared>,
-    input: TInput
-  ): Promise<StyleJobStartResult> => {
-    try {
-      const job = await engine.start(kindDef, STYLES_SCOPE, input)
-      return { jobId: job.id, job: job as JobRecord }
-    } catch (err) {
-      mapStyleError(err)
-    }
-  }
+  const startJob = createJobStarter(engine)
 
   return router({
-    // --- Queries ---
-
     list: publicProcedure.query((): StylePackSummaryWithProgress[] =>
       styleStore.listStylePacks(findReferencingGames)
     ),
 
     get: publicProcedure
-      .input(
-        z.object({
-          id: styleIdInputSchema,
-          recordLastOpened: z.boolean().optional(),
-        })
-      )
+      .input(z.object({ id: styleIdInputSchema, recordLastOpened: z.boolean().optional() }))
       .query(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
         const view = loadViewOrThrow(safeId)
@@ -177,8 +144,6 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         }
         return view
       }),
-
-    // --- Synchronous CRUD & Inheritance Operations ---
 
     create: publicProcedure
       .input(
@@ -194,18 +159,11 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         })
       )
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeCustomId =
-            input.id !== undefined ? assertSafeStylePackId(input.id) : undefined
-          const created = styleStore.createStylePack({
-            ...input,
-            id: safeCustomId,
-          })
-          updateStudioConfig({ lastOpenedStylePackId: created.id })
-          return loadViewOrThrow(created.id)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeCustomId =
+          input.id !== undefined ? assertSafeStylePackId(input.id) : undefined
+        const created = styleStore.createStylePack({ ...input, id: safeCustomId })
+        updateStudioConfig({ lastOpenedStylePackId: created.id })
+        return loadViewOrThrow(created.id)
       }),
 
     update: publicProcedure
@@ -224,20 +182,15 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         })
       )
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          const { id: _omit, ...patch } = input
-          const referencedGames = findReferencingGames(safeId)
-          const updated = styleStore.updateStylePack(
-            safeId,
-            patch as StylePackPatch,
-            { referencedGames },
-            findReferencingGames
-          )
-          return loadViewOrThrow(updated.id)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeId = assertSafeStylePackId(input.id)
+        const { id: _omit, ...patch } = input
+        const updated = styleStore.updateStylePack(
+          safeId,
+          patch as StylePackPatch,
+          { referencedGames: findReferencingGames(safeId) },
+          findReferencingGames
+        )
+        return loadViewOrThrow(updated.id)
       }),
 
     derive: publicProcedure
@@ -249,17 +202,13 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         })
       )
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeParentId = assertSafeStylePackId(input.parentId, '父风格包 ID')
-          const derived = styleStore.deriveStylePack(safeParentId, {
-            name: input.name,
-            overrides: input.overrides,
-          })
-          updateStudioConfig({ lastOpenedStylePackId: derived.id })
-          return loadViewOrThrow(derived.id)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeParentId = assertSafeStylePackId(input.parentId, '父风格包 ID')
+        const derived = styleStore.deriveStylePack(safeParentId, {
+          name: input.name,
+          overrides: input.overrides,
+        })
+        updateStudioConfig({ lastOpenedStylePackId: derived.id })
+        return loadViewOrThrow(derived.id)
       }),
 
     clone: publicProcedure
@@ -270,209 +219,150 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         })
       )
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeSourceId = assertSafeStylePackId(input.sourceId, '源风格包 ID')
-          const cloned = styleStore.cloneStylePack(safeSourceId, { name: input.name })
-          updateStudioConfig({ lastOpenedStylePackId: cloned.id })
-          return loadViewOrThrow(cloned.id)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeSourceId = assertSafeStylePackId(input.sourceId, '源风格包 ID')
+        const cloned = styleStore.cloneStylePack(safeSourceId, { name: input.name })
+        updateStudioConfig({ lastOpenedStylePackId: cloned.id })
+        return loadViewOrThrow(cloned.id)
       }),
 
     detach: publicProcedure
       .input(z.object({ id: styleIdInputSchema }))
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          const detached = styleStore.detachStylePack(safeId, findReferencingGames)
-          return loadViewOrThrow(detached.id)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeId = assertSafeStylePackId(input.id)
+        const detached = styleStore.detachStylePack(safeId, findReferencingGames)
+        return loadViewOrThrow(detached.id)
       }),
 
     delete: publicProcedure
       .input(z.object({ id: styleIdInputSchema }))
       .mutation(({ input }): DeleteStylePackResult => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          const referencedGames = findReferencingGames(safeId)
-          const ok = styleStore.deleteStylePack(safeId, { referencedGames })
-          if (!ok) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `风格包 "${safeId}" 不存在。`,
-            })
-          }
-          const ws = getStudioConfig()
-          if (ws.lastOpenedStylePackId === safeId) {
-            updateStudioConfig({ lastOpenedStylePackId: null })
-          }
-          return { ok: true, deletedId: safeId }
-        } catch (err) {
-          mapStyleError(err)
+        const safeId = assertSafeStylePackId(input.id)
+        const ok = styleStore.deleteStylePack(safeId, {
+          referencedGames: findReferencingGames(safeId),
+        })
+        if (!ok) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `风格包 "${safeId}" 不存在。`,
+          })
         }
+        const ws = getStudioConfig()
+        if (ws.lastOpenedStylePackId === safeId) {
+          updateStudioConfig({ lastOpenedStylePackId: null })
+        }
+        return { ok: true, deletedId: safeId }
       }),
-
-    // --- Reference Image Management (`versionStore` `reference:<refId>`) ---
 
     uploadReference: publicProcedure
       .input(
         z.object({
           id: styleIdInputSchema,
-          uploadId: uploadIdInputSchema,
+          uploadId: uploadIdSchema,
           label: z.string().trim().max(120).optional(),
         })
       )
       .mutation(({ input }): UploadStyleReferenceResult => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          loadViewOrThrow(safeId)
-          const { buffer, extension, mimeType } = consumeUploadedStyleBuffer(
-            input.uploadId,
-            uploadOptions
-          )
-          return styleStore.addReferenceImage(
-            safeId,
-            {
-              buffer,
-              extension,
-              mimeType,
-              label: input.label,
-            },
-            findReferencingGames
-          )
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeId = assertSafeStylePackId(input.id)
+        loadViewOrThrow(safeId)
+        const { buffer, extension, mimeType } = consumeUploadedFile(
+          STYLES_SCOPE,
+          input.uploadId,
+          uploadOptions
+        )
+        return styleStore.addReferenceImage(
+          safeId,
+          { buffer, extension, mimeType, label: input.label },
+          findReferencingGames
+        )
       }),
 
     removeReference: publicProcedure
-      .input(
-        z.object({
-          id: styleIdInputSchema,
-          refId: refIdInputSchema,
-        })
-      )
+      .input(z.object({ id: styleIdInputSchema, refId: refIdInputSchema }))
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          return styleStore.removeReferenceImage(safeId, input.refId, findReferencingGames)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        const safeId = assertSafeStylePackId(input.id)
+        return styleStore.removeReferenceImage(safeId, input.refId, findReferencingGames)
       }),
-
-    // --- Step 3 Lock / Unlock ---
 
     lock: publicProcedure
-      .input(
-        z.object({
-          id: styleIdInputSchema,
-          locked: z.boolean().default(true),
-        })
-      )
+      .input(z.object({ id: styleIdInputSchema, locked: z.boolean().default(true) }))
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          const current = loadViewOrThrow(safeId)
-          if (input.locked) {
-            assertStepReady(STYLE_STEPS, current.progress, 'lock')
-          }
-          const referencedGames = findReferencingGames(safeId)
-          const updated = styleStore.updateStylePack(
-            safeId,
-            { status: input.locked ? 'locked' : 'draft' },
-            { referencedGames },
-            findReferencingGames
-          )
-          return loadViewOrThrow(updated.id)
-        } catch (err) {
-          mapStyleError(err)
+        const safeId = assertSafeStylePackId(input.id)
+        const current = loadViewOrThrow(safeId)
+        if (input.locked) {
+          assertStepReady(STYLE_STEPS, current.progress, 'lock')
         }
+        const updated = styleStore.updateStylePack(
+          safeId,
+          { status: input.locked ? 'locked' : 'draft' },
+          { referencedGames: findReferencingGames(safeId) },
+          findReferencingGames
+        )
+        return loadViewOrThrow(updated.id)
       }),
 
-    // --- Version Store Management (`benchmark:<slot>`) ---
-
     activateVersion: publicProcedure
-      .input(
-        z.object({
-          id: styleIdInputSchema,
-          versionId: versionIdInputSchema,
-        })
-      )
+      .input(z.object({ id: styleIdInputSchema, versionId: versionIdSchema }))
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          return styleStore.activateVersion(safeId, input.versionId, findReferencingGames)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        return styleStore.activateVersion(
+          assertSafeStylePackId(input.id),
+          input.versionId,
+          findReferencingGames
+        )
       }),
 
     starVersion: publicProcedure
       .input(
         z.object({
           id: styleIdInputSchema,
-          versionId: versionIdInputSchema,
+          versionId: versionIdSchema,
           starred: z.boolean().optional(),
         })
       )
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          return styleStore.starVersion(
-            safeId,
-            input.versionId,
-            input.starred,
-            findReferencingGames
-          )
-        } catch (err) {
-          mapStyleError(err)
-        }
+        return styleStore.starVersion(
+          assertSafeStylePackId(input.id),
+          input.versionId,
+          input.starred,
+          findReferencingGames
+        )
       }),
 
     deleteVersion: publicProcedure
-      .input(
-        z.object({
-          id: styleIdInputSchema,
-          versionId: versionIdInputSchema,
-        })
-      )
+      .input(z.object({ id: styleIdInputSchema, versionId: versionIdSchema }))
       .mutation(({ input }): StylePackView => {
-        try {
-          const safeId = assertSafeStylePackId(input.id)
-          return styleStore.deleteVersion(safeId, input.versionId, findReferencingGames)
-        } catch (err) {
-          mapStyleError(err)
-        }
+        return styleStore.deleteVersion(
+          assertSafeStylePackId(input.id),
+          input.versionId,
+          findReferencingGames
+        )
       }),
-
-    // --- Background Job Triggers (all return `{ jobId, job }`, persisted under `styles/_jobs/`) ---
 
     extract: publicProcedure
       .input(styleExtractInputSchema)
-      .mutation(({ input }): Promise<StyleJobStartResult> => {
+      .mutation(({ input }): Promise<JobStartResult> => {
         const normalized =
           input.stylePackId !== undefined
             ? { ...input, stylePackId: assertSafeStylePackId(input.stylePackId) }
             : input
-        return startStyleJob(kinds.extract, normalized)
+        return startJob(kinds.extract, STYLES_SCOPE, normalized)
       }),
 
     refine: publicProcedure
       .input(styleRefineInputSchema)
-      .mutation(({ input }): Promise<StyleJobStartResult> => {
-        const safeId = assertSafeStylePackId(input.stylePackId)
-        return startStyleJob(kinds.refine, { ...input, stylePackId: safeId })
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.refine, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
       }),
 
     runBenchmark: publicProcedure
       .input(styleBenchmarkInputSchema)
-      .mutation(({ input }): Promise<StyleJobStartResult> => {
-        const safeId = assertSafeStylePackId(input.stylePackId)
-        return startStyleJob(kinds.benchmark, { ...input, stylePackId: safeId })
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.benchmark, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
       }),
   })
 }

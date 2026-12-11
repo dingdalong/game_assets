@@ -15,6 +15,7 @@
  */
 
 import type { RelightMoodId } from '@shared/types'
+import { compileWebGLShader } from './webglUtils'
 
 export interface RelightMoodPreset {
   id: RelightMoodId
@@ -450,16 +451,7 @@ void main() {
 `
 
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
-  const sh = gl.createShader(type)
-  if (!sh) throw new Error('WebGL2 createShader failed')
-  gl.shaderSource(sh, src)
-  gl.compileShader(sh)
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(sh) || 'unknown'
-    gl.deleteShader(sh)
-    throw new Error(`WebGL2 shader compile failed: ${info}`)
-  }
-  return sh
+  return compileWebGLShader(gl, type, src, 'WebGL2')
 }
 
 function createTexture(gl: WebGL2RenderingContext): WebGLTexture {

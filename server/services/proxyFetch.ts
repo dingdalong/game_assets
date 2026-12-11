@@ -3,6 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { Readable } from 'node:stream'
 import type { NetworkProxyStatus, ProxySource } from '../../shared/types.js'
+import { createAbortError } from '../jobs/jobContext.js'
 
 const MACOS_PROXY_CACHE_TTL_MS = 10_000
 export const DEFAULT_CONNECT_TIMEOUT_MS = 8_000
@@ -244,21 +245,6 @@ function collectRequestHeaders(
   }
   out.connection = 'close'
   return out
-}
-
-function createAbortError(signal?: AbortSignal | null): Error {
-  const reason = signal?.reason
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason
-    const err = new Error(reason.message || 'The operation was aborted')
-    err.name = 'AbortError'
-    ;(err as { cause?: unknown }).cause = reason
-    return err
-  }
-  const msg = typeof reason === 'string' && reason.trim() ? reason : 'The operation was aborted'
-  const abortErr = new Error(msg)
-  abortErr.name = 'AbortError'
-  return abortErr
 }
 
 function destroySocketSafely(socket?: import('node:net').Socket | null): void {

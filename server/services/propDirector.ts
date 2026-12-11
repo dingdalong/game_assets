@@ -44,6 +44,7 @@ import {
   callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  getInteractionId,
   parseDataUrl,
   toDataUrl,
   toUserInput,
@@ -56,11 +57,6 @@ import {
 } from './promptBlocks.js'
 import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
 import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
-
-function getInteractionId(interaction: unknown): string {
-  const id = (interaction as { id?: unknown } | null)?.id
-  return typeof id === 'string' ? id : ''
-}
 
 function buildFreePropStyleBlock(
   style: PixelArtStyle,

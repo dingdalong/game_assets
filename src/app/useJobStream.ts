@@ -27,12 +27,108 @@ export interface HandleJobStreamEventParams {
   onNavigate?: (href: string) => void
 }
 
+type GameWorkshopKey = 'character' | 'modular' | 'scene' | 'prop' | 'ui'
+
+/** Declarative 1-row-per-workshop invalidation map supporting per-`assetId` targeted invalidation. */
+const GAME_WORKSHOP_QUERY_KEYS: Record<
+  GameWorkshopKey,
+  (gameId: string, assetId?: string) => ReadonlyArray<readonly unknown[]>
+> = {
+  character: (gameId, id) => [
+    trpc.character.list.queryKey({ gameId }),
+    id ? trpc.character.get.queryKey({ gameId, id }) : trpc.character.get.queryKey(),
+  ],
+  modular: (gameId, id) => [
+    trpc.modular.overview.queryKey({ gameId }),
+    trpc.modular.list.queryKey({ gameId }),
+    id ? trpc.modular.get.queryKey({ gameId, id }) : trpc.modular.get.queryKey(),
+  ],
+  scene: (gameId, id) => [
+    trpc.scene.list.queryKey({ gameId }),
+    id ? trpc.scene.get.queryKey({ gameId, id }) : trpc.scene.get.queryKey(),
+  ],
+  prop: (gameId, id) => [
+    trpc.prop.list.queryKey({ gameId }),
+    id ? trpc.prop.get.queryKey({ gameId, id }) : trpc.prop.get.queryKey(),
+  ],
+  ui: (gameId, id) => [
+    trpc.ui.list.queryKey({ gameId }),
+    id ? trpc.ui.get.queryKey({ gameId, id }) : trpc.ui.get.queryKey(),
+  ],
+}
+
+const GAME_WORKSHOPS: readonly GameWorkshopKey[] = ['character', 'modular', 'scene', 'prop', 'ui']
+
+function resolveJobWorkshop(job: JobRecord): GameWorkshopKey | 'style' | 'bundle' | null {
+  const targetWs = job.target?.workshop
+  if (targetWs === 'style' || job.kind.startsWith('style.')) return 'style'
+  if (targetWs === 'bundle' || job.kind.startsWith('bundle.')) return 'bundle'
+  for (const ws of GAME_WORKSHOPS) {
+    if (targetWs === ws || job.kind.startsWith(`${ws}.`)) return ws
+  }
+  return null
+}
+
+function resolveJobAssetId(job: JobRecord): string | undefined {
+  if (job.target?.assetId) return job.target.assetId
+  const input = job.input as Record<string, unknown> | undefined
+  if (!input) return undefined
+  for (const key of ['characterId', 'sceneId', 'propId', 'uiId', 'stylePackId', 'bodyId', 'partId', 'compositeId']) {
+    const val = input[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  return undefined
+}
+
+function invalidateQueriesForJob(
+  queryClient: QueryClient,
+  scope: JobScope,
+  job: JobRecord,
+  isFinal: boolean
+): void {
+  const workshop = resolveJobWorkshop(job)
+  const assetId = resolveJobAssetId(job)
+
+  if (isFinal) {
+    void queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() })
+  }
+
+  if (scope.kind === 'styles' || workshop === 'style') {
+    void queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
+    void queryClient.invalidateQueries({
+      queryKey: assetId ? trpc.styles.get.queryKey({ id: assetId }) : trpc.styles.get.queryKey(),
+    })
+    return
+  }
+
+  const gameId = scope.gameId
+  if (isFinal) {
+    void queryClient.invalidateQueries({ queryKey: trpc.games.get.queryKey({ id: gameId }) })
+    void queryClient.invalidateQueries({ queryKey: trpc.bundle.manifest.queryKey({ gameId }) })
+  }
+
+  if (job.kind === 'bundle.upscale') {
+    for (const ws of GAME_WORKSHOPS) {
+      for (const queryKey of GAME_WORKSHOP_QUERY_KEYS[ws](gameId)) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
+    }
+    return
+  }
+
+  if (workshop && workshop !== 'bundle') {
+    for (const queryKey of GAME_WORKSHOP_QUERY_KEYS[workshop](gameId, assetId)) {
+      void queryClient.invalidateQueries({ queryKey })
+    }
+  }
+}
+
 /**
  * Apply one parsed SSE `JobEvent` to React Query caches:
  * - Cancels any slower in-flight initial HTTP `jobs.list` / `costSummary` requests before
  *   writing fresher SSE state so stale responses cannot overwrite live updates.
- * - Invalidates affected workshop queries + `bundle.manifest` (and `modular.list`/`modular.get`
- *   on `bundle.upscale`) when a job reaches a terminal state.
+ * - Single source of truth for React Query invalidation on BOTH `job.item.updated (succeeded)`
+ *   and `job.finished`, using per-`assetId` targeted keys from `GAME_WORKSHOP_QUERY_KEYS`.
  */
 export function handleJobStreamEvent({
   queryClient,
@@ -62,105 +158,18 @@ export function handleJobStreamEvent({
     queryClient.setQueryData<JobCostSummary>(costQueryKey, nextState.costSummary)
   }
 
+  if (event.type === 'job.item.updated' && event.item.state === 'succeeded') {
+    const owner = nextState?.jobs.find((j) => j.id === event.jobId)
+    if (owner) {
+      invalidateQueriesForJob(queryClient, scope, owner, false)
+    }
+    return
+  }
+
   if (event.type !== 'job.finished') return
 
   const job = event.job
-  void queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() })
-  if (scope.kind === 'styles' || job.target?.workshop === 'style' || job.kind.startsWith('style.')) {
-    void queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
-    if (job.target?.assetId) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.styles.get.queryKey({ id: job.target.assetId }),
-      })
-    } else {
-      void queryClient.invalidateQueries({ queryKey: trpc.styles.get.queryKey() })
-    }
-  } else {
-    void queryClient.invalidateQueries({
-      queryKey: trpc.games.get.queryKey({ id: scope.gameId }),
-    })
-    void queryClient.invalidateQueries({
-      queryKey: trpc.bundle.manifest.queryKey({ gameId: scope.gameId }),
-    })
-    if (job.target?.workshop === 'character' || job.kind.startsWith('character.')) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.character.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.character.get.queryKey(),
-      })
-    }
-    if (job.target?.workshop === 'modular' || job.kind.startsWith('modular.')) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.overview.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.get.queryKey(),
-      })
-    }
-    if (job.target?.workshop === 'scene' || job.kind.startsWith('scene.')) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.scene.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.scene.get.queryKey(),
-      })
-    }
-    if (job.target?.workshop === 'prop' || job.kind.startsWith('prop.')) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.prop.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.prop.get.queryKey(),
-      })
-    }
-    if (job.target?.workshop === 'ui' || job.kind.startsWith('ui.')) {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.ui.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.ui.get.queryKey(),
-      })
-    }
-    if (job.kind === 'bundle.upscale') {
-      void queryClient.invalidateQueries({
-        queryKey: trpc.character.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.character.get.queryKey(),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.overview.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.modular.get.queryKey(),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.scene.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.scene.get.queryKey(),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.prop.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.prop.get.queryKey(),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.ui.list.queryKey({ gameId: scope.gameId }),
-      })
-      void queryClient.invalidateQueries({
-        queryKey: trpc.ui.get.queryKey(),
-      })
-    }
-  }
+  invalidateQueriesForJob(queryClient, scope, job, true)
 
   // Notify via Sonner once per job completion event
   const toastKey = `${job.id}:${job.state}:${job.finishedAt ?? job.updatedAt}`
@@ -262,7 +271,7 @@ export interface UseJobStreamResult {
 /**
  * Subscribe to the scoped SSE job stream (`/api/jobs/stream?...`), fold every event into
  * React Query's `jobs.list` and `jobs.costSummary` caches via `reduceJobStreamEvent`,
- * invalidate relevant queries on terminal states, and notify via Sonner toast.
+ * invalidate relevant queries on item/job completions, and notify via Sonner toast.
  *
  * Strictly closes the underlying `EventSource` on unmount so React `<StrictMode>` double-mounts
  * never leak connections or double-toast.

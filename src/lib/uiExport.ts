@@ -8,6 +8,7 @@
  */
 
 import type { NineSliceMargins, SyncExportFilePayload, UiAsset } from '@shared/types'
+import { loadHtmlImage, stripDataUrlPrefix } from './download'
 import { computeTightAlphaBounds } from './iconExport'
 
 export type UiButtonState = 'normal' | 'hover' | 'pressed' | 'disabled'
@@ -117,16 +118,6 @@ interface CachedCroppedUi {
 
 const MAX_UI_CACHE = 32
 const croppedUiCache = new Map<string, Promise<CachedCroppedUi>>()
-
-function loadHtmlImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('加载 UI 图片失败'))
-    img.src = src
-  })
-}
 
 /**
  * Tightly crop transparent outer padding of a generated UI PNG ONCE and cache the resulting
@@ -307,11 +298,6 @@ export function drawNineSliceOnCanvas(
   if (dmw > 0 && dmh > 0) {
     ctx.drawImage(src, pm.left, pm.top, smw, smh, dl, dt, dmw, dmh)
   }
-}
-
-function stripDataUrlPrefix(dataUrl: string): string {
-  const idx = dataUrl.indexOf(',')
-  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl
 }
 
 /**

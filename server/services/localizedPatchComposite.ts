@@ -15,6 +15,7 @@
  */
 
 import { PNG } from 'pngjs'
+import { clampU8 } from '../../shared/pixelCore.js'
 import { decodePngBuffer, resizePngToMatch } from './sceneLayerMetrics.js'
 
 export interface LocalizedPatchOptions {
@@ -44,12 +45,6 @@ export interface LocalizedPatchResult {
   untouchedMeanDiff: number
   /** Per-channel RGB exposure gain applied to the edited patch before compositing. */
   borderGainApplied: [number, number, number]
-}
-
-function clampU8(v: number): number {
-  if (v <= 0) return 0
-  if (v >= 255) return 255
-  return Math.round(v)
 }
 
 /**

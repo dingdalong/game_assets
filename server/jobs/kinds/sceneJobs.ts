@@ -17,12 +17,10 @@
  * layers via `narrowToItems` (Bug #2).
  */
 
-import fs from 'node:fs'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, SCENE_STEPS } from '../../../shared/pipelines.js'
 import {
-  normalizeStyleCapabilities,
   stylePackToLegacyCharacterStyle,
   type GameProject,
   type GeminiImageSize,
@@ -35,7 +33,18 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { estimateImageCostUsd, resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  idSchema,
+  imageSizeSchema,
+  modelSettingsOverrideSchema,
+  optionalUploadIdSchema,
+  optionalVersionIdSchema,
+  relightMoodInputSchema,
+  sceneAspectRatioSchema,
+  sceneAutoTileModeSchema,
+  tileRollAxisSchema,
+} from '../../schemas/common.js'
 import {
   formatGeminiError,
   isGeminiQuotaOrCapacityError,
@@ -75,11 +84,7 @@ import {
 } from '../../services/sceneLayerMetrics.js'
 import type { StylePackGenerationContext } from '../../services/spriteGenerator.js'
 import { compactReferencePngBase64 } from '../../services/templateRenderer.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-} from '../../storage/gameProjectStore.js'
+import { decodeDataUrl as dataUrlToBuffer } from '../../storage/fsUtils.js'
 import {
   SCENE_MASTER_SLOT,
   SCENE_RELIGHT_MASTER_LAYER_ID,
@@ -91,29 +96,19 @@ import {
   type SceneStore,
   type SceneView,
 } from '../../storage/sceneStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
+import {
+  assertUploadExists,
+  isResumedInteraction,
+  readUploadAsDataUrl,
+  readVersionOrActiveImageDataUrl,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
-const sceneIdSchema = z.string().trim().min(1, '缺少场景 ID。').max(64)
-const layerIdSchema = z.string().trim().min(1, '缺少目标图层 ID。').max(64)
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const sceneAspectRatioSchema = z.enum(['16:9', '1:1'])
-const sceneAutoTileModeSchema = z.enum(['island_3x3', 'platform_3tile'])
-const tileRollAxisSchema = z.enum(['both', 'x', 'y'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
-const relightMoodInputSchema = z.enum(['pbr', 'off', 'golden', 'candle', 'moon'])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
+const sceneIdSchema = idSchema('场景 ID')
+const layerIdSchema = idSchema('目标图层 ID')
 
 /** Canonical 6 observable stage keys for `scene.decomposeLayers` */
 export const SCENE_DECOMPOSE_STAGE_ITEMS = [
@@ -173,39 +168,18 @@ const DEFAULT_SERVICES: SceneJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedSceneJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl =
-    readStyleAnchorDataUrl(stylePack.id, 'scene_tile') ??
-    readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-  const stores = getGameScopedStores(game.id)
+  const base = resolveBaseGameJobContext(gameId, { preferredAnchorSlot: 'scene_tile' })
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    sceneStore: stores.scenes,
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    sceneStore: base.stores.scenes,
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('场景任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, '场景任务')
 
 function requireSceneView(sceneStore: SceneStore, sceneId: string): SceneView {
   const view = sceneStore.getView(sceneId)
@@ -215,45 +189,6 @@ function requireSceneView(sceneStore: SceneStore, sceneId: string): SceneView {
   return view
 }
 
-function dataUrlToBuffer(dataUrl: string): Buffer {
-  return Buffer.from(parseDataUrl(dataUrl).data, 'base64')
-}
-
-function inferImageMimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase()
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  return 'image/png'
-}
-
-function assertUploadExists(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions: UploadStorageOptions | undefined,
-  label: string
-): void {
-  if (!uploadId) return
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到${label}上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-}
-
-function readUploadAsDataUrl(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions?: UploadStorageOptions
-): string | null {
-  if (!uploadId) return null
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buf = fs.readFileSync(filePath)
-  return toDataUrl(buf.toString('base64'), inferImageMimeFromPath(filePath))
-}
-
 function readSceneVersionImageDataUrl(
   sceneStore: SceneStore,
   sceneId: string,
@@ -261,37 +196,7 @@ function readSceneVersionImageDataUrl(
   fallbackSlot: Parameters<SceneStore['readActiveFileBuffer']>[1],
   fileKey = 'image'
 ): { dataUrl: string; buffer: Buffer; versionId: string } | null {
-  if (versionId) {
-    const vStore = sceneStore.getVersionStore(sceneId)
-    const entry = vStore?.get(versionId)
-    if (entry) {
-      const rel = entry.files[fileKey] || entry.files.image || Object.values(entry.files)[0]
-      if (rel) {
-        const read = sceneStore.resolveVersionFileBuffer(sceneId, entry.id, rel)
-        if (read) {
-          return {
-            versionId: entry.id,
-            buffer: read.buffer,
-            dataUrl: toDataUrl(read.buffer.toString('base64'), read.mimeType),
-          }
-        }
-      }
-    }
-  }
-  const active = sceneStore.readActiveFileBuffer(sceneId, fallbackSlot, fileKey)
-  if (!active) return null
-  return {
-    versionId: active.versionId,
-    buffer: active.buffer,
-    dataUrl: toDataUrl(active.buffer.toString('base64'), active.mimeType),
-  }
-}
-
-function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
+  return readVersionOrActiveImageDataUrl(sceneStore, sceneId, versionId, fallbackSlot, { fileKey })
 }
 
 function buildPlanLayersFromScene(scene: SceneView): SceneLayerPlanItem[] {
@@ -362,6 +267,93 @@ function aggregateRelightAudits(
 // Factory for All 8 Scene Job Kinds
 // ============================================================================
 
+export const sceneMasterInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  mode: z.enum(['generate', 'edit']).optional(),
+  prompt: z.string().max(2000).optional(),
+  editInstruction: z.string().max(1500).optional(),
+  aspectRatio: sceneAspectRatioSchema.optional(),
+  sceneHeightHeroes: z.number().min(2).max(16).optional(),
+  referenceUploadId: optionalUploadIdSchema,
+  maskUploadId: optionalUploadIdSchema,
+  markupUploadId: optionalUploadIdSchema,
+  baseVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneTileInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  prompt: z.string().max(1500).optional(),
+  matchMasterScene: z.boolean().optional(),
+  masterVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneFixSeamInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  axis: tileRollAxisSchema.optional(),
+  tileVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneAutotileInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  mode: sceneAutoTileModeSchema.default('island_3x3'),
+  prompt: z.string().max(1500).optional(),
+  matchMasterScene: z.boolean().optional(),
+  masterVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneDecomposeLayersInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  layerCount: z.union([z.literal('auto'), z.number().int().min(3).max(5)]).optional(),
+  skipPartSeg: z.boolean().optional(),
+  skipVisionAudit: z.boolean().optional(),
+  masterVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneResplitLayerInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  layerId: layerIdSchema,
+  userInstruction: z.string().max(1000).optional(),
+  applyOpticalAnchoring: z.boolean().optional(),
+  runVisionAudit: z.boolean().optional(),
+  masterVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneRelightInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  layerIds: z.array(layerIdSchema).max(16).optional(),
+  moodId: relightMoodInputSchema.optional(),
+  includeMaster: z.boolean().optional(),
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const sceneExtractObjectsInputSchema = z.object({
+  sceneId: sceneIdSchema,
+  mode: z.enum(['single', 'batch']).optional(),
+  objectName: z.string().trim().max(120).optional(),
+  objectHint: z.string().trim().max(500).optional(),
+  objectNames: z.array(z.string().trim().min(1).max(120)).max(12).optional(),
+  markupUploadId: optionalUploadIdSchema,
+  placementMode: z.enum(['centered', 'placed']).optional(),
+  removeFromBackdrop: z.boolean().optional(),
+  updateSceneMaster: z.boolean().optional(),
+  masterVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
 export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
   const uploadOptions = deps.uploadOptions
@@ -370,21 +362,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. scene.master (lock: `scene:<id>`)
   // --------------------------------------------------------------------------
-  const masterInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    mode: z.enum(['generate', 'edit']).optional(),
-    prompt: z.string().max(2000).optional(),
-    editInstruction: z.string().max(1500).optional(),
-    aspectRatio: sceneAspectRatioSchema.optional(),
-    sceneHeightHeroes: z.number().min(2).max(16).optional(),
-    referenceUploadId: optionalUploadIdSchema,
-    maskUploadId: optionalUploadIdSchema,
-    markupUploadId: optionalUploadIdSchema,
-    baseVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface MasterPrepared {
     sceneId: string
     mode: 'generate' | 'edit'
@@ -400,10 +377,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const masterJob = defineJobKind<z.infer<typeof masterInputSchema>, MasterPrepared>({
+  const masterJob = defineJobKind<z.infer<typeof sceneMasterInputSchema>, MasterPrepared>({
     kind: 'scene.master',
     step: 'master',
-    input: masterInputSchema,
+    input: sceneMasterInputSchema,
     locks: (input) => [`scene:${input.sceneId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -576,15 +553,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. scene.tile (lock: `scene:<id>/tile`)
   // --------------------------------------------------------------------------
-  const tileInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    prompt: z.string().max(1500).optional(),
-    matchMasterScene: z.boolean().optional(),
-    masterVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface TilePrepared {
     sceneId: string
     prompt: string
@@ -594,10 +562,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const tileJob = defineJobKind<z.infer<typeof tileInputSchema>, TilePrepared>({
+  const tileJob = defineJobKind<z.infer<typeof sceneTileInputSchema>, TilePrepared>({
     kind: 'scene.tile',
     step: 'master',
-    input: tileInputSchema,
+    input: sceneTileInputSchema,
     locks: (input) => [`scene:${input.sceneId}/tile`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -682,14 +650,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 3. scene.fixSeam (lock: `scene:<id>/tile`)
   // --------------------------------------------------------------------------
-  const fixSeamInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    axis: tileRollAxisSchema.optional(),
-    tileVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface FixSeamPrepared {
     sceneId: string
     axis: TileRollAxis
@@ -698,10 +658,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const fixSeamJob = defineJobKind<z.infer<typeof fixSeamInputSchema>, FixSeamPrepared>({
+  const fixSeamJob = defineJobKind<z.infer<typeof sceneFixSeamInputSchema>, FixSeamPrepared>({
     kind: 'scene.fixSeam',
     step: 'master',
-    input: fixSeamInputSchema,
+    input: sceneFixSeamInputSchema,
     locks: (input) => [`scene:${input.sceneId}/tile`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -787,16 +747,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 4. scene.autotile (lock: `scene:<id>/autotile`)
   // --------------------------------------------------------------------------
-  const autotileInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    mode: sceneAutoTileModeSchema.default('island_3x3'),
-    prompt: z.string().max(1500).optional(),
-    matchMasterScene: z.boolean().optional(),
-    masterVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface AutotilePrepared {
     sceneId: string
     mode: SceneAutoTileMode
@@ -807,10 +757,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const autotileJob = defineJobKind<z.infer<typeof autotileInputSchema>, AutotilePrepared>({
+  const autotileJob = defineJobKind<z.infer<typeof sceneAutotileInputSchema>, AutotilePrepared>({
     kind: 'scene.autotile',
     step: 'master',
-    input: autotileInputSchema,
+    input: sceneAutotileInputSchema,
     locks: (input) => [`scene:${input.sceneId}/autotile`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -915,16 +865,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   //    - 6 observable stages via distinct JobItems + reportProgress
   //    - Bug #1 fix: archives existing layers into a `layers` batch BEFORE writing new layers
   // --------------------------------------------------------------------------
-  const decomposeLayersInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    layerCount: z.union([z.literal('auto'), z.number().int().min(3).max(5)]).optional(),
-    skipPartSeg: z.boolean().optional(),
-    skipVisionAudit: z.boolean().optional(),
-    masterVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface DecomposeLayersPrepared {
     sceneId: string
     pinnedMasterVersionId: string
@@ -937,12 +877,12 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   }
 
   const decomposeLayersJob = defineJobKind<
-    z.infer<typeof decomposeLayersInputSchema>,
+    z.infer<typeof sceneDecomposeLayersInputSchema>,
     DecomposeLayersPrepared
   >({
     kind: 'scene.decomposeLayers',
     step: 'layers',
-    input: decomposeLayersInputSchema,
+    input: sceneDecomposeLayersInputSchema,
     locks: (input) => [`scene:${input.sceneId}/layers`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -1423,17 +1363,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 6. scene.resplitLayer (lock: `scene:<id>/layers/<layerId>`)
   // --------------------------------------------------------------------------
-  const resplitLayerInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    layerId: layerIdSchema,
-    userInstruction: z.string().max(1000).optional(),
-    applyOpticalAnchoring: z.boolean().optional(),
-    runVisionAudit: z.boolean().optional(),
-    masterVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface ResplitLayerPrepared {
     sceneId: string
     layerId: string
@@ -1448,12 +1377,12 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   }
 
   const resplitLayerJob = defineJobKind<
-    z.infer<typeof resplitLayerInputSchema>,
+    z.infer<typeof sceneResplitLayerInputSchema>,
     ResplitLayerPrepared
   >({
     kind: 'scene.resplitLayer',
     step: 'layers',
-    input: resplitLayerInputSchema,
+    input: sceneResplitLayerInputSchema,
     locks: (input) => [`scene:${input.sceneId}/layers/${input.layerId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -1669,15 +1598,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   //    - Bug #2 fix: per-layer JobItems with immediate persistence on each success,
   //      partial job state when subset fails, and `narrowToItems` retrying ONLY failed layers
   // --------------------------------------------------------------------------
-  const relightInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    layerIds: z.array(layerIdSchema).max(16).optional(),
-    moodId: relightMoodInputSchema.optional(),
-    includeMaster: z.boolean().optional(),
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface RelightTargetItem {
     layerId: string
     label: string
@@ -1692,10 +1612,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const relightJob = defineJobKind<z.infer<typeof relightInputSchema>, RelightPrepared>({
+  const relightJob = defineJobKind<z.infer<typeof sceneRelightInputSchema>, RelightPrepared>({
     kind: 'scene.relight',
     step: 'layers',
-    input: relightInputSchema,
+    input: sceneRelightInputSchema,
     locks: (input) => {
       if (input.targets.length === 1) {
         return [`scene:${input.sceneId}/layers/${input.targets[0].layerId}`]
@@ -1916,21 +1836,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 8. scene.extractObjects (lock: `scene:<id>/objects`)
   // --------------------------------------------------------------------------
-  const extractObjectsInputSchema = z.object({
-    sceneId: sceneIdSchema,
-    mode: z.enum(['single', 'batch']).optional(),
-    objectName: z.string().trim().max(120).optional(),
-    objectHint: z.string().trim().max(500).optional(),
-    objectNames: z.array(z.string().trim().min(1).max(120)).max(12).optional(),
-    markupUploadId: optionalUploadIdSchema,
-    placementMode: z.enum(['centered', 'placed']).optional(),
-    removeFromBackdrop: z.boolean().optional(),
-    updateSceneMaster: z.boolean().optional(),
-    masterVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface ExtractObjectsPrepared {
     sceneId: string
     mode: 'single' | 'batch'
@@ -1947,12 +1852,12 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
   }
 
   const extractObjectsJob = defineJobKind<
-    z.infer<typeof extractObjectsInputSchema>,
+    z.infer<typeof sceneExtractObjectsInputSchema>,
     ExtractObjectsPrepared
   >({
     kind: 'scene.extractObjects',
     step: 'master',
-    input: extractObjectsInputSchema,
+    input: sceneExtractObjectsInputSchema,
     locks: (input) => [`scene:${input.sceneId}/objects`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)

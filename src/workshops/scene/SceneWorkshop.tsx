@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { KeyRound, Loader2, Map as MapIcon, Plus } from 'lucide-react'
+import { Layers, Loader2, Map as MapIcon, Plus } from 'lucide-react'
 import {
   Navigate,
   useLocation,
@@ -33,11 +33,9 @@ import {
 import { usePrefsStore } from '@/app/prefsStore'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
-import { Button } from '@/components/ui/button'
 import { formatErrorMessage } from '@/lib/format'
 import { RELIGHT_MOOD_PRESETS } from '@/lib/relight2d'
 import type { AppShellContext } from '@/shell/AppShell'
@@ -46,20 +44,31 @@ import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
 import type { ExtractObjectsPayload } from './components/ObjectExtractorPanel'
 import type { TileSeamAxis } from './components/TilePreviewPanel'
-import { useSceneJobs } from './hooks/useSceneJobs'
+import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useAssetVersionMutations } from '@/workshops/shared/useAssetVersionMutations'
+import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
+import { useMaskUpload } from '@/workshops/shared/useMaskUpload'
+import {
+  useDefaultImageSize,
+  useNewAssetAutoCreate,
+} from '@/workshops/shared/useWorkshopRouteGuards'
+import {
+  WorkshopDraftSaveFooter,
+  WorkshopNewAssetScreen,
+  WorkshopNoKeyBanner,
+} from '@/workshops/shared/WorkshopChrome'
+import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import { SceneExportTab } from './inspector/SceneExportTab'
 import { SceneParamsTab } from './inspector/SceneParamsTab'
 import { ScenePostRelightTab } from './inspector/ScenePostRelightTab'
-import { SceneVersionsTab } from './inspector/SceneVersionsTab'
 import {
   buildSceneExportFiles,
-  dataUrlToBlob,
+  formatSceneSlotLabel,
 } from './sceneHelpers'
 import { LayersStep } from './steps/LayersStep'
 import { MasterStep, type MasterStageTab } from './steps/MasterStep'
 import { PlaytestStep } from './steps/PlaytestStep'
-
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
 
 interface SceneDraftRelightSettings {
   moodId?: RelightMoodId
@@ -231,18 +240,44 @@ export function SceneWorkshop() {
 
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
-  const jobsState = useSceneJobs(gameId, resolvedSceneId, demoMode)
+  const rawJobs = useAssetJobs({
+    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    workshop: 'scene',
+    assetId: resolvedSceneId,
+  })
+  const jobsState = useMemo(() => {
+    const resplitJobByLayerId: Record<string, (typeof rawJobs.assetActiveJobs)[number]> = {}
+    for (const j of rawJobs.assetActiveJobs) {
+      if (j.kind !== 'scene.resplitLayer') continue
+      const lid = (j.input as Record<string, unknown> | undefined)?.layerId
+      if (typeof lid === 'string' && lid.trim()) resplitJobByLayerId[lid.trim()] = j
+    }
+    return {
+      activeJobs: rawJobs.activeJobs,
+      runningJobsBySceneId: rawJobs.runningJobsByAssetId,
+      masterJob: rawJobs.findActive('scene.master'),
+      tileJob: rawJobs.findActive('scene.tile'),
+      fixSeamJob: rawJobs.findActive('scene.fixSeam'),
+      autotileJob: rawJobs.findActive('scene.autotile'),
+      decomposeJob: rawJobs.findActive('scene.decomposeLayers'),
+      latestDecomposeJob: rawJobs.findLatestIssue('scene.decomposeLayers'),
+      resplitJobByLayerId,
+      relightJob: rawJobs.findActive('scene.relight'),
+      latestRelightJob: rawJobs.findLatestIssue('scene.relight'),
+      extractJob: rawJobs.findActive('scene.extractObjects'),
+      cancelJob: rawJobs.cancelJob,
+      retryJob: rawJobs.retryJob,
+    }
+  }, [rawJobs])
 
   // ---------------- Local UI & Draft States ----------------
 
   const serverView = sceneGetQuery.data ?? null
 
-  const [draftScene, setDraftScene] = useState<SceneDraftSnapshot | null>(null)
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId | undefined>(undefined)
   const [masterStageTab, setMasterStageTab] = useState<MasterStageTab>('master')
 
-  const [imageSize, setImageSize] = useState<GeminiImageSize>('1K')
+  const [imageSize, setImageSize] = useDefaultImageSize(statusQuery.data?.models?.imageSize)
   const [matchMasterForTile, setMatchMasterForTile] = useState(true)
   const [autoTileMode, setAutoTileMode] = useState<SceneAutoTileMode>('island_3x3')
   const [autoTilePrompt, setAutoTilePrompt] = useState('')
@@ -260,67 +295,32 @@ export function SceneWorkshop() {
   const [recomputingAudit, setRecomputingAudit] = useState(false)
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
   const [promotedObjectIds, setPromotedObjectIds] = useState<Record<string, string>>({})
-  const [creatingNewError, setCreatingNewError] = useState<string | null>(null)
-
-  // Sync default imageSize from server model settings once
-  const initializedImageSizeRef = useRef(false)
-  useEffect(() => {
-    if (initializedImageSizeRef.current) return
-    const srvSize = statusQuery.data?.models?.imageSize
-    if (srvSize === '1K' || srvSize === '2K' || srvSize === '4K') {
-      initializedImageSizeRef.current = true
-      setImageSize(srvSize)
-    }
-  }, [statusQuery.data?.models?.imageSize])
+  const uploadMask = useMaskUpload(gameId)
 
   // ---------------- `/g/:gameId/scene/new` Auto-Create Handler ----------------
 
-  const creatingNewRef = useRef(false)
-  useEffect(() => {
-    if (!isNewRoute || !gameId) {
-      creatingNewRef.current = false
-      return
-    }
-    if (creatingNewRef.current) return
-    creatingNewRef.current = true
-    setCreatingNewError(null)
-
-    void (async () => {
-      try {
-        const created = await trpcClient.scene.create.mutate({
-          gameId,
-          name: `关卡场景 ${sceneSummaries.length + 1}`,
-          aspectRatio: '16:9',
-        })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.scene.list.queryKey({ gameId }),
-        })
-        toast.success(`已新建场景「${created.name}」`)
-        navigate(
-          `/g/${encodeURIComponent(gameId)}/scene/${encodeURIComponent(created.id)}/master`,
-          { replace: true }
-        )
-      } catch (err) {
-        const msg = formatErrorMessage(err)
-        setCreatingNewError(msg)
-        toast.error('新建场景失败', { description: msg })
-      }
-    })()
-  }, [isNewRoute, gameId, navigate, queryClient, sceneSummaries.length])
+  const { creatingNewError } = useNewAssetAutoCreate({
+    active: Boolean(isNewRoute && gameId),
+    errorTitle: '新建场景失败',
+    create: async () => {
+      if (!gameId) return
+      const created = await trpcClient.scene.create.mutate({
+        gameId,
+        name: `关卡场景 ${sceneSummaries.length + 1}`,
+        aspectRatio: '16:9',
+      })
+      await queryClient.invalidateQueries({
+        queryKey: trpc.scene.list.queryKey({ gameId }),
+      })
+      toast.success(`已新建场景「${created.name}」`)
+      navigate(
+        `/g/${encodeURIComponent(gameId)}/scene/${encodeURIComponent(created.id)}/master`,
+        { replace: true }
+      )
+    },
+  })
 
   // ---------------- Draft Editing & Debounced Auto-Save ----------------
-
-  const draftRef = useRef<SceneDraftSnapshot | null>(null)
-  const isDirtyRef = useRef(false)
-  const saveTimerRef = useRef<number | null>(null)
-  const inFlightSaveRef = useRef<Promise<void> | null>(null)
-
-  const clearSaveTimer = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-  }, [])
 
   const invalidateSceneCaches = useCallback(
     async (sceneId?: string | null) => {
@@ -328,198 +328,92 @@ export function SceneWorkshop() {
       await queryClient.invalidateQueries({
         queryKey: trpc.scene.list.queryKey({ gameId }),
       })
-      if (sceneId) {
-        await queryClient.invalidateQueries({
-          queryKey: trpc.scene.get.queryKey({ gameId, id: sceneId }),
-        })
-      } else {
-        await queryClient.invalidateQueries({
-          queryKey: trpc.scene.get.queryKey(),
-        })
-      }
-    },
-    [gameId, queryClient]
-  )
-
-  const persistSceneSnapshot = useCallback(
-    async (snapshot: SceneDraftSnapshot) => {
-      if (!gameId || !snapshot.id) return
-      const previous = inFlightSaveRef.current
-      const promise = (async () => {
-        if (previous) {
-          await previous.catch(() => {})
-        }
-        if (draftRef.current?.id === snapshot.id) {
-          setSaveStatus('saving')
-        }
-        try {
-          const updated = await trpcClient.scene.update.mutate(
-            buildSceneUpdatePayload(gameId, snapshot)
-          )
-          queryClient.setQueryData(
-            trpc.scene.get.queryKey({ gameId, id: updated.id, recordLastOpened: true }),
-            (prev: typeof serverView | undefined) =>
-              prev
-                ? { ...updated, downstreamReferences: prev.downstreamReferences }
-                : { ...updated, downstreamReferences: [] }
-          )
-          void queryClient.invalidateQueries({
-            queryKey: trpc.scene.list.queryKey({ gameId }),
-          })
-          if (draftRef.current?.id === updated.id) {
-            if (!isDirtyRef.current) {
-              draftRef.current = updated
-              setDraftScene(updated)
-            }
-            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
-          }
-        } catch (err) {
-          if (draftRef.current?.id === snapshot.id) {
-            setSaveStatus('error')
-          }
-          toast.error('保存场景草稿失败', { description: formatErrorMessage(err) })
-        }
-      })()
-      inFlightSaveRef.current = promise
-      await promise
-      if (inFlightSaveRef.current === promise) {
-        inFlightSaveRef.current = null
-      }
-    },
-    [gameId, queryClient]
-  )
-
-  const flushPendingDraft = useCallback(async () => {
-    clearSaveTimer()
-    if (isDirtyRef.current && draftRef.current?.id) {
-      const snap = draftRef.current
-      isDirtyRef.current = false
-      await persistSceneSnapshot(snap)
-    } else if (inFlightSaveRef.current) {
-      await inFlightSaveRef.current
-    }
-  }, [clearSaveTimer, persistSceneSnapshot])
-
-  // Hydrate draft whenever serverView changes (flush outgoing scene before resetting dirty flag)
-  useEffect(() => {
-    if (!serverView) {
-      if (!resolvedSceneId) {
-        if (isDirtyRef.current && draftRef.current?.id) {
-          const outgoing = draftRef.current
-          clearSaveTimer()
-          isDirtyRef.current = false
-          void persistSceneSnapshot(outgoing)
-        } else {
-          isDirtyRef.current = false
-        }
-        draftRef.current = null
-        setDraftScene(null)
-        setSaveStatus('idle')
-      }
-      return
-    }
-    const switchedScene = draftRef.current?.id !== serverView.id
-    if (switchedScene) {
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id) {
-        const outgoing = draftRef.current
-        isDirtyRef.current = false
-        void persistSceneSnapshot(outgoing)
-      } else {
-        isDirtyRef.current = false
-      }
-      draftRef.current = serverView
-      setDraftScene(serverView)
-      setSaveStatus('idle')
-      setRelightMood(serverView.relightMood ?? 'off')
-      setLanternOn(Boolean(serverView.relightSettings?.lanternOn))
-      if (serverView.autoTile?.mode) {
-        setAutoTileMode(serverView.autoTile.mode)
-      }
-      return
-    }
-    // Same scene refreshed from server (e.g. after job finished): merge server-generated fields without clobbering active typing
-    if (!isDirtyRef.current) {
-      draftRef.current = serverView
-      setDraftScene(serverView)
-    } else if (draftRef.current) {
-      const merged: SceneDraftSnapshot = {
-        ...serverView,
-        name: draftRef.current.name,
-        aspectRatio: draftRef.current.aspectRatio,
-        masterPrompt: draftRef.current.masterPrompt,
-        tilePrompt: draftRef.current.tilePrompt,
-        sceneHeightHeroes: draftRef.current.sceneHeightHeroes,
-        tileSpanUnits: draftRef.current.tileSpanUnits,
-        relightMood: draftRef.current.relightMood,
-        relightSettings: draftRef.current.relightSettings,
-      }
-      draftRef.current = merged
-      setDraftScene(merged)
-    }
-  }, [serverView, resolvedSceneId, clearSaveTimer, persistSceneSnapshot])
-
-  // Flush dirty edits on `pagehide` (keepalive) and SPA unmount (includes layers & relight settings)
-  useEffect(() => {
-    const flushOnPageHide = () => {
-      if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
-      const snap = draftRef.current
-      const payload = buildSceneUpdatePayload(gameId, snap)
-      const fallbackPayload = {
-        gameId,
-        id: snap.id,
-        name: payload.name,
-        aspectRatio: payload.aspectRatio,
-        sceneHeightHeroes: payload.sceneHeightHeroes,
-        tileSpanUnits: payload.tileSpanUnits,
-        masterPrompt: payload.masterPrompt,
-        tilePrompt: payload.tilePrompt,
-      }
-      clearSaveTimer()
-      sendKeepaliveJson('/api/trpc/scene.update', payload, {
-        fallbackPayload,
-        label: `scene.update(${snap.id})`,
+      await queryClient.invalidateQueries({
+        queryKey: sceneId
+          ? trpc.scene.get.queryKey({ gameId, id: sceneId })
+          : trpc.scene.get.queryKey(),
       })
-    }
+    },
+    [gameId, queryClient]
+  )
 
-    window.addEventListener('pagehide', flushOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushOnPageHide)
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id && gameId) {
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void trpcClient.scene.update.mutate(buildSceneUpdatePayload(gameId, snap)).catch((err) => {
-          console.warn('[SceneWorkshop] Failed to flush scene draft on unmount:', err)
-        })
+  const {
+    draft: draftScene,
+    draftRef,
+    saveStatus,
+    patchDraft: handlePatchDraft,
+    flushPendingDraft,
+  } = useDebouncedDraftAutosave<
+    SceneDraftSnapshot,
+    NonNullable<typeof serverView>,
+    ReturnType<typeof buildSceneUpdatePayload>
+  >({
+    serverView,
+    resolvedId: resolvedSceneId,
+    keepaliveUrl: '/api/trpc/scene.update',
+    keepaliveLabel: (snap) => `scene.update(${snap.id})`,
+    buildPayload: (snap) => (gameId ? buildSceneUpdatePayload(gameId, snap) : null),
+    buildKeepaliveFallback: (snap, payload) => ({
+      gameId,
+      id: snap.id,
+      name: payload.name,
+      aspectRatio: payload.aspectRatio,
+      sceneHeightHeroes: payload.sceneHeightHeroes,
+      tileSpanUnits: payload.tileSpanUnits,
+      masterPrompt: payload.masterPrompt,
+      tilePrompt: payload.tilePrompt,
+    }),
+    persist: async (snapshot) => {
+      if (!gameId) return null
+      const updated = await trpcClient.scene.update.mutate(
+        buildSceneUpdatePayload(gameId, snapshot)
+      )
+      const withRefs = {
+        ...updated,
+        downstreamReferences: serverView?.downstreamReferences ?? [],
+      } as NonNullable<typeof serverView>
+      queryClient.setQueryData(
+        trpc.scene.get.queryKey({ gameId, id: updated.id, recordLastOpened: true }),
+        (prev: typeof serverView | undefined) =>
+          prev
+            ? { ...updated, downstreamReferences: prev.downstreamReferences }
+            : { ...updated, downstreamReferences: [] }
+      )
+      void queryClient.invalidateQueries({
+        queryKey: trpc.scene.list.queryKey({ gameId }),
+      })
+      return withRefs
+    },
+    onUnmountPersist: async (snap) => {
+      if (!gameId) return
+      await trpcClient.scene.update.mutate(buildSceneUpdatePayload(gameId, snap))
+    },
+    onPersistError: (err) => {
+      toast.error('保存场景草稿失败', { description: formatErrorMessage(err) })
+    },
+    onAssetSwitch: (nextView) => {
+      setRelightMood(nextView.relightMood ?? 'off')
+      setLanternOn(Boolean(nextView.relightSettings?.lanternOn))
+      if (nextView.autoTile?.mode) {
+        setAutoTileMode(nextView.autoTile.mode)
       }
-    }
-  }, [clearSaveTimer, gameId])
+    },
+    mergeOnRefresh: (srv, dirty) => ({
+      ...srv,
+      name: dirty.name,
+      aspectRatio: dirty.aspectRatio,
+      masterPrompt: dirty.masterPrompt,
+      tilePrompt: dirty.tilePrompt,
+      sceneHeightHeroes: dirty.sceneHeightHeroes,
+      tileSpanUnits: dirty.tileSpanUnits,
+      relightMood: dirty.relightMood,
+      relightSettings: dirty.relightSettings,
+    }),
+  })
 
   const activeScene: SceneProject = useMemo(
     () => draftScene ?? serverView ?? createFallbackScene(stylePackId),
     [draftScene, serverView, stylePackId]
-  )
-
-  const handlePatchDraft = useCallback(
-    (patch: Partial<SceneDraftSnapshot>) => {
-      const base: SceneDraftSnapshot | null = draftRef.current ?? serverView
-      if (!base) return
-      const next: SceneDraftSnapshot = { ...base, ...patch }
-      draftRef.current = next
-      setDraftScene(next)
-      isDirtyRef.current = true
-      setSaveStatus('dirty')
-      clearSaveTimer()
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null
-        if (!isDirtyRef.current || !draftRef.current?.id) return
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void persistSceneSnapshot(snap)
-      }, 600)
-    },
-    [serverView, clearSaveTimer, persistSceneSnapshot]
   )
 
   const handleRelightMoodChange = useCallback(
@@ -790,33 +684,23 @@ export function SceneWorkshop() {
     }
   }, [gameId, sceneSummaries.length, flushPendingDraft, invalidateSceneCaches, navigate])
 
-  const handleDeleteScene = useCallback(
-    async (id: string) => {
-      if (!gameId) return
-      try {
-        await trpcClient.scene.delete.mutate({ gameId, id })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.scene.list.queryKey({ gameId }),
-        })
-        toast.info('已删除场景')
-        if (id === resolvedSceneId) {
-          const remaining = sceneSummaries.filter((s) => s.id !== id)
-          if (remaining.length > 0) {
-            navigate(
-              `/g/${encodeURIComponent(gameId)}/scene/${encodeURIComponent(remaining[0].id)}/master`,
-              { replace: true }
-            )
-          } else {
-            navigate(`/g/${encodeURIComponent(gameId)}/scene`, { replace: true })
-          }
-        }
-      } catch (err) {
-        toast.error('无法删除场景', { description: formatErrorMessage(err) })
-        throw err
-      }
-    },
-    [gameId, resolvedSceneId, sceneSummaries, queryClient, navigate]
-  )
+  const handleDeleteScene = useAssetDeleteAction({
+    enabled: Boolean(gameId),
+    items: sceneSummaries,
+    activeId: resolvedSceneId,
+    deleteAsset: (id) => trpcClient.scene.delete.mutate({ gameId: gameId!, id }),
+    invalidate: () =>
+      queryClient.invalidateQueries({ queryKey: trpc.scene.list.queryKey({ gameId: gameId! }) }),
+    buildFallbackPath: (next) =>
+      next
+        ? `/g/${encodeURIComponent(gameId!)}/scene/${encodeURIComponent(next.id)}/master`
+        : `/g/${encodeURIComponent(gameId!)}/scene`,
+    navigate,
+    successToast: () => '已删除场景',
+    successToastKind: 'info',
+    errorTitle: '无法删除场景',
+    rethrowOnError: true,
+  })
 
   const handleUploadAsset = useCallback(
     async (target: 'master' | 'tile', file: File) => {
@@ -918,63 +802,35 @@ export function SceneWorkshop() {
     [gameId, activeScene.id, invalidateSceneCaches, handleOpenPropWorkshop]
   )
 
-  const handleActivateVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeScene.id) return
-      try {
-        await flushPendingDraft()
-        await trpcClient.scene.activateVersion.mutate({
-          gameId,
+  const { handleActivateVersion, handleToggleStarVersion, handleDeleteVersion } =
+    useAssetVersionMutations({
+      enabled: Boolean(gameId && activeScene.id),
+      beforeActivate: flushPendingDraft,
+      activate: (entry) =>
+        trpcClient.scene.activateVersion.mutate({
+          gameId: gameId!,
           id: activeScene.id,
           versionId: entry.id,
-        })
-        await invalidateSceneCaches(activeScene.id)
-        toast.success(
-          entry.slot === 'layers'
-            ? `已无损回退至拆层批次「${entry.label}」`
-            : `已切换生效版本「${entry.label}」`
-        )
-      } catch (err) {
-        toast.error('切换版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeScene.id, flushPendingDraft, invalidateSceneCaches]
-  )
-
-  const handleToggleStarVersion = useCallback(
-    async (entry: VersionPanelEntry, starred: boolean) => {
-      if (!gameId || !activeScene.id) return
-      try {
-        await trpcClient.scene.starVersion.mutate({
-          gameId,
+        }),
+      star: (entry, starred) =>
+        trpcClient.scene.starVersion.mutate({
+          gameId: gameId!,
           id: activeScene.id,
           versionId: entry.id,
           starred,
-        })
-        await invalidateSceneCaches(activeScene.id)
-      } catch (err) {
-        toast.error('星标保护操作失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeScene.id, invalidateSceneCaches]
-  )
-
-  const handleDeleteVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeScene.id) return
-      try {
-        await trpcClient.scene.deleteVersion.mutate({
-          gameId,
+        }),
+      remove: (entry) =>
+        trpcClient.scene.deleteVersion.mutate({
+          gameId: gameId!,
           id: activeScene.id,
           versionId: entry.id,
-        })
-        await invalidateSceneCaches(activeScene.id)
-      } catch (err) {
-        toast.error('删除版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeScene.id, invalidateSceneCaches]
-  )
+        }),
+      onAfterMutate: () => invalidateSceneCaches(activeScene.id),
+      activateSuccessMessage: (entry) =>
+        entry.slot === 'layers'
+          ? `已无损回退至拆层批次「${entry.label}」`
+          : `已切换生效版本「${entry.label}」`,
+    })
 
   const handleSyncExport = useCallback(
     async (config: SyncExportConfig): Promise<SyncExportResult | null> => {
@@ -1041,25 +897,9 @@ export function SceneWorkshop() {
       setSubmittingJob(true)
       try {
         await flushPendingDraft()
-        let maskUploadId: string | undefined
-        let markupUploadId: string | undefined
-
-        if (opts.maskDataUrl) {
-          const blob = await dataUrlToBlob(opts.maskDataUrl)
-          const uploaded = await uploadFile(blob, gameId, {
-            filename: 'scene_master_mask.png',
-            contentType: 'image/png',
-          })
-          maskUploadId = uploaded.uploadId
-        }
-        if (opts.markupDataUrl) {
-          const blob = await dataUrlToBlob(opts.markupDataUrl)
-          const uploaded = await uploadFile(blob, gameId, {
-            filename: 'scene_master_markup.png',
-            contentType: 'image/png',
-          })
-          markupUploadId = uploaded.uploadId
-        }
+        const maskUploadId = (await uploadMask(opts.maskDataUrl, 'scene_master_mask.png')) ?? undefined
+        const markupUploadId =
+          (await uploadMask(opts.markupDataUrl, 'scene_master_markup.png')) ?? undefined
 
         await trpcClient.scene.generateMaster.mutate({
           gameId,
@@ -1250,15 +1090,8 @@ export function SceneWorkshop() {
       setSubmittingJob(true)
       try {
         await flushPendingDraft()
-        let markupUploadId: string | undefined
-        if (payload.markupDataUrl) {
-          const blob = await dataUrlToBlob(payload.markupDataUrl)
-          const uploaded = await uploadFile(blob, gameId, {
-            filename: 'scene_extract_markup.png',
-            contentType: 'image/png',
-          })
-          markupUploadId = uploaded.uploadId
-        }
+        const markupUploadId =
+          (await uploadMask(payload.markupDataUrl, 'scene_extract_markup.png')) ?? undefined
 
         if (payload.mode === 'single') {
           await trpcClient.scene.extractObjects.mutate({
@@ -1404,29 +1237,14 @@ export function SceneWorkshop() {
   // `/g/:gameId/scene/new` spinner / error
   if (isNewRoute) {
     return (
-      <main
-        id="studio-main"
-        className="flex flex-1 items-center justify-center bg-[#0B0E14] p-8 text-xs text-slate-400"
-      >
-        {creatingNewError ? (
-          <div className="space-y-3 text-center">
-            <p className="text-rose-300">新建场景失败：{creatingNewError}</p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => navigate(`/g/${encodeURIComponent(gameId)}/scene`, { replace: true })}
-            >
-              返回场景工坊
-            </Button>
-          </div>
-        ) : (
-          <div className="inline-flex items-center gap-2">
-            <Loader2 className="size-4 animate-spin text-cyan-400" aria-hidden="true" />
-            <span>正在新建关卡场景…</span>
-          </div>
-        )}
-      </main>
+      <WorkshopNewAssetScreen
+        error={creatingNewError}
+        errorPrefix="新建场景失败"
+        loadingLabel="正在新建关卡场景…"
+        backLabel="返回场景工坊"
+        spinnerClassName="text-cyan-400"
+        onBack={() => navigate(`/g/${encodeURIComponent(gameId)}/scene`, { replace: true })}
+      />
     )
   }
 
@@ -1521,14 +1339,33 @@ export function SceneWorkshop() {
         />
       }
       versionsContent={
-        <SceneVersionsTab
-          scene={activeScene}
+        <WorkshopVersionsTab
           entries={allVersions}
           activeBySlot={activeBySlot}
+          formatSlotLabel={(slot) => {
+            const layerMap: Record<string, string> = {}
+            for (const l of activeScene.layers) layerMap[l.id] = l.label
+            for (const p of activeScene.decompositionPlan?.layers ?? []) {
+              if (!layerMap[p.id]) layerMap[p.id] = p.label
+            }
+            return formatSceneSlotLabel(slot, layerMap)
+          }}
+          banner={(() => {
+            const batchCount = allVersions.filter((e) => e.slot === 'layers').length
+            return batchCount > 0 ? (
+              <div className="flex items-start gap-2 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-indigo-100">
+                <Layers className="mt-0.5 size-3.5 shrink-0 text-indigo-300" aria-hidden="true" />
+                <span>
+                  已归档 <strong>{batchCount}</strong> 个「拆层批次」版本：点击任意历史批次的「切换生效」即可一键无损回退整套旧图层，无需重花费用重拆。
+                </span>
+              </div>
+            ) : null
+          })()}
           disabled={Boolean(
             jobsState.decomposeJob || jobsState.masterJob || jobsState.relightJob
           )}
           disabledReason="任务运行中，完成后可切换版本"
+          emptyText="当前场景暂无版本记录。生成定调图、地砖、自动砖、拆层或重光照后会自动留存独立版本与拆层批次。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}
@@ -1542,20 +1379,10 @@ export function SceneWorkshop() {
         />
       }
       footer={
-        <div className="flex items-center justify-between gap-2 text-[10px]">
-          <span className="truncate text-slate-400">
-            {saveStatus === 'saving'
-              ? '正在自动保存草稿…'
-              : saveStatus === 'dirty'
-                ? '草稿有未同步改动…'
-                : saveStatus === 'error'
-                  ? '草稿保存异常'
-                  : '草稿已同步本地'}
-          </span>
-          {serverView?.lastSyncedAt && (
-            <span className="shrink-0 font-mono text-emerald-300/85">已同步引擎</span>
-          )}
-        </div>
+        <WorkshopDraftSaveFooter
+          saveStatus={saveStatus}
+          lastSyncedAt={serverView?.lastSyncedAt}
+        />
       }
     />
   ) : undefined
@@ -1581,23 +1408,10 @@ export function SceneWorkshop() {
     >
       {/* No API Key Banner */}
       {demoMode && (
-        <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-            <span>
-              当前未配置 Gemini API Key：可浏览已有场景、验收地砖与 47 瓦片、在试跑页用 WASD+J 测试角色；配置 Key 后可调用 AI 生成与拆层。
-            </span>
-          </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={openSettings}
-            className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
-          >
-            配置 API Key
-          </Button>
-        </div>
+        <WorkshopNoKeyBanner
+          message="当前未配置 Gemini API Key：可浏览已有场景、验收地砖与 47 瓦片、在试跑页用 WASD+J 测试角色；配置 Key 后可调用 AI 生成与拆层。"
+          onOpenSettings={openSettings}
+        />
       )}
 
       {/* Center Content: Empty State vs Loading vs Active Step */}

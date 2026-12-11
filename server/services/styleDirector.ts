@@ -48,6 +48,7 @@ import {
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
+  parseJsonObjectSafe,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
@@ -219,28 +220,6 @@ const STYLE_EXTRACT_SCHEMA = {
 
 function pickValid<T extends string>(val: unknown, valid: readonly T[], fallback: T): T {
   return typeof val === 'string' && (valid as readonly string[]).includes(val) ? (val as T) : fallback
-}
-
-function parseJsonObjectSafe(rawText: string, contextLabel: string): Record<string, unknown> {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim()
-  if (!cleaned) {
-    throw new Error(`${contextLabel}失败：模型未返回 JSON 内容。`)
-  }
-  try {
-    const parsed = JSON.parse(cleaned)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('JSON 根节点不是对象')
-    }
-    return parsed as Record<string, unknown>
-  } catch (err) {
-    throw new Error(
-      `${contextLabel}失败：模型返回内容不是合法 JSON（${err instanceof Error ? err.message : String(err)}）。`
-    )
-  }
 }
 
 /**

@@ -46,6 +46,7 @@ import {
   callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  getInteractionId,
   parseDataUrl,
   toDataUrl,
   toUserInput,
@@ -59,11 +60,6 @@ import {
   getPerspectivePromptText,
 } from './promptBlocks.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
-
-function getInteractionId(interaction: unknown): string {
-  const id = (interaction as { id?: unknown } | null)?.id
-  return typeof id === 'string' ? id : ''
-}
 
 /** Fallback visual style note when user works without a StylePack */
 function buildFreeStyleBlock(

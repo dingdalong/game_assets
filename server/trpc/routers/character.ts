@@ -10,7 +10,7 @@ import {
   type CharacterSummary,
   type CharacterView,
 } from '../../../shared/character.js'
-import type { JobRecord, JobScope } from '../../../shared/jobs.js'
+import type { JobScope } from '../../../shared/jobs.js'
 import {
   clampProcessConfigToCapabilities,
   CORE_STUDIO_ACTION_FPS,
@@ -19,22 +19,33 @@ import {
   type CharacterCalibrationMap,
   type CharacterConfig,
   type ChromaKeyColor,
-  type Direction8,
   type FrameOffset,
   type PixelProcessConfig,
-  type SyncExportResult,
 } from '../../../shared/types.js'
 import { redactSensitiveText } from '../../config.js'
+import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
 import {
-  jobEngine,
-  type JobEngine,
-  type JobKindDefinition,
-} from '../../jobs/jobEngine.js'
-import {
+  characterActionsInputSchema,
+  characterAnchorsInputSchema,
+  characterAuditMasterInputSchema,
+  characterBibleInputSchema,
+  characterCalibrateInputSchema,
+  characterEditAnchorInputSchema,
+  characterEditMasterInputSchema,
   characterJobKinds,
+  characterMasterInputSchema,
+  characterQaInputSchema,
+  characterVariantInputSchema,
   type CharacterJobKinds,
 } from '../../jobs/kinds/characterJobs.js'
 import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  chromaHexSchema,
+  direction8Schema,
+  idSchema,
+  uploadIdSchema,
+  versionIdSchema,
+} from '../../schemas/common.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { extractActionStripFromVideoBuffer } from '../../services/videoActionPipeline.js'
 import { assertSafeCharId, type UpdateRulerPatch } from '../../storage/characterStore.js'
@@ -46,30 +57,15 @@ import {
   resolveHttpScope,
 } from '../gameContext.js'
 import {
-  consumeUploadedBuffer,
-  isPlainObject,
-  mapRouterError as mapCharacterError,
-  resolveSyncExportFiles,
-  syncExportFileSchema,
-} from '../routerHelpers.js'
+  createGameJobProcedure,
+  createGameSyncExportProcedure,
+  createGameVersionProcedures,
+} from '../procedureFactories.js'
+import { consumeUploadedBuffer, isPlainObject } from '../routerHelpers.js'
 import { gameProcedure, router, type GameTrpcContext } from '../trpc.js'
 
-const direction8Schema = z.enum(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
-const chromaHexSchema = z.enum(['#FF00FF', '#00FF00', '#00FFFF'])
-const characterIdSchema = z.string().trim().min(1, '缺少角色 ID。').max(64)
-const versionIdSchema = z.string().trim().min(1, '缺少版本 ID。').max(128)
-const uploadIdSchema = z.string().trim().min(1, '缺少上传文件 ID。').max(128)
-const actionTypeSchema = z.string().trim().min(1, '缺少动作类型。').max(48)
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: z.enum(['1K', '2K', '4K']).optional(),
-    batchImageSize: z.enum(['1K', '2K', '4K']).optional(),
-  })
-  .optional()
+const characterIdSchema = idSchema('角色 ID')
+const actionTypeSchema = idSchema('动作类型', 48)
 
 const partialCharacterConfigSchema = z.custom<Partial<CharacterConfig>>(
   (v) => isPlainObject(v),
@@ -204,11 +200,6 @@ function buildDefaultConfigForGame(
   return lockCharacterConfigToStylePack(base, ctx.stylePack)
 }
 
-export interface CharacterJobStartResult {
-  jobId: string
-  job: JobRecord
-}
-
 export interface CharacterRouterDeps {
   engine?: JobEngine
   kinds?: CharacterJobKinds
@@ -220,33 +211,11 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
   const kinds = deps.kinds ?? characterJobKinds
   const uploadOptions = deps.uploadOptions
 
-  const startJob = async <TInput, TPrepared>(
-    kindDef: JobKindDefinition<TInput, TPrepared>,
-    gameId: string,
-    input: TInput
-  ): Promise<CharacterJobStartResult> => {
-    try {
-      const job = await engine.start(kindDef, { kind: 'game', gameId }, input)
-      return { jobId: job.id, job: job as JobRecord }
-    } catch (err) {
-      mapCharacterError(err)
-    }
-  }
-
   return router({
-    // --- Queries ---
-
-    list: gameProcedure.query(({ ctx }): CharacterSummary[] => {
-      return ctx.stores.characters.list()
-    }),
+    list: gameProcedure.query(({ ctx }): CharacterSummary[] => ctx.stores.characters.list()),
 
     get: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          recordLastOpened: z.boolean().optional(),
-        })
-      )
+      .input(z.object({ id: characterIdSchema, recordLastOpened: z.boolean().optional() }))
       .query(({ ctx, input }): CharacterView => {
         const view = ctx.stores.characters.getView(input.id)
         if (!view) {
@@ -260,8 +229,6 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         }
         return alignViewToGameStyle(view, ctx)
       }),
-
-    // --- CRUD & Non-AI Mutations ---
 
     create: gameProcedure
       .input(
@@ -281,120 +248,113 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          let initialMasterPngBuffer: Buffer | undefined
-          let initialMasterLabel = input.initialMasterLabel
-          let initialMasterInteractionId: string | undefined
-          let resolvedName = input.name?.trim() || ''
-          let resolvedBible = input.bible ?? null
-          let resolvedChroma: ChromaKeyColor | undefined = input.chromaHex
-          let configPatch: Partial<CharacterConfig> = { ...(input.config || {}) }
-          let lineage: { ref: { kind: 'modular'; id: string; slot?: string }; relation: string; label?: string }[] =
-            []
-          let linkedCompositeId: string | null = null
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        let initialMasterPngBuffer: Buffer | undefined
+        let initialMasterLabel = input.initialMasterLabel
+        let initialMasterInteractionId: string | undefined
+        let resolvedName = input.name?.trim() || ''
+        let resolvedBible = input.bible ?? null
+        let resolvedChroma: ChromaKeyColor | undefined = input.chromaHex
+        let configPatch: Partial<CharacterConfig> = { ...(input.config || {}) }
+        let lineage: {
+          ref: { kind: 'modular'; id: string; slot?: string }
+          relation: string
+          label?: string
+        }[] = []
+        let linkedCompositeId: string | null = null
 
-          if (input.compositeId) {
-            const comp = ctx.stores.modular.loadComposite(input.compositeId)
-            if (!comp) {
-              throw new TRPCError({
-                code: 'NOT_FOUND',
-                message: `未找到体模融合产物 "${input.compositeId}"。`,
-              })
-            }
-            const compBuf = ctx.stores.modular.readCompositeBuffer(comp.id)
-            if (!compBuf) {
-              throw new TRPCError({
-                code: 'NOT_FOUND',
-                message: `体模融合产物 "${comp.name}" 的图片文件缺失。`,
-              })
-            }
-            initialMasterPngBuffer = compBuf.buffer
-            initialMasterLabel = initialMasterLabel || `体模融合定妆 · ${comp.name}`
-            initialMasterInteractionId = comp.interactionId
-            linkedCompositeId = comp.id
-
-            const sourceBody = comp.recipe?.baseBodyId
-              ? ctx.stores.modular.loadBaseBody(comp.recipe.baseBodyId)
-              : null
-
-            if (!resolvedName) {
-              resolvedName = comp.name || comp.bible?.name || '体模融合角色'
-            }
-            if (!resolvedBible && comp.bible) {
-              resolvedBible = comp.bible
-            }
-            if (!resolvedChroma && comp.chromaHex) {
-              resolvedChroma = comp.chromaHex
-            }
-            configPatch = {
-              prompt: comp.bible?.silhouetteSummary || comp.name,
-              directionMode: 'full_8',
-              modularRecipe: comp.recipe,
-              scaleClass: sourceBody?.scaleClass || 'standard',
-              heightScale: sourceBody?.heightScale ?? 1.0,
-              ...configPatch,
-            }
-            lineage = [
-              {
-                ref: { kind: 'modular', id: comp.id, slot: 'composite' },
-                relation: 'composed_from',
-                label: `融合自 ${comp.name}`,
-              },
-            ]
-          } else if (input.initialMasterUploadId) {
-            initialMasterPngBuffer = consumeUploadedBuffer(
-              scope,
-              input.initialMasterUploadId,
-              uploadOptions
-            )
-            initialMasterLabel = initialMasterLabel || '上传初始定妆图'
+        if (input.compositeId) {
+          const comp = ctx.stores.modular.loadComposite(input.compositeId)
+          if (!comp) {
+            throw new TRPCError({
+              code: 'NOT_FOUND',
+              message: `未找到体模融合产物 "${input.compositeId}"。`,
+            })
           }
-
-          const lockedConfig = buildDefaultConfigForGame(ctx, configPatch)
-          const baseProcess = createDefaultCharacterProcessConfig(
-            ctx.capabilities,
-            ctx.stylePack.techSpecs.defaultSpriteSize
-          )
-          const mergedProcess = clampProcessConfigToCapabilities(
-            { ...baseProcess, ...(input.processConfig || {}) },
-            ctx.capabilities,
-            ctx.stylePack.techSpecs.defaultSpriteSize
-          )
-
-          const created = ctx.stores.characters.create({
-            id: input.id,
-            name: resolvedName || resolvedBible?.name || '新角色',
-            tags: input.tags,
-            config: lockedConfig,
-            bible: resolvedBible,
-            chromaHex: resolvedChroma,
-            processConfig: mergedProcess,
-            pinnedActions: input.pinnedActions ?? [...CORE_STUDIO_ACTIONS],
-            actionFps: input.actionFps ?? { ...CORE_STUDIO_ACTION_FPS },
-            lineage,
-            initialMasterPngBuffer,
-            initialMasterLabel,
-            initialMasterInteractionId,
-            capabilities: ctx.capabilities,
-            defaultSpriteSize: ctx.stylePack.techSpecs.defaultSpriteSize,
-          })
-
-          if (linkedCompositeId) {
-            try {
-              ctx.stores.modular.updateComposite(linkedCompositeId, {
-                linkedProjectId: created.id,
-              })
-            } catch {
-              // Non-fatal back-link failure
-            }
+          const compBuf = ctx.stores.modular.readCompositeBuffer(comp.id)
+          if (!compBuf) {
+            throw new TRPCError({
+              code: 'NOT_FOUND',
+              message: `体模融合产物 "${comp.name}" 的图片文件缺失。`,
+            })
           }
+          initialMasterPngBuffer = compBuf.buffer
+          initialMasterLabel = initialMasterLabel || `体模融合定妆 · ${comp.name}`
+          initialMasterInteractionId = comp.interactionId
+          linkedCompositeId = comp.id
 
-          updateGameProject(ctx.game.id, { lastOpenedCharacterId: created.id })
-          return alignViewToGameStyle(created, ctx)
-        } catch (err) {
-          mapCharacterError(err)
+          const sourceBody = comp.recipe?.baseBodyId
+            ? ctx.stores.modular.loadBaseBody(comp.recipe.baseBodyId)
+            : null
+
+          if (!resolvedName) resolvedName = comp.name || comp.bible?.name || '体模融合角色'
+          if (!resolvedBible && comp.bible) resolvedBible = comp.bible
+          if (!resolvedChroma && comp.chromaHex) resolvedChroma = comp.chromaHex
+          configPatch = {
+            prompt: comp.bible?.silhouetteSummary || comp.name,
+            directionMode: 'full_8',
+            modularRecipe: comp.recipe,
+            scaleClass: sourceBody?.scaleClass || 'standard',
+            heightScale: sourceBody?.heightScale ?? 1.0,
+            ...configPatch,
+          }
+          lineage = [
+            {
+              ref: { kind: 'modular', id: comp.id, slot: 'composite' },
+              relation: 'composed_from',
+              label: `融合自 ${comp.name}`,
+            },
+          ]
+        } else if (input.initialMasterUploadId) {
+          initialMasterPngBuffer = consumeUploadedBuffer(
+            scope,
+            input.initialMasterUploadId,
+            uploadOptions
+          )
+          initialMasterLabel = initialMasterLabel || '上传初始定妆图'
         }
+
+        const lockedConfig = buildDefaultConfigForGame(ctx, configPatch)
+        const baseProcess = createDefaultCharacterProcessConfig(
+          ctx.capabilities,
+          ctx.stylePack.techSpecs.defaultSpriteSize
+        )
+        const mergedProcess = clampProcessConfigToCapabilities(
+          { ...baseProcess, ...(input.processConfig || {}) },
+          ctx.capabilities,
+          ctx.stylePack.techSpecs.defaultSpriteSize
+        )
+
+        const created = ctx.stores.characters.create({
+          id: input.id,
+          name: resolvedName || resolvedBible?.name || '新角色',
+          tags: input.tags,
+          config: lockedConfig,
+          bible: resolvedBible,
+          chromaHex: resolvedChroma,
+          processConfig: mergedProcess,
+          pinnedActions: input.pinnedActions ?? [...CORE_STUDIO_ACTIONS],
+          actionFps: input.actionFps ?? { ...CORE_STUDIO_ACTION_FPS },
+          lineage,
+          initialMasterPngBuffer,
+          initialMasterLabel,
+          initialMasterInteractionId,
+          capabilities: ctx.capabilities,
+          defaultSpriteSize: ctx.stylePack.techSpecs.defaultSpriteSize,
+        })
+
+        if (linkedCompositeId) {
+          try {
+            ctx.stores.modular.updateComposite(linkedCompositeId, {
+              linkedProjectId: created.id,
+            })
+          } catch {
+            // Non-fatal back-link failure
+          }
+        }
+
+        updateGameProject(ctx.game.id, { lastOpenedCharacterId: created.id })
+        return alignViewToGameStyle(created, ctx)
       }),
 
     rename: gameProcedure
@@ -404,35 +364,18 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
           name: z.string().trim().min(1, '角色名称不能为空。').max(120),
         })
       )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(ctx.stores.characters.rename(input.id, input.name), ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(ctx.stores.characters.rename(input.id, input.name), ctx)
+      ),
 
     duplicate: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          name: z.string().trim().max(120).optional(),
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(ctx.stores.characters.duplicate(input.id, input.name), ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+      .input(z.object({ id: characterIdSchema, name: z.string().trim().max(120).optional() }))
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(ctx.stores.characters.duplicate(input.id, input.name), ctx)
+      ),
 
     delete: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-        })
-      )
+      .input(z.object({ id: characterIdSchema }))
       .mutation(({ ctx, input }): { ok: boolean; deletedId: string } => {
         const ok = ctx.stores.characters.deleteCharacter(input.id)
         if (ok && ctx.game.lastOpenedCharacterId === input.id) {
@@ -442,33 +385,17 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
       }),
 
     updateConfig: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          ...characterConfigPatchFieldsSchema,
-        })
-      )
+      .input(z.object({ id: characterIdSchema, ...characterConfigPatchFieldsSchema }))
       .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const updated = applyCharacterDraftPatch(
-            ctx.stores.characters,
-            input.id,
-            ctx.stylePack,
-            ctx.capabilities,
-            {
-              ...(input.name !== undefined ? { name: input.name } : {}),
-              ...(input.tags !== undefined ? { tags: input.tags } : {}),
-              ...(input.config !== undefined ? { config: input.config } : {}),
-              ...(input.processConfig !== undefined ? { processConfig: input.processConfig } : {}),
-              ...(input.chromaHex !== undefined ? { chromaHex: input.chromaHex } : {}),
-              ...(input.pinnedActions !== undefined ? { pinnedActions: input.pinnedActions } : {}),
-              ...(input.actionFps !== undefined ? { actionFps: input.actionFps } : {}),
-            }
-          )
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
+        const { gameId: _gameId, id, ...patch } = input
+        const updated = applyCharacterDraftPatch(
+          ctx.stores.characters,
+          id,
+          ctx.stylePack,
+          ctx.capabilities,
+          patch
+        )
+        return alignViewToGameStyle(updated, ctx)
       }),
 
     updateBible: gameProcedure
@@ -480,14 +407,10 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const updated = ctx.stores.characters.updateBible(input.id, input.bible, {
-            chromaHex: input.chromaHex,
-          })
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
+        const updated = ctx.stores.characters.updateBible(input.id, input.bible, {
+          chromaHex: input.chromaHex,
+        })
+        return alignViewToGameStyle(updated, ctx)
       }),
 
     updateChoreography: gameProcedure
@@ -504,47 +427,26 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const heroPeakPngBuffer = input.heroPeakUploadId
-            ? consumeUploadedBuffer(scope, input.heroPeakUploadId, uploadOptions)
-            : undefined
-          const updated = ctx.stores.characters.updateChoreography(input.id, input.actionType, {
-            ...(input.vfxMode !== undefined ? { vfxMode: input.vfxMode } : {}),
-            ...(input.vfxPrompt !== undefined ? { vfxPrompt: input.vfxPrompt } : {}),
-            ...(input.heroDirection !== undefined ? { heroDirection: input.heroDirection } : {}),
-            ...(input.heroPeakFrameIndex !== undefined
-              ? { heroPeakFrameIndex: input.heroPeakFrameIndex }
-              : {}),
-            ...(input.heroPeakVersionId !== undefined
-              ? { heroPeakVersionId: input.heroPeakVersionId }
-              : {}),
-            ...(heroPeakPngBuffer ? { heroPeakPngBuffer } : {}),
-          })
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        const heroPeakPngBuffer = input.heroPeakUploadId
+          ? consumeUploadedBuffer(scope, input.heroPeakUploadId, uploadOptions)
+          : undefined
+        const { gameId: _gameId, id, actionType, heroPeakUploadId: _up, ...patch } = input
+        const updated = ctx.stores.characters.updateChoreography(id, actionType, {
+          ...patch,
+          ...(heroPeakPngBuffer ? { heroPeakPngBuffer } : {}),
+        })
+        return alignViewToGameStyle(updated, ctx)
       }),
 
     updateRuler: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          patch: updateRulerPatchSchema,
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const updated = ctx.stores.characters.updateRuler(
-            input.id,
-            input.patch as UpdateRulerPatch
-          )
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+      .input(z.object({ id: characterIdSchema, patch: updateRulerPatchSchema }))
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(
+          ctx.stores.characters.updateRuler(input.id, input.patch as UpdateRulerPatch),
+          ctx
+        )
+      ),
 
     updateOffsets: gameProcedure
       .input(
@@ -555,18 +457,16 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
           offsets: z.array(frameOffsetSchema).max(64).nullable(),
         })
       )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const updated = ctx.stores.characters.updateOffsets(input.id, {
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(
+          ctx.stores.characters.updateOffsets(input.id, {
             actionType: input.actionType,
             direction: input.direction,
             offsets: input.offsets as FrameOffset[] | null,
-          })
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+          }),
+          ctx
+        )
+      ),
 
     commitFrameOverride: gameProcedure
       .input(
@@ -580,22 +480,20 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): CharacterView => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const pngBuffer = input.uploadId
-            ? consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
-            : null
-          const updated = ctx.stores.characters.updateFrameOverride(input.id, {
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        const pngBuffer = input.uploadId
+          ? consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
+          : null
+        return alignViewToGameStyle(
+          ctx.stores.characters.updateFrameOverride(input.id, {
             actionType: input.actionType,
             direction: input.direction,
             frameIdx: input.frameIdx,
             pngBuffer,
             versionId: input.versionId,
-          })
-          return alignViewToGameStyle(updated, ctx)
-        } catch (err) {
-          mapCharacterError(err)
-        }
+          }),
+          ctx
+        )
       }),
 
     commitBake: gameProcedure
@@ -613,26 +511,22 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(({ ctx, input }): { view: CharacterView; versionId: string; bakedUrl: string } => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const pngBuffer = consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
-          const res = ctx.stores.characters.commitBake(input.id, {
-            slot: input.slot,
-            versionId: input.versionId,
-            processHash: input.processHash,
-            pngBuffer,
-            frameSize: input.frameSize,
-            cols: input.cols,
-            rows: input.rows,
-            frameCount: input.frameCount,
-          })
-          return {
-            view: alignViewToGameStyle(res.view, ctx),
-            versionId: res.versionId,
-            bakedUrl: res.bakedUrl,
-          }
-        } catch (err) {
-          mapCharacterError(err)
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        const pngBuffer = consumeUploadedBuffer(scope, input.uploadId, uploadOptions)
+        const res = ctx.stores.characters.commitBake(input.id, {
+          slot: input.slot,
+          versionId: input.versionId,
+          processHash: input.processHash,
+          pngBuffer,
+          frameSize: input.frameSize,
+          cols: input.cols,
+          rows: input.rows,
+          frameCount: input.frameCount,
+        })
+        return {
+          view: alignViewToGameStyle(res.view, ctx),
+          versionId: res.versionId,
+          bakedUrl: res.bakedUrl,
         }
       }),
 
@@ -654,179 +548,112 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         })
       )
       .mutation(async ({ ctx, input }): Promise<{ view: CharacterView; versionId: string }> => {
-        try {
-          const record = ctx.stores.characters.get(input.id)
-          if (!record) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `角色 "${input.id}" 不存在。`,
-            })
-          }
-
-          const slot = actionDirSlot(input.actionType, input.direction)
-          const vStore = ctx.stores.characters.getVersionStore(input.id)
-          const sourceEntry =
-            (input.sourceVersionId ? vStore?.get(input.sourceVersionId) : null) ??
-            vStore?.active(slot) ??
-            null
-
-          let videoBuffer: Buffer | undefined
-          if (sourceEntry?.files.video) {
-            const videoFile = ctx.stores.characters.resolveAssetFile(
-              input.id,
-              sourceEntry.id,
-              sourceEntry.files.video
-            )
-            if (videoFile) {
-              videoBuffer = fs.readFileSync(videoFile.absPath)
-            }
-          }
-
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          let stripBuffer: Buffer
-          let cols: number
-          let rows: number
-          let frameCount: number
-          let startNorm = input.startNorm
-          let periodNorm = input.periodNorm
-
-          if (input.stripUploadId) {
-            stripBuffer = consumeUploadedBuffer(scope, input.stripUploadId, uploadOptions)
-            frameCount = input.frameCount ?? input.cols ?? sourceEntry?.meta.frameCount ?? 8
-            cols = input.cols ?? frameCount
-            rows = input.rows ?? 1
-          } else {
-            if (!videoBuffer) {
-              throw new TRPCError({
-                code: 'BAD_REQUEST',
-                message: '该动作方向没有已保存的原视频（MP4），请上传裁剪后的序列帧条带图。',
-              })
-            }
-            const motionMeta = getMotionEntry(input.actionType)?.meta
-            const cellSize =
-              ctx.stylePack.techSpecs.sourceRenderMode === 'hd_2d_art'
-                ? 512
-                : ctx.stylePack.techSpecs.defaultSpriteSize >= 96
-                  ? 384
-                  : 256
-            const extracted = await extractActionStripFromVideoBuffer({
-              mp4Buffer: videoBuffer,
-              chromaHex: record.chromaHex,
-              frameCount: input.frameCount ?? sourceEntry?.meta.frameCount ?? 8,
-              startNorm: input.startNorm,
-              periodNorm: input.periodNorm,
-              selectedIndices: input.selectedIndices,
-              cellSize,
-              preferWide:
-                sourceEntry?.meta.framingProfile === 'wide_attack' ||
-                motionMeta?.framingProfile === 'wide_attack',
-            })
-            stripBuffer = extracted.stripBuffer
-            cols = extracted.cols
-            rows = extracted.rows
-            frameCount = extracted.frameCount
-            startNorm = extracted.startNorm
-            periodNorm = extracted.periodNorm
-          }
-
-          const saved = ctx.stores.characters.saveActionDirVersion(input.id, {
-            actionType: input.actionType,
-            direction: input.direction,
-            stripBuffer,
-            cols,
-            rows,
-            frameCount,
-            videoBuffer,
-            startNorm,
-            periodNorm,
-            walkEngine: sourceEntry?.meta.walkEngine ?? 'video_omni',
-            videoResolution: sourceEntry?.meta.videoResolution,
-            framingProfile: sourceEntry?.meta.framingProfile,
-            label: input.label || `视频裁剪 · ${input.direction} (${frameCount}帧)`,
-            fallbackChroma: record.chromaHex,
+        const record = ctx.stores.characters.get(input.id)
+        if (!record) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: `角色 "${input.id}" 不存在。`,
           })
+        }
 
-          return {
-            view: alignViewToGameStyle(saved.view, ctx),
-            versionId: saved.version.id,
+        const slot = actionDirSlot(input.actionType, input.direction)
+        const vStore = ctx.stores.characters.getVersionStore(input.id)
+        const sourceEntry =
+          (input.sourceVersionId ? vStore?.get(input.sourceVersionId) : null) ??
+          vStore?.active(slot) ??
+          null
+
+        let videoBuffer: Buffer | undefined
+        if (sourceEntry?.files.video) {
+          const videoFile = ctx.stores.characters.resolveAssetFile(
+            input.id,
+            sourceEntry.id,
+            sourceEntry.files.video
+          )
+          if (videoFile) videoBuffer = fs.readFileSync(videoFile.absPath)
+        }
+
+        const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+        let stripBuffer: Buffer
+        let cols: number
+        let rows: number
+        let frameCount: number
+        let startNorm = input.startNorm
+        let periodNorm = input.periodNorm
+
+        if (input.stripUploadId) {
+          stripBuffer = consumeUploadedBuffer(scope, input.stripUploadId, uploadOptions)
+          frameCount = input.frameCount ?? input.cols ?? sourceEntry?.meta.frameCount ?? 8
+          cols = input.cols ?? frameCount
+          rows = input.rows ?? 1
+        } else {
+          if (!videoBuffer) {
+            throw new TRPCError({
+              code: 'BAD_REQUEST',
+              message: '该动作方向没有已保存的原视频（MP4），请上传裁剪后的序列帧条带图。',
+            })
           }
-        } catch (err) {
-          mapCharacterError(err)
+          const motionMeta = getMotionEntry(input.actionType)?.meta
+          const cellSize =
+            ctx.stylePack.techSpecs.sourceRenderMode === 'hd_2d_art'
+              ? 512
+              : ctx.stylePack.techSpecs.defaultSpriteSize >= 96
+                ? 384
+                : 256
+          const extracted = await extractActionStripFromVideoBuffer({
+            mp4Buffer: videoBuffer,
+            chromaHex: record.chromaHex,
+            frameCount: input.frameCount ?? sourceEntry?.meta.frameCount ?? 8,
+            startNorm: input.startNorm,
+            periodNorm: input.periodNorm,
+            selectedIndices: input.selectedIndices,
+            cellSize,
+            preferWide:
+              sourceEntry?.meta.framingProfile === 'wide_attack' ||
+              motionMeta?.framingProfile === 'wide_attack',
+          })
+          stripBuffer = extracted.stripBuffer
+          cols = extracted.cols
+          rows = extracted.rows
+          frameCount = extracted.frameCount
+          startNorm = extracted.startNorm
+          periodNorm = extracted.periodNorm
+        }
+
+        const saved = ctx.stores.characters.saveActionDirVersion(input.id, {
+          actionType: input.actionType,
+          direction: input.direction,
+          stripBuffer,
+          cols,
+          rows,
+          frameCount,
+          videoBuffer,
+          startNorm,
+          periodNorm,
+          walkEngine: sourceEntry?.meta.walkEngine ?? 'video_omni',
+          videoResolution: sourceEntry?.meta.videoResolution,
+          framingProfile: sourceEntry?.meta.framingProfile,
+          label: input.label || `视频裁剪 · ${input.direction} (${frameCount}帧)`,
+          fallbackChroma: record.chromaHex,
+        })
+
+        return {
+          view: alignViewToGameStyle(saved.view, ctx),
+          versionId: saved.version.id,
         }
       }),
 
-    activateVersion: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          versionId: versionIdSchema,
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(
-            ctx.stores.characters.activateVersion(input.id, input.versionId),
-            ctx
-          )
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
-
-    starVersion: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          versionId: versionIdSchema,
-          starred: z.boolean().optional(),
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(
-            ctx.stores.characters.starVersion(input.id, input.versionId, input.starred),
-            ctx
-          )
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
-
-    deleteVersion: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          versionId: versionIdSchema,
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(
-            ctx.stores.characters.deleteVersion(input.id, input.versionId),
-            ctx
-          )
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+    ...createGameVersionProcedures({
+      idSchema: characterIdSchema,
+      getStore: (ctx) => ctx.stores.characters,
+      mapResult: alignViewToGameStyle,
+    }),
 
     deleteVariant: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema,
-          variantId: z.string().trim().min(1).max(64),
-        })
-      )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(
-            ctx.stores.characters.deleteVariant(input.id, input.variantId),
-            ctx
-          )
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+      .input(z.object({ id: characterIdSchema, variantId: z.string().trim().min(1).max(64) }))
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(ctx.stores.characters.deleteVariant(input.id, input.variantId), ctx)
+      ),
 
     forkVariant: gameProcedure
       .input(
@@ -836,166 +663,35 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
           name: z.string().trim().max(120).optional(),
         })
       )
-      .mutation(({ ctx, input }): CharacterView => {
-        try {
-          return alignViewToGameStyle(
-            ctx.stores.characters.forkVariant(input.id, input.variantId, input.name),
-            ctx
-          )
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(
+          ctx.stores.characters.forkVariant(input.id, input.variantId, input.name),
+          ctx
+        )
+      ),
 
-    syncExport: gameProcedure
-      .input(
-        z.object({
-          id: characterIdSchema.nullable().optional(),
-          targetDir: z.string().trim().min(1, '请先设置导出目标目录。').max(1024),
-          createSubfolder: z.boolean().default(true),
-          subfolderSlug: z.string().trim().max(64).optional(),
-          files: z.array(syncExportFileSchema).min(1, '没有可同步导出的文件。'),
-        })
-      )
-      .mutation(({ ctx, input }): SyncExportResult => {
-        try {
-          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
-          const resolvedFiles = resolveSyncExportFiles(scope, input.files, uploadOptions)
-          return ctx.stores.characters.syncExport(input.id, {
-            targetDir: input.targetDir,
-            createSubfolder: input.createSubfolder,
-            subfolderSlug: input.subfolderSlug,
-            files: resolvedFiles,
-          })
-        } catch (err) {
-          mapCharacterError(err)
-        }
-      }),
+    syncExport: createGameSyncExportProcedure({
+      extraFields: { id: characterIdSchema.nullable().optional() },
+      uploadOptions,
+      execute: ({ ctx, input, resolvedFiles }) =>
+        ctx.stores.characters.syncExport(input.id, {
+          targetDir: input.targetDir,
+          createSubfolder: input.createSubfolder,
+          subfolderSlug: input.subfolderSlug,
+          files: resolvedFiles,
+        }),
+    }),
 
-    // --- 10 Background Job Triggers (all return `{ jobId, job }`) ---
-
-    generateBible: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          useActiveMaster: z.boolean().optional(),
-          referenceUploadId: uploadIdSchema.nullable().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.bible, ctx.gameId, input)),
-
-    generateMaster: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          referenceUploadId: uploadIdSchema.nullable().optional(),
-          regenerateBible: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.master, ctx.gameId, input)),
-
-    editMaster: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          editInstruction: z.string().trim().min(1, '请填写修改指令。').max(1000),
-          maskUploadId: uploadIdSchema.nullable().optional(),
-          markupUploadId: uploadIdSchema.nullable().optional(),
-          baseVersionId: versionIdSchema.nullable().optional(),
-          usePreviousInteraction: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.editMaster, ctx.gameId, input)),
-
-    auditMaster: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          masterVersionId: versionIdSchema.nullable().optional(),
-          skipVisionAudit: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.auditMaster, ctx.gameId, input)),
-
-    generateAnchors: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          directions: z.array(direction8Schema).optional(),
-          autoCalibrate: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.anchors, ctx.gameId, input)),
-
-    editAnchor: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          direction: direction8Schema,
-          mode: z.enum(['regenerate', 'edit']).default('edit'),
-          editInstruction: z.string().trim().max(1000).optional(),
-          maskUploadId: uploadIdSchema.nullable().optional(),
-          markupUploadId: uploadIdSchema.nullable().optional(),
-          baseVersionId: versionIdSchema.nullable().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.editAnchor, ctx.gameId, input)),
-
-    generateActions: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          actionType: actionTypeSchema,
-          directions: z.array(direction8Schema).optional(),
-          autoCalibrate: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.actions, ctx.gameId, input)),
-
-    calibrate: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          scope: z.enum(['master', 'anchors', 'action']),
-          actionType: actionTypeSchema.optional(),
-          directions: z.array(direction8Schema).optional(),
-          overrideManual: z.boolean().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.calibrate, ctx.gameId, input)),
-
-    runQa: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          actionType: actionTypeSchema.optional(),
-          sheetUploadId: uploadIdSchema.nullable().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.qa, ctx.gameId, input)),
-
-    generateVariant: gameProcedure
-      .input(
-        z.object({
-          characterId: characterIdSchema,
-          kind: z.enum(['expression', 'palette_swap']).default('expression'),
-          label: z.string().trim().max(48).optional(),
-          prompt: z.string().trim().min(1, '请输入差分描述。').max(1000),
-          headRatio: z.number().min(0.2).max(0.7).optional(),
-          masterVersionId: versionIdSchema.nullable().optional(),
-          models: modelSettingsOverrideSchema,
-        })
-      )
-      .mutation(({ ctx, input }) => startJob(kinds.variant, ctx.gameId, input)),
+    generateBible: createGameJobProcedure(engine, kinds.bible, characterBibleInputSchema),
+    generateMaster: createGameJobProcedure(engine, kinds.master, characterMasterInputSchema),
+    editMaster: createGameJobProcedure(engine, kinds.editMaster, characterEditMasterInputSchema),
+    auditMaster: createGameJobProcedure(engine, kinds.auditMaster, characterAuditMasterInputSchema),
+    generateAnchors: createGameJobProcedure(engine, kinds.anchors, characterAnchorsInputSchema),
+    editAnchor: createGameJobProcedure(engine, kinds.editAnchor, characterEditAnchorInputSchema),
+    generateActions: createGameJobProcedure(engine, kinds.actions, characterActionsInputSchema),
+    calibrate: createGameJobProcedure(engine, kinds.calibrate, characterCalibrateInputSchema),
+    runQa: createGameJobProcedure(engine, kinds.qa, characterQaInputSchema),
+    generateVariant: createGameJobProcedure(engine, kinds.variant, characterVariantInputSchema),
   })
 }
 
@@ -1046,17 +742,9 @@ export function createCharacterDraftFlushRouter(): Router {
 
     try {
       const gameCtx = resolveGameContext(scopeResult.scope.gameId)
+      const { gameId: _g, actionOffsets, ...rest } = body
       const hasAnyPatch =
-        body.name !== undefined ||
-        body.tags !== undefined ||
-        body.config !== undefined ||
-        body.processConfig !== undefined ||
-        body.chromaHex !== undefined ||
-        body.pinnedActions !== undefined ||
-        body.actionFps !== undefined ||
-        body.bible !== undefined ||
-        body.calibrations !== undefined ||
-        body.actionOffsets !== undefined
+        Object.values(rest).some((v) => v !== undefined) || actionOffsets !== undefined
 
       if (!hasAnyPatch) {
         const existing = gameCtx.stores.characters.get(charId)
@@ -1074,18 +762,10 @@ export function createCharacterDraftFlushRouter(): Router {
         gameCtx.stylePack,
         gameCtx.capabilities,
         {
-          ...(body.name !== undefined ? { name: body.name } : {}),
-          ...(body.tags !== undefined ? { tags: body.tags } : {}),
-          ...(body.config !== undefined ? { config: body.config } : {}),
-          ...(body.processConfig !== undefined ? { processConfig: body.processConfig } : {}),
-          ...(body.chromaHex !== undefined ? { chromaHex: body.chromaHex } : {}),
-          ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
-          ...(body.actionFps !== undefined ? { actionFps: body.actionFps } : {}),
-          ...(body.bible !== undefined ? { bible: body.bible } : {}),
-          ...(body.calibrations !== undefined ? { calibrations: body.calibrations } : {}),
-          ...(body.actionOffsets !== undefined
+          ...rest,
+          ...(actionOffsets !== undefined
             ? {
-                actionOffsets: body.actionOffsets as Record<
+                actionOffsets: actionOffsets as Record<
                   string,
                   Record<string, FrameOffset[] | null>
                 >,

@@ -21,11 +21,9 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImmutableAssetUrl } from '../../shared/character.js'
 import type { SceneProgress } from '../../shared/pipelines.js'
 import type {
   AssetChromaSource,
-  AssetKind,
   AssetLineageEntry,
   PerspectiveMode,
   RelightMapsInfo,
@@ -42,28 +40,18 @@ import type {
   SceneReadabilityAudit,
   SeamlessTileSeamMetrics,
   SyncExportFilePayload,
-  SyncExportResult,
   VersionEntry,
   VersionMeta,
 } from '../../shared/types.js'
 import {
-  assertInsideDir,
-  assertSafeResourceId,
-  atomicWriteJson,
-  decodeDataUrl,
-  deduplicateLineage,
-  resolvePngBuffer,
-  sanitizeId,
-} from './fsUtils.js'
-import { syncFilesToDisk } from './syncExport.js'
-import {
-  createVersionStore,
-  type VersionFileInput,
-  type VersionStore,
-} from './versionStore.js'
+  buildCommonVersionInfo,
+  createAssetStoreBase,
+  pickPrimaryVersionFile,
+} from './assetStoreBase.js'
+import { deduplicateLineage, resolvePngBuffer, sanitizeId } from './fsUtils.js'
+import type { VersionFileInput, VersionStore } from './versionStore.js'
 
 const DEFAULT_SCENES_DIR = path.join(process.cwd(), 'scenes')
-const ASSET_MANIFEST_FILE = 'asset.json'
 
 // ============================================================================
 // Slot Naming (Single Source of Truth)
@@ -646,10 +634,6 @@ export function summarizeSceneProgress(scene: {
 // Pure Internal Helpers
 // ============================================================================
 
-function assertSafeLookupId(rawId: string): string {
-  return assertSafeResourceId(rawId, '场景目录路径')
-}
-
 function normalizeRelightMood(raw: unknown): RelightMoodId | undefined {
   if (raw === 'off' || raw === 'golden' || raw === 'candle' || raw === 'moon') {
     return raw
@@ -748,32 +732,8 @@ export function createSceneStore(
   rootDir = DEFAULT_SCENES_DIR,
   options: SceneStoreOptions = {}
 ) {
-  const resolvedRoot = path.resolve(rootDir)
-  const gameId = options.gameId
-
-  const ensureRoot = () => {
-    fs.mkdirSync(resolvedRoot, { recursive: true })
-  }
-
-  const getSceneDirForLookup = (rawId: string): { safeId: string; dir: string } => {
-    const safeRaw = assertSafeLookupId(rawId)
-    const safeId = sanitizeSceneId(safeRaw)
-    const dir = assertInsideDir(resolvedRoot, path.join(resolvedRoot, safeId), {
-      errorMessage: '非法场景目录路径，已拒绝操作。',
-    })
-    return { safeId, dir }
-  }
-
-  const manifestPathFor = (dir: string) => path.join(dir, ASSET_MANIFEST_FILE)
-
-  const versionStoreForDir = (dir: string): VersionStore<VersionMeta> =>
-    createVersionStore<VersionMeta>(dir, { limits: options.versionLimits })
-
-  const assetUrl = (sceneId: string, versionId: string, relPath: string): string =>
-    buildImmutableAssetUrl(gameId, 'scene', sceneId, versionId, relPath)
-
   const readRecordFromDir = (dir: string): PersistedSceneRecord | null => {
-    const mPath = manifestPathFor(dir)
+    const mPath = path.join(dir, 'asset.json')
     if (!fs.existsSync(mPath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<PersistedSceneRecord> & {
@@ -858,48 +818,25 @@ export function createSceneStore(
     }
   }
 
-  const writeRecordToDir = (dir: string, record: PersistedSceneRecord): PersistedSceneRecord => {
-    const updated: PersistedSceneRecord = {
-      ...record,
-      version: 2,
-      lineage: deduplicateLineage(record.lineage || []),
-      updatedAt: new Date().toISOString(),
-    }
-    fs.mkdirSync(dir, { recursive: true })
-    atomicWriteJson(manifestPathFor(dir), updated)
-    return updated
-  }
-
-  const requireRecord = (id: string): { safeId: string; dir: string; record: PersistedSceneRecord } => {
-    const { safeId, dir } = getSceneDirForLookup(id)
-    const record = readRecordFromDir(dir)
-    if (!record) throw new Error('场景不存在')
-    return { safeId, dir, record }
-  }
-
   const buildRelightView = (
     sceneId: string,
     layerId: string,
     entry: VersionEntry<VersionMeta>
-  ): SceneRelightView => {
-    const imgRel = entry.files.image
-    const normalRel = entry.files.normals
-    const depthRel = entry.files.depthMetal
-    const moodId = extractRelightMoodFromMeta(entry)
-    return {
-      layerId,
-      versionId: entry.id,
-      slot: sceneRelightSlot(layerId),
-      moodId,
-      ...(imgRel ? { imageUrl: assetUrl(sceneId, entry.id, imgRel) } : {}),
-      ...(normalRel ? { normalUrl: assetUrl(sceneId, entry.id, normalRel) } : {}),
-      ...(depthRel ? { depthMetalUrl: assetUrl(sceneId, entry.id, depthRel) } : {}),
-      ...(entry.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
-      label: entry.label,
-      createdAt: entry.createdAt,
-      ...(entry.jobId ? { jobId: entry.jobId } : {}),
-    }
-  }
+  ): SceneRelightView => ({
+    layerId,
+    versionId: entry.id,
+    slot: sceneRelightSlot(layerId),
+    moodId: extractRelightMoodFromMeta(entry),
+    ...(entry.files.image ? { imageUrl: base.assetUrl(sceneId, entry.id, entry.files.image) } : {}),
+    ...(entry.files.normals ? { normalUrl: base.assetUrl(sceneId, entry.id, entry.files.normals) } : {}),
+    ...(entry.files.depthMetal
+      ? { depthMetalUrl: base.assetUrl(sceneId, entry.id, entry.files.depthMetal) }
+      : {}),
+    ...(entry.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
+    label: entry.label,
+    createdAt: entry.createdAt,
+    ...(entry.jobId ? { jobId: entry.jobId } : {}),
+  })
 
   const resolveDiagnosticRef = (
     record: PersistedSceneRecord,
@@ -907,85 +844,63 @@ export function createSceneStore(
     kind: 'recomposited' | 'diffHeatmap' | 'partSeg'
   ): { versionId: string; relPath: string } | null => {
     const activeBatch = vStore.active(SCENE_LAYERS_BATCH_SLOT)
-
     if (kind === 'partSeg') {
-      if (activeBatch?.files.partSeg) {
-        return { versionId: activeBatch.id, relPath: activeBatch.files.partSeg }
-      }
-      if (record.partSegSourceBatchId) {
-        const sourceBatch = vStore.get(record.partSegSourceBatchId)
-        if (sourceBatch?.files.partSeg) {
-          return { versionId: sourceBatch.id, relPath: sourceBatch.files.partSeg }
-        }
-      }
-      return null
+      if (activeBatch?.files.partSeg) return { versionId: activeBatch.id, relPath: activeBatch.files.partSeg }
+      const src = record.partSegSourceBatchId ? vStore.get(record.partSegSourceBatchId) : null
+      return src?.files.partSeg ? { versionId: src.id, relPath: src.files.partSeg } : null
     }
+    const recomp = record.recompositeVersionId ? vStore.get(record.recompositeVersionId) : null
+    if (recomp?.files[kind]) return { versionId: recomp.id, relPath: recomp.files[kind] }
+    return activeBatch?.files[kind] ? { versionId: activeBatch.id, relPath: activeBatch.files[kind] } : null
+  }
 
-    if (record.recompositeVersionId) {
-      const recompEntry = vStore.get(record.recompositeVersionId)
-      const rel = recompEntry?.files[kind]
-      if (recompEntry && rel) {
-        return { versionId: recompEntry.id, relPath: rel }
+  const deactivateObsoleteLayerSlots = (
+    vStore: VersionStore<VersionMeta>,
+    activeLayerIds: Set<string>
+  ): void => {
+    vStore.deactivateStaleSlots((slot) => {
+      if (slot.startsWith('layer:')) return !activeLayerIds.has(slot.slice('layer:'.length))
+      if (slot.startsWith('relight:')) {
+        const lid = slot.slice('relight:'.length)
+        return lid !== SCENE_RELIGHT_MASTER_LAYER_ID && !activeLayerIds.has(lid)
       }
-    }
-
-    const batchRel = activeBatch?.files[kind]
-    if (activeBatch && batchRel) {
-      return { versionId: activeBatch.id, relPath: batchRel }
-    }
-    return null
+      return false
+    })
   }
 
   const hydrateView = (dir: string, record: PersistedSceneRecord): SceneView => {
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const activeMap = vStore.getActiveMap()
     const allEntries = vStore.list()
-    const entryById = new Map<string, VersionEntry<VersionMeta>>()
-    for (const entry of allEntries) {
-      entryById.set(entry.id, entry)
+    const entryById = new Map(allEntries.map((e) => [e.id, e]))
+    const activeSlot = (slot: string) => (activeMap[slot] ? entryById.get(activeMap[slot]) ?? null : null)
+    const entryFileRef = (entry: VersionEntry<VersionMeta> | null) => {
+      const rel = entry ? pickPrimaryVersionFile(entry) : null
+      return entry && rel
+        ? { file: `v/${entry.id}/${rel}`, url: base.assetUrl(record.id, entry.id, rel) }
+        : null
     }
 
-    const activeMaster = activeMap[SCENE_MASTER_SLOT]
-      ? entryById.get(activeMap[SCENE_MASTER_SLOT]) ?? null
-      : null
-    const activeTile = activeMap[SCENE_TILE_SLOT]
-      ? entryById.get(activeMap[SCENE_TILE_SLOT]) ?? null
-      : null
-    const activeLayersBatch = activeMap[SCENE_LAYERS_BATCH_SLOT]
-      ? entryById.get(activeMap[SCENE_LAYERS_BATCH_SLOT]) ?? null
-      : null
+    const activeMaster = activeSlot(SCENE_MASTER_SLOT)
+    const activeTile = activeSlot(SCENE_TILE_SLOT)
+    const activeLayersBatch = activeSlot(SCENE_LAYERS_BATCH_SLOT)
+    const masterRef = entryFileRef(activeMaster)
+    const tileRef = entryFileRef(activeTile)
 
-    const masterRel = activeMaster?.files.image || (activeMaster ? Object.values(activeMaster.files)[0] : undefined)
-    const masterFile = activeMaster && masterRel ? `v/${activeMaster.id}/${masterRel}` : undefined
-    const masterUrl = activeMaster && masterRel ? assetUrl(record.id, activeMaster.id, masterRel) : undefined
-
-    const tileRel = activeTile?.files.image || (activeTile ? Object.values(activeTile.files)[0] : undefined)
-    const tileFile = activeTile && tileRel ? `v/${activeTile.id}/${tileRel}` : undefined
-    const tileUrl = activeTile && tileRel ? assetUrl(record.id, activeTile.id, tileRel) : undefined
-
-    // Auto-tiles across both supported modes (`island_3x3`, `platform_3tile`)
     const autoTiles: Partial<Record<SceneAutoTileMode, SceneAutoTileView>> = {}
     const activeAutoTileVersions: Partial<Record<SceneAutoTileMode, string>> = {}
     for (const mode of ['island_3x3', 'platform_3tile'] as const) {
-      const slot = sceneAutoTileSlot(mode)
-      const activeId = activeMap[slot]
-      const entry = activeId ? entryById.get(activeId) : undefined
-      if (!entry) continue
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (!rel) continue
+      const entry = activeSlot(sceneAutoTileSlot(mode))
+      const ref = entryFileRef(entry)
+      if (!entry || !ref) continue
       const extra = entry.meta.extra || {}
       activeAutoTileVersions[mode] = entry.id
       autoTiles[mode] = {
         mode,
         prompt: typeof extra.prompt === 'string' ? extra.prompt : '',
-        file: `v/${entry.id}/${rel}`,
-        imageUrl: assetUrl(record.id, entry.id, rel),
-        cols:
-          typeof entry.meta.cols === 'number'
-            ? entry.meta.cols
-            : typeof extra.cols === 'number'
-              ? extra.cols
-              : 3,
+        file: ref.file,
+        imageUrl: ref.url,
+        cols: typeof entry.meta.cols === 'number' ? entry.meta.cols : typeof extra.cols === 'number' ? extra.cols : 3,
         rows:
           typeof entry.meta.rows === 'number'
             ? entry.meta.rows
@@ -1000,25 +915,23 @@ export function createSceneStore(
       }
     }
 
-    let primaryAutoTile: SceneAutoTileView | null = null
-    if (record.activeAutoTileMode && autoTiles[record.activeAutoTileMode]) {
-      primaryAutoTile = autoTiles[record.activeAutoTileMode]!
-    } else {
-      const candidates = Object.values(autoTiles).filter(Boolean) as SceneAutoTileView[]
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-        primaryAutoTile = candidates[0]
-      }
-    }
+    const autoTileCandidates = Object.values(autoTiles).filter(Boolean) as SceneAutoTileView[]
+    const primaryAutoTile: SceneAutoTileView | null =
+      (record.activeAutoTileMode && autoTiles[record.activeAutoTileMode]) ||
+      autoTileCandidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ||
+      null
 
-    // Relight active entries + multi-mood index across all versions
     const relightLayers: Record<string, SceneRelightView> = {}
     const relightByMood: Record<string, Record<string, SceneRelightView>> = {}
     const activeRelightVersions: Record<string, string> = {}
+    const slotVersionCounts = new Map<string, number>()
 
     for (const entry of allEntries) {
+      if (entry.slot !== SCENE_RECOMPOSITE_INTERNAL_SLOT) {
+        slotVersionCounts.set(entry.slot, (slotVersionCounts.get(entry.slot) ?? 0) + 1)
+      }
       const parsed = parseSceneSlot(entry.slot)
-      if (!parsed || parsed.kind !== 'relight') continue
+      if (parsed?.kind !== 'relight') continue
       const relightView = buildRelightView(record.id, parsed.layerId, entry)
       const moodKey = relightView.moodId || 'default'
       const isActive = activeMap[entry.slot] === entry.id
@@ -1026,67 +939,44 @@ export function createSceneStore(
         relightLayers[parsed.layerId] = relightView
         activeRelightVersions[parsed.layerId] = entry.id
       }
-      if (!relightByMood[moodKey]) relightByMood[moodKey] = {}
+      relightByMood[moodKey] ??= {}
       if (isActive || !relightByMood[moodKey][parsed.layerId]) {
         relightByMood[moodKey][parsed.layerId] = relightView
       }
     }
 
-    const masterRelightEntry = activeMap[sceneRelightSlot(SCENE_RELIGHT_MASTER_LAYER_ID)]
-      ? entryById.get(activeMap[sceneRelightSlot(SCENE_RELIGHT_MASTER_LAYER_ID)]) ?? null
-      : null
+    const masterRelight = activeSlot(sceneRelightSlot(SCENE_RELIGHT_MASTER_LAYER_ID))
     const relightMaps: SceneRelightMapsView | null =
-      masterRelightEntry && (masterRelightEntry.files.normals || masterRelightEntry.files.depthMetal)
+      masterRelight && (masterRelight.files.normals || masterRelight.files.depthMetal)
         ? {
-            versionId: masterRelightEntry.id,
-            ...(masterRelightEntry.files.normals
+            versionId: masterRelight.id,
+            ...(masterRelight.files.normals
               ? {
-                  normalFile: `v/${masterRelightEntry.id}/${masterRelightEntry.files.normals}`,
-                  normalUrl: assetUrl(
-                    record.id,
-                    masterRelightEntry.id,
-                    masterRelightEntry.files.normals
-                  ),
+                  normalFile: `v/${masterRelight.id}/${masterRelight.files.normals}`,
+                  normalUrl: base.assetUrl(record.id, masterRelight.id, masterRelight.files.normals),
                 }
               : {}),
-            ...(masterRelightEntry.files.depthMetal
+            ...(masterRelight.files.depthMetal
               ? {
-                  depthMetalFile: `v/${masterRelightEntry.id}/${masterRelightEntry.files.depthMetal}`,
-                  depthMetalUrl: assetUrl(
-                    record.id,
-                    masterRelightEntry.id,
-                    masterRelightEntry.files.depthMetal
-                  ),
+                  depthMetalFile: `v/${masterRelight.id}/${masterRelight.files.depthMetal}`,
+                  depthMetalUrl: base.assetUrl(record.id, masterRelight.id, masterRelight.files.depthMetal),
                 }
               : {}),
-            ...(masterRelightEntry.meta.chromaSource
-              ? { chromaSource: masterRelightEntry.meta.chromaSource }
-              : {}),
-            updatedAt: masterRelightEntry.createdAt,
+            ...(masterRelight.meta.chromaSource ? { chromaSource: masterRelight.meta.chromaSource } : {}),
+            updatedAt: masterRelight.createdAt,
           }
         : null
 
-    // Count single-slot versions per layer
-    const slotVersionCounts = new Map<string, number>()
-    for (const entry of allEntries) {
-      if (entry.slot === SCENE_RECOMPOSITE_INTERNAL_SLOT) continue
-      slotVersionCounts.set(entry.slot, (slotVersionCounts.get(entry.slot) ?? 0) + 1)
-    }
-
-    // Hydrate layers
     const activeLayerVersions: Record<string, string> = {}
     const layers: SceneLayerView[] = record.layers.map((layerMeta) => {
       const slot = sceneLayerSlot(layerMeta.id)
-      const activeId = activeMap[slot]
-      const entry = activeId ? entryById.get(activeId) : undefined
-      const rel = entry?.files.image || (entry ? Object.values(entry.files)[0] : undefined)
-      if (entry) {
-        activeLayerVersions[layerMeta.id] = entry.id
-      }
+      const entry = activeSlot(slot)
+      const ref = entryFileRef(entry)
+      if (entry) activeLayerVersions[layerMeta.id] = entry.id
       return {
         ...layerMeta,
-        file: entry && rel ? `v/${entry.id}/${rel}` : `layers/${layerMeta.id}.png`,
-        ...(entry && rel ? { imageUrl: assetUrl(record.id, entry.id, rel) } : {}),
+        file: ref ? ref.file : `layers/${layerMeta.id}.png`,
+        ...(ref ? { imageUrl: ref.url } : {}),
         versionId: entry?.id ?? null,
         ...(entry?.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
         versionCount: slotVersionCounts.get(slot) ?? 0,
@@ -1094,22 +984,17 @@ export function createSceneStore(
       }
     })
 
-    // Hydrate extracted objects
     const activeObjectVersions: Record<string, string> = {}
     const extractedObjects: SceneExtractedObjectView[] = record.extractedObjects.map((obj) => {
-      const slot = sceneObjectSlot(obj.id)
-      const activeId = activeMap[slot]
-      const entry = activeId ? entryById.get(activeId) : undefined
-      const rel = entry?.files.image || (entry ? Object.values(entry.files)[0] : undefined)
-      if (entry) {
-        activeObjectVersions[obj.id] = entry.id
-      }
+      const entry = activeSlot(sceneObjectSlot(obj.id))
+      const ref = entryFileRef(entry)
+      if (entry) activeObjectVersions[obj.id] = entry.id
       return {
         id: obj.id,
         name: obj.name,
         prompt: obj.prompt,
-        file: entry && rel ? `v/${entry.id}/${rel}` : `props/${obj.id}.png`,
-        ...(entry && rel ? { imageUrl: assetUrl(record.id, entry.id, rel) } : {}),
+        file: ref ? ref.file : `props/${obj.id}.png`,
+        ...(ref ? { imageUrl: ref.url } : {}),
         createdAt: obj.createdAt,
         updatedAt: obj.updatedAt,
         versionId: entry?.id ?? null,
@@ -1120,63 +1005,39 @@ export function createSceneStore(
       }
     })
 
-    // Hydrate diagnostic sheets (`recomposited`, `diffHeatmap`, `partSeg`)
-    const recompositedRef = resolveDiagnosticRef(record, vStore, 'recomposited')
-    const diffHeatmapRef = resolveDiagnosticRef(record, vStore, 'diffHeatmap')
-    const partSegRef = resolveDiagnosticRef(record, vStore, 'partSeg')
+    const diagRef = (kind: 'recomposited' | 'diffHeatmap' | 'partSeg') => {
+      const r = resolveDiagnosticRef(record, vStore, kind)
+      return r ? { file: `v/${r.versionId}/${r.relPath}`, url: base.assetUrl(record.id, r.versionId, r.relPath) } : null
+    }
+    const recompDiag = diagRef('recomposited')
+    const diffDiag = diagRef('diffHeatmap')
+    const partSegDiag = diagRef('partSeg')
 
-    const recompositedFile = recompositedRef
-      ? `v/${recompositedRef.versionId}/${recompositedRef.relPath}`
-      : undefined
-    const recompositedUrl = recompositedRef
-      ? assetUrl(record.id, recompositedRef.versionId, recompositedRef.relPath)
-      : undefined
-    const diffHeatmapFile = diffHeatmapRef
-      ? `v/${diffHeatmapRef.versionId}/${diffHeatmapRef.relPath}`
-      : undefined
-    const diffHeatmapUrl = diffHeatmapRef
-      ? assetUrl(record.id, diffHeatmapRef.versionId, diffHeatmapRef.relPath)
-      : undefined
-    const partSegFile = partSegRef ? `v/${partSegRef.versionId}/${partSegRef.relPath}` : undefined
-    const partSegUrl = partSegRef
-      ? assetUrl(record.id, partSegRef.versionId, partSegRef.relPath)
-      : undefined
-
-    // Hydrate user-facing versions list (excluding internal `_recomposite`)
     const versions: SceneVersionInfo[] = []
     for (const entry of allEntries) {
       if (entry.slot === SCENE_RECOMPOSITE_INTERNAL_SLOT) continue
       const parsed = parseSceneSlot(entry.slot)
       const isBatch = Boolean(entry.members && Object.keys(entry.members).length > 0)
-      const isActive = activeMap[entry.slot] === entry.id
-
-      const imgRel = entry.files.image
-      const normalRel = entry.files.normals
-      const depthRel = entry.files.depthMetal
-      const recompRel = entry.files.recomposited
-      const diffRel = entry.files.diffHeatmap
-      const pSegRel = entry.files.partSeg
-
-      let imageUrl = imgRel ? assetUrl(record.id, entry.id, imgRel) : undefined
-      let previewUrl = imageUrl
-
-      if (!previewUrl && recompRel) {
-        previewUrl = assetUrl(record.id, entry.id, recompRel)
-      }
-      if (!previewUrl && normalRel) {
-        previewUrl = assetUrl(record.id, entry.id, normalRel)
-        if (!imageUrl) imageUrl = previewUrl
-      }
-      if (!previewUrl && isBatch && entry.members) {
-        for (const memberId of Object.values(entry.members)) {
-          const memberEntry = entryById.get(memberId)
-          const memberRel = memberEntry?.files.image || (memberEntry ? Object.values(memberEntry.files)[0] : undefined)
-          if (memberEntry && memberRel) {
-            previewUrl = assetUrl(record.id, memberEntry.id, memberRel)
-            break
+      const common = buildCommonVersionInfo(record.id, entry, activeMap, base.assetUrl, {
+        fallbackBatchPreview: () => {
+          if (!isBatch || !entry.members) return undefined
+          for (const memberId of Object.values(entry.members)) {
+            const ref = entryFileRef(entryById.get(memberId) ?? null)
+            if (ref) return ref.url
           }
-        }
-      }
+          return undefined
+        },
+      })
+      const imgUrl = entry.files.image
+        ? base.assetUrl(record.id, entry.id, entry.files.image)
+        : entry.files.normals
+          ? base.assetUrl(record.id, entry.id, entry.files.normals)
+          : undefined
+      const previewUrl =
+        (entry.files.image ? imgUrl : undefined) ||
+        (entry.files.recomposited ? base.assetUrl(record.id, entry.id, entry.files.recomposited) : undefined) ||
+        imgUrl ||
+        common.previewUrl
 
       const badges: string[] = []
       let layerId: string | undefined
@@ -1202,23 +1063,23 @@ export function createSceneStore(
       }
 
       versions.push({
-        id: entry.id,
-        slot: entry.slot,
-        number: entry.number,
-        label: entry.label,
-        createdAt: entry.createdAt,
-        starred: entry.starred,
-        isActive,
+        id: common.id,
+        slot: common.slot,
+        number: common.number,
+        label: common.label,
+        createdAt: common.createdAt,
+        starred: common.starred,
+        isActive: common.isActive,
         ...(isBatch ? { isBatch: true } : {}),
-        ...(entry.jobId ? { jobId: entry.jobId } : {}),
-        ...(entry.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
-        ...(imageUrl ? { imageUrl } : {}),
+        ...(common.jobId ? { jobId: common.jobId } : {}),
+        ...(common.chromaSource ? { chromaSource: common.chromaSource } : {}),
+        ...(imgUrl ? { imageUrl: imgUrl } : {}),
         ...(previewUrl ? { previewUrl } : {}),
-        ...(normalRel ? { normalUrl: assetUrl(record.id, entry.id, normalRel) } : {}),
-        ...(depthRel ? { depthMetalUrl: assetUrl(record.id, entry.id, depthRel) } : {}),
-        ...(recompRel ? { recompositedUrl: assetUrl(record.id, entry.id, recompRel) } : {}),
-        ...(diffRel ? { diffHeatmapUrl: assetUrl(record.id, entry.id, diffRel) } : {}),
-        ...(pSegRel ? { partSegUrl: assetUrl(record.id, entry.id, pSegRel) } : {}),
+        ...(entry.files.normals ? { normalUrl: base.assetUrl(record.id, entry.id, entry.files.normals) } : {}),
+        ...(entry.files.depthMetal ? { depthMetalUrl: base.assetUrl(record.id, entry.id, entry.files.depthMetal) } : {}),
+        ...(entry.files.recomposited ? { recompositedUrl: base.assetUrl(record.id, entry.id, entry.files.recomposited) } : {}),
+        ...(entry.files.diffHeatmap ? { diffHeatmapUrl: base.assetUrl(record.id, entry.id, entry.files.diffHeatmap) } : {}),
+        ...(entry.files.partSeg ? { partSegUrl: base.assetUrl(record.id, entry.id, entry.files.partSeg) } : {}),
         ...(entry.members ? { members: { ...entry.members } } : {}),
         ...(badges.length > 0 ? { badges } : {}),
         ...(layerId ? { layerId } : {}),
@@ -1230,15 +1091,6 @@ export function createSceneStore(
       })
     }
 
-    const progress = summarizeSceneProgress({
-      hasMaster: Boolean(activeMaster),
-      activeMasterVersionId: activeMaster?.id ?? null,
-      masterUrl,
-      layers,
-      hasPlaytested: Boolean(record.hasPlaytested),
-      lastSyncedAt: record.lastSyncedAt,
-    })
-
     return {
       version: 1,
       id: record.id,
@@ -1246,31 +1098,20 @@ export function createSceneStore(
       stylePackId: record.stylePackId,
       perspective: record.perspective,
       aspectRatio: record.aspectRatio,
-      ...(record.sceneHeightHeroes !== undefined
-        ? { sceneHeightHeroes: record.sceneHeightHeroes }
-        : {}),
+      ...(record.sceneHeightHeroes !== undefined ? { sceneHeightHeroes: record.sceneHeightHeroes } : {}),
       ...(record.tileSpanUnits !== undefined ? { tileSpanUnits: record.tileSpanUnits } : {}),
       masterPrompt: record.masterPrompt,
       tilePrompt: record.tilePrompt,
-      ...(masterFile ? { masterFile } : {}),
-      ...(masterUrl ? { masterUrl } : {}),
-      ...(activeMaster?.meta.chromaSource
-        ? { masterChromaSource: activeMaster.meta.chromaSource }
-        : {}),
-      ...(tileFile ? { tileFile } : {}),
-      ...(tileUrl ? { tileUrl } : {}),
-      ...(activeTile?.meta.chromaSource
-        ? { tileChromaSource: activeTile.meta.chromaSource }
-        : {}),
+      ...(masterRef ? { masterFile: masterRef.file, masterUrl: masterRef.url } : {}),
+      ...(activeMaster?.meta.chromaSource ? { masterChromaSource: activeMaster.meta.chromaSource } : {}),
+      ...(tileRef ? { tileFile: tileRef.file, tileUrl: tileRef.url } : {}),
+      ...(activeTile?.meta.chromaSource ? { tileChromaSource: activeTile.meta.chromaSource } : {}),
       tileSeamMetrics: record.tileSeamMetrics ?? null,
       autoTile: primaryAutoTile,
       autoTiles,
-      ...(recompositedFile ? { recompositedFile } : {}),
-      ...(recompositedUrl ? { recompositedUrl } : {}),
-      ...(diffHeatmapFile ? { diffHeatmapFile } : {}),
-      ...(diffHeatmapUrl ? { diffHeatmapUrl } : {}),
-      ...(partSegFile ? { partSegFile } : {}),
-      ...(partSegUrl ? { partSegUrl } : {}),
+      ...(recompDiag ? { recompositedFile: recompDiag.file, recompositedUrl: recompDiag.url } : {}),
+      ...(diffDiag ? { diffHeatmapFile: diffDiag.file, diffHeatmapUrl: diffDiag.url } : {}),
+      ...(partSegDiag ? { partSegFile: partSegDiag.file, partSegUrl: partSegDiag.url } : {}),
       relightMaps,
       decompositionPlan: record.decompositionPlan ?? null,
       layers,
@@ -1289,7 +1130,14 @@ export function createSceneStore(
       activeMasterVersionId: activeMaster?.id ?? null,
       activeTileVersionId: activeTile?.id ?? null,
       activeLayersBatchVersionId: activeLayersBatch?.id ?? null,
-      progress,
+      progress: summarizeSceneProgress({
+        hasMaster: Boolean(activeMaster),
+        activeMasterVersionId: activeMaster?.id ?? null,
+        masterUrl: masterRef?.url,
+        layers,
+        hasPlaytested: Boolean(record.hasPlaytested),
+        lastSyncedAt: record.lastSyncedAt,
+      }),
       activeVersions: {
         ...(activeMaster ? { master: activeMaster.id } : {}),
         ...(activeTile ? { tile: activeTile.id } : {}),
@@ -1304,6 +1152,23 @@ export function createSceneStore(
       updatedAt: record.updatedAt,
     }
   }
+
+  const base = createAssetStoreBase<PersistedSceneRecord, SceneView>({
+    kind: 'scene',
+    rootDir,
+    gameId: options.gameId,
+    idPrefix: 'scene',
+    entityLabel: '场景',
+    dirErrorLabel: '场景目录路径',
+    versionLimits: options.versionLimits,
+    prepareRecordForWrite: (record) => ({
+      ...record,
+      version: 2,
+      lineage: deduplicateLineage(record.lineage || []),
+    }),
+    readRecordFromDir,
+    hydrateView,
+  })
 
   const toSummary = (view: SceneView): SceneSummary => ({
     id: view.id,
@@ -1333,12 +1198,8 @@ export function createSceneStore(
   // ============================================================================
 
   const list = (): SceneSummary[] => {
-    ensureRoot()
-    const entries = fs.readdirSync(resolvedRoot, { withFileTypes: true })
     const out: SceneSummary[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
-      const dir = path.join(resolvedRoot, ent.name)
+    for (const dir of base.listAssetDirs()) {
       const rec = readRecordFromDir(dir)
       if (!rec) continue
       out.push(toSummary(hydrateView(dir, rec)))
@@ -1346,25 +1207,11 @@ export function createSceneStore(
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
-  const getView = (id: string): SceneView | null => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      const rec = readRecordFromDir(dir)
-      return rec ? hydrateView(dir, rec) : null
-    } catch {
-      return null
-    }
-  }
-
   const create = (input: CreateSceneInput): SceneView => {
-    ensureRoot()
-    const baseId = sanitizeSceneId(input.id || input.name || `scene_${Date.now().toString(36)}`)
-    let safeId = baseId
-    let suffix = 2
-    while (fs.existsSync(path.join(resolvedRoot, safeId))) {
-      safeId = `${baseId}_${suffix++}`
-    }
-    const { dir } = getSceneDirForLookup(safeId)
+    const { safeId, dir } = base.allocateUniqueDir(
+      input.id || input.name || `scene_${Date.now().toString(36)}`
+    )
+    fs.mkdirSync(dir, { recursive: true })
     const now = new Date().toISOString()
     const record: PersistedSceneRecord = {
       version: 2,
@@ -1397,12 +1244,12 @@ export function createSceneStore(
       createdAt: now,
       updatedAt: now,
     }
-    const saved = writeRecordToDir(dir, record)
+    const saved = base.writeRecordToDir(dir, record)
     return hydrateView(dir, saved)
   }
 
   const update = (id: string, patch: UpdateScenePatch): SceneView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const now = new Date().toISOString()
 
     let nextLayers = record.layers
@@ -1412,13 +1259,7 @@ export function createSceneStore(
         const layerId = sanitizeSceneLayerId(item.id || `layer_${item.index ?? idx}`)
         const prev = existingById.get(layerId)
         return normalizePersistedLayer(
-          {
-            ...prev,
-            ...item,
-            id: layerId,
-            index: item.index ?? idx,
-            updatedAt: now,
-          },
+          { ...prev, ...item, id: layerId, index: item.index ?? idx, updatedAt: now },
           idx,
           now
         )
@@ -1457,13 +1298,9 @@ export function createSceneStore(
       masterPrompt: patch.masterPrompt ?? record.masterPrompt,
       tilePrompt: patch.tilePrompt ?? record.tilePrompt,
       activeAutoTileMode:
-        patch.activeAutoTileMode !== undefined
-          ? patch.activeAutoTileMode
-          : record.activeAutoTileMode,
+        patch.activeAutoTileMode !== undefined ? patch.activeAutoTileMode : record.activeAutoTileMode,
       decompositionPlan:
-        patch.decompositionPlan !== undefined
-          ? patch.decompositionPlan
-          : record.decompositionPlan,
+        patch.decompositionPlan !== undefined ? patch.decompositionPlan : record.decompositionPlan,
       lastAudit: patch.lastAudit !== undefined ? patch.lastAudit : record.lastAudit,
       relightAudit: patch.relightAudit !== undefined ? patch.relightAudit : record.relightAudit,
       tileSeamMetrics:
@@ -1478,8 +1315,7 @@ export function createSceneStore(
       layers: nextLayers,
       lineage: patch.lineage !== undefined ? deduplicateLineage(patch.lineage) : record.lineage,
     }
-    const saved = writeRecordToDir(dir, next)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, next))
   }
 
   const rename = (id: string, name: string): SceneView => {
@@ -1488,17 +1324,7 @@ export function createSceneStore(
     return update(id, { name: trimmed })
   }
 
-  const deleteScene = (id: string): boolean => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      if (!fs.existsSync(dir)) return false
-      fs.rmSync(dir, { recursive: true, force: true })
-      return true
-    } catch (err) {
-      console.error(`[sceneStore] Failed to delete scene "${id}":`, err)
-      return false
-    }
-  }
+  const deleteScene = (id: string): boolean => base.deleteAssetDir(id, 'sceneStore')
 
   // ============================================================================
   // Versioned Asset Writers (`master`, `tile`, `autotile:<mode>`)
@@ -1508,18 +1334,13 @@ export function createSceneStore(
     id: string,
     params: SaveSceneMasterVersionParams
   ): { view: SceneView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const pngBuffer = resolvePngBuffer(params)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
     const nextAspect = params.aspectRatio ?? record.aspectRatio
     const nextPrompt = params.masterPrompt ?? record.masterPrompt
-
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: SCENE_MASTER_SLOT,
       label: params.label?.trim() || '场景定调图',
-      files: {
-        image: { filename: 'image.png', data: pngBuffer },
-      },
+      files: { image: { filename: 'image.png', data: resolvePngBuffer(params) } },
       meta: {
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
@@ -1533,8 +1354,7 @@ export function createSceneStore(
       activate: params.activate,
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
-
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       masterPrompt: params.activate === false ? record.masterPrompt : nextPrompt,
       aspectRatio: params.activate === false ? record.aspectRatio : nextAspect,
@@ -1542,37 +1362,18 @@ export function createSceneStore(
     return { view: hydrateView(dir, saved), version }
   }
 
-  const saveSceneMaster = (
-    id: string,
-    imageDataUrl: string,
-    meta?: { masterPrompt?: string; aspectRatio?: SceneAspectRatio; label?: string; jobId?: string }
-  ): SceneView => {
-    return saveMasterVersion(id, {
-      imageDataUrl,
-      masterPrompt: meta?.masterPrompt,
-      aspectRatio: meta?.aspectRatio,
-      label: meta?.label,
-      jobId: meta?.jobId,
-    }).view
-  }
-
   const saveTileVersion = (
     id: string,
     params: SaveSceneTileVersionParams
   ): { view: SceneView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const pngBuffer = resolvePngBuffer(params)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
     const nextPrompt = params.tilePrompt ?? record.tilePrompt
     const nextMetrics =
       params.tileSeamMetrics !== undefined ? params.tileSeamMetrics : record.tileSeamMetrics
-
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: SCENE_TILE_SLOT,
       label: params.label?.trim() || '无缝地砖',
-      files: {
-        image: { filename: 'image.png', data: pngBuffer },
-      },
+      files: { image: { filename: 'image.png', data: resolvePngBuffer(params) } },
       meta: {
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
@@ -1586,8 +1387,7 @@ export function createSceneStore(
       activate: params.activate,
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
-
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       tilePrompt: params.activate === false ? record.tilePrompt : nextPrompt,
       tileSeamMetrics: params.activate === false ? record.tileSeamMetrics : nextMetrics,
@@ -1595,114 +1395,56 @@ export function createSceneStore(
     return { view: hydrateView(dir, saved), version }
   }
 
-  const saveSceneTile = (
-    id: string,
-    imageDataUrl: string,
-    meta?: {
-      tilePrompt?: string
-      tileSeamMetrics?: SeamlessTileSeamMetrics | null
-      label?: string
-      jobId?: string
-    }
-  ): SceneView => {
-    return saveTileVersion(id, {
-      imageDataUrl,
-      tilePrompt: meta?.tilePrompt,
-      tileSeamMetrics: meta?.tileSeamMetrics,
-      label: meta?.label,
-      jobId: meta?.jobId,
-    }).view
-  }
-
   const saveAutoTileVersion = (
     id: string,
     params: SaveSceneAutoTileVersionParams
   ): { view: SceneView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const pngBuffer = resolvePngBuffer(params)
+    const { dir, record } = base.requireRecord(id)
     const safeMode: SceneAutoTileMode =
       params.mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3'
     const cols = params.cols || 3
     const rows = params.rows || (safeMode === 'platform_3tile' ? 1 : 3)
-    const slot = sceneAutoTileSlot(safeMode)
-    const vStore = versionStoreForDir(dir)
-
-    const version = vStore.add({
-      slot,
+    const version = base.versionStoreForDir(dir).add({
+      slot: sceneAutoTileSlot(safeMode),
       label:
         params.label?.trim() ||
         (safeMode === 'platform_3tile' ? '横版 3 砖自动砖' : '3×3 岛屿自动砖'),
-      files: {
-        image: { filename: 'auto_tile.png', data: pngBuffer },
-      },
+      files: { image: { filename: 'auto_tile.png', data: resolvePngBuffer(params) } },
       meta: {
         cols,
         rows,
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        extra: {
-          mode: safeMode,
-          prompt: params.prompt.trim(),
-          cols,
-          rows,
-          ...(params.extraMeta || {}),
-        },
+        extra: { mode: safeMode, prompt: params.prompt.trim(), cols, rows, ...(params.extraMeta || {}) },
       },
       jobId: params.jobId,
       activate: params.activate,
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
-
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       activeAutoTileMode: params.activate === false ? record.activeAutoTileMode : safeMode,
     })
     return { view: hydrateView(dir, saved), version }
   }
 
-  const saveSceneAutoTile = (
-    id: string,
-    input: {
-      mode: SceneAutoTileMode
-      prompt: string
-      cols: number
-      rows: number
-      imageDataUrl: string
-      label?: string
-      jobId?: string
-    }
-  ): SceneView => {
-    return saveAutoTileVersion(id, input).view
-  }
-
   // ============================================================================
   // Layers & Atomic `layers` Batch Archiving / Restoration
   // ============================================================================
 
-  /**
-   * Archive the scene's current active layers into a `layers` batch version BEFORE
-   * re-decomposition so every old `layer:<id>` version is reference-protected by
-   * `versionStore` and can be restored atomically in one click.
-   *
-   * Idempotent by default: if an existing `layers` batch already captures the exact
-   * same member versions and layer IDs (unless `options.force` is true), returns it
-   * without creating a duplicate batch.
-   */
   const archiveCurrentLayersAsBatch = (
     id: string,
     archiveOptions: ArchiveCurrentLayersOptions = {}
   ): { batch: VersionEntry<VersionMeta>; created: boolean; view: SceneView } | null => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     if (record.layers.length === 0) return null
 
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const members: Record<string, string> = {}
     for (const layer of record.layers) {
       const slot = sceneLayerSlot(layer.id)
       const active = vStore.active(slot)
-      if (active) {
-        members[slot] = active.id
-      }
+      if (active) members[slot] = active.id
     }
     if (Object.keys(members).length === 0) return null
 
@@ -1711,45 +1453,22 @@ export function createSceneStore(
       const matchingBatch = vStore.list(SCENE_LAYERS_BATCH_SLOT).find((entry) => {
         if (!entry.members || !sameStringRecord(entry.members, members)) return false
         const snap = entry.meta.extra?.layersSnapshot as PersistedSceneLayerMeta[] | undefined
-        if (!Array.isArray(snap)) return true
-        return snap.map((l) => l.id).join(',') === currentOrderKey
+        return !Array.isArray(snap) || snap.map((l) => l.id).join(',') === currentOrderKey
       })
       if (matchingBatch) {
         return { batch: matchingBatch, created: false, view: hydrateView(dir, record) }
       }
     }
 
-    // Carry current diagnostic sheets into the archived batch so restoring it is 100% self-contained
     const batchFiles: Record<string, VersionFileInput> = {}
-    const recompRef = resolveDiagnosticRef(record, vStore, 'recomposited')
-    if (recompRef) {
-      const resolved = vStore.resolveFile(recompRef.versionId, recompRef.relPath)
-      if (resolved) {
-        batchFiles.recomposited = {
-          filename: 'recomposited.png',
-          data: fs.readFileSync(resolved.absPath),
-        }
-      }
-    }
-    const diffRef = resolveDiagnosticRef(record, vStore, 'diffHeatmap')
-    if (diffRef) {
-      const resolved = vStore.resolveFile(diffRef.versionId, diffRef.relPath)
-      if (resolved) {
-        batchFiles.diffHeatmap = {
-          filename: 'diff_heatmap.png',
-          data: fs.readFileSync(resolved.absPath),
-        }
-      }
-    }
-    const partSegRef = resolveDiagnosticRef(record, vStore, 'partSeg')
-    if (partSegRef) {
-      const resolved = vStore.resolveFile(partSegRef.versionId, partSegRef.relPath)
-      if (resolved) {
-        batchFiles.partSeg = {
-          filename: 'part_seg.png',
-          data: fs.readFileSync(resolved.absPath),
-        }
-      }
+    for (const [kind, filename] of [
+      ['recomposited', 'recomposited.png'],
+      ['diffHeatmap', 'diff_heatmap.png'],
+      ['partSeg', 'part_seg.png'],
+    ] as const) {
+      const ref = resolveDiagnosticRef(record, vStore, kind)
+      const resolved = ref ? vStore.resolveFile(ref.versionId, ref.relPath) : null
+      if (resolved) batchFiles[kind] = { filename, data: fs.readFileSync(resolved.absPath) }
     }
 
     const batch = vStore.addBatch({
@@ -1769,7 +1488,7 @@ export function createSceneStore(
       activate: true,
     })
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       partSegSourceBatchId: batch.files.partSeg ? batch.id : record.partSegSourceBatchId,
     })
@@ -1780,28 +1499,23 @@ export function createSceneStore(
     id: string,
     params: SaveSceneRecompositeParams
   ): { view: SceneView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
     const files: Record<string, VersionFileInput> = {
       recomposited: { filename: 'recomposited.png', data: params.recompositedPngBuffer },
+      ...(params.diffHeatmapPngBuffer
+        ? { diffHeatmap: { filename: 'diff_heatmap.png', data: params.diffHeatmapPngBuffer } }
+        : {}),
     }
-    if (params.diffHeatmapPngBuffer) {
-      files.diffHeatmap = { filename: 'diff_heatmap.png', data: params.diffHeatmapPngBuffer }
-    }
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: SCENE_RECOMPOSITE_INTERNAL_SLOT,
       label: params.label?.trim() || '回叠审计图',
       files,
-      meta: {
-        extra: {
-          ...(params.audit !== undefined ? { audit: params.audit } : {}),
-        },
-      },
+      meta: { extra: { ...(params.audit !== undefined ? { audit: params.audit } : {}) } },
       jobId: params.jobId,
       activate: true,
       fallbackChroma: 'transparent',
     })
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       recompositeVersionId: version.id,
       lastAudit: params.audit !== undefined ? params.audit : record.lastAudit,
@@ -1809,24 +1523,11 @@ export function createSceneStore(
     return { view: hydrateView(dir, saved), version }
   }
 
-  const saveSceneRecomposited = (
-    id: string,
-    recompositedPngBuffer: Buffer,
-    audit?: SceneReadabilityAudit | null,
-    diffHeatmapPngBuffer?: Buffer | null
-  ): SceneView => {
-    return saveRecomposite(id, {
-      recompositedPngBuffer,
-      audit,
-      diffHeatmapPngBuffer,
-    }).view
-  }
-
   const saveLayerVersion = (
     id: string,
     params: SaveSceneLayerVersionParams
   ): { view: SceneView; version: VersionEntry<VersionMeta>; layer: SceneLayerView } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const pngBuffer = resolvePngBuffer(params)
     const now = new Date().toISOString()
     const layerId = sanitizeSceneLayerId(params.id || `layer_${params.index ?? record.layers.length}`)
@@ -1853,20 +1554,15 @@ export function createSceneStore(
       now
     )
 
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const version = vStore.add({
       slot: sceneLayerSlot(layerId),
       label: params.labelVersion?.trim() || `图层「${layerMeta.label}」`,
-      files: {
-        image: { filename: 'image.png', data: pngBuffer },
-      },
+      files: { image: { filename: 'image.png', data: pngBuffer } },
       meta: {
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        extra: {
-          layerId,
-          layerMeta,
-        },
+        extra: { layerId, layerMeta },
       },
       jobId: params.jobId,
       activate: params.activate,
@@ -1877,24 +1573,19 @@ export function createSceneStore(
     if (params.recompositedPngBuffer) {
       const files: Record<string, VersionFileInput> = {
         recomposited: { filename: 'recomposited.png', data: params.recompositedPngBuffer },
+        ...(params.diffHeatmapPngBuffer
+          ? { diffHeatmap: { filename: 'diff_heatmap.png', data: params.diffHeatmapPngBuffer } }
+          : {}),
       }
-      if (params.diffHeatmapPngBuffer) {
-        files.diffHeatmap = { filename: 'diff_heatmap.png', data: params.diffHeatmapPngBuffer }
-      }
-      const recompEntry = vStore.add({
+      nextRecompVersionId = vStore.add({
         slot: SCENE_RECOMPOSITE_INTERNAL_SLOT,
         label: `单层更新回叠（${layerMeta.label}）`,
         files,
-        meta: {
-          extra: {
-            ...(params.audit !== undefined ? { audit: params.audit } : {}),
-          },
-        },
+        meta: { extra: { ...(params.audit !== undefined ? { audit: params.audit } : {}) } },
         jobId: params.jobId,
         activate: true,
         fallbackChroma: 'transparent',
-      })
-      nextRecompVersionId = recompEntry.id
+      }).id
     }
 
     const nextLayers =
@@ -1904,7 +1595,7 @@ export function createSceneStore(
           ? record.layers.map((l) => (l.id === layerId ? layerMeta : l))
           : [...record.layers, layerMeta].sort((a, b) => a.index - b.index)
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       layers: nextLayers,
       recompositeVersionId: nextRecompVersionId,
@@ -1914,7 +1605,7 @@ export function createSceneStore(
     const hydratedLayer = view.layers.find((l) => l.id === layerId) || {
       ...layerMeta,
       file: `v/${version.id}/image.png`,
-      imageUrl: assetUrl(record.id, version.id, 'image.png'),
+      imageUrl: base.assetUrl(record.id, version.id, 'image.png'),
       versionId: version.id,
       ...(version.meta.chromaSource ? { chromaSource: version.meta.chromaSource } : {}),
       versionCount: vStore.list(sceneLayerSlot(layerId)).length,
@@ -1923,39 +1614,12 @@ export function createSceneStore(
     return { view, version, layer: hydratedLayer }
   }
 
-  const saveSingleSceneLayer = (
-    id: string,
-    layerInput: {
-      id: string
-      index: number
-      label: string
-      role: SceneLayerRole
-      isOpaque: boolean
-      transparentRatio: number
-      parallaxSpeed: number
-      inFrontOfCharacter: boolean
-      keepObjects?: string[]
-      removeObjects?: string[]
-      inpaintHint?: string
-      semanticColorHex?: string
-      imageDataUrl: string
-    },
-    opts?: { recompositedPngBuffer?: Buffer | null; diffHeatmapPngBuffer?: Buffer | null; jobId?: string }
-  ): SceneView => {
-    return saveLayerVersion(id, {
-      ...layerInput,
-      recompositedPngBuffer: opts?.recompositedPngBuffer,
-      diffHeatmapPngBuffer: opts?.diffHeatmapPngBuffer,
-      jobId: opts?.jobId,
-    }).view
-  }
-
   const createLayersBatch = (
     id: string,
     params: CreateLayersBatchParams
   ): { view: SceneView; batch: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const now = new Date().toISOString()
 
     const normalizedMembers: Record<string, string> = {}
@@ -1965,43 +1629,32 @@ export function createSceneStore(
       normalizedMembers[slot] = versionId
     }
 
-    let layersSnapshot: PersistedSceneLayerMeta[]
-    if (Array.isArray(params.layers) && params.layers.length > 0) {
-      layersSnapshot = params.layers.map((item, idx) =>
-        normalizePersistedLayer(
-          {
-            ...item,
-            id: sanitizeSceneLayerId(item.id || `layer_${item.index ?? idx}`),
-            index: item.index ?? idx,
-            visible: item.visible !== false,
-            updatedAt: now,
-          },
-          idx,
-          now
-        )
-      )
-    } else {
-      layersSnapshot = Object.entries(normalizedMembers)
-        .map(([slot, versionId], idx) => {
-          const parsed = parseSceneSlot(slot)
-          const layerId = parsed?.kind === 'layer' ? parsed.layerId : `layer_${idx}`
-          const memberEntry = vStore.get(versionId)
-          const savedMeta = memberEntry?.meta.extra?.layerMeta as
-            | Partial<PersistedSceneLayerMeta>
-            | undefined
-          const existing = record.layers.find((l) => l.id === layerId)
-          return normalizePersistedLayer(
-            {
-              ...existing,
-              ...savedMeta,
-              id: layerId,
-            },
-            idx,
-            now
+    const layersSnapshot: PersistedSceneLayerMeta[] =
+      Array.isArray(params.layers) && params.layers.length > 0
+        ? params.layers.map((item, idx) =>
+            normalizePersistedLayer(
+              {
+                ...item,
+                id: sanitizeSceneLayerId(item.id || `layer_${item.index ?? idx}`),
+                index: item.index ?? idx,
+                visible: item.visible !== false,
+                updatedAt: now,
+              },
+              idx,
+              now
+            )
           )
-        })
-        .sort((a, b) => a.index - b.index)
-    }
+        : Object.entries(normalizedMembers)
+            .map(([slot, versionId], idx) => {
+              const parsed = parseSceneSlot(slot)
+              const layerId = parsed?.kind === 'layer' ? parsed.layerId : `layer_${idx}`
+              const savedMeta = vStore.get(versionId)?.meta.extra?.layerMeta as
+                | Partial<PersistedSceneLayerMeta>
+                | undefined
+              const existing = record.layers.find((l) => l.id === layerId)
+              return normalizePersistedLayer({ ...existing, ...savedMeta, id: layerId }, idx, now)
+            })
+            .sort((a, b) => a.index - b.index)
 
     const batchFiles: Record<string, VersionFileInput> = {}
     if (params.recompositedPngBuffer) {
@@ -2024,11 +1677,7 @@ export function createSceneStore(
       members: normalizedMembers,
       ...(Object.keys(batchFiles).length > 0 ? { files: batchFiles } : {}),
       meta: {
-        extra: {
-          layersSnapshot,
-          decompositionPlan: nextPlan ?? null,
-          audit: nextAudit ?? null,
-        },
+        extra: { layersSnapshot, decompositionPlan: nextPlan ?? null, audit: nextAudit ?? null },
       },
       jobId: params.jobId,
       activate: params.activate,
@@ -2038,21 +1687,9 @@ export function createSceneStore(
       return { view: hydrateView(dir, record), batch }
     }
 
-    // Clear obsolete `layer:<oldId>` / `relight:<oldId>` active pointers from previous decompositions
-    // so they do not become permanent zombie slots blocking retention eviction once old batches age out.
-    const activeLayerIds = new Set(layersSnapshot.map((l) => l.id))
-    vStore.deactivateStaleSlots((slot) => {
-      if (slot.startsWith('layer:')) {
-        return !activeLayerIds.has(slot.slice('layer:'.length))
-      }
-      if (slot.startsWith('relight:')) {
-        const lid = slot.slice('relight:'.length)
-        return lid !== SCENE_RELIGHT_MASTER_LAYER_ID && !activeLayerIds.has(lid)
-      }
-      return false
-    })
+    deactivateObsoleteLayerSlots(vStore, new Set(layersSnapshot.map((l) => l.id)))
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       layers: layersSnapshot,
       decompositionPlan: nextPlan ?? null,
@@ -2063,12 +1700,6 @@ export function createSceneStore(
     return { view: hydrateView(dir, saved), batch }
   }
 
-  /**
-   * Persist a full decomposed layer set as individual `layer:<id>` versions plus an
-   * atomic `layers` batch. Automatically archives any existing layers into a `layers`
-   * batch first (unless `archivePrevious: false`) so re-decomposition never deletes
-   * previous layer history.
-   */
   const saveLayersBatch = (
     id: string,
     layersInput: SaveLayersBatchEntry[],
@@ -2078,7 +1709,7 @@ export function createSceneStore(
     batch: VersionEntry<VersionMeta>
     layerVersions: Record<string, VersionEntry<VersionMeta>>
   } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     if (!Array.isArray(layersInput) || layersInput.length === 0) {
       throw new Error('保存场景拆层批次时至少需要包含 1 个图层。')
     }
@@ -2090,7 +1721,7 @@ export function createSceneStore(
       })
     }
 
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const now = new Date().toISOString()
     const members: Record<string, string> = {}
     const layerVersions: Record<string, VersionEntry<VersionMeta>> = {}
@@ -2098,42 +1729,20 @@ export function createSceneStore(
 
     for (const [idx, item] of layersInput.entries()) {
       const layerId = sanitizeSceneLayerId(item.id || `layer_${item.index ?? idx}`)
-      const pngBuffer = resolvePngBuffer(item)
       const layerMeta = normalizePersistedLayer(
-        {
-          id: layerId,
-          index: item.index ?? idx,
-          label: item.label,
-          role: item.role,
-          isOpaque: item.isOpaque,
-          transparentRatio: item.transparentRatio,
-          parallaxSpeed: item.parallaxSpeed,
-          visible: item.visible !== false,
-          inFrontOfCharacter: item.inFrontOfCharacter,
-          keepObjects: item.keepObjects,
-          removeObjects: item.removeObjects,
-          inpaintHint: item.inpaintHint,
-          semanticColorHex: item.semanticColorHex,
-          updatedAt: now,
-        },
+        { ...item, id: layerId, index: item.index ?? idx, visible: item.visible !== false, updatedAt: now },
         idx,
         now
       )
-
       const slot = sceneLayerSlot(layerId)
       const ver = vStore.add({
         slot,
         label: `图层「${layerMeta.label}」`,
-        files: {
-          image: { filename: 'image.png', data: pngBuffer },
-        },
+        files: { image: { filename: 'image.png', data: resolvePngBuffer(item) } },
         meta: {
           ...(item.chromaSource ? { chromaSource: item.chromaSource } : {}),
           ...(item.interactionId ? { interactionId: item.interactionId } : {}),
-          extra: {
-            layerId,
-            layerMeta,
-          },
+          extra: { layerId, layerMeta },
         },
         jobId: batchOptions.jobId,
         activate: batchOptions.activate !== false,
@@ -2159,14 +1768,6 @@ export function createSceneStore(
     return { view, batch, layerVersions }
   }
 
-  const saveSceneLayers = (
-    id: string,
-    layersInput: SaveLayersBatchEntry[],
-    opts?: SaveLayersBatchOptions
-  ): SceneView => {
-    return saveLayersBatch(id, layersInput, opts).view
-  }
-
   // ============================================================================
   // Per-Layer & Full-Scene Relight (`relight:<layerId>`)
   // ============================================================================
@@ -2175,19 +1776,14 @@ export function createSceneStore(
     id: string,
     params: SaveSceneRelightVersionParams
   ): { view: SceneView; version: VersionEntry<VersionMeta>; relight: SceneRelightView } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const layerId =
       params.layerId === SCENE_RELIGHT_MASTER_LAYER_ID
         ? SCENE_RELIGHT_MASTER_LAYER_ID
         : sanitizeSceneLayerId(params.layerId)
-    const slot = sceneRelightSlot(layerId)
     const files: Record<string, VersionFileInput> = {}
-
     if (params.pngBuffer || params.imageDataUrl) {
-      files.image = {
-        filename: 'image.png',
-        data: resolvePngBuffer(params),
-      }
+      files.image = { filename: 'image.png', data: resolvePngBuffer(params) }
     }
     if (params.normalPngBuffer) {
       files.normals = {
@@ -2205,7 +1801,6 @@ export function createSceneStore(
           : Buffer.from(params.depthMetalPngBuffer),
       }
     }
-
     if (Object.keys(files).length === 0) {
       throw new Error('保存重光照版本时至少需要提供重光照图像或 PBR 法线/深度贴图。')
     }
@@ -2216,58 +1811,25 @@ export function createSceneStore(
       layerId === SCENE_RELIGHT_MASTER_LAYER_ID
         ? '主场景 PBR'
         : record.layers.find((l) => l.id === layerId)?.label || layerId
-    const vStore = versionStoreForDir(dir)
-
-    const version = vStore.add({
-      slot,
+    const version = base.versionStoreForDir(dir).add({
+      slot: sceneRelightSlot(layerId),
       label: params.label?.trim() || `重光照（${moodId} · ${layerLabel}）`,
       files,
       meta: {
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        extra: {
-          layerId,
-          moodId,
-          ...(params.extraMeta || {}),
-        },
+        extra: { layerId, moodId, ...(params.extraMeta || {}) },
       },
       jobId: params.jobId,
       activate: params.activate,
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
-      relightAudit:
-        params.relightAudit !== undefined ? params.relightAudit : record.relightAudit,
+      relightAudit: params.relightAudit !== undefined ? params.relightAudit : record.relightAudit,
     })
-    const view = hydrateView(dir, saved)
-    return {
-      view,
-      version,
-      relight: buildRelightView(record.id, layerId, version),
-    }
-  }
-
-  const saveSceneRelightMaps = (
-    id: string,
-    maps: {
-      normalPngBuffer: Buffer
-      depthMetalPngBuffer: Buffer
-      label?: string
-      jobId?: string
-      relightAudit?: SceneRelightAuditReport | null
-    }
-  ): SceneView => {
-    return saveRelightVersion(id, {
-      layerId: SCENE_RELIGHT_MASTER_LAYER_ID,
-      moodId: 'pbr',
-      normalPngBuffer: maps.normalPngBuffer,
-      depthMetalPngBuffer: maps.depthMetalPngBuffer,
-      label: maps.label || 'HD-2D PBR 法线与深度贴图',
-      jobId: maps.jobId,
-      relightAudit: maps.relightAudit,
-    }).view
+    return { view: hydrateView(dir, saved), version, relight: buildRelightView(record.id, layerId, version) }
   }
 
   // ============================================================================
@@ -2277,50 +1839,33 @@ export function createSceneStore(
   const saveExtractedObject = (
     id: string,
     params: SaveSceneExtractedObjectParams
-  ): {
-    view: SceneView
-    object: SceneExtractedObjectView
-    version: VersionEntry<VersionMeta>
-  } => {
-    const { dir, record } = requireRecord(id)
-    const pngBuffer = resolvePngBuffer(params)
+  ): { view: SceneView; object: SceneExtractedObjectView; version: VersionEntry<VersionMeta> } => {
+    const { dir, record } = base.requireRecord(id)
     const now = new Date().toISOString()
 
     const existingObj = params.id
       ? record.extractedObjects.find((o) => o.id === sanitizeSceneObjectId(params.id!))
       : undefined
-
     let objectId: string
     if (existingObj) {
       objectId = existingObj.id
     } else {
-      const baseObjId = sanitizeSceneObjectId(
-        params.id || `prop_${Date.now().toString(36)}`
-      )
+      const baseObjId = sanitizeSceneObjectId(params.id || `prop_${Date.now().toString(36)}`)
       objectId = baseObjId
       let suffix = 2
       const used = new Set(record.extractedObjects.map((o) => o.id))
-      while (used.has(objectId)) {
-        objectId = `${baseObjId}_${suffix++}`
-      }
+      while (used.has(objectId)) objectId = `${baseObjId}_${suffix++}`
     }
 
     const objName = params.name.trim() || existingObj?.name || '场景物件'
-    const vStore = versionStoreForDir(dir)
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: sceneObjectSlot(objectId),
       label: params.label?.trim() || `物件「${objName}」`,
-      files: {
-        image: { filename: 'image.png', data: pngBuffer },
-      },
+      files: { image: { filename: 'image.png', data: resolvePngBuffer(params) } },
       meta: {
         ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        extra: {
-          objectId,
-          name: objName,
-          prompt: params.prompt.trim(),
-        },
+        extra: { objectId, name: objName, prompt: params.prompt.trim() },
       },
       jobId: params.jobId,
       activate: true,
@@ -2331,21 +1876,17 @@ export function createSceneStore(
       id: objectId,
       name: objName,
       prompt: params.prompt.trim() || existingObj?.prompt || '',
-      ...(params.placementMode
-        ? { placementMode: params.placementMode }
-        : existingObj?.placementMode
-          ? { placementMode: existingObj.placementMode }
-          : {}),
+      ...(params.placementMode ?? existingObj?.placementMode
+        ? { placementMode: params.placementMode ?? existingObj?.placementMode }
+        : {}),
       ...(params.promotedPropId !== undefined
         ? { promotedPropId: params.promotedPropId }
         : existingObj?.promotedPropId !== undefined
           ? { promotedPropId: existingObj.promotedPropId }
           : {}),
-      ...(params.promotedPropName
-        ? { promotedPropName: params.promotedPropName }
-        : existingObj?.promotedPropName
-          ? { promotedPropName: existingObj.promotedPropName }
-          : {}),
+      ...(params.promotedPropName ?? existingObj?.promotedPropName
+        ? { promotedPropName: params.promotedPropName ?? existingObj?.promotedPropName }
+        : {}),
       createdAt: existingObj?.createdAt || now,
       updatedAt: now,
     }
@@ -2353,21 +1894,9 @@ export function createSceneStore(
     const nextObjects = existingObj
       ? record.extractedObjects.map((o) => (o.id === objectId ? nextObj : o))
       : [nextObj, ...record.extractedObjects]
-
-    const saved = writeRecordToDir(dir, {
-      ...record,
-      extractedObjects: nextObjects,
-    })
+    const saved = base.writeRecordToDir(dir, { ...record, extractedObjects: nextObjects })
     const view = hydrateView(dir, saved)
-    const hydratedObj = view.extractedObjects.find((o) => o.id === objectId)!
-    return { view, object: hydratedObj, version }
-  }
-
-  const saveSceneProp = (
-    id: string,
-    input: { name: string; prompt: string; imageDataUrl: string; jobId?: string }
-  ): SceneView => {
-    return saveExtractedObject(id, input).view
+    return { view, object: view.extractedObjects.find((o) => o.id === objectId)!, version }
   }
 
   const updateExtractedObject = (
@@ -2375,7 +1904,7 @@ export function createSceneStore(
     objectId: string,
     patch: UpdateSceneExtractedObjectPatch
   ): SceneView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const safeObjId = sanitizeSceneObjectId(objectId)
     let found = false
     const now = new Date().toISOString()
@@ -2388,24 +1917,12 @@ export function createSceneStore(
         ...(patch.prompt !== undefined ? { prompt: patch.prompt.trim() } : {}),
         ...(patch.placementMode !== undefined ? { placementMode: patch.placementMode } : {}),
         ...(patch.promotedPropId !== undefined ? { promotedPropId: patch.promotedPropId } : {}),
-        ...(patch.promotedPropName !== undefined
-          ? { promotedPropName: patch.promotedPropName }
-          : {}),
+        ...(patch.promotedPropName !== undefined ? { promotedPropName: patch.promotedPropName } : {}),
         updatedAt: now,
       }
     })
     if (!found) throw new Error('场景提取物件不存在')
-    const saved = writeRecordToDir(dir, { ...record, extractedObjects: nextObjects })
-    return hydrateView(dir, saved)
-  }
-
-  const renameSceneProp = (id: string, propId: string, nextName: string): SceneView => {
-    const trimmed = nextName.trim()
-    if (!trimmed) {
-      const { dir, record } = requireRecord(id)
-      return hydrateView(dir, record)
-    }
-    return updateExtractedObject(id, propId, { name: trimmed })
+    return hydrateView(dir, base.writeRecordToDir(dir, { ...record, extractedObjects: nextObjects }))
   }
 
   const replaceExtractedObjectImage = (
@@ -2418,12 +1935,8 @@ export function createSceneStore(
       jobId?: string
       chromaSource?: AssetChromaSource
     }
-  ): {
-    view: SceneView
-    object: SceneExtractedObjectView
-    version: VersionEntry<VersionMeta>
-  } => {
-    const { record } = requireRecord(id)
+  ): { view: SceneView; object: SceneExtractedObjectView; version: VersionEntry<VersionMeta> } => {
+    const { record } = base.requireRecord(id)
     const safeObjId = sanitizeSceneObjectId(objectId)
     const target = record.extractedObjects.find((o) => o.id === safeObjId || o.id === objectId)
     if (!target) throw new Error('场景提取物件不存在')
@@ -2439,71 +1952,28 @@ export function createSceneStore(
     })
   }
 
-  const replaceScenePropImage = (
-    id: string,
-    propId: string,
-    imageDataUrl: string,
-    label?: string
-  ): SceneView => {
-    return replaceExtractedObjectImage(id, propId, { imageDataUrl, label }).view
-  }
-
   const deleteExtractedObject = (id: string, objectId: string): SceneView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const safeObjId = sanitizeSceneObjectId(objectId)
     const target = record.extractedObjects.find((o) => o.id === safeObjId || o.id === objectId)
-    const vStore = versionStoreForDir(dir)
-    if (target) {
-      vStore.removeSlot(sceneObjectSlot(target.id))
-    }
-    const saved = writeRecordToDir(dir, {
-      ...record,
-      extractedObjects: record.extractedObjects.filter(
-        (o) => o.id !== safeObjId && o.id !== objectId
-      ),
-    })
-    return hydrateView(dir, saved)
+    if (target) base.versionStoreForDir(dir).removeSlot(sceneObjectSlot(target.id))
+    return hydrateView(
+      dir,
+      base.writeRecordToDir(dir, {
+        ...record,
+        extractedObjects: record.extractedObjects.filter(
+          (o) => o.id !== safeObjId && o.id !== objectId
+        ),
+      })
+    )
   }
 
-  const deleteSceneProp = (id: string, propId: string): SceneView => {
-    return deleteExtractedObject(id, propId)
-  }
-
-  const addLineage = (id: string, entry: AssetLineageEntry): SceneView => {
-    const { dir, record } = requireRecord(id)
-    const saved = writeRecordToDir(dir, {
-      ...record,
-      lineage: deduplicateLineage([...record.lineage, entry]),
-    })
-    return hydrateView(dir, saved)
-  }
-
-  const removeLineage = (
-    id: string,
-    predicate: { kind: AssetKind; id: string; slot?: string; relation?: string }
-  ): SceneView => {
-    const { dir, record } = requireRecord(id)
-    const nextLineage = record.lineage.filter((item) => {
-      if (item.ref.kind !== predicate.kind || item.ref.id !== predicate.id) return true
-      if (predicate.slot && item.ref.slot !== predicate.slot) return true
-      if (predicate.relation && item.relation !== predicate.relation) return true
-      return false
-    })
-    const saved = writeRecordToDir(dir, { ...record, lineage: nextLineage })
-    return hydrateView(dir, saved)
-  }
-
-  /**
-   * Record that an extracted scene object was promoted to a standalone Prop asset,
-   * updating both the object metadata and `scene.lineage` so `registry.findDownstreamLineage`
-   * can trace and protect the cross-workshop relationship.
-   */
   const markObjectPromotedToProp = (
     id: string,
     objectId: string,
     propInfo: { propId: string; propName?: string }
   ): SceneView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const safeObjId = sanitizeSceneObjectId(objectId)
     const target = record.extractedObjects.find((o) => o.id === safeObjId || o.id === objectId)
     if (!target) throw new Error('场景提取物件不存在')
@@ -2525,12 +1995,14 @@ export function createSceneStore(
         ? `物件「${target.name}」升格为道具「${propInfo.propName}」`
         : `物件「${target.name}」升格为道具 ${propInfo.propId}`,
     }
-    const saved = writeRecordToDir(dir, {
-      ...record,
-      extractedObjects: nextObjects,
-      lineage: deduplicateLineage([...record.lineage, lineageEntry]),
-    })
-    return hydrateView(dir, saved)
+    return hydrateView(
+      dir,
+      base.writeRecordToDir(dir, {
+        ...record,
+        extractedObjects: nextObjects,
+        lineage: deduplicateLineage([...record.lineage, lineageEntry]),
+      })
+    )
   }
 
   // ============================================================================
@@ -2538,16 +2010,14 @@ export function createSceneStore(
   // ============================================================================
 
   const activateVersion = (id: string, versionId: string): SceneView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const entry = vStore.activate(versionId)
     const parsed = parseSceneSlot(entry.slot)
     const now = new Date().toISOString()
 
-    let nextRecord: PersistedSceneRecord = { ...record }
-
+    const nextRecord: PersistedSceneRecord = { ...record }
     if (parsed?.kind === 'layers') {
-      // Restore full layer snapshot, decomposition plan, audit & batch diagnostics atomically
       const extra = entry.meta.extra || {}
       const rawSnap = extra.layersSnapshot as Partial<PersistedSceneLayerMeta>[] | undefined
       if (Array.isArray(rawSnap) && rawSnap.length > 0) {
@@ -2557,8 +2027,7 @@ export function createSceneStore(
           .map(([memberSlot, memberId], idx) => {
             const memberParsed = parseSceneSlot(memberSlot)
             const layerId = memberParsed?.kind === 'layer' ? memberParsed.layerId : `layer_${idx}`
-            const memberEntry = vStore.get(memberId)
-            const metaLayer = memberEntry?.meta.extra?.layerMeta as
+            const metaLayer = vStore.get(memberId)?.meta.extra?.layerMeta as
               | Partial<PersistedSceneLayerMeta>
               | undefined
             const existing = record.layers.find((l) => l.id === layerId)
@@ -2574,18 +2043,7 @@ export function createSceneStore(
       }
       nextRecord.recompositeVersionId = null
       nextRecord.partSegSourceBatchId = entry.files.partSeg ? entry.id : null
-
-      const restoredLayerIds = new Set(nextRecord.layers.map((l) => l.id))
-      vStore.deactivateStaleSlots((slot) => {
-        if (slot.startsWith('layer:')) {
-          return !restoredLayerIds.has(slot.slice('layer:'.length))
-        }
-        if (slot.startsWith('relight:')) {
-          const lid = slot.slice('relight:'.length)
-          return lid !== SCENE_RELIGHT_MASTER_LAYER_ID && !restoredLayerIds.has(lid)
-        }
-        return false
-      })
+      deactivateObsoleteLayerSlots(vStore, new Set(nextRecord.layers.map((l) => l.id)))
     } else if (parsed?.kind === 'layer') {
       const layerMeta = entry.meta.extra?.layerMeta as Partial<PersistedSceneLayerMeta> | undefined
       if (layerMeta) {
@@ -2596,9 +2054,7 @@ export function createSceneStore(
             id: parsed.layerId,
             visible: existing ? existing.visible : layerMeta.visible,
             parallaxSpeed: existing ? existing.parallaxSpeed : layerMeta.parallaxSpeed,
-            inFrontOfCharacter: existing
-              ? existing.inFrontOfCharacter
-              : layerMeta.inFrontOfCharacter,
+            inFrontOfCharacter: existing ? existing.inFrontOfCharacter : layerMeta.inFrontOfCharacter,
             updatedAt: now,
           },
           existing?.index ?? layerMeta.index ?? record.layers.length,
@@ -2610,153 +2066,16 @@ export function createSceneStore(
       }
     } else if (parsed?.kind === 'master') {
       const aspect = entry.meta.extra?.aspectRatio
-      if (aspect === '1:1' || aspect === '16:9') {
-        nextRecord.aspectRatio = aspect
-      }
+      if (aspect === '1:1' || aspect === '16:9') nextRecord.aspectRatio = aspect
     } else if (parsed?.kind === 'tile') {
       if (entry.meta.extra && 'tileSeamMetrics' in entry.meta.extra) {
-        nextRecord.tileSeamMetrics =
-          (entry.meta.extra.tileSeamMetrics as SeamlessTileSeamMetrics | null) ?? null
+        nextRecord.tileSeamMetrics = (entry.meta.extra.tileSeamMetrics as SeamlessTileSeamMetrics | null) ?? null
       }
     } else if (parsed?.kind === 'autotile') {
       nextRecord.activeAutoTileMode = parsed.mode
     }
 
-    const saved = writeRecordToDir(dir, nextRecord)
-    return hydrateView(dir, saved)
-  }
-
-  const starVersion = (id: string, versionId: string, starred?: boolean): SceneView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.star(versionId, starred)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const deleteVersion = (id: string, versionId: string): SceneView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.remove(versionId)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const countSlotVersions = (id: string, slot: SceneSlot): number => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return 0
-      return versionStoreForDir(dir).list(slot).length
-    } catch {
-      return 0
-    }
-  }
-
-  const restorePreviousSlotVersion = (id: string, slot: SceneSlot): SceneView | null => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return null
-      const vStore = versionStoreForDir(dir)
-      const activeId = vStore.active(slot)?.id
-      const prev = vStore.list(slot).find((e) => e.id !== activeId)
-      if (!prev) return null
-      return activateVersion(id, prev.id)
-    } catch {
-      return null
-    }
-  }
-
-  // ============================================================================
-  // File Resolution, Readers & Registry Support
-  // ============================================================================
-
-  const getVersionStore = (id: string): VersionStore<VersionMeta> | null => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return null
-      return versionStoreForDir(dir)
-    } catch {
-      return null
-    }
-  }
-
-  /**
-   * Resolve an immutable versioned file inside `v/<versionId>/<relPath>`.
-   * Throws on unsafe IDs or path traversal so `assetRoutes.ts` returns HTTP 400.
-   */
-  const resolveAssetFile = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { absPath: string; mimeType: string } | null => {
-    const { dir } = getSceneDirForLookup(id)
-    if (!fs.existsSync(manifestPathFor(dir))) return null
-    return versionStoreForDir(dir).resolveFile(versionId, relPath)
-  }
-
-  const resolveActiveFile = (
-    id: string,
-    slot: SceneSingleSlot,
-    fileKey?: string
-  ): {
-    versionId: string
-    absPath: string
-    mimeType: string
-    entry: VersionEntry<VersionMeta>
-  } | null => {
-    try {
-      const { dir } = getSceneDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return null
-      const vStore = versionStoreForDir(dir)
-      const entry = vStore.active(slot)
-      if (!entry) return null
-      const relPath =
-        (fileKey ? entry.files[fileKey] : undefined) ||
-        entry.files.image ||
-        entry.files.normals ||
-        Object.values(entry.files)[0]
-      if (!relPath) return null
-      const resolved = vStore.resolveFile(entry.id, relPath)
-      if (!resolved) return null
-      return {
-        versionId: entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        entry,
-      }
-    } catch {
-      return null
-    }
-  }
-
-  const readActiveFileBuffer = (
-    id: string,
-    slot: SceneSingleSlot,
-    fileKey?: string
-  ): {
-    versionId: string
-    buffer: Buffer
-    mimeType: string
-    entry: VersionEntry<VersionMeta>
-  } | null => {
-    const resolved = resolveActiveFile(id, slot, fileKey)
-    if (!resolved) return null
-    return {
-      versionId: resolved.versionId,
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-      entry: resolved.entry,
-    }
-  }
-
-  const readActiveFileDataUrl = (
-    id: string,
-    slot: SceneSingleSlot,
-    fileKey?: string
-  ): string | null => {
-    const read = readActiveFileBuffer(id, slot, fileKey)
-    if (!read) return null
-    return `data:${read.mimeType};base64,${read.buffer.toString('base64')}`
+    return hydrateView(dir, base.writeRecordToDir(dir, nextRecord))
   }
 
   const readDiagnosticFileBuffer = (
@@ -2764,14 +2083,13 @@ export function createSceneStore(
     kind: 'recomposited' | 'diffHeatmap' | 'partSeg'
   ): { versionId: string; buffer: Buffer; mimeType: string } | null => {
     try {
-      const { dir } = getSceneDirForLookup(id)
+      const { dir } = base.getAssetDir(id)
       const record = readRecordFromDir(dir)
       if (!record) return null
-      const vStore = versionStoreForDir(dir)
+      const vStore = base.versionStoreForDir(dir)
       const ref = resolveDiagnosticRef(record, vStore, kind)
-      if (!ref) return null
-      const resolved = vStore.resolveFile(ref.versionId, ref.relPath)
-      if (!resolved) return null
+      const resolved = ref ? vStore.resolveFile(ref.versionId, ref.relPath) : null
+      if (!ref || !resolved) return null
       return {
         versionId: ref.versionId,
         buffer: fs.readFileSync(resolved.absPath),
@@ -2787,51 +2105,12 @@ export function createSceneStore(
     kind: 'recomposited' | 'diffHeatmap' | 'partSeg'
   ): string | null => {
     const read = readDiagnosticFileBuffer(id, kind)
-    if (!read) return null
-    return `data:${read.mimeType};base64,${read.buffer.toString('base64')}`
-  }
-
-  const resolveVersionFileBuffer = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { buffer: Buffer; mimeType: string } | null => {
-    const resolved = resolveAssetFile(id, versionId, relPath)
-    if (!resolved) return null
-    return {
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-    }
-  }
-
-  // ============================================================================
-  // Sync Export
-  // ============================================================================
-
-  const syncExport = (id: string, params: SceneSyncExportParams): SyncExportResult => {
-    const { dir, record } = requireRecord(id)
-    return syncFilesToDisk({
-      targetDir: params.targetDir,
-      createSubfolder: params.createSubfolder,
-      subfolderSlug: params.subfolderSlug || record.name || record.id,
-      files: params.files,
-      onSynced: ({ outputDir, syncedAt }) => {
-        const latest = readRecordFromDir(dir)
-        if (latest) {
-          writeRecordToDir(dir, {
-            ...latest,
-            lastSyncedAt: syncedAt,
-            lastSyncedDir: outputDir,
-          })
-        }
-      },
-    })
+    return read ? `data:${read.mimeType};base64,${read.buffer.toString('base64')}` : null
   }
 
   return {
-    // Primary Phase 3 API
     list,
-    getView,
+    getView: base.getView,
     create,
     update,
     rename,
@@ -2841,7 +2120,6 @@ export function createSceneStore(
     saveAutoTileVersion,
     archiveCurrentLayersAsBatch,
     saveLayerVersion,
-    createLayersBatch,
     saveLayersBatch,
     saveRecomposite,
     saveRelightVersion,
@@ -2850,39 +2128,22 @@ export function createSceneStore(
     replaceExtractedObjectImage,
     deleteExtractedObject,
     markObjectPromotedToProp,
-    addLineage,
-    removeLineage,
     activateVersion,
-    starVersion,
-    deleteVersion,
-    countSlotVersions,
-    restorePreviousSlotVersion,
-    getVersionStore,
-    resolveAssetFile,
-    resolveActiveFile,
-    readActiveFileBuffer,
-    readActiveFileDataUrl,
+    starVersion: base.starVersion,
+    deleteVersion: base.deleteVersion,
+    countSlotVersions: (id: string, slot: SceneSlot) => base.countSlotVersions(id, slot),
+    getVersionStore: base.getVersionStore,
+    resolveAssetFile: base.resolveAssetFile,
+    resolveActiveFile: (id: string, slot: SceneSingleSlot, fileKey?: string) =>
+      base.resolveActiveFile(id, slot, fileKey),
+    readActiveFileBuffer: (id: string, slot: SceneSingleSlot, fileKey?: string) =>
+      base.readActiveFileBuffer(id, slot, fileKey),
+    readActiveFileDataUrl: (id: string, slot: SceneSingleSlot, fileKey?: string) =>
+      base.readActiveFileDataUrl(id, slot, fileKey),
     readDiagnosticFileBuffer,
     readDiagnosticFileDataUrl,
-    resolveVersionFileBuffer,
-    syncExport,
-
-    // Compatible aliases for gameProjectStore summaries & existing callers
-    listScenes: list,
-    loadScene: getView,
-    createScene: create,
-    updateScene: update,
-    saveSceneMaster,
-    saveSceneTile,
-    saveSceneAutoTile,
-    saveSceneLayers,
-    saveSingleSceneLayer,
-    saveSceneRecomposited,
-    saveSceneRelightMaps,
-    saveSceneProp,
-    deleteSceneProp,
-    renameSceneProp,
-    replaceScenePropImage,
+    resolveVersionFileBuffer: base.resolveVersionFileBuffer,
+    syncExport: (id: string, params: SceneSyncExportParams) => base.syncExport(id, params),
   }
 }
 

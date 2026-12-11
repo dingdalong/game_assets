@@ -9,6 +9,7 @@ import {
   type PaperDollSlotId,
 } from '@shared/types'
 import { buildCssFilterFromGrade } from '@/lib/colorGrading'
+import { downloadTextFile } from '@/lib/download'
 import {
   buildGodot4PaperDollTscn,
   buildSpineCompatibleRigJson,
@@ -25,18 +26,6 @@ export interface PaperDollRigStageProps {
   effectiveColorGrade: ColorGradeConfig
   active: boolean
   onJumpToModular: () => void
-}
-
-function downloadTextFile(text: string, filename: string, mime = 'text/plain;charset=utf-8') {
-  const blob = new Blob([text], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /**

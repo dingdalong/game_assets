@@ -11,6 +11,7 @@ import {
   buildUnityUrpGradingJson,
   getColorGradePresetConfig,
 } from '@/lib/colorGrading'
+import { downloadTextFile } from '@/lib/download'
 import { cn } from '@/lib/utils'
 
 export interface ColorGradeControlsProps {
@@ -33,18 +34,6 @@ const SLIDER_SPECS = [
   { key: 'sceneRecession', label: '场景退让柔化', min: 0, max: 100 },
   { key: 'vignette', label: '边缘影院暗角', min: 0, max: 100 },
 ] as const
-
-function downloadTextFile(text: string, filename: string, mime = 'text/plain;charset=utf-8') {
-  const blob = new Blob([text], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
 
 /**
  * Reusable engine-grade LUT / ColorGradeConfig desk shared by both the right-hand

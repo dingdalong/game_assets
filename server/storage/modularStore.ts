@@ -36,11 +36,11 @@ import {
   type VersionEntry,
   type VersionMeta,
 } from '../../shared/types.js'
+import { buildCommonVersionInfo, pickPrimaryVersionFile } from './assetStoreBase.js'
 import {
   assertInsideDir,
   assertSafeResourceId,
   atomicWriteJson,
-  decodeDataUrl,
   deduplicateLineage,
   sanitizeId,
 } from './fsUtils.js'
@@ -418,47 +418,170 @@ export function createModularStore(
   const assetUrl = (id: string, versionId: string, relPath: string): string =>
     buildImmutableAssetUrl(gameId, 'modular', id, versionId, relPath)
 
-  const mapVersionEntries = (
-    id: string,
-    vStore: VersionStore<VersionMeta>
-  ): {
-    versions: ModularVersionInfo[]
-    activeImage: VersionEntry<VersionMeta> | null
-    activeReference: VersionEntry<VersionMeta> | null
-  } => {
+  const mapVersionEntries = (id: string, vStore: VersionStore<VersionMeta>) => {
     const activeMap = vStore.getActiveMap()
     const entries = vStore.list()
     const activeImageId = activeMap[MODULAR_IMAGE_SLOT]
     const activeRefId = activeMap[MODULAR_REFERENCE_SLOT]
-    let activeImage: VersionEntry<VersionMeta> | null = null
-    let activeReference: VersionEntry<VersionMeta> | null = null
+    const activeImage: VersionEntry<VersionMeta> | null =
+      entries.find((e) => e.slot === MODULAR_IMAGE_SLOT && e.id === activeImageId) ?? null
+    const activeReference: VersionEntry<VersionMeta> | null =
+      entries.find((e) => e.slot === MODULAR_REFERENCE_SLOT && e.id === activeRefId) ?? null
 
     const versions: ModularVersionInfo[] = entries.map((entry) => {
-      const isActive = activeMap[entry.slot] === entry.id
-      if (entry.slot === MODULAR_IMAGE_SLOT && entry.id === activeImageId) {
-        activeImage = entry
-      }
-      if (entry.slot === MODULAR_REFERENCE_SLOT && entry.id === activeRefId) {
-        activeReference = entry
-      }
-      const imgFile = entry.files.image || Object.values(entry.files)[0]
-      const imageUrl = imgFile ? assetUrl(id, entry.id, imgFile) : undefined
+      const common = buildCommonVersionInfo(id, entry, activeMap, assetUrl)
       return {
-        id: entry.id,
-        slot: entry.slot,
-        number: entry.number,
-        label: entry.label,
-        createdAt: entry.createdAt,
-        starred: entry.starred,
-        isActive,
-        ...(entry.jobId ? { jobId: entry.jobId } : {}),
-        ...(entry.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
-        ...(imageUrl ? { imageUrl, previewUrl: imageUrl } : {}),
+        id: common.id,
+        slot: common.slot,
+        number: common.number,
+        label: common.label,
+        createdAt: common.createdAt,
+        starred: common.starred,
+        isActive: common.isActive,
+        ...(common.jobId ? { jobId: common.jobId } : {}),
+        ...(common.chromaSource ? { chromaSource: common.chromaSource } : {}),
+        ...(common.previewUrl ? { imageUrl: common.previewUrl, previewUrl: common.previewUrl } : {}),
         ...(entry.meta.interactionId ? { interactionId: entry.meta.interactionId } : {}),
       }
     })
-
     return { versions, activeImage, activeReference }
+  }
+
+  const hydrateCommonImageFields = (id: string, dir: string, includeRef = true) => {
+    const { versions, activeImage, activeReference } = mapVersionEntries(id, versionStoreForDir(dir))
+    const imageFile = activeImage?.files.image || 'image.png'
+    const imageUrl = activeImage ? assetUrl(id, activeImage.id, imageFile) : undefined
+    const refFile = includeRef && activeReference ? pickPrimaryVersionFile(activeReference) : null
+    const referenceImageUrl =
+      includeRef && activeReference && refFile
+        ? assetUrl(id, activeReference.id, refFile)
+        : undefined
+    return {
+      activeImage,
+      imageFile,
+      ...(imageUrl ? { imageUrl } : {}),
+      activeVersionId: activeImage?.id ?? null,
+      ...(activeImage?.meta.chromaSource ? { chromaSource: activeImage.meta.chromaSource } : {}),
+      ...(referenceImageUrl ? { referenceImageUrl } : {}),
+      versionCount: versions.filter((v) => v.slot === MODULAR_IMAGE_SLOT).length,
+      versions,
+    }
+  }
+
+  interface ModularEntityConfig<TRecord extends { id: string; name: string; stylePackId: string | null; updatedAt: string }, TView extends { updatedAt: string }> {
+    dirKind: ModularAssetDirKind
+    subKind: ModularAssetSubKind
+    notFoundError: string
+    defaultImageLabel: (rec: TRecord) => string
+    readRecord: (dir: string) => TRecord | null
+    hydrate: (dir: string, rec: TRecord) => TView
+  }
+
+  const createEntityCrud = <
+    TRecord extends { id: string; name: string; stylePackId: string | null; updatedAt: string },
+    TView extends { updatedAt: string },
+  >(
+    cfg: ModularEntityConfig<TRecord, TView>
+  ) => {
+    const root = rootForDirKind(cfg.dirKind)
+
+    const list = (predicate?: (rec: TRecord) => boolean): TView[] => {
+      ensureRoots()
+      const items: TView[] = []
+      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue
+        const dir = path.join(root, ent.name)
+        const rec = cfg.readRecord(dir)
+        if (!rec || (predicate && !predicate(rec))) continue
+        items.push(cfg.hydrate(dir, rec))
+      }
+      return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    }
+
+    const load = (id: string): TView | null => {
+      try {
+        const { dir } = getItemDir(cfg.dirKind, id)
+        const rec = cfg.readRecord(dir)
+        return rec ? cfg.hydrate(dir, rec) : null
+      } catch {
+        return null
+      }
+    }
+
+    const requireEntity = (id: string): { dir: string; rec: TRecord } => {
+      const { dir } = getItemDir(cfg.dirKind, id)
+      const rec = cfg.readRecord(dir)
+      if (!rec) throw new Error(cfg.notFoundError)
+      return { dir, rec }
+    }
+
+    const writeAndHydrate = (dir: string, rec: TRecord): TView => {
+      const updated = { ...rec, updatedAt: new Date().toISOString() }
+      atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
+      return cfg.hydrate(dir, updated)
+    }
+
+    const saveImageVersion = (
+      id: string,
+      params: SaveModularImageVersionParams
+    ): { view: TView; version: VersionEntry<VersionMeta> } => {
+      const { dir, rec } = requireEntity(id)
+      const version = versionStoreForDir(dir).add({
+        slot: params.slot || MODULAR_IMAGE_SLOT,
+        label: params.label?.trim() || cfg.defaultImageLabel(rec),
+        files: { image: { filename: params.filename || 'image.png', data: params.pngBuffer } },
+        meta: {
+          ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
+          ...(params.interactionId ? { interactionId: params.interactionId } : {}),
+          ...(params.extraMeta ? { extra: params.extraMeta } : {}),
+        },
+        jobId: params.jobId,
+        activate: params.activate,
+        fallbackChroma: params.fallbackChroma ?? 'transparent',
+      })
+      return { view: writeAndHydrate(dir, rec), version }
+    }
+
+    const remove = (id: string): boolean => {
+      try {
+        const { dir } = getItemDir(cfg.dirKind, id)
+        if (!fs.existsSync(dir)) return false
+        fs.rmSync(dir, { recursive: true, force: true })
+        return true
+      } catch (err) {
+        console.error(`[modularStore] Failed to delete ${cfg.subKind} "${id}":`, err)
+        return false
+      }
+    }
+
+    const readBuffer = (
+      id: string,
+      versionId?: string
+    ): { buffer: Buffer; mimeType: string; versionId: string } | null => {
+      try {
+        const { dir } = getItemDir(cfg.dirKind, id)
+        if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return null
+        const vStore = versionStoreForDir(dir)
+        const entry = versionId ? vStore.get(versionId) : vStore.active(MODULAR_IMAGE_SLOT)
+        const rel = entry ? pickPrimaryVersionFile(entry) : null
+        const resolved = entry && rel ? vStore.resolveFile(entry.id, rel) : null
+        if (!entry || !resolved) return null
+        return {
+          buffer: fs.readFileSync(resolved.absPath),
+          mimeType: resolved.mimeType,
+          versionId: entry.id,
+        }
+      } catch {
+        return null
+      }
+    }
+
+    const readDataUrl = (id: string, versionId?: string): string | null => {
+      const res = readBuffer(id, versionId)
+      return res ? `data:${res.mimeType};base64,${res.buffer.toString('base64')}` : null
+    }
+
+    return { list, load, requireEntity, writeAndHydrate, saveImageVersion, remove, readBuffer, readDataUrl }
   }
 
   const readBodyRecordFromDir = (dir: string): PersistedBodyRecord | null => {
@@ -498,14 +621,7 @@ export function createModularStore(
   }
 
   const hydrateBodyView = (dir: string, rec: PersistedBodyRecord): ModularBaseBodyView => {
-    const vStore = versionStoreForDir(dir)
-    const { versions, activeImage, activeReference } = mapVersionEntries(rec.id, vStore)
-    const imageFile = activeImage?.files.image || 'image.png'
-    const imageUrl = activeImage ? assetUrl(rec.id, activeImage.id, imageFile) : undefined
-    const refFile = activeReference?.files.image || (activeReference ? Object.values(activeReference.files)[0] : undefined)
-    const referenceImageUrl =
-      activeReference && refFile ? assetUrl(rec.id, activeReference.id, refFile) : undefined
-
+    const { activeImage: _ignored, ...img } = hydrateCommonImageFields(rec.id, dir, true)
     return {
       version: 1,
       subKind: 'body',
@@ -519,13 +635,7 @@ export function createModularStore(
       ...(rec.skinTone ? { skinTone: rec.skinTone } : {}),
       ...(rec.hairStyle ? { hairStyle: rec.hairStyle } : {}),
       ...(rec.sourceSummary ? { sourceSummary: rec.sourceSummary } : {}),
-      imageFile,
-      ...(imageUrl ? { imageUrl } : {}),
-      activeVersionId: activeImage?.id ?? null,
-      ...(activeImage?.meta.chromaSource ? { chromaSource: activeImage.meta.chromaSource } : {}),
-      ...(referenceImageUrl ? { referenceImageUrl } : {}),
-      versionCount: versions.filter((v) => v.slot === MODULAR_IMAGE_SLOT).length,
-      versions,
+      ...img,
       lineage: rec.lineage,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -540,9 +650,7 @@ export function createModularStore(
       if (!parsed || typeof parsed !== 'object') return null
       const id = sanitizeModularId(String(parsed.id || path.basename(dir)), 'part')
       const rawSlot = String(parsed.slot || 'outfit')
-      const slot: ModularPartSlot = VALID_SLOTS.has(rawSlot)
-        ? (rawSlot as ModularPartSlot)
-        : 'outfit'
+      const slot: ModularPartSlot = VALID_SLOTS.has(rawSlot) ? (rawSlot as ModularPartSlot) : 'outfit'
       const now = new Date().toISOString()
       const extractedFromProjectId = parsed.extractedFromProjectId
         ? String(parsed.extractedFromProjectId)
@@ -569,14 +677,7 @@ export function createModularStore(
   }
 
   const hydratePartView = (dir: string, rec: PersistedPartRecord): ModularEquipmentPartView => {
-    const vStore = versionStoreForDir(dir)
-    const { versions, activeImage, activeReference } = mapVersionEntries(rec.id, vStore)
-    const imageFile = activeImage?.files.image || 'image.png'
-    const imageUrl = activeImage ? assetUrl(rec.id, activeImage.id, imageFile) : undefined
-    const refFile = activeReference?.files.image || (activeReference ? Object.values(activeReference.files)[0] : undefined)
-    const referenceImageUrl =
-      activeReference && refFile ? assetUrl(rec.id, activeReference.id, refFile) : undefined
-
+    const { activeImage: _ignored, ...img } = hydrateCommonImageFields(rec.id, dir, true)
     return {
       version: 1,
       subKind: 'part',
@@ -588,13 +689,7 @@ export function createModularStore(
       ...(rec.paletteNote ? { paletteNote: rec.paletteNote } : {}),
       ...(rec.sourceSummary ? { sourceSummary: rec.sourceSummary } : {}),
       extractedFromProjectId: rec.extractedFromProjectId,
-      imageFile,
-      ...(imageUrl ? { imageUrl } : {}),
-      activeVersionId: activeImage?.id ?? null,
-      ...(activeImage?.meta.chromaSource ? { chromaSource: activeImage.meta.chromaSource } : {}),
-      ...(referenceImageUrl ? { referenceImageUrl } : {}),
-      versionCount: versions.filter((v) => v.slot === MODULAR_IMAGE_SLOT).length,
-      versions,
+      ...img,
       lineage: rec.lineage,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -638,11 +733,11 @@ export function createModularStore(
     dir: string,
     rec: PersistedCompositeRecord
   ): ModularCompositeView => {
-    const vStore = versionStoreForDir(dir)
-    const { versions, activeImage } = mapVersionEntries(rec.id, vStore)
-    const imageFile = activeImage?.files.image || 'image.png'
-    const imageUrl = activeImage ? assetUrl(rec.id, activeImage.id, imageFile) : undefined
-
+    const { activeImage, referenceImageUrl: _unusedRef, ...img } = hydrateCommonImageFields(
+      rec.id,
+      dir,
+      false
+    )
     return {
       version: 1,
       subKind: 'composite',
@@ -650,23 +745,46 @@ export function createModularStore(
       name: rec.name,
       mode: rec.mode,
       stylePackId: rec.stylePackId,
-      imageFile,
-      ...(imageUrl ? { imageUrl } : {}),
+      ...img,
       interactionId: activeImage?.meta.interactionId || rec.interactionId,
       bible: rec.bible,
       chromaHex: rec.chromaHex,
       recipe: rec.recipe,
       audit: rec.audit,
       linkedProjectId: rec.linkedProjectId,
-      activeVersionId: activeImage?.id ?? null,
-      ...(activeImage?.meta.chromaSource ? { chromaSource: activeImage.meta.chromaSource } : {}),
-      versionCount: versions.filter((v) => v.slot === MODULAR_IMAGE_SLOT).length,
-      versions,
       lineage: rec.lineage,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
     }
   }
+
+  const bodyCrud = createEntityCrud({
+    dirKind: 'bodies',
+    subKind: 'body',
+    notFoundError: '素体不存在',
+    defaultImageLabel: (rec) => `素体 · ${rec.name}`,
+    readRecord: readBodyRecordFromDir,
+    hydrate: hydrateBodyView,
+  })
+
+  const partCrud = createEntityCrud({
+    dirKind: 'parts',
+    subKind: 'part',
+    notFoundError: '装备件不存在',
+    defaultImageLabel: (rec) => `装备 · ${rec.name}`,
+    readRecord: readPartRecordFromDir,
+    hydrate: hydratePartView,
+  })
+
+  const compositeCrud = createEntityCrud({
+    dirKind: 'composites',
+    subKind: 'composite',
+    notFoundError: '融合定妆记录不存在',
+    defaultImageLabel: (rec) =>
+      rec.mode === 'swap_slot' ? `局部换装 · ${rec.name}` : `融合定妆 · ${rec.name}`,
+    readRecord: readCompositeRecordFromDir,
+    hydrate: hydrateCompositeView,
+  })
 
   // --- Sub-kind discovery ---
 
@@ -689,8 +807,7 @@ export function createModularStore(
       : ['body', 'part', 'composite']
 
     for (const subKind of order) {
-      const dirKind = subKindToDirKind(subKind)
-      const base = rootForDirKind(dirKind)
+      const base = rootForDirKind(subKindToDirKind(subKind))
       const candidates = new Set<string>([safeRaw, sanitizeModularId(safeRaw, subKindToPrefix(subKind))])
       for (const candidate of candidates) {
         try {
@@ -710,30 +827,8 @@ export function createModularStore(
 
   // --- Base Bodies (`bodies/<id>/`) ---
 
-  const listBaseBodies = (stylePackId?: string | null): ModularBaseBodyView[] => {
-    ensureRoots()
-    const entries = fs.readdirSync(bodiesRoot, { withFileTypes: true })
-    const items: ModularBaseBodyView[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue
-      const dir = path.join(bodiesRoot, ent.name)
-      const rec = readBodyRecordFromDir(dir)
-      if (!rec) continue
-      if (stylePackId && rec.stylePackId !== stylePackId) continue
-      items.push(hydrateBodyView(dir, rec))
-    }
-    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-  }
-
-  const loadBaseBody = (id: string): ModularBaseBodyView | null => {
-    try {
-      const { dir } = getItemDir('bodies', id)
-      const rec = readBodyRecordFromDir(dir)
-      return rec ? hydrateBodyView(dir, rec) : null
-    } catch {
-      return null
-    }
-  }
+  const listBaseBodies = (stylePackId?: string | null): ModularBaseBodyView[] =>
+    bodyCrud.list(stylePackId ? (rec) => rec.stylePackId === stylePackId : undefined)
 
   const createBaseBody = (
     input: CreateBaseBodyInput,
@@ -749,8 +844,10 @@ export function createModularStore(
     ensureRoots()
     const resolvedType = input.bodyType || 'female_standard'
     const defScale = defaultScaleClassForBodyType(resolvedType)
-    const rawId = input.id || `body_${resolvedType}_${Date.now().toString(36)}`
-    const safeId = allocateUniqueId(rawId, 'body')
+    const safeId = allocateUniqueId(
+      input.id || `body_${resolvedType}_${Date.now().toString(36)}`,
+      'body'
+    )
     const { dir } = getItemDir('bodies', safeId)
     fs.mkdirSync(dir, { recursive: true })
 
@@ -776,76 +873,22 @@ export function createModularStore(
       updatedAt: now,
     }
     atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), rec)
-
     if (initialImage) {
-      const vStore = versionStoreForDir(dir)
-      vStore.add({
+      versionStoreForDir(dir).add({
         slot: MODULAR_IMAGE_SLOT,
         label: initialImage.label?.trim() || `素体 · ${rec.name}`,
-        files: {
-          image: {
-            filename: initialImage.filename || 'image.png',
-            data: initialImage.pngBuffer,
-          },
-        },
+        files: { image: { filename: initialImage.filename || 'image.png', data: initialImage.pngBuffer } },
         meta: initialImage.interactionId ? { interactionId: initialImage.interactionId } : {},
         jobId: initialImage.jobId,
         fallbackChroma: initialImage.fallbackChroma ?? 'transparent',
       })
     }
-
     return hydrateBodyView(dir, rec)
   }
 
-  const saveBaseBody = (
-    input: CreateBaseBodyInput,
-    imageDataUrl: string,
-    opts?: { label?: string; jobId?: string; interactionId?: string }
-  ): ModularBaseBodyView => {
-    return createBaseBody(input, {
-      pngBuffer: decodeDataUrl(imageDataUrl),
-      label: opts?.label,
-      jobId: opts?.jobId,
-      interactionId: opts?.interactionId,
-    })
-  }
-
-  const saveBodyImageVersion = (
-    id: string,
-    params: SaveModularImageVersionParams
-  ): { view: ModularBaseBodyView; version: VersionEntry<VersionMeta> } => {
-    const { dir } = getItemDir('bodies', id)
-    const rec = readBodyRecordFromDir(dir)
-    if (!rec) throw new Error('素体不存在')
-    const vStore = versionStoreForDir(dir)
-    const version = vStore.add({
-      slot: params.slot || MODULAR_IMAGE_SLOT,
-      label: params.label?.trim() || `素体 · ${rec.name}`,
-      files: {
-        image: {
-          filename: params.filename || 'image.png',
-          data: params.pngBuffer,
-        },
-      },
-      meta: {
-        ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
-        ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        ...(params.extraMeta ? { extra: params.extraMeta } : {}),
-      },
-      jobId: params.jobId,
-      activate: params.activate,
-      fallbackChroma: params.fallbackChroma ?? 'transparent',
-    })
-    const updated: PersistedBodyRecord = { ...rec, updatedAt: new Date().toISOString() }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return { view: hydrateBodyView(dir, updated), version }
-  }
-
   const updateBaseBody = (id: string, patch: UpdateBaseBodyPatch): ModularBaseBodyView => {
-    const { dir } = getItemDir('bodies', id)
-    const rec = readBodyRecordFromDir(dir)
-    if (!rec) throw new Error('素体不存在')
-    const updated: PersistedBodyRecord = {
+    const { dir, rec } = bodyCrud.requireEntity(id)
+    return bodyCrud.writeAndHydrate(dir, {
       ...rec,
       name: patch.name !== undefined ? patch.name.trim() || rec.name : rec.name,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : rec.stylePackId,
@@ -859,63 +902,7 @@ export function createModularStore(
       skinTone: patch.skinTone !== undefined ? patch.skinTone : rec.skinTone,
       hairStyle: patch.hairStyle !== undefined ? patch.hairStyle : rec.hairStyle,
       sourceSummary: patch.sourceSummary !== undefined ? patch.sourceSummary : rec.sourceSummary,
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return hydrateBodyView(dir, updated)
-  }
-
-  const replaceBodyImage = (
-    id: string,
-    imageDataUrl: string,
-    label = '更新素体图像'
-  ): ModularBaseBodyView => {
-    return saveBodyImageVersion(id, {
-      pngBuffer: decodeDataUrl(imageDataUrl),
-      label,
-    }).view
-  }
-
-  const deleteBaseBody = (id: string): boolean => {
-    try {
-      const { dir } = getItemDir('bodies', id)
-      if (!fs.existsSync(dir)) return false
-      fs.rmSync(dir, { recursive: true, force: true })
-      return true
-    } catch (err) {
-      console.error(`[modularStore] Failed to delete body "${id}":`, err)
-      return false
-    }
-  }
-
-  const readBaseBodyBuffer = (
-    id: string,
-    versionId?: string
-  ): { buffer: Buffer; mimeType: string; versionId: string } | null => {
-    try {
-      const { dir } = getItemDir('bodies', id)
-      if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return null
-      const vStore = versionStoreForDir(dir)
-      const entry = versionId ? vStore.get(versionId) : vStore.active(MODULAR_IMAGE_SLOT)
-      if (!entry) return null
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (!rel) return null
-      const resolved = vStore.resolveFile(entry.id, rel)
-      if (!resolved) return null
-      return {
-        buffer: fs.readFileSync(resolved.absPath),
-        mimeType: resolved.mimeType,
-        versionId: entry.id,
-      }
-    } catch {
-      return null
-    }
-  }
-
-  const readBaseBodyDataUrl = (id: string, versionId?: string): string | null => {
-    const res = readBaseBodyBuffer(id, versionId)
-    if (!res) return null
-    return `data:${res.mimeType};base64,${res.buffer.toString('base64')}`
+    })
   }
 
   // --- Equipment Parts (`parts/<id>/`) ---
@@ -923,31 +910,12 @@ export function createModularStore(
   const listEquipmentParts = (filter?: {
     stylePackId?: string | null
     slot?: ModularPartSlot
-  }): ModularEquipmentPartView[] => {
-    ensureRoots()
-    const entries = fs.readdirSync(partsRoot, { withFileTypes: true })
-    const items: ModularEquipmentPartView[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue
-      const dir = path.join(partsRoot, ent.name)
-      const rec = readPartRecordFromDir(dir)
-      if (!rec) continue
-      if (filter?.stylePackId && rec.stylePackId !== filter.stylePackId) continue
-      if (filter?.slot && rec.slot !== filter.slot) continue
-      items.push(hydratePartView(dir, rec))
-    }
-    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-  }
-
-  const loadEquipmentPart = (id: string): ModularEquipmentPartView | null => {
-    try {
-      const { dir } = getItemDir('parts', id)
-      const rec = readPartRecordFromDir(dir)
-      return rec ? hydratePartView(dir, rec) : null
-    } catch {
-      return null
-    }
-  }
+  }): ModularEquipmentPartView[] =>
+    partCrud.list((rec) => {
+      if (filter?.stylePackId && rec.stylePackId !== filter.stylePackId) return false
+      if (filter?.slot && rec.slot !== filter.slot) return false
+      return true
+    })
 
   const createEquipmentPart = (
     input: CreateEquipmentPartInput,
@@ -962,8 +930,7 @@ export function createModularStore(
   ): ModularEquipmentPartView => {
     ensureRoots()
     const slot: ModularPartSlot = VALID_SLOTS.has(input.slot) ? input.slot : 'outfit'
-    const rawId = input.id || `part_${slot}_${Date.now().toString(36)}`
-    const safeId = allocateUniqueId(rawId, 'part')
+    const safeId = allocateUniqueId(input.id || `part_${slot}_${Date.now().toString(36)}`, 'part')
     const { dir } = getItemDir('parts', safeId)
     fs.mkdirSync(dir, { recursive: true })
 
@@ -989,172 +956,39 @@ export function createModularStore(
       updatedAt: now,
     }
     atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), rec)
-
     if (initialImage) {
-      const vStore = versionStoreForDir(dir)
-      vStore.add({
+      versionStoreForDir(dir).add({
         slot: MODULAR_IMAGE_SLOT,
         label: initialImage.label?.trim() || `装备 · ${rec.name}`,
-        files: {
-          image: {
-            filename: initialImage.filename || 'image.png',
-            data: initialImage.pngBuffer,
-          },
-        },
+        files: { image: { filename: initialImage.filename || 'image.png', data: initialImage.pngBuffer } },
         meta: initialImage.interactionId ? { interactionId: initialImage.interactionId } : {},
         jobId: initialImage.jobId,
         fallbackChroma: initialImage.fallbackChroma ?? 'transparent',
       })
     }
-
     return hydratePartView(dir, rec)
-  }
-
-  const saveEquipmentPart = (
-    input: CreateEquipmentPartInput,
-    imageDataUrl: string,
-    opts?: { label?: string; jobId?: string; interactionId?: string }
-  ): ModularEquipmentPartView => {
-    return createEquipmentPart(input, {
-      pngBuffer: decodeDataUrl(imageDataUrl),
-      label: opts?.label,
-      jobId: opts?.jobId,
-      interactionId: opts?.interactionId,
-    })
-  }
-
-  const savePartImageVersion = (
-    id: string,
-    params: SaveModularImageVersionParams
-  ): { view: ModularEquipmentPartView; version: VersionEntry<VersionMeta> } => {
-    const { dir } = getItemDir('parts', id)
-    const rec = readPartRecordFromDir(dir)
-    if (!rec) throw new Error('装备件不存在')
-    const vStore = versionStoreForDir(dir)
-    const version = vStore.add({
-      slot: params.slot || MODULAR_IMAGE_SLOT,
-      label: params.label?.trim() || `装备 · ${rec.name}`,
-      files: {
-        image: {
-          filename: params.filename || 'image.png',
-          data: params.pngBuffer,
-        },
-      },
-      meta: {
-        ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
-        ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        ...(params.extraMeta ? { extra: params.extraMeta } : {}),
-      },
-      jobId: params.jobId,
-      activate: params.activate,
-      fallbackChroma: params.fallbackChroma ?? 'transparent',
-    })
-    const updated: PersistedPartRecord = { ...rec, updatedAt: new Date().toISOString() }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return { view: hydratePartView(dir, updated), version }
   }
 
   const updateEquipmentPart = (
     id: string,
     patch: UpdateEquipmentPartPatch
   ): ModularEquipmentPartView => {
-    const { dir } = getItemDir('parts', id)
-    const rec = readPartRecordFromDir(dir)
-    if (!rec) throw new Error('装备件不存在')
-    const nextSlot = patch.slot && VALID_SLOTS.has(patch.slot) ? patch.slot : rec.slot
-    const updated: PersistedPartRecord = {
+    const { dir, rec } = partCrud.requireEntity(id)
+    return partCrud.writeAndHydrate(dir, {
       ...rec,
       name: patch.name !== undefined ? patch.name.trim() || rec.name : rec.name,
-      slot: nextSlot,
+      slot: patch.slot && VALID_SLOTS.has(patch.slot) ? patch.slot : rec.slot,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : rec.stylePackId,
       prompt: patch.prompt ?? rec.prompt,
       paletteNote: patch.paletteNote !== undefined ? patch.paletteNote : rec.paletteNote,
       sourceSummary: patch.sourceSummary !== undefined ? patch.sourceSummary : rec.sourceSummary,
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return hydratePartView(dir, updated)
-  }
-
-  const replacePartImage = (
-    id: string,
-    imageDataUrl: string,
-    label = '更新装备图像'
-  ): ModularEquipmentPartView => {
-    return savePartImageVersion(id, {
-      pngBuffer: decodeDataUrl(imageDataUrl),
-      label,
-    }).view
-  }
-
-  const deleteEquipmentPart = (id: string): boolean => {
-    try {
-      const { dir } = getItemDir('parts', id)
-      if (!fs.existsSync(dir)) return false
-      fs.rmSync(dir, { recursive: true, force: true })
-      return true
-    } catch (err) {
-      console.error(`[modularStore] Failed to delete equipment part "${id}":`, err)
-      return false
-    }
-  }
-
-  const readEquipmentPartBuffer = (
-    id: string,
-    versionId?: string
-  ): { buffer: Buffer; mimeType: string; versionId: string } | null => {
-    try {
-      const { dir } = getItemDir('parts', id)
-      if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return null
-      const vStore = versionStoreForDir(dir)
-      const entry = versionId ? vStore.get(versionId) : vStore.active(MODULAR_IMAGE_SLOT)
-      if (!entry) return null
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (!rel) return null
-      const resolved = vStore.resolveFile(entry.id, rel)
-      if (!resolved) return null
-      return {
-        buffer: fs.readFileSync(resolved.absPath),
-        mimeType: resolved.mimeType,
-        versionId: entry.id,
-      }
-    } catch {
-      return null
-    }
-  }
-
-  const readEquipmentPartDataUrl = (id: string, versionId?: string): string | null => {
-    const res = readEquipmentPartBuffer(id, versionId)
-    if (!res) return null
-    return `data:${res.mimeType};base64,${res.buffer.toString('base64')}`
+    })
   }
 
   // --- Composites (`composites/<id>/`) ---
 
-  const listComposites = (stylePackId?: string | null): ModularCompositeView[] => {
-    ensureRoots()
-    const entries = fs.readdirSync(compositesRoot, { withFileTypes: true })
-    const items: ModularCompositeView[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue
-      const dir = path.join(compositesRoot, ent.name)
-      const rec = readCompositeRecordFromDir(dir)
-      if (!rec) continue
-      if (stylePackId && rec.stylePackId !== stylePackId) continue
-      items.push(hydrateCompositeView(dir, rec))
-    }
-    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-  }
-
-  const loadComposite = (id: string): ModularCompositeView | null => {
-    try {
-      const { dir } = getItemDir('composites', id)
-      const rec = readCompositeRecordFromDir(dir)
-      return rec ? hydrateCompositeView(dir, rec) : null
-    } catch {
-      return null
-    }
-  }
+  const listComposites = (stylePackId?: string | null): ModularCompositeView[] =>
+    compositeCrud.list(stylePackId ? (rec) => rec.stylePackId === stylePackId : undefined)
 
   const createComposite = (
     input: CreateModularCompositeInput,
@@ -1167,9 +1001,10 @@ export function createModularStore(
     }
   ): ModularCompositeView => {
     ensureRoots()
-    const rawId =
-      input.id || `comp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
-    const safeId = allocateUniqueId(rawId, 'composite')
+    const safeId = allocateUniqueId(
+      input.id || `comp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      'composite'
+    )
     const { dir } = getItemDir('composites', safeId)
     fs.mkdirSync(dir, { recursive: true })
 
@@ -1197,70 +1032,36 @@ export function createModularStore(
       updatedAt: now,
     }
     atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), rec)
-
-    const vStore = versionStoreForDir(dir)
-    vStore.add({
+    versionStoreForDir(dir).add({
       slot: MODULAR_IMAGE_SLOT,
       label:
         initialImage.label?.trim() ||
         (rec.mode === 'swap_slot' ? `局部换装 · ${rec.name}` : `融合定妆 · ${rec.name}`),
-      files: {
-        image: {
-          filename: initialImage.filename || 'image.png',
-          data: initialImage.pngBuffer,
-        },
-      },
-      meta: {
-        ...(rec.interactionId ? { interactionId: rec.interactionId } : {}),
-      },
+      files: { image: { filename: initialImage.filename || 'image.png', data: initialImage.pngBuffer } },
+      meta: rec.interactionId ? { interactionId: rec.interactionId } : {},
       jobId: initialImage.jobId,
       fallbackChroma: initialImage.fallbackChroma ?? 'transparent',
     })
-
     return hydrateCompositeView(dir, rec)
-  }
-
-  const saveComposite = (
-    input: CreateModularCompositeInput,
-    imageDataUrl: string,
-    opts?: { label?: string; jobId?: string }
-  ): ModularCompositeView => {
-    return createComposite(input, {
-      pngBuffer: decodeDataUrl(imageDataUrl),
-      label: opts?.label,
-      jobId: opts?.jobId,
-    })
   }
 
   const saveCompositeVersion = (
     id: string,
     params: SaveCompositeVersionParams
   ): { view: ModularCompositeView; version: VersionEntry<VersionMeta> } => {
-    const { dir } = getItemDir('composites', id)
-    const rec = readCompositeRecordFromDir(dir)
-    if (!rec) throw new Error('融合定妆记录不存在')
-
-    const vStore = versionStoreForDir(dir)
+    const { dir, rec } = compositeCrud.requireEntity(id)
     const mode = params.mode ?? rec.mode
-    const version = vStore.add({
+    const version = versionStoreForDir(dir).add({
       slot: MODULAR_IMAGE_SLOT,
       label:
         params.label?.trim() ||
         (mode === 'swap_slot' ? `局部换装 · ${rec.name}` : `融合定妆 · ${rec.name}`),
-      files: {
-        image: {
-          filename: 'image.png',
-          data: params.pngBuffer,
-        },
-      },
-      meta: {
-        ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-      },
+      files: { image: { filename: 'image.png', data: params.pngBuffer } },
+      meta: params.interactionId ? { interactionId: params.interactionId } : {},
       jobId: params.jobId,
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
-
-    const updated: PersistedCompositeRecord = {
+    const view = compositeCrud.writeAndHydrate(dir, {
       ...rec,
       mode,
       interactionId: params.interactionId,
@@ -1275,97 +1076,22 @@ export function createModularStore(
         params.sourceCharacterId,
         params.sourceCharacterName
       ),
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return { view: hydrateCompositeView(dir, updated), version }
+    })
+    return { view, version }
   }
 
   const updateComposite = (
     id: string,
     patch: UpdateModularCompositePatch
   ): ModularCompositeView => {
-    const { dir } = getItemDir('composites', id)
-    const rec = readCompositeRecordFromDir(dir)
-    if (!rec) throw new Error('融合定妆记录不存在')
-    const updated: PersistedCompositeRecord = {
+    const { dir, rec } = compositeCrud.requireEntity(id)
+    return compositeCrud.writeAndHydrate(dir, {
       ...rec,
       name: patch.name !== undefined ? patch.name.trim() || rec.name : rec.name,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : rec.stylePackId,
       linkedProjectId:
         patch.linkedProjectId !== undefined ? patch.linkedProjectId : rec.linkedProjectId,
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return hydrateCompositeView(dir, updated)
-  }
-
-  const replaceCompositeImage = (
-    id: string,
-    imageDataUrl: string,
-    label = '更新融合定妆图像'
-  ): ModularCompositeView => {
-    const { dir } = getItemDir('composites', id)
-    const rec = readCompositeRecordFromDir(dir)
-    if (!rec) throw new Error('融合定妆记录不存在')
-    const vStore = versionStoreForDir(dir)
-    vStore.add({
-      slot: MODULAR_IMAGE_SLOT,
-      label,
-      files: {
-        image: {
-          filename: 'image.png',
-          data: decodeDataUrl(imageDataUrl),
-        },
-      },
-      meta: rec.interactionId ? { interactionId: rec.interactionId } : {},
-      fallbackChroma: 'transparent',
     })
-    const updated: PersistedCompositeRecord = { ...rec, updatedAt: new Date().toISOString() }
-    atomicWriteJson(path.join(dir, ASSET_MANIFEST_FILE), updated)
-    return hydrateCompositeView(dir, updated)
-  }
-
-  const deleteComposite = (id: string): boolean => {
-    try {
-      const { dir } = getItemDir('composites', id)
-      if (!fs.existsSync(dir)) return false
-      fs.rmSync(dir, { recursive: true, force: true })
-      return true
-    } catch (err) {
-      console.error(`[modularStore] Failed to delete composite "${id}":`, err)
-      return false
-    }
-  }
-
-  const readCompositeBuffer = (
-    id: string,
-    versionId?: string
-  ): { buffer: Buffer; mimeType: string; versionId: string } | null => {
-    try {
-      const { dir } = getItemDir('composites', id)
-      if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return null
-      const vStore = versionStoreForDir(dir)
-      const entry = versionId ? vStore.get(versionId) : vStore.active(MODULAR_IMAGE_SLOT)
-      if (!entry) return null
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (!rel) return null
-      const resolved = vStore.resolveFile(entry.id, rel)
-      if (!resolved) return null
-      return {
-        buffer: fs.readFileSync(resolved.absPath),
-        mimeType: resolved.mimeType,
-        versionId: entry.id,
-      }
-    } catch {
-      return null
-    }
-  }
-
-  const readCompositeDataUrl = (id: string, versionId?: string): string | null => {
-    const res = readCompositeBuffer(id, versionId)
-    if (!res) return null
-    return `data:${res.mimeType};base64,${res.buffer.toString('base64')}`
   }
 
   // --- Unified Asset & Version Operations (Registry / AssetRoutes / tRPC) ---
@@ -1388,22 +1114,16 @@ export function createModularStore(
     return rec ? hydrateCompositeView(loc.dir, rec) : null
   }
 
-  const listAllAssets = (): ModularAssetView[] => {
-    return [...listBaseBodies(), ...listEquipmentParts(), ...listComposites()].sort((a, b) =>
+  const listAllAssets = (): ModularAssetView[] =>
+    [...listBaseBodies(), ...listEquipmentParts(), ...listComposites()].sort((a, b) =>
       b.updatedAt.localeCompare(a.updatedAt)
     )
-  }
 
   const getOverview = (): ModularOverview => {
     const bodies = listBaseBodies()
     const parts = listEquipmentParts()
     const composites = listComposites()
-    return {
-      bodies,
-      parts,
-      composites,
-      progress: summarizeModularProgress({ bodies, parts, composites }),
-    }
+    return { bodies, parts, composites, progress: summarizeModularProgress({ bodies, parts, composites }) }
   }
 
   const renameAsset = (id: string, name: string): ModularAssetView => {
@@ -1417,22 +1137,23 @@ export function createModularStore(
   const deleteAsset = (id: string): boolean => {
     const loc = locateAsset(id)
     if (!loc) return false
-    if (loc.subKind === 'body') return deleteBaseBody(loc.id)
-    if (loc.subKind === 'part') return deleteEquipmentPart(loc.id)
-    return deleteComposite(loc.id)
+    if (loc.subKind === 'body') return bodyCrud.remove(loc.id)
+    if (loc.subKind === 'part') return partCrud.remove(loc.id)
+    return compositeCrud.remove(loc.id)
   }
 
   const touchManifestUpdatedAt = (loc: { subKind: ModularAssetSubKind; dir: string }) => {
-    const now = new Date().toISOString()
-    if (loc.subKind === 'body') {
-      const rec = readBodyRecordFromDir(loc.dir)
-      if (rec) atomicWriteJson(path.join(loc.dir, ASSET_MANIFEST_FILE), { ...rec, updatedAt: now })
-    } else if (loc.subKind === 'part') {
-      const rec = readPartRecordFromDir(loc.dir)
-      if (rec) atomicWriteJson(path.join(loc.dir, ASSET_MANIFEST_FILE), { ...rec, updatedAt: now })
-    } else {
-      const rec = readCompositeRecordFromDir(loc.dir)
-      if (rec) atomicWriteJson(path.join(loc.dir, ASSET_MANIFEST_FILE), { ...rec, updatedAt: now })
+    const rec =
+      loc.subKind === 'body'
+        ? readBodyRecordFromDir(loc.dir)
+        : loc.subKind === 'part'
+          ? readPartRecordFromDir(loc.dir)
+          : readCompositeRecordFromDir(loc.dir)
+    if (rec) {
+      atomicWriteJson(path.join(loc.dir, ASSET_MANIFEST_FILE), {
+        ...rec,
+        updatedAt: new Date().toISOString(),
+      })
     }
   }
 
@@ -1443,38 +1164,17 @@ export function createModularStore(
   ): { view: ModularAssetView; version: VersionEntry<VersionMeta> } => {
     const loc = locateAsset(id, preferredSubKind)
     if (!loc) throw new Error(`体模资产 "${id}" 不存在。`)
-    if (loc.subKind === 'body') return saveBodyImageVersion(loc.id, params)
-    if (loc.subKind === 'part') return savePartImageVersion(loc.id, params)
-
-    const vStore = versionStoreForDir(loc.dir)
-    const version = vStore.add({
-      slot: params.slot || MODULAR_IMAGE_SLOT,
-      label: params.label?.trim() || '上传/更新图像',
-      files: {
-        image: {
-          filename: params.filename || 'image.png',
-          data: params.pngBuffer,
-        },
-      },
-      meta: {
-        ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
-        ...(params.interactionId ? { interactionId: params.interactionId } : {}),
-        ...(params.extraMeta ? { extra: params.extraMeta } : {}),
-      },
-      jobId: params.jobId,
-      activate: params.activate,
-      fallbackChroma: params.fallbackChroma ?? 'transparent',
-    })
-    touchManifestUpdatedAt(loc)
-    return { view: getAsset(loc.id, loc.subKind)!, version }
+    if (loc.subKind === 'body') return bodyCrud.saveImageVersion(loc.id, params)
+    if (loc.subKind === 'part') return partCrud.saveImageVersion(loc.id, params)
+    return compositeCrud.saveImageVersion(loc.id, params)
   }
 
   const saveReferenceImage = (
     id: string,
     params: { pngBuffer: Buffer; filename?: string; label?: string },
     preferredSubKind?: ModularAssetSubKind
-  ): { view: ModularAssetView; version: VersionEntry<VersionMeta> } => {
-    return saveAssetImageVersion(
+  ): { view: ModularAssetView; version: VersionEntry<VersionMeta> } =>
+    saveAssetImageVersion(
       id,
       {
         pngBuffer: params.pngBuffer,
@@ -1484,54 +1184,46 @@ export function createModularStore(
       },
       preferredSubKind
     )
+
+  const mutateAssetVersion = (
+    id: string,
+    preferredSubKind: ModularAssetSubKind | undefined,
+    touch: boolean,
+    fn: (vStore: VersionStore<VersionMeta>) => void
+  ): ModularAssetView => {
+    const loc = locateAsset(id, preferredSubKind)
+    if (!loc) throw new Error(`体模资产 "${id}" 不存在。`)
+    fn(versionStoreForDir(loc.dir))
+    if (touch) touchManifestUpdatedAt(loc)
+    return getAsset(loc.id, loc.subKind)!
   }
 
   const activateVersion = (
     id: string,
     versionId: string,
     preferredSubKind?: ModularAssetSubKind
-  ): ModularAssetView => {
-    const loc = locateAsset(id, preferredSubKind)
-    if (!loc) throw new Error(`体模资产 "${id}" 不存在。`)
-    const vStore = versionStoreForDir(loc.dir)
-    vStore.activate(versionId)
-    touchManifestUpdatedAt(loc)
-    return getAsset(loc.id, loc.subKind)!
-  }
+  ): ModularAssetView => mutateAssetVersion(id, preferredSubKind, true, (v) => v.activate(versionId))
 
   const starVersion = (
     id: string,
     versionId: string,
     starred?: boolean,
     preferredSubKind?: ModularAssetSubKind
-  ): ModularAssetView => {
-    const loc = locateAsset(id, preferredSubKind)
-    if (!loc) throw new Error(`体模资产 "${id}" 不存在。`)
-    const vStore = versionStoreForDir(loc.dir)
-    vStore.star(versionId, starred)
-    return getAsset(loc.id, loc.subKind)!
-  }
+  ): ModularAssetView =>
+    mutateAssetVersion(id, preferredSubKind, false, (v) => v.star(versionId, starred))
 
   const deleteVersion = (
     id: string,
     versionId: string,
     preferredSubKind?: ModularAssetSubKind
-  ): ModularAssetView => {
-    const loc = locateAsset(id, preferredSubKind)
-    if (!loc) throw new Error(`体模资产 "${id}" 不存在。`)
-    const vStore = versionStoreForDir(loc.dir)
-    vStore.remove(versionId)
-    touchManifestUpdatedAt(loc)
-    return getAsset(loc.id, loc.subKind)!
-  }
+  ): ModularAssetView => mutateAssetVersion(id, preferredSubKind, true, (v) => v.remove(versionId))
 
   const getVersionStore = (
     id: string,
     preferredSubKind?: ModularAssetSubKind
   ): VersionStore<VersionMeta> | null => {
     const loc = locateAsset(id, preferredSubKind)
-    if (!loc) return null
-    return versionStoreForDir(loc.dir)
+    return loc ? versionStoreForDir(loc.dir) : null
   }
 
   const resolveVersionFile = (
@@ -1540,8 +1232,7 @@ export function createModularStore(
     relPath: string
   ): { absPath: string; mimeType: string } | null => {
     const loc = locateAsset(id)
-    if (!loc) return null
-    return versionStoreForDir(loc.dir).resolveFile(versionId, relPath)
+    return loc ? versionStoreForDir(loc.dir).resolveFile(versionId, relPath) : null
   }
 
   const resolveActiveImageFile = (
@@ -1549,17 +1240,13 @@ export function createModularStore(
     id: string
   ): { absPath: string; mimeType: string; versionId: string } | null => {
     try {
-      const dirKind = normalizeDirKind(kind)
-      const { dir } = getItemDir(dirKind, id)
+      const { dir } = getItemDir(normalizeDirKind(kind), id)
       if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return null
       const vStore = versionStoreForDir(dir)
       const active = vStore.active(MODULAR_IMAGE_SLOT)
-      if (!active) return null
-      const rel = active.files.image || Object.values(active.files)[0]
-      if (!rel) return null
-      const resolved = vStore.resolveFile(active.id, rel)
-      if (!resolved) return null
-      return { ...resolved, versionId: active.id }
+      const rel = active ? pickPrimaryVersionFile(active) : null
+      const resolved = active && rel ? vStore.resolveFile(active.id, rel) : null
+      return active && resolved ? { ...resolved, versionId: active.id } : null
     } catch {
       return null
     }
@@ -1567,35 +1254,27 @@ export function createModularStore(
 
   return {
     listBaseBodies,
-    loadBaseBody,
+    loadBaseBody: bodyCrud.load,
     createBaseBody,
-    saveBaseBody,
-    saveBodyImageVersion,
+    saveBodyImageVersion: bodyCrud.saveImageVersion,
     updateBaseBody,
-    replaceBodyImage,
-    deleteBaseBody,
-    readBaseBodyBuffer,
-    readBaseBodyDataUrl,
+    deleteBaseBody: bodyCrud.remove,
+    readBaseBodyDataUrl: bodyCrud.readDataUrl,
     listEquipmentParts,
-    loadEquipmentPart,
+    loadEquipmentPart: partCrud.load,
     createEquipmentPart,
-    saveEquipmentPart,
-    savePartImageVersion,
+    savePartImageVersion: partCrud.saveImageVersion,
     updateEquipmentPart,
-    replacePartImage,
-    deleteEquipmentPart,
-    readEquipmentPartBuffer,
-    readEquipmentPartDataUrl,
+    deleteEquipmentPart: partCrud.remove,
+    readEquipmentPartDataUrl: partCrud.readDataUrl,
     listComposites,
-    loadComposite,
+    loadComposite: compositeCrud.load,
     createComposite,
-    saveComposite,
     saveCompositeVersion,
     updateComposite,
-    replaceCompositeImage,
-    deleteComposite,
-    readCompositeBuffer,
-    readCompositeDataUrl,
+    deleteComposite: compositeCrud.remove,
+    readCompositeBuffer: compositeCrud.readBuffer,
+    readCompositeDataUrl: compositeCrud.readDataUrl,
     locateAsset,
     getAsset,
     listAllAssets,

@@ -35,6 +35,7 @@ import {
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
+  parseJsonObjectSafe,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
@@ -449,39 +450,6 @@ const CROSS_ASSET_AUDIT_SCHEMA = {
     'recommendedPresetId',
     'recommendedReason',
   ],
-}
-
-function parseJsonObjectSafe(rawText: string, contextLabel: string): Record<string, unknown> {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim()
-  if (!cleaned) {
-    throw new Error(`${contextLabel}失败：模型未返回 JSON 内容。`)
-  }
-  const tryParse = (text: string): Record<string, unknown> | null => {
-    try {
-      const parsed = JSON.parse(text)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
-      }
-      return null
-    } catch {
-      return null
-    }
-  }
-  const direct = tryParse(cleaned)
-  if (direct) return direct
-
-  const firstBrace = cleaned.indexOf('{')
-  const lastBrace = cleaned.lastIndexOf('}')
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const extracted = tryParse(cleaned.slice(firstBrace, lastBrace + 1))
-    if (extracted) return extracted
-  }
-
-  throw new Error(`${contextLabel}失败：模型返回内容不是合法 JSON。`)
 }
 
 export interface BundleAuditSampleAsset {

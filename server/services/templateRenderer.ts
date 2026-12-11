@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import ffmpegStatic from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import type { Direction8, WalkFrameCount } from '../../shared/types.js'
+import { decodePngDataUrl } from './sceneLayerMetrics.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -495,12 +496,6 @@ export function renderSingleWalkPoseGuideBase64(
     bob: 4,
   })
   return PNG.sync.write(png).toString('base64')
-}
-
-function decodePngDataUrl(dataUrl: string): PNG {
-  const match = dataUrl.match(/^data:[^;]+;base64,(.+)$/)
-  const b64 = match ? match[1] : dataUrl
-  return PNG.sync.read(Buffer.from(b64, 'base64'))
 }
 
 /**

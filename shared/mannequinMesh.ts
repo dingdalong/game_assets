@@ -299,6 +299,45 @@ const HALF_X = KEY_LX / HALF_LEN
 const HALF_Y = KEY_LY / HALF_LEN
 const HALF_Z = (KEY_LZ + 1) / HALF_LEN
 
+/** Rotate a world-space normal into studio camera space and evaluate key/fill/hemisphere shading. */
+export function shadeStudioCameraNormal(
+  wnx: number,
+  wny: number,
+  wnz: number,
+  cosY: number,
+  sinY: number,
+  cosP: number,
+  sinP: number,
+  opts?: { hemiBase?: number; keyWeight?: number; fillWeight?: number; maxDiffuse?: number; includeRimAndSpec?: boolean; specStrength?: number }
+): { diffuse: number; spec: number } {
+  const rnx = wnx * cosY + wnz * sinY
+  const rnz = -wnx * sinY + wnz * cosY
+  let cnx = rnx
+  let cny = wny * cosP - rnz * sinP
+  let cnz = wny * sinP + rnz * cosP
+  const nLen = Math.hypot(cnx, cny, cnz) || 1
+  cnx /= nLen
+  cny /= nLen
+  cnz /= nLen
+
+  const ndotlKey = Math.max(0, cnx * KEY_LX + cny * KEY_LY + cnz * KEY_LZ)
+  const ndotlFill = Math.max(0, cnx * FILL_LX + cny * FILL_LY + cnz * FILL_LZ)
+  const hemi = (opts?.hemiBase ?? 0.35) + 0.13 * cny
+  let rim = 0
+  let spec = 0
+  if (opts?.includeRimAndSpec) {
+    const rimFactor = Math.max(0, 1 - Math.abs(cnz))
+    rim = rimFactor * rimFactor * (0.4 + 0.6 * Math.max(0, cny)) * 0.22
+    const ndoth = Math.max(0, cnx * HALF_X + cny * HALF_Y + cnz * HALF_Z)
+    spec = Math.pow(ndoth, 16) * (opts.specStrength ?? 0.1)
+  }
+  const diffuse = Math.min(
+    opts?.maxDiffuse ?? 1.16,
+    hemi + ndotlKey * (opts?.keyWeight ?? 0.6) + ndotlFill * (opts?.fillWeight ?? 0.2) + rim
+  )
+  return { diffuse, spec }
+}
+
 export type MannequinColorMode = 'clay' | 'anatomical_4color'
 
 /**
@@ -524,25 +563,10 @@ export function skinMannequinFrame(params: {
       sy[i] = groundY - cy * unitPx * persp
       sz[i] = cz
 
-      const rnx = wnx * cosY + wnz * sinY
-      const rnz = -wnx * sinY + wnz * cosY
-      let cnx = rnx
-      let cny = wny * cosP - rnz * sinP
-      let cnz = wny * sinP + rnz * cosP
-      const nLen = Math.hypot(cnx, cny, cnz) || 1
-      cnx /= nLen
-      cny /= nLen
-      cnz /= nLen
-
-      const ndotlKey = Math.max(0, cnx * KEY_LX + cny * KEY_LY + cnz * KEY_LZ)
-      const ndotlFill = Math.max(0, cnx * FILL_LX + cny * FILL_LY + cnz * FILL_LZ)
-      const hemi = 0.35 + 0.13 * cny
-      const rimFactor = Math.max(0, 1 - Math.abs(cnz))
-      const rim = rimFactor * rimFactor * (0.4 + 0.6 * Math.max(0, cny)) * 0.22
-      const ndoth = Math.max(0, cnx * HALF_X + cny * HALF_Y + cnz * HALF_Z)
-      const spec = Math.pow(ndoth, 16) * (prim.materialKind === 'joints' ? 0.18 : 0.1)
-
-      const diffuse = Math.min(1.16, hemi + ndotlKey * 0.6 + ndotlFill * 0.2 + rim)
+      const { diffuse, spec } = shadeStudioCameraNormal(wnx, wny, wnz, cosY, sinY, cosP, sinP, {
+        includeRimAndSpec: true,
+        specStrength: prim.materialKind === 'joints' ? 0.18 : 0.1,
+      })
       const limbRgb = jointColors ? jointColors[domJoint] : null
       const baseR = limbRgb
         ? prim.materialKind === 'joints'

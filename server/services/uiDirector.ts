@@ -40,20 +40,17 @@ import {
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  getInteractionId,
   parseDataUrl,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
+import { countSvgGroups } from '../storage/uiStore.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
 } from './promptBlocks.js'
-
-function getInteractionId(interaction: unknown): string {
-  const id = (interaction as { id?: unknown } | null)?.id
-  return typeof id === 'string' ? id : ''
-}
 
 function buildFreeUiStyleBlock(style: PixelArtStyle, isPixel: boolean): string {
   return [
@@ -190,11 +187,6 @@ export function buildUiAssetPrompt(params: {
   if (params.category === 'bar_frame') return buildUiBarFramePrompt(params)
   if (params.category === 'slot_frame') return buildUiSlotFramePrompt(params)
   return buildUiPanelPrompt(params)
-}
-
-function countSvgGroups(svgText: string): number {
-  const matches = svgText.match(/<g\b/gi)
-  return matches ? matches.length : 0
 }
 
 /**

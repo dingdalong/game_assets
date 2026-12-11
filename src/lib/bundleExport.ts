@@ -4,7 +4,7 @@
  * into ONE cohesive directory hierarchy for browser ZIP download OR direct local engine sync!
  */
 
-import JSZip from 'jszip'
+import { packFilesToZipBlob } from './download'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpcClient } from '@/app/trpc'
 import {
@@ -917,19 +917,7 @@ export async function buildFullGameBundleFiles(params: {
   return { files, manifest }
 }
 
-export async function exportFullGameBundleZipBlob(
-  files: SyncExportFilePayload[]
-): Promise<Blob> {
-  const zip = new JSZip()
-  for (const f of files) {
-    if (f.encoding === 'base64') {
-      zip.file(f.relativePath, f.content, { base64: true })
-    } else {
-      zip.file(f.relativePath, f.content)
-    }
-  }
-  return zip.generateAsync({ type: 'blob' })
-}
+export const exportFullGameBundleZipBlob = packFilesToZipBlob
 
 /**
  * Sync an arbitrary number of bundle files to disk via `trpcClient.bundle.syncExport`

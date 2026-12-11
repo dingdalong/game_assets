@@ -1,7 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
+import type {
+  ModelSettings,
+  NetworkProxyStatus,
+  StudioStatusResponse,
+  StudioWorkspaceConfig,
+} from '../../../shared/types.js'
 import {
   getApiKey,
   getKeySource,
@@ -12,14 +17,9 @@ import {
   saveProxyUrlToLocalEnv,
   updateModelSettings,
 } from '../../config.js'
+import { imageSizeSchema } from '../../schemas/common.js'
 import { formatGeminiError, testGeminiConnection } from '../../services/geminiClient.js'
 import { getStudioConfig, updateStudioConfig } from '../../storage/gameProjectStore.js'
-import type {
-  ModelSettings,
-  NetworkProxyStatus,
-  StudioStatusResponse,
-  StudioWorkspaceConfig,
-} from '../../../shared/types.js'
 import { mapRouterError } from '../routerHelpers.js'
 import { publicProcedure, redactSensitiveText, router } from '../trpc.js'
 
@@ -42,8 +42,8 @@ const modelSettingsPatchSchema = z.object({
     .enum(['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-3.5-flash-lite'])
     .optional(),
   videoModel: z.literal('gemini-omni-1.2-flash').optional(),
-  imageSize: z.enum(['1K', '2K', '4K']).optional(),
-  batchImageSize: z.enum(['1K', '2K', '4K']).optional(),
+  imageSize: imageSizeSchema.optional(),
+  batchImageSize: imageSizeSchema.optional(),
 })
 
 const saveSettingsInputSchema = z.object({
@@ -161,14 +161,7 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
           return buildStatus()
         } catch (err) {
           const message = scrubErrorText(formatGeminiError(err, input.proxyUrl), input.apiKey)
-          try {
-            mapRouterError(new Error(message))
-          } catch (mapped) {
-            if (mapped instanceof TRPCError) {
-              throw new TRPCError({ code: mapped.code, message, cause: err })
-            }
-            throw mapped
-          }
+          mapRouterError(new Error(message))
         }
       }),
 
@@ -192,10 +185,7 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
           console.error(
             `[PixelForge tRPC] !! system.testConnection failed (model=${settings.textModel}): ${safeError}`
           )
-          return {
-            ok: false,
-            error: safeError,
-          }
+          return { ok: false, error: safeError }
         }
       }),
 
@@ -204,35 +194,19 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
     updateStudioConfig: publicProcedure
       .input(updateStudioConfigInputSchema)
       .mutation(({ input }): StudioWorkspaceConfig => {
-        try {
-          const current = readStudioConfig()
-          const patch: Partial<StudioWorkspaceConfig> = {
-            ...(input.defaultSyncExport !== undefined
-              ? {
-                  defaultSyncExport: {
-                    ...current.defaultSyncExport,
-                    ...input.defaultSyncExport,
-                  },
-                }
-              : {}),
-            ...(input.lastOpenedGameId !== undefined
-              ? { lastOpenedGameId: input.lastOpenedGameId }
-              : {}),
-            ...(input.lastOpenedStylePackId !== undefined
-              ? { lastOpenedStylePackId: input.lastOpenedStylePackId }
-              : {}),
-            ...(input.lastOpenedSceneId !== undefined
-              ? { lastOpenedSceneId: input.lastOpenedSceneId }
-              : {}),
-            ...(input.qualityTier !== undefined ? { qualityTier: input.qualityTier } : {}),
-            ...(input.autoCalibrateOnGenerate !== undefined
-              ? { autoCalibrateOnGenerate: input.autoCalibrateOnGenerate }
-              : {}),
-          }
-          return patchStudioConfig(patch)
-        } catch (err) {
-          mapRouterError(err)
-        }
+        const current = readStudioConfig()
+        const { defaultSyncExport, ...rest } = input
+        return patchStudioConfig({
+          ...rest,
+          ...(defaultSyncExport !== undefined
+            ? {
+                defaultSyncExport: {
+                  ...current.defaultSyncExport,
+                  ...defaultSyncExport,
+                },
+              }
+            : {}),
+        })
       }),
   })
 }

@@ -15,11 +15,9 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImmutableAssetUrl } from '../../shared/character.js'
 import type { PropProgress } from '../../shared/pipelines.js'
 import type {
   AssetChromaSource,
-  AssetKind,
   AssetLineageEntry,
   PerspectiveMode,
   PropIconAsset,
@@ -33,27 +31,15 @@ import type {
   VersionEntry,
   VersionMeta,
 } from '../../shared/types.js'
-import type {
-  AssetListSummary,
-  AssetRegistryEntry,
-  AssetScopeContext,
-} from '../assets/registry.js'
 import {
-  assertInsideDir,
-  assertSafeResourceId,
-  atomicWriteJson,
-  decodeDataUrl,
-  deduplicateLineage,
-  hasUnsafeRawId,
-  resolvePngBuffer,
-  sanitizeId,
-} from './fsUtils.js'
+  buildCommonVersionInfo,
+  createAssetStoreBase,
+  pickPrimaryVersionFile,
+} from './assetStoreBase.js'
+import { deduplicateLineage, resolvePngBuffer, sanitizeId } from './fsUtils.js'
 import { syncFilesToDisk } from './syncExport.js'
-import { createVersionStore, type VersionStore } from './versionStore.js'
 
 const DEFAULT_PROPS_DIR = path.join(process.cwd(), 'props')
-const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
-const ASSET_MANIFEST_FILE = 'asset.json'
 
 // ============================================================================
 // Slot Naming (Single Source of Truth)
@@ -326,10 +312,6 @@ interface PersistedPropRecord {
   updatedAt: string
 }
 
-function assertSafeLookupId(raw: string): string {
-  return assertSafeResourceId(raw, '道具目录路径')
-}
-
 function normalizeCategory(raw: unknown): PropIconCategory {
   if (
     raw === 'world_prop' ||
@@ -375,40 +357,8 @@ export function createPropStore(
   rootDir = DEFAULT_PROPS_DIR,
   options: PropStoreOptions = {}
 ) {
-  const resolvedRoot = path.resolve(rootDir)
-  const gameId = options.gameId
-
-  const ensureRoot = () => {
-    fs.mkdirSync(resolvedRoot, { recursive: true })
-  }
-
-  const getPropDirForCreate = (rawId: string): { safeId: string; dir: string } => {
-    const safeId = sanitizePropId(rawId)
-    const dir = assertInsideDir(resolvedRoot, path.join(resolvedRoot, safeId), {
-      errorMessage: '非法道具目录路径，已拒绝操作。',
-    })
-    return { safeId, dir }
-  }
-
-  const getPropDirForLookup = (rawId: string): { safeId: string; dir: string } => {
-    const safeRaw = assertSafeLookupId(rawId)
-    const safeId = sanitizePropId(safeRaw)
-    const dir = assertInsideDir(resolvedRoot, path.join(resolvedRoot, safeId), {
-      errorMessage: '非法道具目录路径，已拒绝操作。',
-    })
-    return { safeId, dir }
-  }
-
-  const manifestPathFor = (dir: string) => path.join(dir, ASSET_MANIFEST_FILE)
-
-  const versionStoreForDir = (dir: string): VersionStore<VersionMeta> =>
-    createVersionStore<VersionMeta>(dir, { limits: options.versionLimits })
-
-  const assetUrl = (propId: string, versionId: string, relPath: string): string =>
-    buildImmutableAssetUrl(gameId, 'prop', propId, versionId, relPath)
-
   const readRecordFromDir = (dir: string): PersistedPropRecord | null => {
-    const mPath = manifestPathFor(dir)
+    const mPath = path.join(dir, 'asset.json')
     if (!fs.existsSync(mPath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<PersistedPropRecord>
@@ -424,16 +374,13 @@ export function createPropStore(
             .filter((v): v is Partial<PersistedPropVariantMeta> =>
               Boolean(v && typeof v === 'object')
             )
-            .map((v) => {
-              const varId = sanitizePropVariantId(String(v.id || 'var'))
-              return {
-                id: varId,
-                label: String(v.label || '状态变体'),
-                prompt: String(v.prompt || ''),
-                createdAt: String(v.createdAt || now),
-                updatedAt: String(v.updatedAt || v.createdAt || now),
-              }
-            })
+            .map((v) => ({
+              id: sanitizePropVariantId(String(v.id || 'var')),
+              label: String(v.label || '状态变体'),
+              prompt: String(v.prompt || ''),
+              createdAt: String(v.createdAt || now),
+              updatedAt: String(v.updatedAt || v.createdAt || now),
+            }))
         : []
 
       return {
@@ -481,93 +428,56 @@ export function createPropStore(
     }
   }
 
-  const writeRecordToDir = (dir: string, record: PersistedPropRecord): PersistedPropRecord => {
-    const next: PersistedPropRecord = {
-      ...record,
-      version: 2,
-      lineage: deduplicateLineage(record.lineage || []),
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(manifestPathFor(dir), next)
-    return next
-  }
-
-  const requireRecord = (
-    id: string
-  ): { safeId: string; dir: string; record: PersistedPropRecord } => {
-    ensureRoot()
-    const { safeId, dir } = getPropDirForLookup(id)
-    const record = readRecordFromDir(dir)
-    if (!record) {
-      throw new Error(`道具资产 "${id}" 不存在。`)
-    }
-    return { safeId, dir, record }
-  }
-
   const hydrateView = (dir: string, record: PersistedPropRecord): PropView => {
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const activeMap = vStore.getActiveMap()
     const entries = vStore.list()
 
     const activeBaseEntry = vStore.active(PROP_BASE_SLOT)
-    const activeBaseRel =
-      activeBaseEntry?.files.image ||
-      (activeBaseEntry ? Object.values(activeBaseEntry.files)[0] : undefined)
+    const activeBaseRel = activeBaseEntry ? pickPrimaryVersionFile(activeBaseEntry) : null
     const baseFile = activeBaseEntry && activeBaseRel ? `v/${activeBaseEntry.id}/${activeBaseRel}` : ''
     const baseImageUrl =
       activeBaseEntry && activeBaseRel
-        ? assetUrl(record.id, activeBaseEntry.id, activeBaseRel)
+        ? base.assetUrl(record.id, activeBaseEntry.id, activeBaseRel)
         : undefined
 
     const activeRefEntry = vStore.active(PROP_REFERENCE_SLOT)
-    const activeRefRel =
-      activeRefEntry?.files.image ||
-      (activeRefEntry ? Object.values(activeRefEntry.files)[0] : undefined)
+    const activeRefRel = activeRefEntry ? pickPrimaryVersionFile(activeRefEntry) : null
     const referenceImageUrl =
       activeRefEntry && activeRefRel
-        ? assetUrl(record.id, activeRefEntry.id, activeRefRel)
+        ? base.assetUrl(record.id, activeRefEntry.id, activeRefRel)
         : undefined
 
-    const variantLabelById = new Map<string, string>()
-    for (const v of record.variants) {
-      variantLabelById.set(v.id, v.label)
-    }
+    const variantLabelById = new Map(record.variants.map((v) => [v.id, v.label]))
 
     const activeVariantsMap: Record<string, string> = {}
     const variants: PropVariantView[] = record.variants.map((vMeta) => {
       const slot = propVariantSlot(vMeta.id)
-      const slotVersions = entries.filter((e) => e.slot === slot)
       const activeVarEntry = vStore.active(slot)
-      const varRel =
-        activeVarEntry?.files.image ||
-        (activeVarEntry ? Object.values(activeVarEntry.files)[0] : undefined)
-      if (activeVarEntry) {
-        activeVariantsMap[vMeta.id] = activeVarEntry.id
-      }
+      const varRel = activeVarEntry ? pickPrimaryVersionFile(activeVarEntry) : null
+      if (activeVarEntry) activeVariantsMap[vMeta.id] = activeVarEntry.id
       return {
         id: vMeta.id,
         label: vMeta.label,
         prompt: vMeta.prompt,
         file: activeVarEntry && varRel ? `v/${activeVarEntry.id}/${varRel}` : '',
         ...(activeVarEntry && varRel
-          ? { imageUrl: assetUrl(record.id, activeVarEntry.id, varRel) }
+          ? { imageUrl: base.assetUrl(record.id, activeVarEntry.id, varRel) }
           : {}),
         slot,
         versionId: activeVarEntry?.id ?? null,
         ...(activeVarEntry?.meta.chromaSource
           ? { chromaSource: activeVarEntry.meta.chromaSource }
           : {}),
-        versionCount: slotVersions.length,
+        versionCount: entries.filter((e) => e.slot === slot).length,
         createdAt: vMeta.createdAt,
         updatedAt: vMeta.updatedAt,
       }
     })
 
     const versions: PropVersionInfo[] = entries.map((entry) => {
+      const common = buildCommonVersionInfo(record.id, entry, activeMap, base.assetUrl)
       const parsed = parsePropSlot(entry.slot)
-      const isActive = activeMap[entry.slot] === entry.id
-      const imgFile = entry.files.image || Object.values(entry.files)[0]
-      const imageUrl = imgFile ? assetUrl(record.id, entry.id, imgFile) : undefined
       const variantId = parsed?.kind === 'variant' ? parsed.variantId : undefined
       const variantLabel = variantId
         ? variantLabelById.get(variantId) ?? entry.meta.variantLabel
@@ -577,16 +487,16 @@ export function createPropStore(
       else if (parsed?.kind === 'variant') badges.push(variantLabel || `变体 ${variantId}`)
       else if (parsed?.kind === 'reference') badges.push('参考图')
       return {
-        id: entry.id,
-        slot: entry.slot,
-        number: entry.number,
-        label: entry.label,
-        createdAt: entry.createdAt,
-        starred: entry.starred,
-        isActive,
-        ...(entry.jobId ? { jobId: entry.jobId } : {}),
-        ...(entry.meta.chromaSource ? { chromaSource: entry.meta.chromaSource } : {}),
-        ...(imageUrl ? { imageUrl, previewUrl: imageUrl } : {}),
+        id: common.id,
+        slot: common.slot,
+        number: common.number,
+        label: common.label,
+        createdAt: common.createdAt,
+        starred: common.starred,
+        isActive: common.isActive,
+        ...(common.jobId ? { jobId: common.jobId } : {}),
+        ...(common.chromaSource ? { chromaSource: common.chromaSource } : {}),
+        ...(common.previewUrl ? { imageUrl: common.previewUrl, previewUrl: common.previewUrl } : {}),
         ...(entry.meta.interactionId ? { interactionId: entry.meta.interactionId } : {}),
         ...(variantId ? { variantId } : {}),
         ...(variantLabel ? { variantLabel } : {}),
@@ -650,6 +560,29 @@ export function createPropStore(
     }
   }
 
+  const base = createAssetStoreBase<PersistedPropRecord, PropView>({
+    kind: 'prop',
+    rootDir,
+    gameId: options.gameId,
+    idPrefix: 'prop',
+    entityLabel: '道具资产',
+    dirErrorLabel: '道具目录路径',
+    versionLimits: options.versionLimits,
+    prepareRecordForWrite: (record) => ({
+      ...record,
+      version: 2,
+      lineage: deduplicateLineage(record.lineage || []),
+    }),
+    onSyncedRecord: (record, { outputDir, syncedAt }) => ({
+      ...record,
+      hasExported: true,
+      lastSyncedAt: syncedAt,
+      lastSyncedDir: outputDir,
+    }),
+    readRecordFromDir,
+    hydrateView,
+  })
+
   const toSummary = (view: PropView): PropSummary => ({
     version: 1,
     id: view.id,
@@ -690,12 +623,8 @@ export function createPropStore(
   // ============================================================================
 
   const list = (filter?: { category?: PropIconCategory }): PropSummary[] => {
-    ensureRoot()
-    const entries = fs.readdirSync(resolvedRoot, { withFileTypes: true })
     const out: PropSummary[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
-      const dir = path.join(resolvedRoot, ent.name)
+    for (const dir of base.listAssetDirs()) {
       const rec = readRecordFromDir(dir)
       if (!rec) continue
       if (filter?.category && rec.category !== filter.category) continue
@@ -704,31 +633,13 @@ export function createPropStore(
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
-  const getView = (id: string): PropView | null => {
-    try {
-      const { dir } = getPropDirForLookup(id)
-      const rec = readRecordFromDir(dir)
-      if (!rec) return null
-      return hydrateView(dir, rec)
-    } catch {
-      return null
-    }
-  }
-
   const create = (input: CreatePropAssetInput): PropView => {
-    ensureRoot()
     const category = normalizeCategory(input.category)
     const framing = normalizeFraming(input.framing, category)
-    const baseId = sanitizePropId(
+    const { safeId, dir } = base.allocateUniqueDir(
       input.id ||
         `${category}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
     )
-    let candidate = baseId
-    let suffix = 2
-    while (fs.existsSync(path.join(resolvedRoot, candidate))) {
-      candidate = `${baseId}_${suffix++}`
-    }
-    const { safeId, dir } = getPropDirForCreate(candidate)
     fs.mkdirSync(dir, { recursive: true })
 
     const now = new Date().toISOString()
@@ -770,7 +681,7 @@ export function createPropStore(
       updatedAt: now,
     }
 
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     if (input.pngBuffer || input.imageDataUrl) {
       const pngBuffer = resolvePngBuffer({
         pngBuffer: input.pngBuffer,
@@ -815,12 +726,12 @@ export function createPropStore(
       })
     }
 
-    const saved = writeRecordToDir(dir, record)
+    const saved = base.writeRecordToDir(dir, record)
     return hydrateView(dir, saved)
   }
 
   const update = (id: string, patch: UpdatePropAssetPatch): PropView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const nextCategory =
       patch.category !== undefined ? normalizeCategory(patch.category) : record.category
     const nextFraming =
@@ -883,7 +794,7 @@ export function createPropStore(
       lineage:
         patch.lineage !== undefined ? deduplicateLineage(patch.lineage) : record.lineage,
     }
-    const saved = writeRecordToDir(dir, merged)
+    const saved = base.writeRecordToDir(dir, merged)
     return hydrateView(dir, saved)
   }
 
@@ -895,17 +806,7 @@ export function createPropStore(
     return update(id, { name: trimmed })
   }
 
-  const deleteProp = (id: string): boolean => {
-    try {
-      const { dir } = getPropDirForLookup(id)
-      if (!fs.existsSync(dir)) return false
-      fs.rmSync(dir, { recursive: true, force: true })
-      return true
-    } catch (err) {
-      console.error(`[propStore] Failed to delete prop "${id}":`, err)
-      return false
-    }
-  }
+  const deleteProp = (id: string): boolean => base.deleteAssetDir(id, 'propStore')
 
   // ============================================================================
   // Versioned Asset Writes (`base`, `reference`, `variant:<id>`)
@@ -915,7 +816,7 @@ export function createPropStore(
     id: string,
     params: SavePropBaseVersionParams
   ): { view: PropView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const pngBuffer = resolvePngBuffer(params)
     const nextCategory =
       params.category !== undefined ? normalizeCategory(params.category) : record.category
@@ -947,7 +848,7 @@ export function createPropStore(
         ? Math.max(4, Math.min(24, Math.round(params.fps ?? record.fps ?? 10)))
         : undefined
 
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const version = vStore.add({
       slot: PROP_BASE_SLOT,
       label: params.label?.trim() || `主图 · ${record.name}`,
@@ -985,7 +886,7 @@ export function createPropStore(
       fallbackChroma: params.fallbackChroma ?? 'transparent',
     })
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       category: nextCategory,
       framing: nextFraming,
@@ -1010,10 +911,9 @@ export function createPropStore(
     id: string,
     params: SavePropReferenceVersionParams
   ): { view: PropView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const pngBuffer = resolvePngBuffer(params)
-    const vStore = versionStoreForDir(dir)
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: PROP_REFERENCE_SLOT,
       label: params.label?.trim() || '上传参考图',
       files: {
@@ -1023,7 +923,7 @@ export function createPropStore(
       activate: params.activate,
       fallbackChroma: 'transparent',
     })
-    const saved = writeRecordToDir(dir, record)
+    const saved = base.writeRecordToDir(dir, record)
     return { view: hydrateView(dir, saved), version }
   }
 
@@ -1031,7 +931,7 @@ export function createPropStore(
     id: string,
     params: SavePropVariantVersionParams
   ): { view: PropView; variant: PropVariantView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const pngBuffer = resolvePngBuffer(params)
     const now = new Date().toISOString()
 
@@ -1061,8 +961,7 @@ export function createPropStore(
     const prompt = params.prompt !== undefined ? params.prompt.trim() : existingMeta?.prompt || ''
     const slot = propVariantSlot(variantId)
 
-    const vStore = versionStoreForDir(dir)
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot,
       label: params.versionLabel?.trim() || label,
       files: {
@@ -1092,7 +991,7 @@ export function createPropStore(
       ? record.variants.map((v) => (v.id === variantId ? nextMeta : v))
       : [...record.variants, nextMeta]
 
-    const saved = writeRecordToDir(dir, {
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       variants: nextVariants,
     })
@@ -1102,62 +1001,24 @@ export function createPropStore(
   }
 
   const deleteVariant = (id: string, variantId: string): PropView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const safeVarId = sanitizePropVariantId(variantId)
     const target = record.variants.find((v) => v.id === safeVarId || v.id === variantId)
-    const vStore = versionStoreForDir(dir)
-    if (target) {
-      vStore.removeSlot(propVariantSlot(target.id))
-    } else {
-      vStore.removeSlot(propVariantSlot(safeVarId))
-    }
-    const saved = writeRecordToDir(dir, {
+    base.versionStoreForDir(dir).removeSlot(propVariantSlot(target ? target.id : safeVarId))
+    const saved = base.writeRecordToDir(dir, {
       ...record,
       variants: record.variants.filter((v) => v.id !== safeVarId && v.id !== variantId),
     })
     return hydrateView(dir, saved)
   }
 
-  // ============================================================================
-  // Lineage Management
-  // ============================================================================
-
-  const addLineage = (id: string, entry: AssetLineageEntry): PropView => {
-    const { dir, record } = requireRecord(id)
-    const saved = writeRecordToDir(dir, {
-      ...record,
-      lineage: deduplicateLineage([...record.lineage, entry]),
-    })
-    return hydrateView(dir, saved)
-  }
-
-  const removeLineage = (
-    id: string,
-    predicate: { kind: AssetKind; id: string; slot?: string; relation?: string }
-  ): PropView => {
-    const { dir, record } = requireRecord(id)
-    const nextLineage = record.lineage.filter((item) => {
-      if (item.ref.kind !== predicate.kind || item.ref.id !== predicate.id) return true
-      if (predicate.slot && item.ref.slot !== predicate.slot) return true
-      if (predicate.relation && item.relation !== predicate.relation) return true
-      return false
-    })
-    const saved = writeRecordToDir(dir, { ...record, lineage: nextLineage })
-    return hydrateView(dir, saved)
-  }
-
-  // ============================================================================
-  // Version Management (`activateVersion` / `starVersion` / `deleteVersion`)
-  // ============================================================================
-
   const activateVersion = (id: string, versionId: string): PropView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    const entry = vStore.activate(versionId)
+    const { dir, record } = base.requireRecord(id)
+    const entry = base.versionStoreForDir(dir).activate(versionId)
     const parsed = parsePropSlot(entry.slot)
     const now = new Date().toISOString()
 
-    let nextRecord: PersistedPropRecord = { ...record }
+    const nextRecord: PersistedPropRecord = { ...record }
     if (parsed?.kind === 'base' && nextRecord.category === 'vfx_sheet') {
       const extra = entry.meta.extra || {}
       if (typeof entry.meta.cols === 'number') nextRecord.sheetCols = entry.meta.cols
@@ -1165,8 +1026,7 @@ export function createPropStore(
       if (typeof entry.meta.frameCount === 'number') nextRecord.frameCount = entry.meta.frameCount
       if (typeof extra.fps === 'number') nextRecord.fps = extra.fps
     } else if (parsed?.kind === 'variant') {
-      const exists = nextRecord.variants.some((v) => v.id === parsed.variantId)
-      if (!exists) {
+      if (!nextRecord.variants.some((v) => v.id === parsed.variantId)) {
         nextRecord.variants = [
           ...nextRecord.variants,
           {
@@ -1180,167 +1040,8 @@ export function createPropStore(
       }
     }
 
-    const saved = writeRecordToDir(dir, nextRecord)
+    const saved = base.writeRecordToDir(dir, nextRecord)
     return hydrateView(dir, saved)
-  }
-
-  const starVersion = (id: string, versionId: string, starred?: boolean): PropView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.star(versionId, starred)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const deleteVersion = (id: string, versionId: string): PropView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.remove(versionId)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const countSlotVersions = (id: string, slot: PropSlot): number => {
-    try {
-      const { dir } = getPropDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return 0
-      return versionStoreForDir(dir).list(slot).length
-    } catch {
-      return 0
-    }
-  }
-
-  const restorePreviousSlotVersion = (id: string, slot: PropSlot): PropView | null => {
-    try {
-      const { dir, record } = requireRecord(id)
-      const vStore = versionStoreForDir(dir)
-      const listInSlot = vStore.list(slot)
-      if (listInSlot.length < 2) return null
-      const activeId = vStore.getActiveMap()[slot]
-      const target = listInSlot.find((e) => e.id !== activeId)
-      if (!target) return null
-      return activateVersion(record.id, target.id)
-    } catch {
-      return null
-    }
-  }
-
-  // ============================================================================
-  // File Resolution & Buffer Reads
-  // ============================================================================
-
-  const getVersionStore = (id: string): VersionStore<VersionMeta> | null => {
-    try {
-      const { dir } = getPropDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return null
-      return versionStoreForDir(dir)
-    } catch {
-      return null
-    }
-  }
-
-  const resolveAssetFile = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { absPath: string; mimeType: string } | null => {
-    const vStore = getVersionStore(id)
-    if (!vStore) return null
-    return vStore.resolveFile(versionId, relPath)
-  }
-
-  const resolveActiveFile = (
-    id: string,
-    slot: PropSlot,
-    fileKey = 'image'
-  ): {
-    versionId: string
-    absPath: string
-    mimeType: string
-    entry: VersionEntry<VersionMeta>
-  } | null => {
-    const vStore = getVersionStore(id)
-    if (!vStore) return null
-    const entry = vStore.active(slot)
-    if (!entry) return null
-    const relPath = entry.files[fileKey] || entry.files.image || Object.values(entry.files)[0]
-    if (!relPath) return null
-    const resolved = vStore.resolveFile(entry.id, relPath)
-    if (!resolved) return null
-    return {
-      versionId: entry.id,
-      absPath: resolved.absPath,
-      mimeType: resolved.mimeType,
-      entry,
-    }
-  }
-
-  const readActiveFileBuffer = (
-    id: string,
-    slot: PropSlot,
-    fileKey = 'image'
-  ): {
-    versionId: string
-    buffer: Buffer
-    mimeType: string
-    entry: VersionEntry<VersionMeta>
-  } | null => {
-    const resolved = resolveActiveFile(id, slot, fileKey)
-    if (!resolved) return null
-    return {
-      versionId: resolved.versionId,
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-      entry: resolved.entry,
-    }
-  }
-
-  const readActiveFileDataUrl = (
-    id: string,
-    slot: PropSlot,
-    fileKey = 'image'
-  ): string | null => {
-    const read = readActiveFileBuffer(id, slot, fileKey)
-    if (!read) return null
-    return `data:${read.mimeType};base64,${read.buffer.toString('base64')}`
-  }
-
-  const resolveVersionFileBuffer = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { buffer: Buffer; mimeType: string } | null => {
-    const resolved = resolveAssetFile(id, versionId, relPath)
-    if (!resolved) return null
-    return {
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-    }
-  }
-
-  // ============================================================================
-  // Sync Export (`syncExport.ts`)
-  // ============================================================================
-
-  const syncExport = (id: string, params: PropSyncExportParams): SyncExportResult => {
-    const { dir, record } = requireRecord(id)
-    return syncFilesToDisk({
-      targetDir: params.targetDir,
-      createSubfolder: params.createSubfolder,
-      subfolderSlug: params.subfolderSlug || record.name || record.id,
-      files: params.files,
-      onSynced: ({ outputDir, syncedAt }) => {
-        const latest = readRecordFromDir(dir)
-        if (latest) {
-          writeRecordToDir(dir, {
-            ...latest,
-            hasExported: true,
-            lastSyncedAt: syncedAt,
-            lastSyncedDir: outputDir,
-          })
-        }
-      },
-    })
   }
 
   const syncBatchExport = (
@@ -1355,10 +1056,10 @@ export function createPropStore(
         const ids = Array.isArray(params.propIds) ? params.propIds : []
         for (const propId of ids) {
           try {
-            const { dir } = getPropDirForLookup(propId)
+            const { dir } = base.getAssetDir(propId)
             const latest = readRecordFromDir(dir)
             if (latest) {
-              writeRecordToDir(dir, {
+              base.writeRecordToDir(dir, {
                 ...latest,
                 hasExported: true,
                 lastSyncedAt: syncedAt,
@@ -1373,101 +1074,9 @@ export function createPropStore(
     })
   }
 
-  // ============================================================================
-  // Compatible Helpers (for `gameProjectStore` summaries & existing callers)
-  // ============================================================================
-
-  const mapLegacyRelPathToSlot = (dir: string, relPath: string): PropSlot | null => {
-    const clean = relPath.replace(/^\/+/, '').replace(/\\/g, '/')
-    if (clean.includes('..') || clean.includes('\0')) return null
-    if (clean.startsWith('v/')) {
-      const parts = clean.split('/')
-      const versionId = parts[1]
-      if (!versionId) return null
-      const entry = versionStoreForDir(dir).get(versionId)
-      if (!entry) return null
-      return entry.slot as PropSlot
-    }
-    if (clean === 'base.png' || clean === PROP_BASE_SLOT) return PROP_BASE_SLOT
-    if (clean === 'reference.png' || clean === PROP_REFERENCE_SLOT) return PROP_REFERENCE_SLOT
-    const varMatch = clean.match(/^variants\/([^/]+)\.png$/)
-    if (varMatch) return propVariantSlot(varMatch[1])
-    if (clean.startsWith('variant:')) return propVariantSlot(clean.slice('variant:'.length))
-    return null
-  }
-
-  const resolveAssetPath = (id: string, relPath: string): string | null => {
-    try {
-      if (!relPath || relPath.includes('..') || relPath.includes('\\') || relPath.includes('\0')) {
-        return null
-      }
-      const { dir } = getPropDirForLookup(id)
-      const record = readRecordFromDir(dir)
-      if (!record) return null
-      const clean = relPath.replace(/^\/+/, '')
-
-      if (clean.startsWith('v/')) {
-        const slashIdx = clean.indexOf('/', 2)
-        if (slashIdx <= 2) return null
-        const versionId = clean.slice(2, slashIdx)
-        const innerRel = clean.slice(slashIdx + 1)
-        const resolved = versionStoreForDir(dir).resolveFile(versionId, innerRel)
-        return resolved ? resolved.absPath : null
-      }
-
-      const slot = mapLegacyRelPathToSlot(dir, clean)
-      if (!slot) return null
-      return resolveActiveFile(record.id, slot)?.absPath ?? null
-    } catch {
-      return null
-    }
-  }
-
-  const readBaseImageDataUrl = (id: string): string | null =>
-    readActiveFileDataUrl(id, PROP_BASE_SLOT)
-
-  const replacePropImage = (
-    id: string,
-    imageDataUrl: string,
-    label = '超分/覆盖道具主图'
-  ): PropView => {
-    return saveBaseVersion(id, { imageDataUrl, label }).view
-  }
-
-  const replaceVariantImage = (
-    id: string,
-    variantId: string,
-    imageDataUrl: string,
-    label = '超分/覆盖变体图'
-  ): PropView => {
-    const existing = getView(id)
-    if (!existing) throw new Error('道具资产不存在')
-    const target = existing.variants.find((v) => v.id === variantId)
-    if (!target) throw new Error('道具变体不存在')
-    return saveVariantVersion(id, {
-      variantId: target.id,
-      label: target.label,
-      prompt: target.prompt,
-      imageDataUrl,
-      versionLabel: label,
-    }).view
-  }
-
-  const addVariant = (
-    id: string,
-    params: { label: string; prompt: string; imageDataUrl: string }
-  ): PropView => {
-    return saveVariantVersion(id, {
-      label: params.label,
-      prompt: params.prompt,
-      imageDataUrl: params.imageDataUrl,
-    }).view
-  }
-
   return {
-    // Primary Phase 4 API
     list,
-    getView,
+    getView: base.getView,
     create,
     update,
     rename,
@@ -1476,93 +1085,22 @@ export function createPropStore(
     saveReferenceVersion,
     saveVariantVersion,
     deleteVariant,
-    addLineage,
-    removeLineage,
     activateVersion,
-    starVersion,
-    deleteVersion,
-    countSlotVersions,
-    restorePreviousSlotVersion,
-    getVersionStore,
-    resolveAssetFile,
-    resolveActiveFile,
-    readActiveFileBuffer,
-    readActiveFileDataUrl,
-    resolveVersionFileBuffer,
-    syncExport,
+    starVersion: base.starVersion,
+    deleteVersion: base.deleteVersion,
+    countSlotVersions: (id: string, slot: PropSlot) => base.countSlotVersions(id, slot),
+    getVersionStore: base.getVersionStore,
+    resolveAssetFile: base.resolveAssetFile,
+    resolveActiveFile: (id: string, slot: PropSlot, fileKey = 'image') =>
+      base.resolveActiveFile(id, slot, fileKey),
+    readActiveFileBuffer: (id: string, slot: PropSlot, fileKey = 'image') =>
+      base.readActiveFileBuffer(id, slot, fileKey),
+    readActiveFileDataUrl: (id: string, slot: PropSlot, fileKey = 'image') =>
+      base.readActiveFileDataUrl(id, slot, fileKey),
+    resolveVersionFileBuffer: base.resolveVersionFileBuffer,
+    syncExport: (id: string, params: PropSyncExportParams) => base.syncExport(id, params),
     syncBatchExport,
-
-    // Compatible aliases & transition helpers
-    listProps: list,
-    loadProp: getView,
-    createProp: create,
-    updateProp: update,
-    replacePropImage,
-    replaceVariantImage,
-    addVariant,
-    resolveAssetPath,
-    readBaseImageDataUrl,
   }
 }
 
 export type PropStore = ReturnType<typeof createPropStore>
-
-// ============================================================================
-// Asset Registry Entry Export (for `server/assets/registry.ts`)
-// ============================================================================
-
-function getPropStoreForAssetContext(ctx: AssetScopeContext): PropStore {
-  if (ctx.scope.kind !== 'game') {
-    throw new Error('道具资产必须指定游戏项目作用域（gameId）。')
-  }
-  const gamesRoot = path.resolve(ctx.gamesRootDir ?? DEFAULT_GAMES_DIR)
-  const safeGameId = sanitizeId(ctx.scope.gameId, 'game', 48)
-  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
-    errorMessage: '非法游戏项目目录路径。',
-  })
-  const propsDir = assertInsideDir(gameDir, path.join(gameDir, 'props'), {
-    errorMessage: '非法道具目录路径。',
-  })
-  return createPropStore(propsDir, { gameId: safeGameId })
-}
-
-export function createPropAssetRegistryEntry(): AssetRegistryEntry {
-  return {
-    kind: 'prop',
-    workshop: 'prop',
-    label: '道具与图标',
-    scopeKind: 'game',
-    primarySlot: PROP_BASE_SLOT,
-    exportSlots: [PROP_BASE_SLOT],
-    store: {
-      list(ctx): AssetListSummary[] {
-        const store = getPropStoreForAssetContext(ctx)
-        return store.list().map((summary) => ({
-          id: summary.id,
-          name: summary.name,
-          updatedAt: summary.updatedAt,
-          previewUrl: summary.previewUrl,
-          lineage: summary.lineage || [],
-        }))
-      },
-      exists(ctx, id) {
-        if (hasUnsafeRawId(id)) return false
-        return Boolean(getPropStoreForAssetContext(ctx).getView(id))
-      },
-      rename(ctx, id, name) {
-        return getPropStoreForAssetContext(ctx).rename(id, name)
-      },
-      remove(ctx, id) {
-        return getPropStoreForAssetContext(ctx).deleteProp(id)
-      },
-      resolveVersionFile(ctx, id, versionId, relPath) {
-        return getPropStoreForAssetContext(ctx).resolveAssetFile(id, versionId, relPath)
-      },
-      getVersionStore(ctx, id) {
-        return getPropStoreForAssetContext(ctx).getVersionStore(id)
-      },
-    },
-  }
-}
-
-export const propAssetRegistryEntry: AssetRegistryEntry = createPropAssetRegistryEntry()

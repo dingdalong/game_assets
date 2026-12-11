@@ -14,7 +14,6 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImmutableAssetUrl } from '../../shared/character.js'
 import type { StyleProgress } from '../../shared/pipelines.js'
 import {
   buildStyleBibleFromFusion,
@@ -50,13 +49,16 @@ import type {
   AssetScopeContext,
 } from '../assets/registry.js'
 import {
+  buildCommonVersionInfo,
+  createAssetStoreBase,
+  pickPrimaryVersionFile,
+} from './assetStoreBase.js'
+import {
   assertInsideDir,
   atomicWriteJson,
-  decodeDataUrl,
   hasUnsafeRawId,
   sanitizeId,
 } from './fsUtils.js'
-import { createVersionStore, type VersionStore } from './versionStore.js'
 
 const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
 const MAX_INHERITANCE_DEPTH = 6
@@ -325,37 +327,30 @@ export function createStylePackStore(
   rootDir = DEFAULT_STYLES_DIR,
   options: StylePackStoreOptions = {}
 ) {
-  const resolvedRootDir = path.resolve(rootDir)
+  const base = createAssetStoreBase<StylePack, StylePack>({
+    kind: 'style',
+    rootDir,
+    idPrefix: 'style',
+    entityLabel: '风格包',
+    dirErrorLabel: '风格包路径',
+    manifestFilename: 'style.json',
+    versionLimits: {
+      benchmark: 6,
+      reference: 12,
+      ...(options.versionLimits || {}),
+    },
+    readRecordFromDir: () => null,
+    hydrateView: (_dir, rec) => rec,
+  })
 
-  const ensureRoot = () => {
-    fs.mkdirSync(resolvedRootDir, { recursive: true })
-  }
+  const getPackDir = (id: string) => base.getAssetDir(id)
+  const getVersionStoreForDir = base.versionStoreForDir
 
-  const getPackDir = (id: string) => {
-    const safeId = sanitizeStylePackId(id)
-    const dir = assertInsideDir(resolvedRootDir, path.join(resolvedRootDir, safeId), {
-      errorMessage: '非法风格包路径',
-    })
-    return { safeId, dir }
-  }
-
-  const manifestPathFor = (dir: string) => path.join(dir, 'style.json')
-
-  const getVersionStoreForDir = (dir: string): VersionStore<VersionMeta> =>
-    createVersionStore<VersionMeta>(dir, {
-      limits: {
-        benchmark: 6,
-        reference: 12,
-        ...(options.versionLimits || {}),
-      },
-    })
-
-  const getVersionStore = (id: string): VersionStore<VersionMeta> | null => {
-    if (hasUnsafeRawId(id)) return null
+  const resolveLegacyFileInPack = (id: string, relPath: string): string | null => {
     try {
       const { dir } = getPackDir(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return null
-      return getVersionStoreForDir(dir)
+      const normalized = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '')
+      return assertInsideDir(dir, path.resolve(dir, normalized))
     } catch {
       return null
     }
@@ -370,7 +365,7 @@ export function createStylePackStore(
       const rawSample = pack.benchmarks?.[slot]
 
       if (active) {
-        const rel = active.files.image || Object.values(active.files)[0] || 'image.png'
+        const rel = pickPrimaryVersionFile(active) || 'image.png'
         const extra = (active.meta.extra || {}) as Record<string, unknown>
         hydrated[slot] = {
           slot,
@@ -379,15 +374,14 @@ export function createStylePackStore(
           ),
           prompt: String(extra.prompt ?? rawSample?.prompt ?? ''),
           file: `v/${active.id}/${rel}`,
-          imageUrl: buildImmutableAssetUrl(null, 'style', pack.id, active.id, rel),
+          imageUrl: base.assetUrl(pack.id, active.id, rel),
           updatedAt: active.createdAt,
         }
         continue
       }
 
-      // Preserve readable legacy disk file pointer without emitting a broken `/api/style-packs/` URL
       if (rawSample?.file) {
-        const legacyAbs = resolveStyleAssetPath(pack.id, rawSample.file)
+        const legacyAbs = resolveLegacyFileInPack(pack.id, rawSample.file)
         if (legacyAbs && fs.existsSync(legacyAbs)) {
           hydrated[slot] = {
             slot,
@@ -410,10 +404,8 @@ export function createStylePackStore(
 
     for (const entry of vStore.list()) {
       const parsed = parseStyleVersionSlot(entry.slot)
-      if (!parsed || parsed.kind !== 'reference') continue
-      if (activeMap[entry.slot] !== entry.id) continue
-
-      const rel = entry.files.image || Object.values(entry.files)[0]
+      if (!parsed || parsed.kind !== 'reference' || activeMap[entry.slot] !== entry.id) continue
+      const rel = pickPrimaryVersionFile(entry)
       if (!rel) continue
       const extra = (entry.meta.extra || {}) as Record<string, unknown>
       out.push({
@@ -421,15 +413,14 @@ export function createStylePackStore(
         slot: entry.slot as StyleReferenceVersionSlot,
         versionId: entry.id,
         label: String(extra.label || entry.label || parsed.refId),
-        imageUrl: buildImmutableAssetUrl(null, 'style', packId, entry.id, rel),
+        imageUrl: base.assetUrl(packId, entry.id, rel),
         mimeType: String(extra.mimeType || inferImageMimeFromRelPath(rel)),
         chromaSource: entry.meta.chromaSource ?? 'transparent',
         createdAt: entry.createdAt,
       })
     }
 
-    out.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    return out
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   }
 
   const listBenchmarkVersionsForDir = (
@@ -442,32 +433,28 @@ export function createStylePackStore(
     const versions: StyleVersionInfo[] = []
 
     for (const [slot, verId] of Object.entries(activeMap)) {
-      if (slot.startsWith('benchmark:') && verId) {
-        activeVersions[slot] = verId
-      }
+      if (slot.startsWith('benchmark:') && verId) activeVersions[slot] = verId
     }
 
     for (const entry of vStore.list()) {
       const parsed = parseStyleVersionSlot(entry.slot)
       if (!parsed || parsed.kind !== 'benchmark') continue
-
-      const rel = entry.files.image || Object.values(entry.files)[0] || 'image.png'
-      const url = buildImmutableAssetUrl(null, 'style', packId, entry.id, rel)
+      const common = buildCommonVersionInfo(packId, entry, activeVersions, base.assetUrl)
+      const url = common.previewUrl || base.assetUrl(packId, entry.id, 'image.png')
       const extra = (entry.meta.extra || {}) as Record<string, unknown>
-
       versions.push({
-        id: entry.id,
-        slot: entry.slot,
+        id: common.id,
+        slot: common.slot,
         benchmarkSlot: parsed.benchmarkSlot,
-        number: entry.number,
-        label: entry.label,
-        createdAt: entry.createdAt,
-        starred: entry.starred,
-        isActive: activeVersions[entry.slot] === entry.id,
-        ...(entry.jobId ? { jobId: entry.jobId } : {}),
+        number: common.number,
+        label: common.label,
+        createdAt: common.createdAt,
+        starred: common.starred,
+        isActive: common.isActive,
+        ...(common.jobId ? { jobId: common.jobId } : {}),
         imageUrl: url,
         previewUrl: url,
-        chromaSource: entry.meta.chromaSource ?? 'transparent',
+        chromaSource: common.chromaSource ?? 'transparent',
         ...(typeof extra.prompt === 'string' ? { prompt: extra.prompt } : {}),
         meta: entry.meta,
       })
@@ -477,16 +464,13 @@ export function createStylePackStore(
   }
 
   const readRawPackFromDir = (dir: string): StylePack | null => {
-    const mPath = manifestPathFor(dir)
+    const mPath = base.manifestPathFor(dir)
     if (!fs.existsSync(mPath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<StylePack>
       if (!parsed || typeof parsed !== 'object') return null
       const id = sanitizeStylePackId(String(parsed.id || path.basename(dir)))
-      const fusion: StyleFusionSpec = {
-        ...DEFAULT_STYLE_FUSION,
-        ...(parsed.fusion || {}),
-      }
+      const fusion: StyleFusionSpec = { ...DEFAULT_STYLE_FUSION, ...(parsed.fusion || {}) }
       const isPixel = fusion.artRoute === 'pixel'
       const techSpecs: StyleTechSpecs = {
         ...DEFAULT_STYLE_TECH_SPECS,
@@ -539,12 +523,9 @@ export function createStylePackStore(
   }
 
   const readAllRawPacksMap = (): Map<string, StylePack> => {
-    ensureRoot()
     const map = new Map<string, StylePack>()
-    const entries = fs.readdirSync(resolvedRootDir, { withFileTypes: true })
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
-      const pack = readRawPackFromDir(path.join(resolvedRootDir, ent.name))
+    for (const dir of base.listAssetDirs()) {
+      const pack = readRawPackFromDir(dir)
       if (pack) map.set(pack.id, pack)
     }
     return map
@@ -579,7 +560,7 @@ export function createStylePackStore(
     } else {
       toWrite.overrides = cleanStylePackOverrides(toWrite.overrides) || {}
     }
-    atomicWriteJson(manifestPathFor(dir), toWrite)
+    atomicWriteJson(base.manifestPathFor(dir), toWrite)
     return hydrateOwnBenchmarks(toWrite, dir)
   }
 
@@ -673,7 +654,7 @@ export function createStylePackStore(
       if (!sample) continue
       const ownerId = findBenchmarkOwnerId(raw.id, slot, allMap)
       const ownerActive = ownerId
-        ? getVersionStore(ownerId)?.active(styleBenchmarkSlot(slot)) ?? null
+        ? base.getVersionStore(ownerId)?.active(styleBenchmarkSlot(slot)) ?? null
         : null
       benchmarkViews[slot] = {
         ...sample,
@@ -805,45 +786,19 @@ export function createStylePackStore(
     return buildViewFromMap(raw, allMap, referencedGamesLookup)
   }
 
-  const findChildStylePacks = (id: string): StylePackRefInfo[] => {
-    const allMap = readAllRawPacksMap()
-    return findDirectChildrenInMap(sanitizeStylePackId(id), allMap)
-  }
-
-  const allocateUniquePackId = (rawNameOrId: string): { safeId: string; dir: string } => {
-    const baseId = sanitizeStylePackId(rawNameOrId || 'style')
-    let candidate = baseId
-    let suffix = 2
-    while (fs.existsSync(path.join(resolvedRootDir, candidate))) {
-      candidate = `${baseId}_${suffix++}`
-    }
-    return getPackDir(candidate)
-  }
+  const findChildStylePacks = (id: string): StylePackRefInfo[] =>
+    findDirectChildrenInMap(sanitizeStylePackId(id), readAllRawPacksMap())
 
   const readBenchmarkFileBufferForOwner = (
     ownerId: string,
     slot: StyleBenchmarkSlot,
     fallbackRelFile?: string
   ): { buffer: Buffer; chromaSource?: AssetChromaSource } | null => {
-    const vStore = getVersionStore(ownerId)
-    const active = vStore?.active(styleBenchmarkSlot(slot))
-    if (active && vStore) {
-      const rel = active.files.image || Object.values(active.files)[0]
-      if (rel) {
-        const resolved = vStore.resolveFile(active.id, rel)
-        if (resolved) {
-          return {
-            buffer: fs.readFileSync(resolved.absPath),
-            chromaSource: active.meta.chromaSource,
-          }
-        }
-      }
-    }
+    const loaded = base.readActiveFileBuffer(ownerId, styleBenchmarkSlot(slot))
+    if (loaded) return { buffer: loaded.buffer, chromaSource: loaded.entry.meta.chromaSource }
     if (fallbackRelFile) {
-      const abs = resolveStyleAssetPath(ownerId, fallbackRelFile)
-      if (abs && fs.existsSync(abs)) {
-        return { buffer: fs.readFileSync(abs) }
-      }
+      const abs = resolveLegacyFileInPack(ownerId, fallbackRelFile)
+      if (abs && fs.existsSync(abs)) return { buffer: fs.readFileSync(abs) }
     }
     return null
   }
@@ -858,8 +813,7 @@ export function createStylePackStore(
     capabilities?: Partial<StyleCapabilities>
     sourceSummary?: string
   }): StylePack => {
-    ensureRoot()
-    const { safeId, dir } = allocateUniquePackId(params.id || params.name || 'style')
+    const { safeId, dir } = base.allocateUniqueDir(params.id || params.name || 'style')
     fs.mkdirSync(dir, { recursive: true })
     const now = new Date().toISOString()
     const fusion: StyleFusionSpec = { ...DEFAULT_STYLE_FUSION, ...(params.fusion || {}) }
@@ -918,7 +872,7 @@ export function createStylePackStore(
     parentId: string,
     params: { name?: string; overrides?: StylePackOverrides } = {}
   ): StylePack => {
-    ensureRoot()
+    base.ensureRoot()
     const allMap = readAllRawPacksMap()
     const safeParentId = sanitizeStylePackId(parentId)
     const rawParent = allMap.get(safeParentId)
@@ -930,7 +884,7 @@ export function createStylePackStore(
     }
 
     const childName = params.name?.trim() || `${resolvedParent.name} · 派生版`
-    const { safeId, dir } = allocateUniquePackId(childName)
+    const { safeId, dir } = base.allocateUniqueDir(childName)
     fs.mkdirSync(dir, { recursive: true })
     const now = new Date().toISOString()
     const overrides = cleanStylePackOverrides(params.overrides) || {}
@@ -981,7 +935,7 @@ export function createStylePackStore(
     sourceId: string,
     params: { name?: string } = {}
   ): StylePack => {
-    ensureRoot()
+    base.ensureRoot()
     const allMap = readAllRawPacksMap()
     const safeSourceId = sanitizeStylePackId(sourceId)
     const rawSource = allMap.get(safeSourceId)
@@ -989,7 +943,7 @@ export function createStylePackStore(
 
     const resolved = resolveEffectiveStylePack(rawSource, allMap, MAX_INHERITANCE_DEPTH)
     const cloneName = params.name?.trim() || `${resolved.name} · 副本`
-    const { safeId, dir } = allocateUniquePackId(cloneName)
+    const { safeId, dir } = base.allocateUniqueDir(cloneName)
     fs.mkdirSync(dir, { recursive: true })
     const now = new Date().toISOString()
     const cloneVStore = getVersionStoreForDir(dir)
@@ -1090,7 +1044,7 @@ export function createStylePackStore(
     id: string,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): StylePack => {
-    ensureRoot()
+    base.ensureRoot()
     const allMap = readAllRawPacksMap()
     const { safeId, dir } = getPackDir(id)
     const raw = allMap.get(safeId)
@@ -1165,7 +1119,7 @@ export function createStylePackStore(
     guard?: StylePackGuardContext,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): StylePack => {
-    ensureRoot()
+    base.ensureRoot()
     const allMap = readAllRawPacksMap()
     const { safeId, dir } = getPackDir(id)
     const raw = allMap.get(safeId)
@@ -1340,7 +1294,7 @@ export function createStylePackStore(
   }
 
   const deleteStylePack = (id: string, guard?: StylePackGuardContext): boolean => {
-    ensureRoot()
+    base.ensureRoot()
     const { safeId, dir } = getPackDir(id)
     if (!fs.existsSync(dir)) return false
 
@@ -1370,7 +1324,7 @@ export function createStylePackStore(
     params: SaveStyleBenchmarkVersionParams,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): { view: StylePackView; version: VersionEntry<VersionMeta> } => {
-    ensureRoot()
+    base.ensureRoot()
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
@@ -1412,39 +1366,12 @@ export function createStylePackStore(
     return { view, version }
   }
 
-  const saveStyleBenchmarkImage = (
-    id: string,
-    slot: StyleBenchmarkSlot,
-    imageDataUrl: string,
-    meta: { labelZh: string; prompt: string },
-    referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
-  ): StylePack => {
-    saveBenchmarkVersion(
-      id,
-      {
-        slot,
-        pngBuffer: decodeDataUrl(imageDataUrl),
-        labelZh: meta.labelZh,
-        prompt: meta.prompt,
-      },
-      referencedGamesLookup
-    )
-    const { safeId } = getPackDir(id)
-    const loaded = loadStylePack(safeId, referencedGamesLookup)
-    if (!loaded) throw new Error(`风格包 "${id}" 不存在。`)
-    return loaded
-  }
-
-  /**
-   * Store a reference image inside `versionStore` slot `reference:<refId>` so it is served via
-   * immutable `/api/assets/style/<id>/v/<versionId>/<relPath>?scope=styles`.
-   */
   const addReferenceImage = (
     id: string,
     params: AddStyleReferenceParams,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): { view: StylePackView; reference: StyleReferenceView } => {
-    ensureRoot()
+    base.ensureRoot()
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
@@ -1461,16 +1388,8 @@ export function createStylePackStore(
     const version = vStore.add({
       slot: styleReferenceSlot(refId),
       label,
-      files: {
-        image: { filename, data: params.buffer },
-      },
-      meta: {
-        extra: {
-          refId,
-          label,
-          mimeType,
-        },
-      },
+      files: { image: { filename, data: params.buffer } },
+      meta: { extra: { refId, label, mimeType } },
       fallbackChroma: 'transparent',
     })
 
@@ -1478,17 +1397,19 @@ export function createStylePackStore(
     const view = getView(safeId, referencedGamesLookup)
     if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
 
-    const reference: StyleReferenceView = {
-      refId,
-      slot: styleReferenceSlot(refId),
-      versionId: version.id,
-      label,
-      imageUrl: buildImmutableAssetUrl(null, 'style', safeId, version.id, version.files.image),
-      mimeType,
-      chromaSource: version.meta.chromaSource ?? 'transparent',
-      createdAt: version.createdAt,
+    return {
+      view,
+      reference: {
+        refId,
+        slot: styleReferenceSlot(refId),
+        versionId: version.id,
+        label,
+        imageUrl: base.assetUrl(safeId, version.id, version.files.image),
+        mimeType,
+        chromaSource: version.meta.chromaSource ?? 'transparent',
+        createdAt: version.createdAt,
+      },
     }
-    return { view, reference }
   }
 
   const removeReferenceImage = (
@@ -1496,7 +1417,7 @@ export function createStylePackStore(
     refId: string,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): StylePackView => {
-    ensureRoot()
+    base.ensureRoot()
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
@@ -1505,13 +1426,9 @@ export function createStylePackStore(
     const slot = styleReferenceSlot(safeRefId)
     const vStore = getVersionStoreForDir(dir)
     const entries = vStore.list(slot)
-    if (entries.length === 0) {
-      throw new Error(`未找到参考图 "${refId}"。`)
-    }
+    if (entries.length === 0) throw new Error(`未找到参考图 "${refId}"。`)
     for (const entry of entries) {
-      if (entry.starred) {
-        vStore.star(entry.id, false)
-      }
+      if (entry.starred) vStore.star(entry.id, false)
     }
     vStore.removeSlot(slot)
     writeRawPackToDir(dir, raw)
@@ -1525,94 +1442,73 @@ export function createStylePackStore(
     if (hasUnsafeRawId(id)) return []
     try {
       const { safeId, dir } = getPackDir(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return []
+      if (!fs.existsSync(base.manifestPathFor(dir))) return []
       return listReferencesForDir(safeId, dir)
     } catch {
       return []
     }
   }
 
-  const readReferenceDataUrl = (id: string, refId: string): string | null => {
-    const vStore = getVersionStore(id)
-    if (!vStore) return null
-    const safeRefId = sanitizeId(refId, 'ref', 48)
-    const active = vStore.active(styleReferenceSlot(safeRefId))
-    if (!active) return null
-    const rel = active.files.image || Object.values(active.files)[0]
-    if (!rel) return null
-    const resolved = vStore.resolveFile(active.id, rel)
-    if (!resolved) return null
-    const buf = fs.readFileSync(resolved.absPath)
-    return `data:${resolved.mimeType};base64,${buf.toString('base64')}`
+  const readReferenceDataUrl = (id: string, refId: string): string | null =>
+    base.readActiveFileDataUrl(id, styleReferenceSlot(sanitizeId(refId, 'ref', 48)))
+
+  const mutatePackVersion = (
+    id: string,
+    referencedGamesLookup: ((stylePackId: string) => StylePackRefInfo[]) | undefined,
+    fn: (dir: string, raw: StylePack, vStore: ReturnType<typeof getVersionStoreForDir>) => void
+  ): StylePackView => {
+    base.ensureRoot()
+    const { safeId, dir } = getPackDir(id)
+    const raw = readRawPackFromDir(dir)
+    if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    fn(dir, raw, getVersionStoreForDir(dir))
+    const view = getView(safeId, referencedGamesLookup)
+    if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
+    return view
   }
 
   const activateVersion = (
     id: string,
     versionId: string,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
-  ): StylePackView => {
-    ensureRoot()
-    const { safeId, dir } = getPackDir(id)
-    const raw = readRawPackFromDir(dir)
-    if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
-
-    const vStore = getVersionStoreForDir(dir)
-    const entry = vStore.activate(versionId)
-    const parsed = parseStyleVersionSlot(entry.slot)
-    if (parsed?.kind === 'benchmark') {
-      const rel = entry.files.image || Object.values(entry.files)[0] || 'image.png'
-      const extra = (entry.meta.extra || {}) as Record<string, unknown>
-      raw.benchmarks[parsed.benchmarkSlot] = {
-        slot: parsed.benchmarkSlot,
-        labelZh: String(
-          extra.labelZh || entry.label || STYLE_BENCHMARK_LABELS_ZH[parsed.benchmarkSlot]
-        ),
-        prompt: String(extra.prompt ?? raw.benchmarks[parsed.benchmarkSlot]?.prompt ?? ''),
-        file: `v/${entry.id}/${rel}`,
-        updatedAt: entry.createdAt,
+  ): StylePackView =>
+    mutatePackVersion(id, referencedGamesLookup, (dir, raw, vStore) => {
+      const entry = vStore.activate(versionId)
+      const parsed = parseStyleVersionSlot(entry.slot)
+      if (parsed?.kind === 'benchmark') {
+        const rel = pickPrimaryVersionFile(entry) || 'image.png'
+        const extra = (entry.meta.extra || {}) as Record<string, unknown>
+        raw.benchmarks[parsed.benchmarkSlot] = {
+          slot: parsed.benchmarkSlot,
+          labelZh: String(
+            extra.labelZh || entry.label || STYLE_BENCHMARK_LABELS_ZH[parsed.benchmarkSlot]
+          ),
+          prompt: String(extra.prompt ?? raw.benchmarks[parsed.benchmarkSlot]?.prompt ?? ''),
+          file: `v/${entry.id}/${rel}`,
+          updatedAt: entry.createdAt,
+        }
       }
-    }
-    writeRawPackToDir(dir, raw)
-
-    const view = getView(safeId, referencedGamesLookup)
-    if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
-    return view
-  }
+      writeRawPackToDir(dir, raw)
+    })
 
   const starVersion = (
     id: string,
     versionId: string,
     starred?: boolean,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
-  ): StylePackView => {
-    ensureRoot()
-    const { safeId, dir } = getPackDir(id)
-    const raw = readRawPackFromDir(dir)
-    if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
-
-    const vStore = getVersionStoreForDir(dir)
-    vStore.star(versionId, starred)
-    const view = getView(safeId, referencedGamesLookup)
-    if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
-    return view
-  }
+  ): StylePackView =>
+    mutatePackVersion(id, referencedGamesLookup, (_dir, _raw, vStore) => {
+      vStore.star(versionId, starred)
+    })
 
   const deleteVersion = (
     id: string,
     versionId: string,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
-  ): StylePackView => {
-    ensureRoot()
-    const { safeId, dir } = getPackDir(id)
-    const raw = readRawPackFromDir(dir)
-    if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
-
-    const vStore = getVersionStoreForDir(dir)
-    vStore.remove(versionId)
-    const view = getView(safeId, referencedGamesLookup)
-    if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
-    return view
-  }
+  ): StylePackView =>
+    mutatePackVersion(id, referencedGamesLookup, (_dir, _raw, vStore) => {
+      vStore.remove(versionId)
+    })
 
   const findBenchmarkOwnerId = (
     id: string,
@@ -1626,8 +1522,9 @@ export function createStylePackStore(
       visited.add(curId)
       const p = map.get(curId)
       if (!p) return null
-      const active = getVersionStore(p.id)?.active(styleBenchmarkSlot(slot))
-      if (active || p.benchmarks?.[slot]?.file) return p.id
+      if (base.getVersionStore(p.id)?.active(styleBenchmarkSlot(slot)) || p.benchmarks?.[slot]?.file) {
+        return p.id
+      }
       curId = p.parentStylePackId || null
     }
     return null
@@ -1637,50 +1534,24 @@ export function createStylePackStore(
     id: string,
     slot: StyleBenchmarkSlot = 'neutral_char'
   ): string | null => {
-    ensureRoot()
+    base.ensureRoot()
     try {
       const allMap = readAllRawPacksMap()
       const ownerId = findBenchmarkOwnerId(id, slot, allMap)
       if (!ownerId) return null
       const owner = allMap.get(ownerId)
       const srcData = readBenchmarkFileBufferForOwner(ownerId, slot, owner?.benchmarks?.[slot]?.file)
-      if (!srcData) return null
-      return `data:image/png;base64,${srcData.buffer.toString('base64')}`
+      return srcData ? `data:image/png;base64,${srcData.buffer.toString('base64')}` : null
     } catch {
       return null
     }
-  }
-
-  const resolveStyleAssetPath = (id: string, relPath: string): string | null => {
-    try {
-      const { dir } = getPackDir(id)
-      const normalized = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '')
-      return assertInsideDir(dir, path.resolve(dir, normalized))
-    } catch {
-      return null
-    }
-  }
-
-  const resolveAssetFile = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { absPath: string; mimeType: string } | null => {
-    if (hasUnsafeRawId(id)) {
-      throw new Error('访问路径越界，已拒绝操作。')
-    }
-    const vStore = getVersionStore(id)
-    if (!vStore) return null
-    return vStore.resolveFile(versionId, relPath)
   }
 
   return {
-    ensureStarterStylePacks,
     listStylePacks,
     loadStylePack,
     getView,
-    getVersionStore,
-    findChildStylePacks,
+    getVersionStore: base.getVersionStore,
     createStylePack,
     deriveStylePack,
     cloneStylePack,
@@ -1688,7 +1559,6 @@ export function createStylePackStore(
     updateStylePack,
     deleteStylePack,
     saveBenchmarkVersion,
-    saveStyleBenchmarkImage,
     addReferenceImage,
     removeReferenceImage,
     listReferences,
@@ -1697,8 +1567,7 @@ export function createStylePackStore(
     starVersion,
     deleteVersion,
     readStyleAnchorDataUrl,
-    resolveStyleAssetPath,
-    resolveAssetFile,
+    resolveAssetFile: base.resolveAssetFile,
   }
 }
 

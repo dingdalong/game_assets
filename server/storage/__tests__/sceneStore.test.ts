@@ -292,7 +292,9 @@ describe('sceneStore', () => {
     // 4. Relight slots: master PBR maps (`relight:master`) + per-layer multi-mood coexistence (`relight:<layerId>`)
     const normPng = makePngBuffer(16, 16, [128, 128, 255, 255], [160, 128, 240, 255])
     const depthPng = makePngBuffer(16, 16, [80, 0, 0, 255], [220, 200, 0, 255])
-    const withPbr = store.saveSceneRelightMaps(created.id, {
+    const withPbr = store.saveRelightVersion(created.id, {
+      layerId: SCENE_RELIGHT_MASTER_LAYER_ID,
+      moodId: 'pbr',
       normalPngBuffer: normPng,
       depthMetalPngBuffer: depthPng,
       relightAudit: {
@@ -301,7 +303,7 @@ describe('sceneStore', () => {
         depthConsistencyScore: 88,
         summary: 'PBR 贴图通过',
       },
-    })
+    }).view
     expect(withPbr.relightMaps?.normalUrl).toContain('/normals.png?gameId=game_alpha')
     expect(withPbr.relightMaps?.depthMetalUrl).toContain('/depth_metal.png?gameId=game_alpha')
     expect(withPbr.relightAudit?.normalQualityScore).toBe(92)

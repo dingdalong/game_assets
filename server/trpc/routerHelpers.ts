@@ -10,11 +10,68 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import type { JobScope } from '../../shared/jobs.js'
+import type { JobRecord, JobScope } from '../../shared/jobs.js'
 import { StepNotReadyError } from '../../shared/pipelines.js'
 import type { SyncExportFilePayload } from '../../shared/types.js'
-import { JobLockConflictError } from '../jobs/jobEngine.js'
+import type { DownstreamLineageMatch } from '../assets/registry.js'
+import {
+  JobLockConflictError,
+  type JobEngine,
+  type JobKindDefinition,
+} from '../jobs/jobEngine.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../routes/uploadRoutes.js'
+
+export const MAPPED_TRPC_ERROR_SYMBOL = Symbol.for('pixelforge.trpc.mappedError')
+
+function markMapped(err: TRPCError): TRPCError {
+  ;(err as unknown as Record<symbol, boolean>)[MAPPED_TRPC_ERROR_SYMBOL] = true
+  return err
+}
+
+export function isMappedTrpcError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      (err as Record<symbol, boolean>)[MAPPED_TRPC_ERROR_SYMBOL] === true
+  )
+}
+
+export interface JobStartResult {
+  jobId: string
+  job: JobRecord
+}
+
+export function formatLineageProtectionError(
+  kindLabel: string,
+  downstream: DownstreamLineageMatch[]
+): string {
+  const names = downstream
+    .map((d) => `「${d.name}」`)
+    .slice(0, 3)
+    .join('、')
+  const suffix = downstream.length > 3 ? ` 等 ${downstream.length} 项` : ''
+  return `删除保护：该${kindLabel}正被下游资产 ${names}${suffix} 引用，无法直接删除；请先移除相关引用，或确认强制删除。`
+}
+
+export function createJobStarter(engine: JobEngine) {
+  return async <TInput, TPrepared>(
+    kindDef: JobKindDefinition<TInput, TPrepared>,
+    scope: JobScope,
+    input: TInput
+  ): Promise<JobStartResult> => {
+    const job = await engine.start(kindDef, scope, input)
+    return { jobId: job.id, job: job as JobRecord }
+  }
+}
+
+export function createGameJobStarter(engine: JobEngine) {
+  const start = createJobStarter(engine)
+  return <TInput, TPrepared>(
+    kindDef: JobKindDefinition<TInput, TPrepared>,
+    gameId: string,
+    input: TInput
+  ): Promise<JobStartResult> => start(kindDef, { kind: 'game', gameId }, input)
+}
 
 export type DomainErrorCode =
   | 'BAD_REQUEST'
@@ -84,46 +141,58 @@ const BAD_REQUEST_ERROR_KEYWORDS = [
 export function mapRouterError(err: unknown): never {
   if (err instanceof TRPCError) throw err
   if (err instanceof DomainError) {
-    throw new TRPCError({
-      code: err.code,
-      message: err.message,
-      cause: err,
-    })
+    throw markMapped(
+      new TRPCError({
+        code: err.code,
+        message: err.message,
+        cause: err,
+      })
+    )
   }
   if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
+    throw markMapped(
+      new TRPCError({
+        code: 'PRECONDITION_FAILED',
+        message: err.message,
+        cause: err,
+      })
+    )
   }
   if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
+    throw markMapped(
+      new TRPCError({
+        code: 'CONFLICT',
+        message: err.message,
+        cause: err,
+      })
+    )
   }
   const message = err instanceof Error ? err.message : String(err)
   if (NOT_FOUND_ERROR_KEYWORDS.some((kw) => message.includes(kw))) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
+    throw markMapped(
+      new TRPCError({
+        code: 'NOT_FOUND',
+        message,
+        cause: err,
+      })
+    )
   }
   if (BAD_REQUEST_ERROR_KEYWORDS.some((kw) => message.includes(kw))) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
+    throw markMapped(
+      new TRPCError({
+        code: 'BAD_REQUEST',
+        message,
+        cause: err,
+      })
+    )
+  }
+  throw markMapped(
+    new TRPCError({
+      code: 'INTERNAL_SERVER_ERROR',
       message,
       cause: err,
     })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
+  )
 }
 
 export function inferImageMimeFromExt(ext: string): string {
@@ -194,6 +263,13 @@ export const syncExportFileSchema = z
   )
 
 export type SyncExportWireFileInput = z.infer<typeof syncExportFileSchema>
+
+export const syncExportBaseFields = {
+  targetDir: z.string().trim().min(1, '请先设置导出目标目录。').max(1024),
+  createSubfolder: z.boolean().default(true),
+  subfolderSlug: z.string().trim().max(64).optional(),
+  files: z.array(syncExportFileSchema).min(1, '没有可同步导出的文件。'),
+}
 
 /**
  * Resolve a batch of `syncExport` wire files (`content | uploadId`) into disk-ready payloads.

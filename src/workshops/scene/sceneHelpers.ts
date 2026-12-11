@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import {
   type JobRecord,
   type JobItem,
@@ -584,30 +583,16 @@ export function buildSceneRelightAuditReport(params: {
 // 5. Scene Export Utilities (ZIP / PSD / Godot 4 / Unity / Sync)
 // ============================================================================
 
-export async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const resp = await fetch(dataUrl)
-  return resp.blob()
-}
+import {
+  dataUrlToBlob,
+  fetchUrlAsBase64,
+  loadHtmlImage,
+  packFilesToZipBlob,
+  triggerBlobDownload,
+  triggerUrlDownload,
+} from '@/lib/download'
 
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1200)
-}
-
-export function triggerUrlDownload(url: string, filename: string): void {
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-}
+export { dataUrlToBlob, triggerBlobDownload, triggerUrlDownload }
 
 export function buildGodot4AutoTileTres(params: {
   sceneId: string
@@ -674,23 +659,6 @@ export function buildSceneManifestObject(scene: SceneProject) {
       name: p.name,
       file: p.file,
     })),
-  }
-}
-
-async function fetchUrlAsBase64(url: string): Promise<string | null> {
-  try {
-    const resp = await fetch(url)
-    if (!resp.ok) return null
-    const blob = await resp.blob()
-    const buf = await blob.arrayBuffer()
-    const bytes = new Uint8Array(buf)
-    let bin = ''
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-    }
-    return btoa(bin)
-  } catch {
-    return null
   }
 }
 
@@ -840,31 +808,14 @@ export async function buildSceneExportFiles(
   return files
 }
 
-export async function exportSceneZipBlob(files: readonly SyncExportFilePayload[]): Promise<Blob> {
-  const zip = new JSZip()
-  for (const f of files) {
-    if (f.encoding === 'base64') {
-      zip.file(f.relativePath, f.content, { base64: true })
-    } else {
-      zip.file(f.relativePath, f.content)
-    }
-  }
-  return zip.generateAsync({ type: 'blob' })
-}
+export const exportSceneZipBlob = packFilesToZipBlob
 
 export async function encodeSceneLayersToPsdBlob(layers: readonly SceneLayerAsset[]): Promise<Blob> {
   const validLayers = layers.filter((l) => Boolean(l.imageUrl))
   if (validLayers.length === 0) {
     throw new Error('当前场景没有可导出的拆解图层')
   }
-  const loadImg = (url: string) =>
-    new Promise<HTMLImageElement>((resolve, reject) => {
-      const im = new Image()
-      im.crossOrigin = 'anonymous'
-      im.onload = () => resolve(im)
-      im.onerror = () => reject(new Error(`读取图层失败: ${url}`))
-      im.src = url
-    })
+  const loadImg = (url: string) => loadHtmlImage(url, `读取图层失败: ${url}`)
 
   const loaded = await Promise.all(
     validLayers.map(async (layer) => ({

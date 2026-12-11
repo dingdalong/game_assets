@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Download, FlipHorizontal2, Pause, Play, RotateCcw, Sliders } from 'lucide-react'
+import { downloadTextFile as triggerTextDownload } from '@/lib/download'
 import {
   DEFAULT_PAPER_DOLL_SOCKETS,
   type ModularBaseBody,
@@ -25,18 +26,6 @@ export interface PaperDollRigEditorProps {
   saving?: boolean
   compact?: boolean
   onChange: (next: PaperDollRigConfig) => void
-}
-
-function triggerTextDownload(content: string, filename: string, mime = 'text/plain;charset=utf-8') {
-  const blob = new Blob([content], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /**

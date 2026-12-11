@@ -7,6 +7,7 @@ import type {
   SyncExportResult,
 } from '@shared/types'
 import { ExportPanel, type ExportActionItem } from '@/components/ExportPanel'
+import { downloadTextFile } from '@/lib/download'
 import {
   buildColorGradeCubeLutText,
   buildGodot4ColorGradeShader,
@@ -24,18 +25,6 @@ export interface BundleExportTabProps {
   onDownloadZip: () => Promise<void>
   onSyncToDisk: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
   onGoToExportStep: () => void
-}
-
-function downloadTextFile(text: string, filename: string, mime = 'text/plain;charset=utf-8') {
-  const blob = new Blob([text], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /**

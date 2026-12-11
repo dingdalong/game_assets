@@ -19,14 +19,13 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
-import {
-  buildPlayableCharacterRuntime,
-  type PlayableCharacterRuntime,
-} from '@/lib/characterRuntime'
-import { DEMO_PRESETS, generateDemoPack } from '@/lib/demoSprites'
+import { DEMO_PRESETS } from '@/lib/demoSprites'
 import { RELIGHT_MOOD_ORDER, RELIGHT_MOOD_PRESETS } from '@/lib/relight2d'
 import { cn } from '@/lib/utils'
+import {
+  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
+  usePlayableCharacterSlot,
+} from '@/workshops/shared/usePlayableCharacterSlot'
 
 export type PlaytestBgMode = 'layers' | 'tile' | 'master'
 
@@ -55,8 +54,6 @@ export interface ScenePlaytestStageProps {
   onGenerateRelightMaps?: () => void
   canGenerateRelight?: boolean
 }
-
-const DEMO_CHAR_PREFIX = '__demo__:'
 
 /**
  * Step 3 Playtest Canvas Wrapper:
@@ -90,33 +87,20 @@ export function ScenePlaytestStage({
   onGenerateRelightMaps,
   canGenerateRelight = false,
 }: ScenePlaytestStageProps) {
-  const playableCharacters = useMemo(
-    () => characters.filter((c) => Boolean(c.masterUrl || c.previewUrl)),
-    [characters]
-  )
-
-  const defaultDemoId = `${DEMO_CHAR_PREFIX}${DEMO_PRESETS[0]?.id ?? 'pixel_knight'}`
-
-  const [selectedCharValue, setSelectedCharValue] = useState<string>('')
+  const {
+    playableCharacters,
+    selectedCharValue,
+    setSelectedCharValue,
+    runtime: effectiveRuntime,
+    isLoading: isCharLoading,
+  } = usePlayableCharacterSlot({
+    gameId,
+    characters,
+    preferredCharacterId,
+    activeStylePack,
+    worldMetrics,
+  })
   const [playtestBgMode, setPlaytestBgMode] = useState<PlaytestBgMode>('layers')
-
-  // Sync default selected character whenever game characters arrive
-  useEffect(() => {
-    if (selectedCharValue) {
-      if (selectedCharValue.startsWith(DEMO_CHAR_PREFIX)) return
-      if (playableCharacters.some((c) => c.id === selectedCharValue)) return
-    }
-    if (
-      preferredCharacterId &&
-      playableCharacters.some((c) => c.id === preferredCharacterId)
-    ) {
-      setSelectedCharValue(preferredCharacterId)
-    } else if (playableCharacters.length > 0) {
-      setSelectedCharValue(playableCharacters[0].id)
-    } else {
-      setSelectedCharValue(defaultDemoId)
-    }
-  }, [selectedCharValue, playableCharacters, preferredCharacterId, defaultDemoId])
 
   // Auto-select best backdrop mode for current scene assets
   useEffect(() => {
@@ -124,55 +108,6 @@ export function ScenePlaytestStage({
     else if (scene.tileUrl) setPlaytestBgMode('tile')
     else if (scene.masterUrl) setPlaytestBgMode('master')
   }, [scene.id, scene.layers.length, scene.tileUrl, scene.masterUrl])
-
-  const isDemoSelection = !selectedCharValue || selectedCharValue.startsWith(DEMO_CHAR_PREFIX)
-  const realCharacterId = isDemoSelection ? null : selectedCharValue
-
-  // Load real character via shared React Query `useCharacterRuntime` hook
-  const realRuntimeResult = useCharacterRuntime(gameId, realCharacterId, activeStylePack)
-
-  // Procedural pure-browser demo character fallback (instant, $0, works even with 0 saved characters)
-  const demoPresetId = isDemoSelection
-    ? selectedCharValue.replace(DEMO_CHAR_PREFIX, '') || DEMO_PRESETS[0]?.id || 'pixel_knight'
-    : DEMO_PRESETS[0]?.id || 'pixel_knight'
-
-  const demoRuntime = useMemo<PlayableCharacterRuntime>(() => {
-    const preset = DEMO_PRESETS.find((p) => p.id === demoPresetId) ?? DEMO_PRESETS[0]
-    const pack = generateDemoPack(preset.id, preset.recommendedFrames, preset.recommendedSize)
-    return buildPlayableCharacterRuntime({
-      projectId: `demo:${preset.id}`,
-      name: `${preset.title}（演示）`,
-      config: {
-        directionMode: 'mirror_5',
-        walkFrameCount: preset.recommendedFrames,
-        heightScale: 1.0,
-      },
-      processConfig: {
-        outputMode: 'pixel',
-        removeBackground: true,
-        targetSize: preset.recommendedSize,
-        chromaHex: 'auto',
-        chromaTolerance: 55,
-        despillStrength: 45,
-        quantizeToGrid: true,
-        sampleMethod: 'majority',
-        lockGlobalPalette: true,
-        maxColors: preset.recommendedMaxColors,
-        alignFeetBaseline: true,
-        footMarginPx: 3,
-        addOutline: false,
-        outlineColor: '#1a1c2c',
-      },
-      chromaHex: preset.bible.recommendedChromaHex,
-      worldMetrics,
-      rawMasterBuf: pack.rawMaster,
-      rawAnchors: pack.rawAnchors,
-      rawActionFrames: { walk: pack.rawWalkFrames },
-    })
-  }, [demoPresetId, worldMetrics])
-
-  const effectiveRuntime: PlayableCharacterRuntime =
-    !isDemoSelection && realRuntimeResult.hasCharacter ? realRuntimeResult.runtime : demoRuntime
 
   const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
 
@@ -341,7 +276,7 @@ export function ScenePlaytestStage({
       </div>
 
       {/* Loading banner when switching game characters */}
-      {!isDemoSelection && realRuntimeResult.isLoading && (
+      {isCharLoading && (
         <div className="flex items-center gap-2 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200">
           <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
           <span>正在加载所选角色的 8 向锚点与行走/待机/攻击动画帧…</span>

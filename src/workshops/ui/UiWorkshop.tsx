@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Frame, KeyRound, Loader2, Plus } from 'lucide-react'
+import { Frame, Loader2, Plus } from 'lucide-react'
 import {
   Navigate,
   useLocation,
@@ -23,7 +23,6 @@ import {
   normalizeStyleCapabilities,
   resolveWorldMetrics,
   UI_CATEGORY_META,
-  type GeminiImageSize,
   type NineSliceMargins,
   type SyncExportConfig,
   type SyncExportResult,
@@ -34,33 +33,42 @@ import {
 import { usePrefsStore } from '@/app/prefsStore'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
-import { Button } from '@/components/ui/button'
 import { formatErrorMessage } from '@/lib/format'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
+import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useAssetVersionMutations } from '@/workshops/shared/useAssetVersionMutations'
+import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
+import {
+  useDefaultImageSize,
+  useNewAssetAutoCreate,
+} from '@/workshops/shared/useWorkshopRouteGuards'
+import {
+  WorkshopDraftSaveFooter,
+  WorkshopNewAssetScreen,
+  WorkshopNoKeyBanner,
+} from '@/workshops/shared/WorkshopChrome'
+import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import type { UiCanvasBackdrop } from './components/InteractiveNineSliceEditor'
 import type { HudHotbarIconItem } from './components/NineSliceStretchCanvas'
-import { useUiJobs } from './hooks/useUiJobs'
 import { UiExportTab } from './inspector/UiExportTab'
 import { UiNineSliceTab } from './inspector/UiNineSliceTab'
 import { UiParamsTab, type UploadedRefPreview } from './inspector/UiParamsTab'
-import { UiVersionsTab } from './inspector/UiVersionsTab'
 import { CreateStep } from './steps/CreateStep'
 import { ExportStep } from './steps/ExportStep'
 import { PreviewStep } from './steps/PreviewStep'
 import {
   buildUiKitExportFiles,
+  formatUiSlotLabel,
   resolveUiAssetProgress,
   slugifyUiSegment,
 } from './uiHelpers'
-
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
 
 type UiDraftSnapshot = UiAsset & {
   suiteRefAssetId?: string | null
@@ -249,17 +257,32 @@ export function UiWorkshop() {
 
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
-  const jobsState = useUiJobs(gameId, resolvedAssetId, demoMode)
+  const rawJobs = useAssetJobs({
+    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    workshop: 'ui',
+    assetId: resolvedAssetId,
+  })
+  const jobsState = useMemo(
+    () => ({
+      activeJobs: rawJobs.activeJobs,
+      runningJobsByUiId: rawJobs.runningJobsByAssetId,
+      generateJob: rawJobs.findActive('ui.generate'),
+      auditJob: rawJobs.findActive('ui.audit'),
+      cancelJob: rawJobs.cancelJob,
+      retryJob: rawJobs.retryJob,
+    }),
+    [rawJobs]
+  )
 
   // ---------------- Local UI & Draft States ----------------
 
   const serverView = uiGetQuery.data ?? null
 
-  const [draftAsset, setDraftAsset] = useState<UiDraftSnapshot | null>(null)
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId | undefined>(undefined)
   const [categoryFilter, setCategoryFilter] = useState<UiAssetCategory | 'all'>('all')
-  const [imageSize, setImageSize] = useState<GeminiImageSize>('1K')
+  const [imageSize, setImageSize] = useDefaultImageSize(statusQuery.data?.models?.imageSize, {
+    capAt2K: true,
+  })
   const [previewKind, setPreviewKind] = useState<'png' | 'svg'>('png')
   const [backdrop, setBackdrop] = useState<UiCanvasBackdrop>('dark_hud')
   const [showGuides, setShowGuides] = useState(true)
@@ -289,68 +312,32 @@ export function UiWorkshop() {
   const [uploadingAsset, setUploadingAsset] = useState(false)
   const [submittingJob, setSubmittingJob] = useState(false)
   const [savingMargins, setSavingMargins] = useState(false)
-  const [creatingNewError, setCreatingNewError] = useState<string | null>(null)
-
-  // Sync default imageSize from server model settings once
-  const initializedImageSizeRef = useRef(false)
-  useEffect(() => {
-    if (initializedImageSizeRef.current) return
-    const srvSize = statusQuery.data?.models?.imageSize
-    if (srvSize === '1K' || srvSize === '2K' || srvSize === '4K') {
-      initializedImageSizeRef.current = true
-      setImageSize(srvSize === '4K' ? '2K' : srvSize)
-    }
-  }, [statusQuery.data?.models?.imageSize])
 
   // ---------------- `/g/:gameId/ui/new` Auto-Create Handler ----------------
 
-  const creatingNewRef = useRef(false)
-  useEffect(() => {
-    if (!isNewRoute || !gameId) {
-      creatingNewRef.current = false
-      return
-    }
-    if (creatingNewRef.current) return
-    creatingNewRef.current = true
-    setCreatingNewError(null)
-
-    void (async () => {
-      try {
-        const created = await trpcClient.ui.create.mutate({
-          gameId,
-          name: `UI 组件 ${uiSummaries.length + 1}`,
-          category: 'panel',
-          outputMode: 'png_rgba',
-        })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.ui.list.queryKey({ gameId }),
-        })
-        toast.success(`已新建 UI 组件「${created.name}」`)
-        navigate(
-          `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(created.id)}/create`,
-          { replace: true }
-        )
-      } catch (err) {
-        const msg = formatErrorMessage(err)
-        setCreatingNewError(msg)
-        toast.error('新建 UI 组件失败', { description: msg })
-      }
-    })()
-  }, [isNewRoute, gameId, navigate, queryClient, uiSummaries.length])
+  const { creatingNewError } = useNewAssetAutoCreate({
+    active: Boolean(isNewRoute && gameId),
+    errorTitle: '新建 UI 组件失败',
+    create: async () => {
+      if (!gameId) return
+      const created = await trpcClient.ui.create.mutate({
+        gameId,
+        name: `UI 组件 ${uiSummaries.length + 1}`,
+        category: 'panel',
+        outputMode: 'png_rgba',
+      })
+      await queryClient.invalidateQueries({
+        queryKey: trpc.ui.list.queryKey({ gameId }),
+      })
+      toast.success(`已新建 UI 组件「${created.name}」`)
+      navigate(
+        `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(created.id)}/create`,
+        { replace: true }
+      )
+    },
+  })
 
   // ---------------- Draft Editing & Debounced Auto-Save ----------------
-
-  const draftRef = useRef<UiDraftSnapshot | null>(null)
-  const isDirtyRef = useRef(false)
-  const saveTimerRef = useRef<number | null>(null)
-  const inFlightSaveRef = useRef<Promise<void> | null>(null)
-
-  const clearSaveTimer = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-  }, [])
 
   const invalidateUiCaches = useCallback(
     async (assetId?: string | null) => {
@@ -371,198 +358,100 @@ export function UiWorkshop() {
     [gameId, queryClient]
   )
 
-  const persistDraftSnapshot = useCallback(
-    async (snapshot: UiDraftSnapshot) => {
-      if (!gameId || !snapshot.id) return
-      const previous = inFlightSaveRef.current
-      const promise = (async () => {
-        if (previous) {
-          await previous.catch(() => {})
-        }
-        if (draftRef.current?.id === snapshot.id) {
-          setSaveStatus('saving')
-        }
-        try {
-          const updated = await trpcClient.ui.update.mutate(
-            buildUiUpdatePayload(gameId, snapshot)
-          )
-          queryClient.setQueryData(
-            trpc.ui.get.queryKey({ gameId, id: updated.id }),
-            (prev: typeof serverView | undefined) =>
-              prev
-                ? { ...updated, downstreamReferences: prev.downstreamReferences }
-                : { ...updated, downstreamReferences: [] }
-          )
-          void queryClient.invalidateQueries({
-            queryKey: trpc.ui.list.queryKey({ gameId }),
-          })
-          if (draftRef.current?.id === updated.id) {
-            if (!isDirtyRef.current) {
-              draftRef.current = updated
-              setDraftAsset(updated)
-            }
-            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
-          }
-        } catch (err) {
-          if (draftRef.current?.id === snapshot.id) {
-            setSaveStatus('error')
-          }
-          toast.error('保存 UI 草稿失败', { description: formatErrorMessage(err) })
-        }
-      })()
-      inFlightSaveRef.current = promise
-      await promise
-      if (inFlightSaveRef.current === promise) {
-        inFlightSaveRef.current = null
-      }
+  const persistUiSnapshot = useCallback(
+    async (snapshot: UiDraftSnapshot): Promise<NonNullable<typeof serverView> | null> => {
+      if (!gameId || !snapshot.id) return null
+      const updated = await trpcClient.ui.update.mutate(
+        buildUiUpdatePayload(gameId, snapshot)
+      )
+      queryClient.setQueryData(
+        trpc.ui.get.queryKey({ gameId, id: updated.id }),
+        (prev: typeof serverView | undefined) =>
+          prev
+            ? { ...updated, downstreamReferences: prev.downstreamReferences }
+            : { ...updated, downstreamReferences: [] }
+      )
+      void queryClient.invalidateQueries({
+        queryKey: trpc.ui.list.queryKey({ gameId }),
+      })
+      return {
+        ...updated,
+        downstreamReferences: serverView?.downstreamReferences ?? [],
+      } as NonNullable<typeof serverView>
     },
-    [gameId, queryClient]
+    [gameId, queryClient, serverView?.downstreamReferences]
   )
 
-  const flushPendingDraft = useCallback(async () => {
-    clearSaveTimer()
-    if (isDirtyRef.current && draftRef.current?.id) {
-      const snap = draftRef.current
-      isDirtyRef.current = false
-      await persistDraftSnapshot(snap)
-    } else if (inFlightSaveRef.current) {
-      await inFlightSaveRef.current
-    }
-  }, [clearSaveTimer, persistDraftSnapshot])
-
-  // Hydrate draft when switching assets or receiving refreshed server data (flush outgoing asset first)
-  useEffect(() => {
-    if (!serverView) {
-      if (!resolvedAssetId) {
-        if (isDirtyRef.current && draftRef.current?.id) {
-          const outgoing = draftRef.current
-          clearSaveTimer()
-          isDirtyRef.current = false
-          void persistDraftSnapshot(outgoing)
-        } else {
-          isDirtyRef.current = false
-        }
-        draftRef.current = null
-        setDraftAsset(null)
-        setSaveStatus('idle')
-      }
-      return
-    }
-    const switched = draftRef.current?.id !== serverView.id
-    if (switched) {
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id) {
-        const outgoing = draftRef.current
-        isDirtyRef.current = false
-        void persistDraftSnapshot(outgoing)
-      } else {
-        isDirtyRef.current = false
-      }
-      draftRef.current = serverView
-      setDraftAsset(serverView)
-      setSaveStatus('idle')
-      setPreviewKind(serverView.svgUrl ? 'svg' : 'png')
+  const {
+    draft: draftAsset,
+    draftRef,
+    saveStatus,
+    patchDraft: handlePatchDraft,
+    flushPendingDraft,
+    clearPendingDirty,
+  } = useDebouncedDraftAutosave<UiDraftSnapshot, NonNullable<typeof serverView>, ReturnType<typeof buildUiUpdatePayload>>({
+    serverView,
+    resolvedId: resolvedAssetId,
+    keepaliveUrl: '/api/trpc/ui.update',
+    keepaliveLabel: (snap) => `ui.update(${snap.id})`,
+    buildPayload: (snap) => (gameId ? buildUiUpdatePayload(gameId, snap) : null),
+    persist: persistUiSnapshot,
+    onPersistError: (err) => {
+      toast.error('保存 UI 草稿失败', { description: formatErrorMessage(err) })
+    },
+    onAssetSwitch: (next) => {
+      setPreviewKind(next.svgUrl ? 'svg' : 'png')
       setNaturalDims(null)
       setReferenceUpload(
-        serverView.referenceImageUrl
+        next.referenceImageUrl
           ? {
               uploadId: '',
-              versionId: serverView.activeReferenceVersionId ?? null,
+              versionId: next.activeReferenceVersionId ?? null,
               filename: '已保存参考图',
-              previewUrl: serverView.referenceImageUrl,
+              previewUrl: next.referenceImageUrl,
             }
           : null
       )
-      if (serverView.hudLayout?.showSliceGuides !== undefined) {
-        setShowGuides(serverView.hudLayout.showSliceGuides)
+      if (next.hudLayout?.showSliceGuides !== undefined) {
+        setShowGuides(next.hudLayout.showSliceGuides)
       }
-      if (serverView.hudLayout?.width && serverView.hudLayout?.height) {
-        setStretchW(Math.max(64, Math.min(640, serverView.hudLayout.width)))
-        setStretchH(Math.max(32, Math.min(300, serverView.hudLayout.height)))
-      } else if (serverView.category === 'panel') {
+      if (next.hudLayout?.width && next.hudLayout?.height) {
+        setStretchW(Math.max(64, Math.min(640, next.hudLayout.width)))
+        setStretchH(Math.max(32, Math.min(300, next.hudLayout.height)))
+      } else if (next.category === 'panel') {
         setStretchW(460)
         setStretchH(168)
-      } else if (serverView.category === 'button') {
+      } else if (next.category === 'button') {
         setStretchW(240)
         setStretchH(64)
-      } else if (serverView.category === 'bar_frame') {
+      } else if (next.category === 'bar_frame') {
         setStretchW(320)
         setStretchH(44)
       } else {
         setStretchW(84)
         setStretchH(84)
       }
-      return
-    }
-
-    if (!isDirtyRef.current) {
-      draftRef.current = serverView
-      setDraftAsset(serverView)
-    } else if (draftRef.current) {
-      const merged: UiDraftSnapshot = {
-        ...serverView,
-        name: draftRef.current.name,
-        category: draftRef.current.category,
-        outputMode: draftRef.current.outputMode,
-        aspectRatio: draftRef.current.aspectRatio,
-        prompt: draftRef.current.prompt,
-        paletteNote: draftRef.current.paletteNote,
-        suiteRefAssetId: draftRef.current.suiteRefAssetId,
-        sliceMargins: draftRef.current.sliceMargins,
-      }
-      draftRef.current = merged
-      setDraftAsset(merged)
-    }
-  }, [serverView, resolvedAssetId, clearSaveTimer, persistDraftSnapshot])
-
-  // Flush dirty draft on `pagehide` (keepalive) and SPA unmount
-  useEffect(() => {
-    const flushOnPageHide = () => {
-      if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
-      const payload = buildUiUpdatePayload(gameId, draftRef.current)
-      clearSaveTimer()
-      sendKeepaliveJson('/api/trpc/ui.update', payload, {
-        label: `ui.update(${draftRef.current.id})`,
-      })
-    }
-    window.addEventListener('pagehide', flushOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushOnPageHide)
-      clearSaveTimer()
-      if (isDirtyRef.current && draftRef.current?.id && gameId) {
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap)).catch((err) => {
-          console.warn('[UiWorkshop] Failed to flush UI draft on unmount:', err)
-        })
-      }
-    }
-  }, [clearSaveTimer, gameId])
+    },
+    mergeOnRefresh: (server, dirty) => ({
+      ...server,
+      name: dirty.name,
+      category: dirty.category,
+      outputMode: dirty.outputMode,
+      aspectRatio: dirty.aspectRatio,
+      prompt: dirty.prompt,
+      paletteNote: dirty.paletteNote,
+      suiteRefAssetId: dirty.suiteRefAssetId,
+      sliceMargins: dirty.sliceMargins,
+    }),
+    onUnmountPersist: async (snap) => {
+      if (!gameId) return
+      await trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap))
+    },
+  })
 
   const activeAsset: UiDraftSnapshot = useMemo(
     () => draftAsset ?? serverView ?? createFallbackUiAsset(stylePackId, isPixelStyle),
     [draftAsset, serverView, stylePackId, isPixelStyle]
-  )
-
-  const handlePatchDraft = useCallback(
-    (patch: Partial<UiDraftSnapshot>) => {
-      const base: UiDraftSnapshot | null = draftRef.current ?? serverView
-      if (!base) return
-      const next: UiDraftSnapshot = { ...base, ...patch }
-      draftRef.current = next
-      setDraftAsset(next)
-      isDirtyRef.current = true
-      setSaveStatus('dirty')
-      clearSaveTimer()
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null
-        if (!isDirtyRef.current || !draftRef.current?.id) return
-        const snap = draftRef.current
-        isDirtyRef.current = false
-        void persistDraftSnapshot(snap)
-      }, 600)
-    },
-    [serverView, clearSaveTimer, persistDraftSnapshot]
   )
 
   const marginsDirty = useMemo(() => {
@@ -581,15 +470,16 @@ export function UiWorkshop() {
     if (!gameId || !activeAsset.id) return
     setSavingMargins(true)
     try {
-      clearSaveTimer()
+      clearPendingDirty()
       const snap = draftRef.current ?? activeAsset
-      isDirtyRef.current = false
-      await persistDraftSnapshot(snap)
+      await persistUiSnapshot(snap)
       toast.success(`已保存「${snap.name}」的 9-Slice 切线`)
+    } catch (err) {
+      toast.error('保存 9-Slice 切线失败', { description: formatErrorMessage(err) })
     } finally {
       setSavingMargins(false)
     }
-  }, [gameId, activeAsset, clearSaveTimer, persistDraftSnapshot])
+  }, [gameId, activeAsset, clearPendingDirty, draftRef, persistUiSnapshot])
 
   // ---------------- Progress & Step Resolution ----------------
 
@@ -799,33 +689,23 @@ export function UiWorkshop() {
     [gameId, activeAsset.id, handlePatchDraft, invalidateUiCaches]
   )
 
-  const handleDeleteAsset = useCallback(
-    async (id: string) => {
-      if (!gameId) return
-      try {
-        await trpcClient.ui.delete.mutate({ gameId, id })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.ui.list.queryKey({ gameId }),
-        })
-        toast.info('已删除 UI 组件')
-        if (id === resolvedAssetId) {
-          const remaining = uiSummaries.filter((a) => a.id !== id)
-          if (remaining.length > 0) {
-            navigate(
-              `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(remaining[0].id)}/create`,
-              { replace: true }
-            )
-          } else {
-            navigate(`/g/${encodeURIComponent(gameId)}/ui`, { replace: true })
-          }
-        }
-      } catch (err) {
-        toast.error('无法删除 UI 组件', { description: formatErrorMessage(err) })
-        throw err
-      }
-    },
-    [gameId, resolvedAssetId, uiSummaries, queryClient, navigate]
-  )
+  const handleDeleteAsset = useAssetDeleteAction({
+    enabled: Boolean(gameId),
+    items: uiSummaries,
+    activeId: resolvedAssetId,
+    deleteAsset: (id) => trpcClient.ui.delete.mutate({ gameId: gameId!, id }),
+    invalidate: () =>
+      queryClient.invalidateQueries({ queryKey: trpc.ui.list.queryKey({ gameId: gameId! }) }),
+    buildFallbackPath: (next) =>
+      next
+        ? `/g/${encodeURIComponent(gameId!)}/ui/${encodeURIComponent(next.id)}/create`
+        : `/g/${encodeURIComponent(gameId!)}/ui`,
+    navigate,
+    successToast: () => '已删除 UI 组件',
+    successToastKind: 'info',
+    errorTitle: '无法删除 UI 组件',
+    rethrowOnError: true,
+  })
 
   const handleUploadReference = useCallback(
     async (file: File) => {
@@ -952,59 +832,31 @@ export function UiWorkshop() {
     }
   }, [gameId, activeAsset.id, serverView?.activeVersionId, flushPendingDraft])
 
-  const handleActivateVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeAsset.id) return
-      try {
-        await flushPendingDraft()
-        await trpcClient.ui.activateVersion.mutate({
-          gameId,
+  const { handleActivateVersion, handleToggleStarVersion, handleDeleteVersion } =
+    useAssetVersionMutations({
+      enabled: Boolean(gameId && activeAsset.id),
+      beforeActivate: flushPendingDraft,
+      activate: (entry) =>
+        trpcClient.ui.activateVersion.mutate({
+          gameId: gameId!,
           id: activeAsset.id,
           versionId: entry.id,
-        })
-        await invalidateUiCaches(activeAsset.id)
-        toast.success(`已切换生效版本「${entry.label}」`)
-      } catch (err) {
-        toast.error('切换版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeAsset.id, flushPendingDraft, invalidateUiCaches]
-  )
-
-  const handleToggleStarVersion = useCallback(
-    async (entry: VersionPanelEntry, starred: boolean) => {
-      if (!gameId || !activeAsset.id) return
-      try {
-        await trpcClient.ui.starVersion.mutate({
-          gameId,
+        }),
+      star: (entry, starred) =>
+        trpcClient.ui.starVersion.mutate({
+          gameId: gameId!,
           id: activeAsset.id,
           versionId: entry.id,
           starred,
-        })
-        await invalidateUiCaches(activeAsset.id)
-      } catch (err) {
-        toast.error('星标保护失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeAsset.id, invalidateUiCaches]
-  )
-
-  const handleDeleteVersion = useCallback(
-    async (entry: VersionPanelEntry) => {
-      if (!gameId || !activeAsset.id) return
-      try {
-        await trpcClient.ui.deleteVersion.mutate({
-          gameId,
+        }),
+      remove: (entry) =>
+        trpcClient.ui.deleteVersion.mutate({
+          gameId: gameId!,
           id: activeAsset.id,
           versionId: entry.id,
-        })
-        await invalidateUiCaches(activeAsset.id)
-      } catch (err) {
-        toast.error('删除版本失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [gameId, activeAsset.id, invalidateUiCaches]
-  )
+        }),
+      onAfterMutate: () => invalidateUiCaches(activeAsset.id),
+    })
 
   const handleHudBindingChange = useCallback(
     (next: UiHudThemeBinding) => {
@@ -1194,29 +1046,14 @@ export function UiWorkshop() {
   // `/g/:gameId/ui/new` spinner / error
   if (isNewRoute) {
     return (
-      <main
-        id="studio-main"
-        className="flex flex-1 items-center justify-center bg-[#0B0E14] p-8 text-xs text-slate-400"
-      >
-        {creatingNewError ? (
-          <div className="space-y-3 text-center">
-            <p className="text-rose-300">新建 UI 组件失败：{creatingNewError}</p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => navigate(`/g/${encodeURIComponent(gameId)}/ui`, { replace: true })}
-            >
-              返回 UI 工坊
-            </Button>
-          </div>
-        ) : (
-          <div className="inline-flex items-center gap-2">
-            <Loader2 className="size-4 animate-spin text-sky-400" aria-hidden="true" />
-            <span>正在新建 UI 组件…</span>
-          </div>
-        )}
-      </main>
+      <WorkshopNewAssetScreen
+        error={creatingNewError}
+        errorPrefix="新建 UI 组件失败"
+        loadingLabel="正在新建 UI 组件…"
+        backLabel="返回 UI 工坊"
+        spinnerClassName="text-sky-400"
+        onBack={() => navigate(`/g/${encodeURIComponent(gameId)}/ui`, { replace: true })}
+      />
     )
   }
 
@@ -1313,11 +1150,13 @@ export function UiWorkshop() {
         />
       }
       versionsContent={
-        <UiVersionsTab
+        <WorkshopVersionsTab
           entries={allVersions}
           activeBySlot={activeBySlot}
+          formatSlotLabel={formatUiSlotLabel}
           disabled={Boolean(jobsState.generateJob)}
           disabledReason="UI 生成任务运行中，完成后可切换版本"
+          emptyText="当前 UI 组件暂无历史版本。生成光栅 PNG、矢量分层 SVG 或上传自绘图后会自动保留独立版本（含 chromaSource 与 .svg）。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}
@@ -1332,20 +1171,10 @@ export function UiWorkshop() {
         />
       }
       footer={
-        <div className="flex items-center justify-between gap-2 text-[10px]">
-          <span className="truncate text-slate-400">
-            {saveStatus === 'saving'
-              ? '正在自动保存草稿…'
-              : saveStatus === 'dirty'
-                ? '草稿有未同步改动…'
-                : saveStatus === 'error'
-                  ? '草稿保存异常'
-                  : '草稿已同步本地'}
-          </span>
-          {serverView?.lastSyncedAt && (
-            <span className="shrink-0 font-mono text-emerald-300/85">已同步引擎</span>
-          )}
-        </div>
+        <WorkshopDraftSaveFooter
+          saveStatus={saveStatus}
+          lastSyncedAt={serverView?.lastSyncedAt}
+        />
       }
     />
   ) : undefined
@@ -1371,24 +1200,10 @@ export function UiWorkshop() {
     >
       {/* No API Key Banner */}
       {demoMode && (
-        <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-            <span>
-              当前未配置 Gemini API Key：可免费测试九宫格切线、多尺寸 Retina 拉伸、深色 HUD
-              叠层与 Godot/Unity/CSS 导出；配置 Key 后可生成新 UI 组件。
-            </span>
-          </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={openSettings}
-            className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
-          >
-            配置 API Key
-          </Button>
-        </div>
+        <WorkshopNoKeyBanner
+          message="当前未配置 Gemini API Key：可免费测试九宫格切线、多尺寸 Retina 拉伸、深色 HUD 叠层与 Godot/Unity/CSS 导出；配置 Key 后可生成新 UI 组件。"
+          onOpenSettings={openSettings}
+        />
       )}
 
       {/* Center Content: Empty State vs Loading vs Active Step */}

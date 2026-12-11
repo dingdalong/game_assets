@@ -159,7 +159,9 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
         allowGlobalLut: true,
       },
     })
-    styleStore.saveStyleBenchmarkImage(styleA.id, 'neutral_char', TINY_PNG_DATA_URL, {
+    styleStore.saveBenchmarkVersion(styleA.id, {
+      slot: 'neutral_char',
+      pngBuffer: Buffer.from(TINY_PNG_B64, 'base64'),
       labelZh: '中立标杆角色',
       prompt: 'neutral traveler',
     })
@@ -486,18 +488,18 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
     stores1.characters.saveMasterVersion(char1.id, {
       pngBuffer: Buffer.from(TINY_PNG_B64, 'base64'),
     })
-    const scene1 = stores1.scenes.createScene({
+    const scene1 = stores1.scenes.create({
       name: '晨雾庭院',
       stylePackId: hdStyle.id,
     })
-    stores1.props.createProp({
+    stores1.props.create({
       name: '生命药剂',
       category: 'inventory_icon',
       prompt: 'red potion',
       stylePackId: hdStyle.id,
       imageDataUrl: TINY_PNG_DATA_URL,
     })
-    stores1.ui.createUiAsset({
+    stores1.ui.create({
       name: '对话窗',
       category: 'panel',
       prompt: 'panel',
@@ -509,11 +511,11 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
     const chars1 = stores1.characters.list()
     expect(chars1).toHaveLength(1)
     expect(chars1[0].masterUrl).toContain(`gameId=${encodeURIComponent(game1.id)}`)
-    expect(stores1.scenes.loadScene(scene1.id)?.id).toBe(scene1.id)
+    expect(stores1.scenes.getView(scene1.id)?.id).toBe(scene1.id)
     expect(stores2.characters.list()).toHaveLength(0)
-    expect(stores2.scenes.listScenes()).toHaveLength(0)
-    expect(stores2.props.listProps()).toHaveLength(0)
-    expect(stores2.ui.listUiAssets()).toHaveLength(0)
+    expect(stores2.scenes.list()).toHaveLength(0)
+    expect(stores2.props.list()).toHaveLength(0)
+    expect(stores2.ui.list()).toHaveLength(0)
 
     const summaries = gameStore.listGameProjects()
     const sum1 = summaries.find((s) => s.id === game1.id)!

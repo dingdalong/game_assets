@@ -9,13 +9,10 @@
  * resume and remote `interactions.cancel`, and never writes output after cancellation.
  */
 
-import fs from 'node:fs'
-import path from 'node:path'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, UI_STEPS } from '../../../shared/pipelines.js'
 import {
-  normalizeStyleCapabilities,
   stylePackToLegacyCharacterStyle,
   UI_CATEGORY_META,
   type GameProject,
@@ -27,40 +24,32 @@ import {
   type UiOutputMode,
 } from '../../../shared/types.js'
 import { resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  imageSizeSchema,
+  modelSettingsOverrideSchema,
+  optionalIdSchema,
+  optionalUploadIdSchema,
+  optionalVersionIdSchema,
+  uiAspectRatioSchema,
+  uiCategorySchema,
+  uiOutputModeSchema,
+} from '../../schemas/common.js'
 import type { StylePackGenerationContext } from '../../services/spriteGenerator.js'
 import {
   auditUiAssetReadability,
   generateUiAsset,
 } from '../../services/uiDirector.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-} from '../../storage/gameProjectStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import type { UiAspectRatio, UiStore } from '../../storage/uiStore.js'
 import { createAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
-
-const uiCategorySchema = z.enum(['panel', 'button', 'bar_frame', 'slot_frame'])
-const uiOutputModeSchema = z.enum(['png_rgba', 'svg_layering'])
-const uiAspectRatioSchema = z.enum(['1:1', '4:3', '16:9', '4:1'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
-
-const optionalIdSchema = z.string().trim().min(1).max(64).nullable().optional()
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
+import {
+  assertUploadExists,
+  consumeUploadBuffer,
+  isResumedInteraction,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
 export interface ResolvedUiJobGameContext {
   gameId: string
@@ -88,67 +77,54 @@ const DEFAULT_SERVICES: UiJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedUiJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl = readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-  const stores = getGameScopedStores(game.id)
+  const base = resolveBaseGameJobContext(gameId)
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    uiStore: stores.ui,
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    uiStore: base.stores.ui,
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('UI 资产任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
-
-function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, 'UI 资产任务')
 
 function consumeUploadIntoBuffer(
   scope: JobScope,
   uploadId: string,
   uploadOptions?: UploadStorageOptions
 ): { buffer: Buffer; filename: string } {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buffer = fs.readFileSync(filePath)
-  const ext = path.extname(filePath).toLowerCase() || '.png'
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  return { buffer, filename: `reference${ext}` }
+  const consumed = consumeUploadBuffer(scope, uploadId, uploadOptions)
+  return { buffer: consumed.buffer, filename: `reference${consumed.extension}` }
 }
 
 // ============================================================================
 // Factory for UI Job Kinds
 // ============================================================================
+
+export const uiGenerateInputSchema = z.object({
+  uiId: optionalIdSchema,
+  name: z.string().trim().max(120).optional(),
+  category: uiCategorySchema.optional(),
+  outputMode: uiOutputModeSchema.optional(),
+  aspectRatio: uiAspectRatioSchema.optional(),
+  prompt: z.string().max(2000).optional(),
+  paletteNote: z.string().max(500).optional(),
+  suiteRefAssetId: optionalIdSchema,
+  suiteRefVersionId: optionalVersionIdSchema,
+  referenceUploadId: optionalUploadIdSchema,
+  referenceVersionId: optionalVersionIdSchema,
+  applySuggestedMargins: z.boolean().optional(),
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const uiAuditInputSchema = z.object({
+  uiId: z.string().trim().min(1, '缺少 UI 资产 ID。').max(64),
+  baseVersionId: optionalVersionIdSchema,
+  models: modelSettingsOverrideSchema,
+})
 
 export function createUiJobKinds(deps: UiJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
@@ -158,23 +134,6 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. ui.generate (`ui:<id>`)
   // --------------------------------------------------------------------------
-  const generateInputSchema = z.object({
-    uiId: optionalIdSchema,
-    name: z.string().trim().max(120).optional(),
-    category: uiCategorySchema.optional(),
-    outputMode: uiOutputModeSchema.optional(),
-    aspectRatio: uiAspectRatioSchema.optional(),
-    prompt: z.string().max(2000).optional(),
-    paletteNote: z.string().max(500).optional(),
-    suiteRefAssetId: optionalIdSchema,
-    suiteRefVersionId: optionalVersionIdSchema,
-    referenceUploadId: optionalUploadIdSchema,
-    referenceVersionId: optionalVersionIdSchema,
-    applySuggestedMargins: z.boolean().optional(),
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   type GeneratePrepared = {
     uiId: string
     name: string
@@ -192,10 +151,10 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const generateJob = defineJobKind<z.infer<typeof generateInputSchema>, GeneratePrepared>({
+  const generateJob = defineJobKind<z.infer<typeof uiGenerateInputSchema>, GeneratePrepared>({
     kind: 'ui.generate',
     step: 'create',
-    input: generateInputSchema,
+    input: uiGenerateInputSchema,
     locks: (input) => [`ui:${input.uiId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -244,12 +203,7 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
         suiteRefName = refAsset.name
       }
 
-      if (input.referenceUploadId) {
-        const refPath = resolveUploadFilePath(scope, input.referenceUploadId, uploadOptions)
-        if (!fs.existsSync(refPath)) {
-          throw new Error(`上传文件 "${input.referenceUploadId}" 不存在或已过期，请重新上传。`)
-        }
-      }
+      assertUploadExists(scope, input.referenceUploadId, uploadOptions)
 
       const previewProgress = existing?.progress ?? {
         hasAssets: false,
@@ -431,12 +385,6 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. ui.audit (`ui:<id>/audit`)
   // --------------------------------------------------------------------------
-  const auditInputSchema = z.object({
-    uiId: z.string().trim().min(1, '缺少 UI 资产 ID。').max(64),
-    baseVersionId: optionalVersionIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-
   type AuditPrepared = {
     uiId: string
     name: string
@@ -445,10 +393,10 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const auditJob = defineJobKind<z.infer<typeof auditInputSchema>, AuditPrepared>({
+  const auditJob = defineJobKind<z.infer<typeof uiAuditInputSchema>, AuditPrepared>({
     kind: 'ui.audit',
     step: 'preview',
-    input: auditInputSchema,
+    input: uiAuditInputSchema,
     locks: (input) => [`ui:${input.uiId}/audit`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)

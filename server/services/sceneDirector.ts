@@ -45,6 +45,7 @@ import {
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  getInteractionId,
   parseDataUrl,
   toDataUrl,
   toUserInput,
@@ -77,11 +78,6 @@ export type SceneDecomposeStage =
   | 'semantic_gate'
   | 'optical_anchor'
   | 'audit'
-
-function getInteractionId(interaction: unknown): string {
-  const id = (interaction as { id?: unknown } | null)?.id
-  return typeof id === 'string' ? id : ''
-}
 
 function buildFreeSceneStyleBlock(
   style: PixelArtStyle,

@@ -1,0 +1,82 @@
+/**
+ * Shared Zod validation schemas reused across `server/jobs/kinds/*` and `server/trpc/routers/*`.
+ * Single source of truth for common IDs, upload/version refs, model overrides, and workshop enums.
+ */
+
+import { z } from 'zod'
+
+export const imageSizeSchema = z.enum(['1K', '2K', '4K'])
+
+export const modelSettingsOverrideSchema = z
+  .object({
+    textModel: z.string().min(1).optional(),
+    imageModel: z.string().min(1).optional(),
+    videoModel: z.string().min(1).optional(),
+    imageSize: imageSizeSchema.optional(),
+    batchImageSize: imageSizeSchema.optional(),
+  })
+  .optional()
+
+export type ModelSettingsOverrideInput = z.infer<typeof modelSettingsOverrideSchema>
+
+export const idSchema = (label = '资产 ID', maxLen = 64) =>
+  z.string().trim().min(1, `缺少${label}。`).max(maxLen)
+
+export const optionalIdSchema = z.string().trim().min(1).max(64).nullable().optional()
+export const uploadIdSchema = z.string().trim().min(1, '缺少上传文件 ID。').max(128)
+export const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
+export const versionIdSchema = z.string().trim().min(1, '缺少版本 ID。').max(128)
+export const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
+
+export const direction8Schema = z.enum(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
+export const chromaHexSchema = z.enum(['#FF00FF', '#00FF00', '#00FFFF'])
+export const perspectiveModeSchema = z.enum(['topdown_34', 'side_2d', 'isometric'])
+
+export const jobScopeSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('game'),
+    gameId: z.string().trim().min(1, '缺少 gameId。').max(64),
+  }),
+  z.object({
+    kind: z.literal('styles'),
+  }),
+])
+
+export const bundleWorkshopKindSchema = z.enum(['character', 'modular', 'scene', 'prop', 'ui'])
+export const assetRefSchema = z.object({
+  kind: bundleWorkshopKindSchema,
+  id: z.string().trim().min(1, '缺少资产 ID。').max(64),
+  slot: z.string().trim().min(1).max(96).optional(),
+})
+export const upscaleTargetSchema = z.enum(['2K', '4K', '8K', 'pixel_2x', 'pixel_4x'])
+
+export const modularBodyTypeSchema = z.enum([
+  'female_standard',
+  'male_standard',
+  'heavy_warrior',
+  'agile_youth',
+])
+export const modularPartSlotSchema = z.enum(['outfit', 'weapon_main', 'head', 'back_or_offhand'])
+export const modularComposeModeSchema = z.enum(['full_dress', 'swap_slot'])
+export const scaleClassSchema = z.enum(['tiny', 'small', 'standard', 'tall', 'boss'])
+
+export const sceneAspectRatioSchema = z.enum(['16:9', '1:1'])
+export const sceneAutoTileModeSchema = z.enum(['island_3x3', 'platform_3tile'])
+export const tileRollAxisSchema = z.enum(['both', 'x', 'y'])
+export const relightMoodInputSchema = z.enum(['pbr', 'off', 'golden', 'candle', 'moon'])
+
+export const propCategorySchema = z.enum(['world_prop', 'inventory_icon', 'skill_icon', 'vfx_sheet'])
+export const skillFramingSchema = z.enum(['full_bleed', 'transparent_emblem'])
+export const propRaritySchema = z.enum(['none', 'common', 'rare', 'epic', 'legendary'])
+
+export const uiCategorySchema = z.enum(['panel', 'button', 'bar_frame', 'slot_frame'])
+export const uiOutputModeSchema = z.enum(['png_rgba', 'svg_layering'])
+export const uiAspectRatioSchema = z.enum(['1:1', '4:3', '16:9', '4:1'])
+
+export const benchmarkSlotSchema = z.enum([
+  'neutral_char',
+  'contrast_char',
+  'scene_tile',
+  'prop_item',
+  'ui_frame',
+])

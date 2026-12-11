@@ -12,20 +12,18 @@
  *   and records real `estimatedCostUsd`.
  */
 
-import fs from 'node:fs'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
-import {
-  normalizeStyleCapabilities,
-  type AssetRef,
-  type AssetUpscaleTargetSize,
-  type BundleManifestEntry,
-  type BundleWorkshopKind,
-  type CrossAssetStyleAudit,
-  type GameProject,
-  type ModelSettings,
-  type StyleCapabilities,
-  type StylePack,
+import type {
+  AssetRef,
+  AssetUpscaleTargetSize,
+  BundleManifestEntry,
+  BundleWorkshopKind,
+  CrossAssetStyleAudit,
+  GameProject,
+  ModelSettings,
+  StyleCapabilities,
+  StylePack,
 } from '../../../shared/types.js'
 import {
   commitUpscaledVersion,
@@ -38,7 +36,13 @@ import {
   type AssetScopeContext,
 } from '../../assets/registry.js'
 import { resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  assetRefSchema,
+  bundleWorkshopKindSchema,
+  modelSettingsOverrideSchema,
+  upscaleTargetSchema,
+} from '../../schemas/common.js'
 import {
   assertUpscaleResolutionAllowed,
   auditCrossAssetBundle,
@@ -48,33 +52,16 @@ import {
 import { toDataUrl } from '../../services/geminiClient.js'
 import type { StylePackGenerationContext } from '../../services/spriteGenerator.js'
 import { decodeDataUrl } from '../../storage/fsUtils.js'
-import {
-  findGamesReferencingStylePack,
-  loadGameProject,
-  updateGameProject,
-} from '../../storage/gameProjectStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
+import { updateGameProject } from '../../storage/gameProjectStore.js'
 import { createAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
-
-const bundleWorkshopKindSchema = z.enum(['character', 'modular', 'scene', 'prop', 'ui'])
-const assetRefSchema = z.object({
-  kind: bundleWorkshopKindSchema,
-  id: z.string().trim().min(1, '缺少资产 ID。').max(64),
-  slot: z.string().trim().min(1).max(96).optional(),
-})
-const upscaleTargetSchema = z.enum(['2K', '4K', '8K', 'pixel_2x', 'pixel_4x'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
+import {
+  assertUploadExists,
+  consumeUploadBuffer as consumeUploadFile,
+  isResumedInteraction,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
 export interface ResolvedBundleJobGameContext {
   gameId: string
@@ -107,64 +94,27 @@ function defaultResolveGameContext(
   gameId: string,
   gamesRootDir?: string
 ): ResolvedBundleJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl = readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
+  const base = resolveBaseGameJobContext(gameId, { skipStores: true })
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    assetScope: createGameAssetScope(game.id, gamesRootDir),
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    assetScope: createGameAssetScope(base.game.id, gamesRootDir),
     updateLastBundleAudit: (audit) => {
-      updateGameProject(game.id, { lastBundleAudit: audit })
+      updateGameProject(base.game.id, { lastBundleAudit: audit })
     },
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('整包任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, '整包任务')
 
-function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
-}
-
-function consumeUploadBuffer(
+const consumeUploadBuffer = (
   scope: JobScope,
   uploadId: string,
   uploadOptions?: UploadStorageOptions
-): Buffer {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传拼图文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buffer = fs.readFileSync(filePath)
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup races
-  }
-  return buffer
-}
+): Buffer => consumeUploadFile(scope, uploadId, uploadOptions, '拼图').buffer
 
 function selectBalancedAuditSamples(
   items: readonly BundleManifestEntry[],
@@ -217,6 +167,20 @@ function selectBalancedAuditSamples(
 // Factory for Bundle Job Kinds
 // ============================================================================
 
+export const bundleUpscaleInputSchema = z.object({
+  ref: assetRefSchema,
+  targetResolution: upscaleTargetSchema,
+  sourceVersionId: z.string().trim().min(1).max(128).optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const bundleAuditInputSchema = z.object({
+  sheetUploadId: z.string().trim().min(1).max(128).nullable().optional(),
+  sampleRefs: z.array(assetRefSchema).max(15).optional(),
+  pinnedSheetVersionId: z.string().trim().min(1).max(128).nullable().optional(),
+  models: modelSettingsOverrideSchema,
+})
+
 export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
   const resolveGame =
     deps.resolveGameContext ??
@@ -260,13 +224,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
     return slot ? `${ref.kind}:${ref.id}/${slot}` : `${ref.kind}:${ref.id}`
   }
 
-  const upscaleInputSchema = z.object({
-    ref: assetRefSchema,
-    targetResolution: upscaleTargetSchema,
-    sourceVersionId: z.string().trim().min(1).max(128).optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   type UpscalePrepared = {
     ref: AssetRef & { slot: string }
     subKind?: string
@@ -278,10 +235,10 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const upscaleJob = defineJobKind<z.infer<typeof upscaleInputSchema>, UpscalePrepared>({
+  const upscaleJob = defineJobKind<z.infer<typeof bundleUpscaleInputSchema>, UpscalePrepared>({
     kind: 'bundle.upscale',
     step: 'audit',
-    input: upscaleInputSchema,
+    input: bundleUpscaleInputSchema,
     locks: (input) => [input.lockPath || buildUpscaleLockPath(input.ref, input.subKind)],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -408,13 +365,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. bundle.audit (`bundle:audit`)
   // --------------------------------------------------------------------------
-  const auditInputSchema = z.object({
-    sheetUploadId: z.string().trim().min(1).max(128).nullable().optional(),
-    sampleRefs: z.array(assetRefSchema).max(15).optional(),
-    pinnedSheetVersionId: z.string().trim().min(1).max(128).nullable().optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   type PinnedAuditSample = {
     ref: AssetRef & { slot: string }
     versionId: string | null
@@ -431,22 +381,17 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const auditJob = defineJobKind<z.infer<typeof auditInputSchema>, AuditPrepared>({
+  const auditJob = defineJobKind<z.infer<typeof bundleAuditInputSchema>, AuditPrepared>({
     kind: 'bundle.audit',
     step: 'audit',
-    input: auditInputSchema,
+    input: bundleAuditInputSchema,
     locks: () => ['bundle:audit'],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
 
       const sheetUploadId = input.sheetUploadId ?? null
-      if (sheetUploadId) {
-        const filePath = resolveUploadFilePath(scope, sheetUploadId, uploadOptions)
-        if (!fs.existsSync(filePath)) {
-          throw new Error(`未找到上传拼图文件 "${sheetUploadId}"，请重新上传。`)
-        }
-      }
+      assertUploadExists(scope, sheetUploadId, uploadOptions, '拼图')
 
       const initialPinnedSheetVersionId: string | null = input.pinnedSheetVersionId ?? null
       const manifest = listManifest(ctx.assetScope)

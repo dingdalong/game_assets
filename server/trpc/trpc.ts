@@ -1,10 +1,11 @@
-import { initTRPC } from '@trpc/server'
+import { initTRPC, TRPCError } from '@trpc/server'
 import type { CreateExpressContextOptions } from '@trpc/server/adapters/express'
 import type { Request, Response } from 'express'
 import { ZodError, z } from 'zod'
 import { redactSensitiveText } from '../config.js'
 import { formatGeminiError } from '../services/geminiClient.js'
 import { resolveGameContext, type ResolvedGameContext } from './gameContext.js'
+import { isMappedTrpcError, mapRouterError } from './routerHelpers.js'
 
 export interface TrpcContext {
   req?: Request
@@ -136,12 +137,37 @@ const loggingMiddleware = t.middleware(async ({ path, type, getRawInput, next })
   return result
 })
 
+const errorMappingMiddleware = t.middleware(async ({ next }) => {
+  const result = await next()
+  if (
+    !result.ok &&
+    result.error.code === 'INTERNAL_SERVER_ERROR' &&
+    !isMappedTrpcError(result.error) &&
+    result.error.cause &&
+    !(result.error.cause instanceof TRPCError) &&
+    !(result.error.cause instanceof ZodError)
+  ) {
+    mapRouterError(result.error.cause)
+  }
+  return result
+})
+
 export const router = t.router
 export const createCallerFactory = t.createCallerFactory
-export const publicProcedure = t.procedure.use(loggingMiddleware)
+export const publicProcedure = t.procedure.use(loggingMiddleware).use(errorMappingMiddleware)
 
-const gameIdInputSchema = z.object({
+export const gameIdInputSchema = z.object({
   gameId: z.string().trim().min(1, '请先创建或选择一个游戏项目（缺少 gameId）。'),
+})
+
+export const gameContextMiddleware = t.middleware(async ({ ctx, input, next }) => {
+  const { gameId } = input as { gameId: string }
+  const resolved = resolveGameContext(gameId)
+  const nextCtx: GameTrpcContext = {
+    ...ctx,
+    ...resolved,
+  }
+  return next({ ctx: nextCtx })
 })
 
 /**
@@ -149,13 +175,4 @@ const gameIdInputSchema = z.object({
  * Validates and sanitizes `gameId`, resolves the game record, its locked StylePack
  * (with inheritance applied), normalized `StyleCapabilities`, and isolated per-game stores.
  */
-export const gameProcedure = publicProcedure
-  .input(gameIdInputSchema)
-  .use(async ({ ctx, input, next }) => {
-    const resolved = resolveGameContext(input.gameId)
-    const nextCtx: GameTrpcContext = {
-      ...ctx,
-      ...resolved,
-    }
-    return next({ ctx: nextCtx })
-  })
+export const gameProcedure = publicProcedure.input(gameIdInputSchema).use(gameContextMiddleware)

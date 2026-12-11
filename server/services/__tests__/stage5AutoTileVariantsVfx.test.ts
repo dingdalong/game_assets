@@ -259,15 +259,15 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
 
   it('persists scene auto-tile and aligns 6 soft-alpha VFX frames while preserving semi-transparent halos', () => {
     const sceneStore = createSceneStore(makeTempDir('pf-stage5-scene-'))
-    const scene = sceneStore.createScene({ name: '岛屿测试' })
+    const scene = sceneStore.create({ name: '岛屿测试' })
     const tilePng = makePng(96, 96, () => [80, 170, 90, 255])
-    const withAuto = sceneStore.saveSceneAutoTile(scene.id, {
+    const withAuto = sceneStore.saveAutoTileVersion(scene.id, {
       mode: 'island_3x3',
       prompt: 'grass island',
       cols: 3,
       rows: 3,
       imageDataUrl: `data:image/png;base64,${tilePng.toString('base64')}`,
-    })
+    }).view
     expect(withAuto.autoTile?.mode).toBe('island_3x3')
     expect(withAuto.autoTile?.cols).toBe(3)
     expect(withAuto.autoTile?.rows).toBe(3)
@@ -310,7 +310,7 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
     expect(softAlphaCount).toBeGreaterThan(200)
 
     const pStore = createPropStore(makeTempDir('pf-stage5-prop-'))
-    const createdVfx = pStore.createProp({
+    const createdVfx = pStore.create({
       name: '火球爆裂',
       category: 'vfx_sheet',
       sheetCols: 6,

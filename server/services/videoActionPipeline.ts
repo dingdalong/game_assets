@@ -45,6 +45,7 @@ import { isAbortError } from '../jobs/jobContext.js'
 import { invalidateCachedGeminiFile, uploadCachedVideoForGemini } from './geminiFiles.js'
 import { getMotionEntry } from './motionLibrary.js'
 import { ensureMotionTemplateMp4 } from './motionTemplates.js'
+import { decodePngDataUrl } from './sceneLayerMetrics.js'
 import { getChromaRgb } from './templateRenderer.js'
 
 export interface CycleExtractionMeta {
@@ -60,11 +61,6 @@ export interface CycleExtractionMeta {
 export interface OmniActionStripResult extends ActionStripResult {
   videoDataUrl: string
   cycleMeta: CycleExtractionMeta
-}
-
-function decodePngDataUrl(dataUrl: string): PNG {
-  const { data } = parseDataUrl(dataUrl)
-  return PNG.sync.read(Buffer.from(data, 'base64'))
 }
 
 /**

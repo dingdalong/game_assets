@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import {
   PROP_ICON_CATEGORY_META,
   type ModularEquipmentPart,
@@ -345,58 +344,20 @@ animations = [{
 // Browser Download, Base64 Fetch & Export Packing Helpers
 // ============================================================================
 
-export async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const resp = await fetch(dataUrl)
-  return resp.blob()
-}
+import {
+  dataUrlToBlob,
+  fetchUrlAsBase64,
+  packFilesToZipBlob,
+  triggerBlobDownload,
+  triggerUrlDownload,
+} from '@/lib/download'
 
-export async function fetchUrlAsBase64(url: string): Promise<string | null> {
-  try {
-    const resp = await fetch(url)
-    if (!resp.ok) return null
-    const blob = await resp.blob()
-    const buf = await blob.arrayBuffer()
-    const bytes = new Uint8Array(buf)
-    let bin = ''
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-    }
-    return btoa(bin)
-  } catch {
-    return null
-  }
-}
-
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
-}
-
-export function triggerUrlDownload(url: string, filename: string): void {
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-}
-
-export async function packFilesToZipBlob(files: readonly SyncExportFilePayload[]): Promise<Blob> {
-  const zip = new JSZip()
-  for (const f of files) {
-    if (f.encoding === 'base64') {
-      zip.file(f.relativePath, f.content, { base64: true })
-    } else {
-      zip.file(f.relativePath, f.content)
-    }
-  }
-  return zip.generateAsync({ type: 'blob' })
+export {
+  dataUrlToBlob,
+  fetchUrlAsBase64,
+  packFilesToZipBlob,
+  triggerBlobDownload,
+  triggerUrlDownload,
 }
 
 /**

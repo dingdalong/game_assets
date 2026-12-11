@@ -1922,8 +1922,10 @@ Frame Time: 0.1
 
       const tinyPng = new PNG({ width: 4, height: 4 })
       tinyPng.data.fill(200)
-      const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
-      const withBench = store.saveStyleBenchmarkImage(created.id, 'neutral_char', tinyDataUrl, {
+      const tinyBuf = PNG.sync.write(tinyPng)
+      const { view: withBench, version: benchVer } = store.saveBenchmarkVersion(created.id, {
+        slot: 'neutral_char',
+        pngBuffer: tinyBuf,
         labelZh: '中立标杆角色',
         prompt: 'neutral traveler',
       })
@@ -1937,8 +1939,7 @@ Frame Time: 0.1
       expect(store.listStylePacks()[0].status).toBe('locked')
 
       // Path traversal inside asset resolver is strictly neutralized
-      const escaped = store.resolveStyleAssetPath(created.id, '../../etc/passwd')
-      expect(escaped === null || escaped.startsWith(path.resolve(tmpDir, created.id))).toBe(true)
+      expect(() => store.resolveAssetFile(created.id, benchVer.id, '../../etc/passwd')).toThrow()
 
       expect(store.deleteStylePack(created.id)).toBe(true)
       expect(store.listStylePacks()).toHaveLength(0)
@@ -2047,23 +2048,23 @@ Frame Time: 0.1
       const store = createModularStore(tmpDir)
       const tinyPng = new PNG({ width: 4, height: 4 })
       tinyPng.data.fill(210)
-      const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
+      const tinyBuf = PNG.sync.write(tinyPng)
 
-      const body = store.saveBaseBody(
+      const body = store.createBaseBody(
         {
           name: '测试女素体',
           bodyType: 'female_standard',
           stylePackId: 'style_a',
           prompt: 'neutral base',
         },
-        tinyDataUrl
+        { pngBuffer: tinyBuf }
       )
       expect(body.imageUrl).toContain(`/api/assets/modular/${body.id}/v/`)
       expect(store.listBaseBodies('style_a')).toHaveLength(1)
       expect(store.listBaseBodies('style_b')).toHaveLength(0)
       expect(store.readBaseBodyDataUrl(body.id)).toMatch(/^data:image\/png;base64,/)
 
-      const part = store.saveEquipmentPart(
+      const part = store.createEquipmentPart(
         {
           name: '测试蓝晶枪',
           slot: 'weapon_main',
@@ -2071,7 +2072,7 @@ Frame Time: 0.1
           prompt: 'crystal lance',
           extractedFromProjectId: 'valkyrie_paladin',
         },
-        tinyDataUrl
+        { pngBuffer: tinyBuf }
       )
       expect(part.imageUrl).toContain(`/api/assets/modular/${part.id}/v/`)
       expect(store.listEquipmentParts({ stylePackId: 'style_a', slot: 'weapon_main' })).toHaveLength(1)
@@ -2169,18 +2170,24 @@ Frame Time: 0.1
       tinyPng.data.fill(180)
       const tinyDataUrl = `data:image/png;base64,${PNG.sync.write(tinyPng).toString('base64')}`
 
-      const created = store.createScene({ name: '古林遗迹', aspectRatio: '16:9', stylePackId: 'style_a' })
-      const withMaster = store.saveSceneMaster(created.id, tinyDataUrl, { masterPrompt: 'forest' })
+      const created = store.create({ name: '古林遗迹', aspectRatio: '16:9', stylePackId: 'style_a' })
+      const withMaster = store.saveMasterVersion(created.id, {
+        imageDataUrl: tinyDataUrl,
+        masterPrompt: 'forest',
+      }).view
       expect(withMaster.masterUrl).toMatch(
         new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
       )
 
-      const withTile = store.saveSceneTile(created.id, tinyDataUrl, { tilePrompt: 'moss stone' })
+      const withTile = store.saveTileVersion(created.id, {
+        imageDataUrl: tinyDataUrl,
+        tilePrompt: 'moss stone',
+      }).view
       expect(withTile.tileUrl).toMatch(
         new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
       )
 
-      const withLayers = store.saveSceneLayers(created.id, [
+      const withLayers = store.saveLayersBatch(created.id, [
         {
           label: '底层地面',
           role: 'ground_base',
@@ -2199,31 +2206,31 @@ Frame Time: 0.1
           inFrontOfCharacter: true,
           imageDataUrl: tinyDataUrl,
         },
-      ])
+      ]).view
       expect(withLayers.layers).toHaveLength(2)
       expect(withLayers.layers[1].imageUrl).toMatch(
         new RegExp(`/api/assets/scene/${created.id}/v/[^/]+/image\\.png`)
       )
 
-      const withProp = store.saveSceneProp(created.id, {
+      const withProp = store.saveExtractedObject(created.id, {
         name: '古石柱',
         prompt: 'weathered stone pillar',
         imageDataUrl: tinyDataUrl,
-      })
+      }).view
       expect(withProp.props).toHaveLength(1)
-      expect(store.listScenes()[0].layerCount).toBe(2)
-      expect(store.listScenes()[0].propCount).toBe(1)
+      expect(store.list()[0].layerCount).toBe(2)
+      expect(store.list()[0].propCount).toBe(1)
 
       // Path traversal blocked
       expect(() =>
         store.resolveAssetFile(created.id, withMaster.activeMasterVersionId!, '../../etc/passwd')
       ).toThrow(/越界/)
 
-      const afterPropDel = store.deleteSceneProp(created.id, withProp.props[0].id)
+      const afterPropDel = store.deleteExtractedObject(created.id, withProp.props[0].id)
       expect(afterPropDel.props).toHaveLength(0)
 
       expect(store.deleteScene(created.id)).toBe(true)
-      expect(store.listScenes()).toHaveLength(0)
+      expect(store.list()).toHaveLength(0)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -2406,7 +2413,7 @@ Frame Time: 0.1
 
       expect(sanitizePropId('../evil/Chest!!')).toBe('evil_chest')
 
-      const created = store.createProp({
+      const created = store.create({
         name: '符文秘银宝箱',
         category: 'world_prop',
         rarityHint: 'epic',
@@ -2416,9 +2423,7 @@ Frame Time: 0.1
       })
       expect(created.imageUrl).toContain(`/api/assets/prop/${created.id}/v/`)
       expect(created.imageUrl).toContain('/image.png')
-      expect(store.listProps()).toHaveLength(1)
-      expect(store.resolveAssetPath(created.id, '../secret.json')).toBeNull()
-      expect(store.resolveAssetPath(created.id, 'base.png')).not.toBeNull()
+      expect(store.list()).toHaveLength(1)
       expect(() =>
         store.resolveAssetFile(created.id, created.activeBaseVersionId!, '../secret.json')
       ).toThrow()
@@ -2426,15 +2431,15 @@ Frame Time: 0.1
         store.resolveAssetFile(created.id, created.activeBaseVersionId!, 'image.png')
       ).not.toBeNull()
 
-      const withVar = store.addVariant(created.id, {
+      const withVar = store.saveVariantVersion(created.id, {
         label: '打开态',
         prompt: '盖子打开散发金光',
         imageDataUrl: dummyUrl,
-      })
+      }).view
       expect(withVar.variants).toHaveLength(1)
       expect(withVar.variants[0].imageUrl).toContain(`/api/assets/prop/${created.id}/v/`)
 
-      const renamed = store.updateProp(created.id, { name: '秘银宝藏箱', rarityHint: 'legendary' })
+      const renamed = store.update(created.id, { name: '秘银宝藏箱', rarityHint: 'legendary' })
       expect(renamed.name).toBe('秘银宝藏箱')
       expect(renamed.rarityHint).toBe('legendary')
 
@@ -2442,7 +2447,7 @@ Frame Time: 0.1
       expect(afterDelVar.variants).toHaveLength(0)
 
       store.deleteProp(created.id)
-      expect(store.listProps()).toHaveLength(0)
+      expect(store.list()).toHaveLength(0)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -2550,7 +2555,7 @@ Frame Time: 0.1
         bottom: 0.2,
       })
 
-      const created = store.createUiAsset({
+      const created = store.create({
         name: '圣殿对话框',
         category: 'panel',
         outputMode: 'svg_layering',
@@ -2575,13 +2580,13 @@ Frame Time: 0.1
         store.resolveAssetFile(created.id, created.activeVersionId!, 'vector.svg')
       ).not.toBeNull()
 
-      const updated = store.updateUiAsset(created.id, {
+      const updated = store.update(created.id, {
         sliceMargins: { left: 0.18, right: 0.18, top: 0.22, bottom: 0.22 },
       })
       expect(updated.sliceMargins.left).toBe(0.18)
 
       store.deleteUiAsset(created.id)
-      expect(store.listUiAssets()).toHaveLength(0)
+      expect(store.list()).toHaveLength(0)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -2849,7 +2854,9 @@ Frame Time: 0.1
         recommendedChromaHex: '#00FF00',
         negativeConstraints: 'blur',
       }
-      const savedComp = modStore.saveComposite(
+      const v1Buf = Buffer.from(v1Png.split(',')[1], 'base64')
+      const v2Buf = Buffer.from(v2Png.split(',')[1], 'base64')
+      const savedComp = modStore.createComposite(
         {
           name: '翡翠游侠·初版融合',
           mode: 'full_dress',
@@ -2871,7 +2878,7 @@ Frame Time: 0.1
             suggestions: [],
           },
         },
-        v1Png
+        { pngBuffer: v1Buf }
       )
       expect(modStore.listComposites('style_a')).toHaveLength(1)
       expect(modStore.listComposites('style_b')).toHaveLength(0)
@@ -2883,7 +2890,7 @@ Frame Time: 0.1
       expect(renamedComp.name).toBe('翡翠游侠·定稿')
       expect(renamedComp.linkedProjectId).toBe('proj_ranger')
 
-      modStore.replaceCompositeImage(savedComp.id, v2Png, '超分前版本')
+      modStore.saveAssetImageVersion(savedComp.id, { pngBuffer: v2Buf, label: '超分前版本' }, 'composite')
       const compVStore = modStore.getVersionStore(savedComp.id, 'composite')!
       const compVersions = compVStore.list('image')
       expect(compVersions).toHaveLength(2)
@@ -2898,23 +2905,23 @@ Frame Time: 0.1
 
       // 3. Scene store versions + scene prop rename/replace/rollback
       const scStore = createSceneStore(path.join(tmpRoot, 'scenes'))
-      const sc = scStore.createScene({ name: '遗迹测试', stylePackId: 'style_a' })
-      scStore.saveSceneMaster(sc.id, v1Png)
-      scStore.saveSceneMaster(sc.id, v2Png)
+      const sc = scStore.create({ name: '遗迹测试', stylePackId: 'style_a' })
+      const scMasterV1 = scStore.saveMasterVersion(sc.id, { imageDataUrl: v1Png }).version
+      scStore.saveMasterVersion(sc.id, { imageDataUrl: v2Png })
       expect(scStore.countSlotVersions(sc.id, 'master')).toBe(2)
-      const scRestored = scStore.restorePreviousSlotVersion(sc.id, 'master')
+      const scRestored = scStore.activateVersion(sc.id, scMasterV1.id)
       expect(scRestored).not.toBeNull()
       expect(scStore.readActiveFileDataUrl(sc.id, 'master')).toBe(v1Png)
 
-      const withProp = scStore.saveSceneProp(sc.id, {
+      const withProp = scStore.saveExtractedObject(sc.id, {
         name: '旧石柱',
         prompt: 'stone pillar',
         imageDataUrl: v1Png,
-      })
+      }).view
       const propId = withProp.props[0].id
-      const renamedSc = scStore.renameSceneProp(sc.id, propId, '青苔石柱')
+      const renamedSc = scStore.updateExtractedObject(sc.id, propId, { name: '青苔石柱' })
       expect(renamedSc.props[0].name).toBe('青苔石柱')
-      scStore.replaceScenePropImage(sc.id, propId, v2Png)
+      scStore.replaceExtractedObjectImage(sc.id, propId, { imageDataUrl: v2Png })
       expect(scStore.countSlotVersions(sc.id, `object:${propId}`)).toBe(2)
 
       // 4. Character store: lastQaReport + bundle audit sheet PNG
@@ -3219,16 +3226,17 @@ Frame Time: 0.1
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-ruler-'))
     try {
       const mStore = createModularStore(path.join(tmpRoot, 'modular'))
-      const tinyPngUrl = `data:image/png;base64,${PNG.sync.write(new PNG({ width: 8, height: 8 })).toString('base64')}`
-      const heavyBody = mStore.saveBaseBody(
+      const tinyPngBuf = PNG.sync.write(new PNG({ width: 8, height: 8 }))
+      const tinyPngUrl = `data:image/png;base64,${tinyPngBuf.toString('base64')}`
+      const heavyBody = mStore.createBaseBody(
         { name: '重装体模', bodyType: 'heavy_warrior', prompt: 'heavy armor base' },
-        tinyPngUrl
+        { pngBuffer: tinyPngBuf }
       )
       expect(heavyBody.scaleClass).toBe(defaultScaleClassForBodyType('heavy_warrior').scaleClass)
       expect(heavyBody.heightScale).toBeCloseTo(1.15, 2)
 
       const sStore = createSceneStore(path.join(tmpRoot, 'scenes'))
-      const sc = sStore.createScene({
+      const sc = sStore.create({
         name: '王城广场',
         sceneHeightHeroes: 5.0,
         tileSpanUnits: 6,
@@ -3244,7 +3252,7 @@ Frame Time: 0.1
       expect(scenePrompt).toContain('20% of the vertical frame height')
 
       const prStore = createPropStore(path.join(tmpRoot, 'props'))
-      const chest = prStore.createProp({
+      const chest = prStore.create({
         name: '黄金宝箱',
         category: 'world_prop',
         worldHeightRatio: 0.55,
@@ -3252,7 +3260,7 @@ Frame Time: 0.1
         imageDataUrl: tinyPngUrl,
       })
       expect(chest.worldHeightRatio).toBe(0.55)
-      const updatedChest = prStore.updateProp(chest.id, { worldHeightRatio: 0.72 })
+      const updatedChest = prStore.update(chest.id, { worldHeightRatio: 0.72 })
       expect(updatedChest.worldHeightRatio).toBe(0.72)
       const propPrompt = buildWorldPropPrompt({
         prompt: 'Ornate wooden chest',

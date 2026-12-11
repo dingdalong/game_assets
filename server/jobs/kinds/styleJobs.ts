@@ -22,8 +22,15 @@ import type {
   StylePackRefInfo,
 } from '../../../shared/types.js'
 import { resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
-import { formatGeminiError, parseDataUrl, toDataUrl } from '../../services/geminiClient.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  benchmarkSlotSchema,
+  idSchema,
+  modelSettingsOverrideSchema,
+  optionalUploadIdSchema,
+  uploadIdSchema,
+} from '../../schemas/common.js'
+import { formatGeminiError, toDataUrl } from '../../services/geminiClient.js'
 import {
   auditStyleBenchmarks,
   DEFAULT_BENCHMARK_PROMPTS,
@@ -31,7 +38,7 @@ import {
   generateSingleBenchmarkImage,
   refineStyleBibleWithInstruction,
 } from '../../services/styleDirector.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
+import { decodeDataUrl as dataUrlToBuffer, sanitizeId } from '../../storage/fsUtils.js'
 import {
   findGamesReferencingStylePack,
   getGameScopedStores,
@@ -46,28 +53,13 @@ import {
 } from '../../storage/stylePackStore.js'
 import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
+import {
+  assertUploadExists,
+  isResumedInteraction,
+  readUploadFileDetails as readStyleUploadBuffer,
+} from '../jobHelpers.js'
 
-const stylePackIdSchema = z.string().trim().min(1, '缺少风格包 ID。').max(64)
-const uploadIdSchema = z.string().trim().min(1, '缺少上传文件 ID。').max(128)
-const optionalUploadIdSchema = uploadIdSchema.nullable().optional()
-
-const benchmarkSlotSchema = z.enum([
-  'neutral_char',
-  'contrast_char',
-  'scene_tile',
-  'prop_item',
-  'ui_frame',
-])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: z.enum(['1K', '2K', '4K']).optional(),
-    batchImageSize: z.enum(['1K', '2K', '4K']).optional(),
-  })
-  .optional()
+const stylePackIdSchema = idSchema('风格包 ID')
 
 export interface StyleJobServices {
   extractStyleFromReferences: typeof extractStyleFromReferences
@@ -103,43 +95,6 @@ function requireStylesScope(scope: JobScope): void {
   if (scope.kind !== 'styles') {
     throw new Error('风格实验室任务必须在全局风格作用域（styles）内运行。')
   }
-}
-
-function inferImageMimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase()
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  return 'image/png'
-}
-
-function readStyleUploadBuffer(
-  scope: JobScope,
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): { buffer: Buffer; mimeType: string; extension: string; dataUrl: string } {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buffer = fs.readFileSync(filePath)
-  const mimeType = inferImageMimeFromPath(filePath)
-  const extension = path.extname(filePath).toLowerCase() || '.png'
-  return {
-    buffer,
-    mimeType,
-    extension,
-    dataUrl: toDataUrl(buffer.toString('base64'), mimeType),
-  }
-}
-
-function dataUrlToBuffer(dataUrl: string): Buffer {
-  const parsed = parseDataUrl(dataUrl)
-  return Buffer.from(parsed.data, 'base64')
-}
-
-function isResumedInteraction(prevId: string | undefined, returnedId: string | undefined): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
 }
 
 function orderBenchmarkSlots(slots: readonly StyleBenchmarkSlot[]): StyleBenchmarkSlot[] {
@@ -251,10 +206,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
 
       for (const uid of uploadIds) {
-        const filePath = resolveUploadFilePath(scope, uid, uploadOptions)
-        if (!fs.existsSync(filePath)) {
-          throw new Error(`未找到上传文件 "${uid}"，请重新上传后再试。`)
-        }
+        assertUploadExists(scope, uid, uploadOptions)
       }
 
       if (referenceIds.length > 0) {
@@ -499,12 +451,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
       assertStepReady(STYLE_STEPS, view.progress, 'benchmark')
 
-      if (input.sourceRefUploadId) {
-        const uploadPath = resolveUploadFilePath(scope, input.sourceRefUploadId, uploadOptions)
-        if (!fs.existsSync(uploadPath)) {
-          throw new Error(`未找到上传参考图 "${input.sourceRefUploadId}"，请重新上传后再试。`)
-        }
-      }
+      assertUploadExists(scope, input.sourceRefUploadId, uploadOptions, '参考图')
       if (input.sourceReferenceId) {
         if (!styleStore.readReferenceDataUrl(view.id, input.sourceReferenceId)) {
           throw new Error(`未找到参考图 "${input.sourceReferenceId}"。`)

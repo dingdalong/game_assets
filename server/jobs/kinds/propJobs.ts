@@ -10,12 +10,10 @@
  */
 
 import crypto from 'node:crypto'
-import fs from 'node:fs'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, PROP_STEPS } from '../../../shared/pipelines.js'
 import {
-  normalizeStyleCapabilities,
   stylePackToLegacyCharacterStyle,
   type GameProject,
   type GeminiImageSize,
@@ -27,8 +25,18 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
-import { parseDataUrl, toDataUrl } from '../../services/geminiClient.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  idSchema,
+  imageSizeSchema,
+  modelSettingsOverrideSchema,
+  optionalIdSchema,
+  optionalUploadIdSchema,
+  optionalVersionIdSchema,
+  propCategorySchema,
+  propRaritySchema,
+  skillFramingSchema,
+} from '../../schemas/common.js'
 import {
   auditPropIconReadability,
   editPropIconAsset,
@@ -36,11 +44,7 @@ import {
   generatePropStateVariant,
 } from '../../services/propDirector.js'
 import type { StylePackGenerationContext } from '../../services/spriteGenerator.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-} from '../../storage/gameProjectStore.js'
+import { decodeDataUrl as dataUrlToBuffer } from '../../storage/fsUtils.js'
 import type { ModularStore } from '../../storage/modularStore.js'
 import {
   PROP_BASE_SLOT,
@@ -51,29 +55,19 @@ import {
   type PropStore,
   type PropView,
 } from '../../storage/propStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
+import {
+  assertUploadExists,
+  isResumedInteraction,
+  readUploadAsDataUrl,
+  readVersionOrActiveImageDataUrl,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
-const propIdSchema = z.string().trim().min(1, '缺少道具 ID。').max(64)
-const optionalPropIdSchema = z.string().trim().min(1).max(64).nullable().optional()
-const optionalVariantIdSchema = z.string().trim().min(1).max(64).nullable().optional()
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-
-const propCategorySchema = z.enum(['world_prop', 'inventory_icon', 'skill_icon', 'vfx_sheet'])
-const skillFramingSchema = z.enum(['full_bleed', 'transparent_emblem'])
-const propRaritySchema = z.enum(['none', 'common', 'rare', 'epic', 'legendary'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
+const propIdSchema = idSchema('道具 ID')
+const optionalPropIdSchema = optionalIdSchema
+const optionalVariantIdSchema = optionalIdSchema
 
 export interface ResolvedPropJobGameContext {
   gameId: string
@@ -106,40 +100,19 @@ const DEFAULT_SERVICES: PropJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedPropJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl =
-    readStyleAnchorDataUrl(stylePack.id, 'prop_item') ??
-    readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-  const stores = getGameScopedStores(game.id)
+  const base = resolveBaseGameJobContext(gameId, { preferredAnchorSlot: 'prop_item' })
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    propStore: stores.props,
-    modularStore: stores.modular,
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    propStore: base.stores.props,
+    modularStore: base.stores.modular,
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('道具任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, '道具任务')
 
 function requirePropView(propStore: PropStore, propId: string): PropView {
   const view = propStore.getView(propId)
@@ -149,87 +122,61 @@ function requirePropView(propStore: PropStore, propId: string): PropView {
   return view
 }
 
-function dataUrlToBuffer(dataUrl: string): Buffer {
-  return Buffer.from(parseDataUrl(dataUrl).data, 'base64')
-}
-
-function inferImageMimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase()
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  return 'image/png'
-}
-
-function assertUploadExists(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions: UploadStorageOptions | undefined,
-  label: string
-): void {
-  if (!uploadId) return
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到${label}上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-}
-
-function readUploadAsDataUrl(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions?: UploadStorageOptions
-): string | null {
-  if (!uploadId) return null
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buf = fs.readFileSync(filePath)
-  return toDataUrl(buf.toString('base64'), inferImageMimeFromPath(filePath))
-}
-
 function readPropVersionImageDataUrl(
   propStore: PropStore,
   propId: string,
   versionId: string | null | undefined,
   targetSlot: PropSlot
 ): { dataUrl: string; buffer: Buffer; versionId: string } | null {
-  if (versionId) {
-    const vStore = propStore.getVersionStore(propId)
-    const entry = vStore?.get(versionId)
-    if (entry && entry.slot === targetSlot) {
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (rel) {
-        const read = propStore.resolveVersionFileBuffer(propId, entry.id, rel)
-        if (read) {
-          return {
-            versionId: entry.id,
-            buffer: read.buffer,
-            dataUrl: toDataUrl(read.buffer.toString('base64'), read.mimeType),
-          }
-        }
-      }
-    }
-  }
-  const active = propStore.readActiveFileBuffer(propId, targetSlot, 'image')
-  if (!active) return null
-  return {
-    versionId: active.versionId,
-    buffer: active.buffer,
-    dataUrl: toDataUrl(active.buffer.toString('base64'), active.mimeType),
-  }
-}
-
-function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
+  return readVersionOrActiveImageDataUrl(propStore, propId, versionId, targetSlot, {
+    requireMatchingSlot: true,
+  })
 }
 
 // ============================================================================
 // Factory for All 3 Prop Job Kinds
 // ============================================================================
+
+export const propGenerateInputSchema = z.object({
+  propId: optionalPropIdSchema,
+  mode: z.enum(['generate', 'edit']).optional(),
+  name: z.string().trim().max(120).optional(),
+  category: propCategorySchema.optional(),
+  framing: skillFramingSchema.optional(),
+  rarityHint: propRaritySchema.optional(),
+  worldHeightRatio: z.number().min(0.15).max(3.5).optional(),
+  frameCount: z.number().int().min(2).max(16).optional(),
+  fps: z.number().int().min(4).max(24).optional(),
+  prompt: z.string().max(2000).optional(),
+  editInstruction: z.string().max(1500).optional(),
+  paletteNote: z.string().max(500).optional(),
+  seriesRefPropId: optionalPropIdSchema,
+  seriesRefPartId: optionalPropIdSchema,
+  referenceUploadId: optionalUploadIdSchema,
+  maskUploadId: optionalUploadIdSchema,
+  baseVersionId: optionalVersionIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const propVariantInputSchema = z.object({
+  propId: propIdSchema,
+  variantId: optionalVariantIdSchema,
+  label: z.string().trim().max(80).optional(),
+  variantPrompt: z.string().trim().min(1, '请描述要切换的交互状态、材质换色或高阶变体效果。').max(1500),
+  baseVersionId: optionalVersionIdSchema,
+  referenceUploadId: optionalUploadIdSchema,
+  maskUploadId: optionalUploadIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const propAuditInputSchema = z.object({
+  propId: propIdSchema,
+  baseVersionId: optionalVersionIdSchema,
+  variantId: optionalVariantIdSchema,
+  models: modelSettingsOverrideSchema,
+})
 
 export function createPropJobKinds(deps: PropJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
@@ -239,28 +186,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. prop.generate (lock: `prop:<id>`)
   // --------------------------------------------------------------------------
-  const generateInputSchema = z.object({
-    propId: optionalPropIdSchema,
-    mode: z.enum(['generate', 'edit']).optional(),
-    name: z.string().trim().max(120).optional(),
-    category: propCategorySchema.optional(),
-    framing: skillFramingSchema.optional(),
-    rarityHint: propRaritySchema.optional(),
-    worldHeightRatio: z.number().min(0.15).max(3.5).optional(),
-    frameCount: z.number().int().min(2).max(16).optional(),
-    fps: z.number().int().min(4).max(24).optional(),
-    prompt: z.string().max(2000).optional(),
-    editInstruction: z.string().max(1500).optional(),
-    paletteNote: z.string().max(500).optional(),
-    seriesRefPropId: optionalPropIdSchema,
-    seriesRefPartId: optionalPropIdSchema,
-    referenceUploadId: optionalUploadIdSchema,
-    maskUploadId: optionalUploadIdSchema,
-    baseVersionId: optionalVersionIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface GeneratePrepared {
     propId: string
     mode: 'generate' | 'edit'
@@ -283,10 +208,10 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const generateJob = defineJobKind<z.infer<typeof generateInputSchema>, GeneratePrepared>({
+  const generateJob = defineJobKind<z.infer<typeof propGenerateInputSchema>, GeneratePrepared>({
     kind: 'prop.generate',
     step: 'create',
-    input: generateInputSchema,
+    input: propGenerateInputSchema,
     locks: (input) => [`prop:${input.propId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -576,18 +501,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. prop.variant (lock: `prop:<id>/variants`)
   // --------------------------------------------------------------------------
-  const variantInputSchema = z.object({
-    propId: propIdSchema,
-    variantId: optionalVariantIdSchema,
-    label: z.string().trim().max(80).optional(),
-    variantPrompt: z.string().trim().min(1, '请描述要切换的交互状态、材质换色或高阶变体效果。').max(1500),
-    baseVersionId: optionalVersionIdSchema,
-    referenceUploadId: optionalUploadIdSchema,
-    maskUploadId: optionalUploadIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface VariantPrepared {
     propId: string
     variantId: string
@@ -600,10 +513,10 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const variantJob = defineJobKind<z.infer<typeof variantInputSchema>, VariantPrepared>({
+  const variantJob = defineJobKind<z.infer<typeof propVariantInputSchema>, VariantPrepared>({
     kind: 'prop.variant',
     step: 'create',
-    input: variantInputSchema,
+    input: propVariantInputSchema,
     locks: (input) => [`prop:${input.propId}/variants`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -722,13 +635,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 3. prop.audit (lock: `prop:<id>/audit`)
   // --------------------------------------------------------------------------
-  const auditInputSchema = z.object({
-    propId: propIdSchema,
-    baseVersionId: optionalVersionIdSchema,
-    variantId: optionalVariantIdSchema,
-    models: modelSettingsOverrideSchema,
-  })
-
   interface AuditPrepared {
     propId: string
     targetSlot: PropSlot
@@ -737,10 +643,10 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const auditJob = defineJobKind<z.infer<typeof auditInputSchema>, AuditPrepared>({
+  const auditJob = defineJobKind<z.infer<typeof propAuditInputSchema>, AuditPrepared>({
     kind: 'prop.audit',
     step: 'inspect',
-    input: auditInputSchema,
+    input: propAuditInputSchema,
     locks: (input) => [`prop:${input.propId}/audit`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)

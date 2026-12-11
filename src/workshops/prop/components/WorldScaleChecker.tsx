@@ -8,15 +8,16 @@ import {
   type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
-import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
 import {
-  buildPlayableCharacterRuntime,
   compileRuntimeCanvases,
   drawCharacterFrameOnCanvas,
-  type PlayableCharacterRuntime,
 } from '@/lib/characterRuntime'
-import { DEMO_PRESETS, generateDemoPack } from '@/lib/demoSprites'
+import { DEMO_PRESETS } from '@/lib/demoSprites'
 import { cn } from '@/lib/utils'
+import {
+  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
+  usePlayableCharacterSlot,
+} from '@/workshops/shared/usePlayableCharacterSlot'
 import { clampDevicePixelRatio, type ScenePropSourceEntry } from '../propHelpers'
 
 export interface ScaleBackdropChoice {
@@ -43,7 +44,6 @@ export interface WorldScaleCheckerProps {
 
 const STAGE_W = 854
 const STAGE_H = 480
-const DEMO_CHAR_PREFIX = '__demo__:'
 
 /**
  * Step 2B: Retina-DPR Scene × Character (with 1.0H/0.5H/2.0H height ruler) × World Prop Scale Checker (`$0`).
@@ -65,13 +65,20 @@ export function WorldScaleChecker({
 }: WorldScaleCheckerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
-  const playableCharacters = useMemo(
-    () => characters.filter((c) => Boolean(c.masterUrl || c.previewUrl)),
-    [characters]
-  )
-  const defaultDemoId = `${DEMO_CHAR_PREFIX}${DEMO_PRESETS[0]?.id ?? 'pixel_knight'}`
+  const {
+    playableCharacters,
+    selectedCharValue,
+    setSelectedCharValue,
+    runtime: activeCharacterRuntime,
+    isLoading: isCharLoading,
+  } = usePlayableCharacterSlot({
+    gameId,
+    characters,
+    preferredCharacterId,
+    activeStylePack,
+    worldMetrics,
+  })
 
-  const [selectedCharValue, setSelectedCharValue] = useState<string>('')
   const [scaleBackdropUrl, setScaleBackdropUrl] = useState<string>('')
   const [scalePropId, setScalePropId] = useState<string>('')
   const [scaleVariantId, setScaleVariantId] = useState<string | null>(null)
@@ -80,70 +87,6 @@ export function WorldScaleChecker({
   const [propOffsetX, setPropOffsetX] = useState<number>(115)
   const [showGroundShadows, setShowGroundShadows] = useState<boolean>(true)
   const [showHeightRuler, setShowHeightRuler] = useState<boolean>(true)
-
-  // Sync default character selection
-  useEffect(() => {
-    if (selectedCharValue) {
-      if (selectedCharValue.startsWith(DEMO_CHAR_PREFIX)) return
-      if (playableCharacters.some((c) => c.id === selectedCharValue)) return
-    }
-    if (
-      preferredCharacterId &&
-      playableCharacters.some((c) => c.id === preferredCharacterId)
-    ) {
-      setSelectedCharValue(preferredCharacterId)
-    } else if (playableCharacters.length > 0) {
-      setSelectedCharValue(playableCharacters[0].id)
-    } else {
-      setSelectedCharValue(defaultDemoId)
-    }
-  }, [selectedCharValue, playableCharacters, preferredCharacterId, defaultDemoId])
-
-  const isDemoSelection = !selectedCharValue || selectedCharValue.startsWith(DEMO_CHAR_PREFIX)
-  const realCharacterId = isDemoSelection ? null : selectedCharValue
-  const realRuntimeResult = useCharacterRuntime(gameId, realCharacterId, activeStylePack)
-
-  const demoPresetId = isDemoSelection
-    ? selectedCharValue.replace(DEMO_CHAR_PREFIX, '') || DEMO_PRESETS[0]?.id || 'pixel_knight'
-    : DEMO_PRESETS[0]?.id || 'pixel_knight'
-
-  const demoRuntime = useMemo<PlayableCharacterRuntime>(() => {
-    const preset = DEMO_PRESETS.find((p) => p.id === demoPresetId) ?? DEMO_PRESETS[0]
-    const pack = generateDemoPack(preset.id, preset.recommendedFrames, preset.recommendedSize)
-    return buildPlayableCharacterRuntime({
-      projectId: `demo:${preset.id}`,
-      name: `${preset.title}（演示）`,
-      config: {
-        directionMode: 'mirror_5',
-        walkFrameCount: preset.recommendedFrames,
-        heightScale: 1.0,
-      },
-      processConfig: {
-        outputMode: 'pixel',
-        removeBackground: true,
-        targetSize: preset.recommendedSize,
-        chromaHex: 'auto',
-        chromaTolerance: 55,
-        despillStrength: 45,
-        quantizeToGrid: true,
-        sampleMethod: 'majority',
-        lockGlobalPalette: true,
-        maxColors: preset.recommendedMaxColors,
-        alignFeetBaseline: true,
-        footMarginPx: 3,
-        addOutline: false,
-        outlineColor: '#1a1c2c',
-      },
-      chromaHex: preset.bible.recommendedChromaHex,
-      worldMetrics,
-      rawMasterBuf: pack.rawMaster,
-      rawAnchors: pack.rawAnchors,
-      rawActionFrames: { walk: pack.rawWalkFrames },
-    })
-  }, [demoPresetId, worldMetrics])
-
-  const activeCharacterRuntime: PlayableCharacterRuntime =
-    !isDemoSelection && realRuntimeResult.hasCharacter ? realRuntimeResult.runtime : demoRuntime
 
   // Auto-pick default scene backdrop
   useEffect(() => {
@@ -526,7 +469,7 @@ export function WorldScaleChecker({
               <UserRound className="size-3 text-cyan-300" aria-hidden="true" />
               <span>身高标尺参照角色</span>
             </span>
-            {realRuntimeResult.isLoading && (
+            {isCharLoading && (
               <Loader2 className="size-3 animate-spin text-cyan-400" aria-hidden="true" />
             )}
           </label>

@@ -12,6 +12,7 @@ import {
   Unlock,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { downloadTextFile } from '@/lib/download'
 import {
   getStyleMediumMeta,
   PERSPECTIVE_LABELS_ZH,
@@ -78,14 +79,9 @@ export function StyleBindingTab({
   }
 
   const handleDownloadJson = () => {
-    const blob = new Blob([buildExportJson()], { type: 'application/json;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${pack.id || 'style_pack'}.style.json`
-    a.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    toast.success(`已导出 ${a.download}`)
+    const filename = `${pack.id || 'style_pack'}.style.json`
+    downloadTextFile(buildExportJson(), filename, 'application/json;charset=utf-8')
+    toast.success(`已导出 ${filename}`)
   }
 
   return (

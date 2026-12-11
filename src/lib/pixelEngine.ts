@@ -13,6 +13,7 @@ import {
   type PixelProcessConfig,
   type SpriteCalibrationAnchor,
 } from '@shared/types'
+import { loadHtmlImage } from './download'
 import {
   composeSpriteSheet,
   createPixelBuffer,
@@ -179,20 +180,19 @@ export function pixelBufferToCanvas(buf: PixelBuffer): HTMLCanvasElement {
 }
 
 export function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('无法解码图像数据'))
-    img.src = src
-  })
+  return loadHtmlImage(src, '无法解码图像数据')
 }
 
 /** Center-horizontally and bottom-align a smaller static anchor onto an expanded (e.g. 1.5x attack) square canvas */
-function padAnchorFootAligned(src: PixelBuffer, targetSize: number): PixelBuffer {
+export function padAnchorFootAligned(
+  src: PixelBuffer,
+  targetSize: number,
+  options?: { skipIfLarger?: boolean }
+): PixelBuffer {
   if (src.width === targetSize && src.height === targetSize) return src
+  if (options?.skipIfLarger && (src.width > targetSize || src.height > targetSize)) return src
   const out = createPixelBuffer(targetSize, targetSize)
-  const ox = Math.round((targetSize - src.width) / 2)
+  const ox = Math.floor((targetSize - src.width) / 2)
   const oy = targetSize - src.height
   for (let y = 0; y < src.height; y++) {
     const ty = oy + y

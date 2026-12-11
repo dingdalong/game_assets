@@ -15,13 +15,12 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
-import {
-  buildPlayableCharacterRuntime,
-  type PlayableCharacterRuntime,
-} from '@/lib/characterRuntime'
 import { buildCssFilterFromGrade } from '@/lib/colorGrading'
-import { DEMO_PRESETS, generateDemoPack } from '@/lib/demoSprites'
+import { DEMO_PRESETS } from '@/lib/demoSprites'
+import {
+  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
+  usePlayableCharacterSlot,
+} from '@/workshops/shared/usePlayableCharacterSlot'
 import { NineSliceBox } from '@/workshops/ui/components/NineSliceBox'
 
 export interface LiveGradeStageCanvasProps {
@@ -38,8 +37,6 @@ export interface LiveGradeStageCanvasProps {
   uiAssets: readonly UiAsset[]
   active: boolean
 }
-
-const DEMO_CHAR_PREFIX = '__demo__:'
 
 /**
  * Full-Category Same-Screen Live Composite & Color-Grading Preview Stage (Step ②):
@@ -62,14 +59,28 @@ export function LiveGradeStageCanvas({
   uiAssets,
   active,
 }: LiveGradeStageCanvasProps) {
-  const playableCharacters = useMemo(
-    () => characters.filter((c) => Boolean(c.masterUrl || c.previewUrl)),
-    [characters]
+  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const worldMetrics = useMemo(
+    () => resolveWorldMetrics(activeStylePack, isPixelStyle),
+    [activeStylePack, isPixelStyle]
   )
-  const defaultDemoId = `${DEMO_CHAR_PREFIX}${DEMO_PRESETS[0]?.id ?? 'pixel_knight'}`
-  // Null means automatic selection (prefers project's real character as soon as charactersQuery loads;
-  // only stays on demo if the user explicitly picks a demo preset from the dropdown).
-  const [userSelectedChar, setUserSelectedChar] = useState<string | null>(null)
+
+  const {
+    playableCharacters,
+    selectedCharValue,
+    setSelectedCharValue,
+    runtime: activeCharacterRuntime,
+    previewUrl: activeCharacterPreviewUrl,
+    isLoading: isCharLoading,
+  } = usePlayableCharacterSlot({
+    gameId,
+    characters,
+    preferredCharacterId,
+    activeStylePack,
+    worldMetrics,
+    demoSuffixLabel: '示例',
+  })
+
   const [splitPct, setSplitPct] = useState(50)
   const [enableSplitCompare, setEnableSplitCompare] = useState(true)
   const [showHudDialog, setShowHudDialog] = useState(true)
@@ -78,84 +89,12 @@ export function LiveGradeStageCanvas({
   const hpTrailTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    setUserSelectedChar(null)
-  }, [gameId])
-
-  useEffect(() => {
     return () => {
       if (hpTrailTimerRef.current !== null) {
         window.clearTimeout(hpTrailTimerRef.current)
       }
     }
   }, [])
-
-  const selectedCharValue = useMemo(() => {
-    if (userSelectedChar) {
-      if (userSelectedChar.startsWith(DEMO_CHAR_PREFIX)) return userSelectedChar
-      if (playableCharacters.some((c) => c.id === userSelectedChar)) return userSelectedChar
-    }
-    if (preferredCharacterId && playableCharacters.some((c) => c.id === preferredCharacterId)) {
-      return preferredCharacterId
-    }
-    if (playableCharacters.length > 0) {
-      return playableCharacters[0].id
-    }
-    return defaultDemoId
-  }, [userSelectedChar, playableCharacters, preferredCharacterId, defaultDemoId])
-
-  const isDemoSelection = selectedCharValue.startsWith(DEMO_CHAR_PREFIX)
-  const selectedRealCharId = !isDemoSelection && selectedCharValue ? selectedCharValue : null
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
-  const worldMetrics = useMemo(
-    () => resolveWorldMetrics(activeStylePack, isPixelStyle),
-    [activeStylePack, isPixelStyle]
-  )
-
-  const charRuntimeQuery = useCharacterRuntime(gameId, selectedRealCharId, activeStylePack)
-
-  const demoFallbackRuntime = useMemo<PlayableCharacterRuntime>(() => {
-    const presetId = isDemoSelection
-      ? selectedCharValue.slice(DEMO_CHAR_PREFIX.length)
-      : (DEMO_PRESETS[0]?.id ?? 'pixel_knight')
-    const preset = DEMO_PRESETS.find((p) => p.id === presetId) ?? DEMO_PRESETS[0]
-    const pack = generateDemoPack(preset.id, preset.recommendedFrames, preset.recommendedSize)
-    return buildPlayableCharacterRuntime({
-      projectId: null,
-      name: `${preset.title}（示例）`,
-      config: {
-        directionMode: 'mirror_5',
-        walkFrameCount: preset.recommendedFrames,
-        heightScale: 1.0,
-      },
-      processConfig: {
-        outputMode: 'pixel',
-        removeBackground: true,
-        chromaHex: 'auto',
-        chromaTolerance: 55,
-        despillStrength: 45,
-        quantizeToGrid: true,
-        targetSize: preset.recommendedSize,
-        sampleMethod: 'majority',
-        lockGlobalPalette: true,
-        maxColors: preset.recommendedMaxColors,
-        alignFeetBaseline: true,
-        footMarginPx: 3,
-        addOutline: false,
-        outlineColor: '#1a1c2c',
-      },
-      chromaHex: preset.bible.recommendedChromaHex,
-      worldMetrics,
-      rawMasterBuf: pack.rawMaster,
-      rawAnchors: pack.rawAnchors,
-      rawActionFrames: { walk: pack.rawWalkFrames },
-    })
-  }, [isDemoSelection, selectedCharValue, worldMetrics])
-
-  const activeCharacterRuntime =
-    selectedRealCharId && charRuntimeQuery.hasCharacter
-      ? charRuntimeQuery.runtime
-      : demoFallbackRuntime
-  const activeCharacterPreviewUrl = selectedRealCharId ? charRuntimeQuery.previewUrl : null
 
   const hudPanel = useMemo(
     () => uiAssets.find((u) => u.category === 'panel') ?? null,
@@ -253,7 +192,7 @@ export function LiveGradeStageCanvas({
             <select
               aria-label="切换合体试玩角色"
               value={selectedCharValue}
-              onChange={(e) => setUserSelectedChar(e.target.value)}
+              onChange={(e) => setSelectedCharValue(e.target.value)}
               className="max-w-[180px] cursor-pointer rounded-lg border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-teal-400"
             >
               {playableCharacters.length > 0 && (
@@ -273,7 +212,7 @@ export function LiveGradeStageCanvas({
                 ))}
               </optgroup>
             </select>
-            {charRuntimeQuery.isLoading && (
+            {isCharLoading && (
               <Loader2 className="size-3.5 animate-spin text-cyan-300" aria-hidden="true" />
             )}
           </div>

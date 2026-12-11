@@ -11,14 +11,12 @@ import {
 } from '@shared/pipelines'
 import {
   DEFAULT_HD_STYLE_CAPABILITIES,
-  DEFAULT_PAPER_DOLL_SOCKETS,
   DEFAULT_PIXEL_STYLE_CAPABILITIES,
   normalizeStyleCapabilities,
   type AssetKind,
   type AssetUpscaleTargetSize,
   type ColorGradeConfig,
   type ColorGradePresetId,
-  type PaperDollRigConfig,
   type PropIconAsset,
   type SceneProject,
   type SyncExportConfig,
@@ -27,7 +25,6 @@ import {
 } from '@shared/types'
 import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import {
   buildFullGameBundleFiles,
   exportFullGameBundleZipBlob,
@@ -36,12 +33,12 @@ import {
 } from '@/lib/bundleExport'
 import { getColorGradePresetConfig } from '@/lib/colorGrading'
 import { formatErrorMessage } from '@/lib/format'
-import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
 import type { BlockedDeleteInfo } from './components/AssetUpscaleCard'
-import { useBundleJobs } from './hooks/useBundleJobs'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { usePaperDollRigAutosave } from '@/workshops/shared/usePaperDollRigAutosave'
 import { useColorGradeAutosave } from './hooks/useColorGradeAutosave'
 import { BundleExportTab } from './inspector/BundleExportTab'
 import { BundleGradeTab } from './inspector/BundleGradeTab'
@@ -248,7 +245,21 @@ export function BundleWorkshop() {
 
   // ---------------- Background Jobs (`bundle.audit` & `bundle.upscale`) ----------------
 
-  const jobsState = useBundleJobs(gameId, demoMode)
+  const rawJobs = useAssetJobs({
+    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    workshop: 'bundle',
+  })
+  const jobsState = useMemo(() => {
+    const upscalingKeys = new Set(Object.keys(rawJobs.runningJobsByAssetId))
+    return {
+      activeJobs: rawJobs.activeJobs,
+      auditJob: rawJobs.findActive('bundle.audit'),
+      upscalingKeys,
+      runningJobsByAssetKey: rawJobs.runningJobsByAssetId,
+      cancelJob: rawJobs.cancelJob,
+      retryJob: rawJobs.retryJob,
+    }
+  }, [rawJobs])
 
   // ---------------- Local UI & Autosave State ----------------
 
@@ -298,127 +309,23 @@ export function BundleWorkshop() {
   const modularParts = modularOverviewQuery.data?.parts ?? []
   const modularComposites = modularOverviewQuery.data?.composites ?? []
 
-  const [paperDollRigDraft, setPaperDollRigDraft] = useState<PaperDollRigConfig | null>(null)
-  const paperDollTimerRef = useRef<number | null>(null)
-  const paperDollDirtyRef = useRef(false)
-  const latestPaperDollRef = useRef<PaperDollRigConfig | null>(null)
-  const latestGameIdRef = useRef<string | null>(gameId)
-  const prevPaperDollGameIdRef = useRef<string | null>(gameId)
-  latestGameIdRef.current = gameId
-
-  useEffect(() => {
-    const prevGameId = prevPaperDollGameIdRef.current
-    if (
-      prevGameId &&
-      prevGameId !== gameId &&
-      paperDollDirtyRef.current &&
-      latestPaperDollRef.current
-    ) {
-      if (paperDollTimerRef.current !== null) {
-        window.clearTimeout(paperDollTimerRef.current)
-        paperDollTimerRef.current = null
-      }
-      const outgoingRig = latestPaperDollRef.current
-      paperDollDirtyRef.current = false
-      void trpcClient.bundle.updatePaperDollRig
-        .mutate({ gameId: prevGameId, paperDollRig: outgoingRig })
-        .catch(() => {})
-    }
-    prevPaperDollGameIdRef.current = gameId
-    const nextRig = manifestQuery.data?.paperDollRig ?? null
-    setPaperDollRigDraft(nextRig)
-    latestPaperDollRef.current = nextRig
-    paperDollDirtyRef.current = false
-    // Only reset on gameId switch; manifest updates are synced below
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId])
-
-  useEffect(() => {
-    if (paperDollDirtyRef.current) return
-    if (manifestQuery.data?.paperDollRig) {
-      setPaperDollRigDraft(manifestQuery.data.paperDollRig)
-      latestPaperDollRef.current = manifestQuery.data.paperDollRig
-    }
-  }, [manifestQuery.data?.paperDollRig])
-
-  useEffect(() => {
-    const flushPaperDollOnPageHide = () => {
-      if (!paperDollDirtyRef.current || !latestPaperDollRef.current || !latestGameIdRef.current) {
-        return
-      }
-      if (paperDollTimerRef.current !== null) {
-        window.clearTimeout(paperDollTimerRef.current)
-        paperDollTimerRef.current = null
-      }
-      const targetId = latestGameIdRef.current
-      const rig = latestPaperDollRef.current
-      sendKeepaliveJson(
-        '/api/trpc/bundle.updatePaperDollRig',
-        { gameId: targetId, paperDollRig: rig },
-        { label: `bundle.updatePaperDollRig(${targetId})` }
-      )
-    }
-    window.addEventListener('pagehide', flushPaperDollOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushPaperDollOnPageHide)
-      if (paperDollTimerRef.current !== null) {
-        window.clearTimeout(paperDollTimerRef.current)
-        paperDollTimerRef.current = null
-      }
-      if (paperDollDirtyRef.current && latestPaperDollRef.current && latestGameIdRef.current) {
-        paperDollDirtyRef.current = false
-        void trpcClient.bundle.updatePaperDollRig
-          .mutate({
-            gameId: latestGameIdRef.current,
-            paperDollRig: latestPaperDollRef.current,
-          })
-          .catch((err) => {
-            console.warn('[BundleWorkshop] Failed to flush paperDollRig on unmount:', err)
-          })
-      }
-    }
-  }, [])
-
-  const paperDollRig = useMemo<PaperDollRigConfig>(() => {
-    const seeded = createDefaultPaperDollRig(modularBodies, modularParts)
-    if (!paperDollRigDraft) return seeded
-    const validBody =
-      paperDollRigDraft.baseBodyId &&
-      modularBodies.some((b) => b.id === paperDollRigDraft.baseBodyId)
-    const hasEquipped = Object.values(paperDollRigDraft.equippedPartIds || {}).some((pid) =>
-      modularParts.some((p) => p.id === pid)
-    )
-    return {
-      baseBodyId: validBody ? paperDollRigDraft.baseBodyId : seeded.baseBodyId,
-      equippedPartIds: hasEquipped ? paperDollRigDraft.equippedPartIds : seeded.equippedPartIds,
-      sockets: { ...DEFAULT_PAPER_DOLL_SOCKETS, ...(paperDollRigDraft.sockets || {}) },
-    }
-  }, [paperDollRigDraft, modularBodies, modularParts])
-
-  const handlePaperDollRigChange = useCallback(
-    (next: PaperDollRigConfig) => {
-      setPaperDollRigDraft(next)
-      latestPaperDollRef.current = next
-      if (!gameId || demoMode) return
-      paperDollDirtyRef.current = true
-      if (paperDollTimerRef.current !== null) window.clearTimeout(paperDollTimerRef.current)
-      const targetId = gameId
-      paperDollTimerRef.current = window.setTimeout(() => {
-        paperDollTimerRef.current = null
-        if (!paperDollDirtyRef.current || latestGameIdRef.current !== targetId) return
-        paperDollDirtyRef.current = false
-        void trpcClient.bundle.updatePaperDollRig
-          .mutate({ gameId: targetId, paperDollRig: next })
-          .catch((err) => {
-            if (latestGameIdRef.current === targetId) {
-              paperDollDirtyRef.current = true
-            }
-            toast.error('保存纸娃娃配置失败', { description: formatErrorMessage(err) })
-          })
-      }, 420)
+  const { paperDollRig, handlePaperDollRigChange } = usePaperDollRigAutosave({
+    gameId,
+    serverRig: manifestQuery.data?.paperDollRig,
+    bodies: modularBodies,
+    parts: modularParts,
+    disabled: demoMode,
+    debounceMs: 420,
+    keepaliveUrl: '/api/trpc/bundle.updatePaperDollRig',
+    keepaliveLabelPrefix: 'bundle.updatePaperDollRig',
+    validateEquippedParts: true,
+    persist: async (targetGameId, nextRig) => {
+      await trpcClient.bundle.updatePaperDollRig.mutate({
+        gameId: targetGameId,
+        paperDollRig: nextRig,
+      })
     },
-    [gameId, demoMode]
-  )
+  })
 
   // ---------------- Derived Manifest Items, Counts & Selection ----------------
 

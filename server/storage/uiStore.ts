@@ -14,7 +14,6 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImmutableAssetUrl } from '../../shared/character.js'
 import type { UiProgress } from '../../shared/pipelines.js'
 import {
   UI_CATEGORY_META,
@@ -30,29 +29,16 @@ import {
   type VersionEntry,
   type VersionMeta,
 } from '../../shared/types.js'
-import type {
-  AssetListSummary,
-  AssetRegistryEntry,
-  AssetScopeContext,
-} from '../assets/registry.js'
+import { createAssetStoreBase } from './assetStoreBase.js'
 import {
-  assertInsideDir,
-  atomicWriteJson,
   decodeDataUrl,
   deduplicateLineage,
-  hasUnsafeRawId,
   sanitizeId,
 } from './fsUtils.js'
 import { syncFilesToDisk } from './syncExport.js'
-import {
-  createVersionStore,
-  type VersionFileInput,
-  type VersionStore,
-} from './versionStore.js'
+import type { VersionFileInput } from './versionStore.js'
 
 const DEFAULT_UI_DIR = path.join(process.cwd(), 'ui_assets')
-const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
-const ASSET_MANIFEST_FILE = 'asset.json'
 
 export const UI_BASE_SLOT = 'base' as const
 export const UI_REFERENCE_SLOT = 'reference' as const
@@ -365,7 +351,7 @@ function inferImageFilename(filename?: string, dataUrl?: string | null): string 
   return 'image.png'
 }
 
-function countSvgGroups(svgText: string): number {
+export function countSvgGroups(svgText: string): number {
   const matches = svgText.match(/<g\b/gi)
   return matches ? matches.length : 0
 }
@@ -402,34 +388,10 @@ export function createUiStore(
   rootDir = DEFAULT_UI_DIR,
   options: { gameId?: string } = {}
 ) {
-  const resolvedRoot = path.resolve(rootDir)
   const gameId = options.gameId
 
-  const ensureRoot = () => {
-    fs.mkdirSync(resolvedRoot, { recursive: true })
-  }
-
-  const getAssetDir = (rawId: string) => {
-    if (hasUnsafeRawId(rawId)) {
-      throw new Error('非法 UI 目录路径')
-    }
-    const safeId = sanitizeUiAssetId(rawId)
-    const dir = assertInsideDir(resolvedRoot, path.join(resolvedRoot, safeId), {
-      errorMessage: '非法 UI 目录路径',
-    })
-    return { safeId, dir }
-  }
-
-  const manifestPath = (dir: string) => path.join(dir, ASSET_MANIFEST_FILE)
-
-  const getVersionStoreForDir = (dir: string): VersionStore<UiVersionMeta> =>
-    createVersionStore<UiVersionMeta>(dir)
-
-  const buildUrl = (assetId: string, versionId: string, relPath: string): string =>
-    buildImmutableAssetUrl(gameId, 'ui', assetId, versionId, relPath)
-
   const readRecordFromDir = (dir: string): PersistedUiAssetRecord | null => {
-    const mPath = manifestPath(dir)
+    const mPath = path.join(dir, 'asset.json')
     if (!fs.existsSync(mPath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<PersistedUiAssetRecord>
@@ -472,15 +434,35 @@ export function createUiStore(
     }
   }
 
-  const writeRecord = (dir: string, record: PersistedUiAssetRecord): PersistedUiAssetRecord => {
-    const next: PersistedUiAssetRecord = {
-      ...record,
-      updatedAt: new Date().toISOString(),
-    }
-    fs.mkdirSync(dir, { recursive: true })
-    atomicWriteJson(manifestPath(dir), next)
-    return next
-  }
+  let buildView!: (dir: string, record: PersistedUiAssetRecord) => UiAssetView
+
+  const base = createAssetStoreBase<PersistedUiAssetRecord, UiAssetView, UiVersionMeta>({
+    kind: 'ui',
+    rootDir,
+    gameId,
+    idPrefix: 'ui',
+    maxIdLength: 48,
+    entityLabel: 'UI 资产',
+    dirErrorLabel: 'UI 目录路径',
+    defaultSyncSlug: 'ui_kit',
+    readRecordFromDir,
+    hydrateView: (dir, record) => buildView(dir, record),
+  })
+
+  const {
+    ensureRoot,
+    getAssetDir,
+    versionStoreForDir: getVersionStoreForDir,
+    assetUrl: buildUrl,
+    writeRecordToDir: writeRecord,
+    listAssetDirs,
+    starVersion,
+    deleteVersion,
+    getVersionStore,
+    resolveAssetFile,
+    resolveActiveFile,
+    readActiveFileBuffer,
+  } = base
 
   const buildVersionInfo = (
     assetId: string,
@@ -532,7 +514,7 @@ export function createUiStore(
     }
   }
 
-  const buildView = (dir: string, record: PersistedUiAssetRecord): UiAssetView => {
+  buildView = (dir: string, record: PersistedUiAssetRecord): UiAssetView => {
     const vStore = getVersionStoreForDir(dir)
     const activeBase = vStore.active(UI_BASE_SLOT)
     const activeRef = vStore.active(UI_REFERENCE_SLOT)
@@ -645,25 +627,18 @@ export function createUiStore(
     updatedAt: view.updatedAt,
   })
 
-  const listUiAssets = (filter?: { category?: UiAssetCategory }): UiAssetView[] => {
-    ensureRoot()
-    const entries = fs.readdirSync(resolvedRoot, { withFileTypes: true })
-    const out: UiAssetView[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
-      const dir = path.join(resolvedRoot, ent.name)
+  const list = (filter?: { category?: UiAssetCategory }): UiAssetSummary[] => {
+    const out: UiAssetSummary[] = []
+    for (const dir of listAssetDirs()) {
       const record = readRecordFromDir(dir)
       if (!record) continue
       if (filter?.category && record.category !== filter.category) continue
-      out.push(buildView(dir, record))
+      out.push(toSummary(buildView(dir, record)))
     }
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
-  const list = (filter?: { category?: UiAssetCategory }): UiAssetSummary[] =>
-    listUiAssets(filter).map(toSummary)
-
-  const loadUiAsset = (id: string): UiAssetView | null => {
+  const get = (id: string): UiAssetView | null => {
     try {
       const { dir } = getAssetDir(id)
       const record = readRecordFromDir(dir)
@@ -673,8 +648,6 @@ export function createUiStore(
       return null
     }
   }
-
-  const get = loadUiAsset
 
   const saveBaseVersion = (
     id: string,
@@ -802,18 +775,11 @@ export function createUiStore(
   }
 
   const createUiAsset = (input: CreateUiAssetInput): UiAssetView => {
-    ensureRoot()
     const category = normalizeCategory(input.category)
     const catMeta = UI_CATEGORY_META[category]
-    const baseId = sanitizeUiAssetId(
+    const { safeId, dir } = base.allocateUniqueDir(
       input.id || `${category}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
     )
-    let safeId = baseId
-    let suffix = 2
-    while (fs.existsSync(path.join(resolvedRoot, safeId))) {
-      safeId = `${baseId}_${suffix++}`
-    }
-    const { dir } = getAssetDir(safeId)
 
     const now = new Date().toISOString()
     const hasCustomMargins = Boolean(input.sliceMargins)
@@ -871,10 +837,8 @@ export function createUiStore(
 
   const create = createUiAsset
 
-  const updateUiAsset = (id: string, patch: UpdateUiAssetPatch): UiAssetView => {
-    const { dir } = getAssetDir(id)
-    const existing = readRecordFromDir(dir)
-    if (!existing) throw new Error(`UI 资产 "${id}" 不存在。`)
+  const update = (id: string, patch: UpdateUiAssetPatch): UiAssetView => {
+    const { dir, record: existing } = base.requireRecord(id)
 
     const nextCategory =
       patch.category !== undefined ? normalizeCategory(patch.category) : existing.category
@@ -950,62 +914,16 @@ export function createUiStore(
     return buildView(dir, written)
   }
 
-  const update = updateUiAsset
-
   const rename = (id: string, name: string): UiAssetView => {
     const trimmed = name.trim()
     if (!trimmed) throw new Error('UI 组件名称不能为空。')
-    return updateUiAsset(id, { name: trimmed })
+    return update(id, { name: trimmed })
   }
 
-  const replaceUiImage = (
-    id: string,
-    imageDataUrl: string,
-    label = '超分/覆盖 UI 图'
-  ): UiAssetView => {
-    const existing = loadUiAsset(id)
-    if (!existing) throw new Error(`UI 资产 "${id}" 不存在。`)
-    return saveBaseVersion(existing.id, {
-      imageDataUrl,
-      outputMode: 'png_rgba',
-      aspectRatio: existing.aspectRatio,
-      applySuggestedMargins: false,
-      label,
-    }).view
-  }
-
-  const countBaseVersions = (id: string): number => {
-    try {
-      const { dir } = getAssetDir(id)
-      const vStore = getVersionStoreForDir(dir)
-      return vStore.list(UI_BASE_SLOT).length
-    } catch {
-      return 0
-    }
-  }
-
-  const restorePreviousBaseVersion = (id: string): UiAssetView | null => {
-    const { dir } = getAssetDir(id)
-    const record = readRecordFromDir(dir)
-    if (!record) return null
-    const vStore = getVersionStoreForDir(dir)
-    const active = vStore.active(UI_BASE_SLOT)
-    const entries = vStore.list(UI_BASE_SLOT)
-    const previous = entries.find((e) => e.id !== active?.id)
-    if (!previous) return null
-    vStore.activate(previous.id)
-    const updated = writeRecord(dir, {
-      ...record,
-      ...(previous.meta.outputMode ? { outputMode: previous.meta.outputMode } : {}),
-      ...(previous.meta.aspectRatio ? { aspectRatio: previous.meta.aspectRatio } : {}),
-    })
-    return buildView(dir, updated)
-  }
+  const countBaseVersions = (id: string): number => base.countSlotVersions(id, UI_BASE_SLOT)
 
   const activateVersion = (id: string, versionId: string): UiAssetView => {
-    const { dir } = getAssetDir(id)
-    const record = readRecordFromDir(dir)
-    if (!record) throw new Error(`UI 资产 "${id}" 不存在。`)
+    const { dir, record } = base.requireRecord(id)
     const vStore = getVersionStoreForDir(dir)
     const activated = vStore.activate(versionId)
     const nextRecord: PersistedUiAssetRecord = {
@@ -1021,30 +939,7 @@ export function createUiStore(
     return buildView(dir, updated)
   }
 
-  const starVersion = (id: string, versionId: string, starred?: boolean): UiAssetView => {
-    const { dir } = getAssetDir(id)
-    const record = readRecordFromDir(dir)
-    if (!record) throw new Error(`UI 资产 "${id}" 不存在。`)
-    const vStore = getVersionStoreForDir(dir)
-    vStore.star(versionId, starred)
-    return buildView(dir, record)
-  }
-
-  const deleteVersion = (id: string, versionId: string): UiAssetView => {
-    const { dir } = getAssetDir(id)
-    const record = readRecordFromDir(dir)
-    if (!record) throw new Error(`UI 资产 "${id}" 不存在。`)
-    const vStore = getVersionStoreForDir(dir)
-    vStore.remove(versionId)
-    return buildView(dir, record)
-  }
-
-  const deleteUiAsset = (id: string): boolean => {
-    const { dir } = getAssetDir(id)
-    if (!fs.existsSync(dir)) return false
-    fs.rmSync(dir, { recursive: true, force: true })
-    return true
-  }
+  const deleteUiAsset = (id: string): boolean => base.deleteAssetDir(id, 'uiStore')
 
   const syncExport = (id: string | null, input: UiSyncExportInput): SyncExportResult => {
     const targetIds = new Set<string>()
@@ -1055,7 +950,7 @@ export function createUiStore(
 
     let primaryName = 'ui_kit'
     if (id) {
-      const primary = loadUiAsset(id)
+      const primary = get(id)
       if (!primary) throw new Error(`UI 资产 "${id}" 不存在。`)
       primaryName = primary.name
     }
@@ -1085,65 +980,6 @@ export function createUiStore(
     })
   }
 
-  const getVersionStore = (id: string): VersionStore<UiVersionMeta> | null => {
-    try {
-      const { dir } = getAssetDir(id)
-      if (!fs.existsSync(manifestPath(dir))) return null
-      return getVersionStoreForDir(dir)
-    } catch {
-      return null
-    }
-  }
-
-  const resolveAssetFile = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { absPath: string; mimeType: string } | null => {
-    if (hasUnsafeRawId(id)) {
-      throw new Error('访问路径越界，已拒绝操作。')
-    }
-    const { dir } = getAssetDir(id)
-    if (!fs.existsSync(manifestPath(dir))) return null
-    const vStore = getVersionStoreForDir(dir)
-    return vStore.resolveFile(versionId, relPath)
-  }
-
-  const resolveActiveFile = (
-    id: string,
-    slot: UiSlot = UI_BASE_SLOT,
-    fileKey = 'image'
-  ): { versionId: string; relPath: string; absPath: string; mimeType: string } | null => {
-    const vStore = getVersionStore(id)
-    if (!vStore) return null
-    const active = vStore.active(slot)
-    if (!active) return null
-    const relPath = active.files[fileKey] || active.files.image || Object.values(active.files)[0]
-    if (!relPath) return null
-    const resolved = vStore.resolveFile(active.id, relPath)
-    if (!resolved) return null
-    return {
-      versionId: active.id,
-      relPath,
-      absPath: resolved.absPath,
-      mimeType: resolved.mimeType,
-    }
-  }
-
-  const readActiveFileBuffer = (
-    id: string,
-    slot: UiSlot = UI_BASE_SLOT,
-    fileKey = 'image'
-  ): { versionId: string; buffer: Buffer; mimeType: string } | null => {
-    const resolved = resolveActiveFile(id, slot, fileKey)
-    if (!resolved) return null
-    return {
-      versionId: resolved.versionId,
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-    }
-  }
-
   const readVersionDataUrl = (
     id: string,
     slot: UiSlot,
@@ -1170,19 +1006,13 @@ export function createUiStore(
 
   return {
     list,
-    listUiAssets,
     get,
-    loadUiAsset,
     create,
-    createUiAsset,
     update,
-    updateUiAsset,
     rename,
     saveBaseVersion,
     saveReferenceVersion,
-    replaceUiImage,
     countBaseVersions,
-    restorePreviousBaseVersion,
     activateVersion,
     starVersion,
     deleteVersion,
@@ -1200,64 +1030,3 @@ export function createUiStore(
 export type UiStore = ReturnType<typeof createUiStore>
 
 export const uiStore = createUiStore()
-
-// ============================================================================
-// Asset Registry Entry (`server/assets/registry.ts`)
-// ============================================================================
-
-function getUiStoreForAssetContext(ctx: AssetScopeContext): UiStore {
-  if (ctx.scope.kind !== 'game') {
-    throw new Error('UI 资产必须指定游戏项目作用域（gameId）。')
-  }
-  const gamesRoot = path.resolve(ctx.gamesRootDir ?? DEFAULT_GAMES_DIR)
-  const safeGameId = sanitizeId(ctx.scope.gameId, 'game', 48)
-  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
-    errorMessage: '非法游戏项目目录路径。',
-  })
-  const uiDir = assertInsideDir(gameDir, path.join(gameDir, 'ui_assets'), {
-    errorMessage: '非法 UI 资产目录路径。',
-  })
-  return createUiStore(uiDir, { gameId: safeGameId })
-}
-
-export function createUiAssetRegistryEntry(): AssetRegistryEntry {
-  return {
-    kind: 'ui',
-    workshop: 'ui',
-    label: 'UI 组件',
-    scopeKind: 'game',
-    primarySlot: UI_BASE_SLOT,
-    exportSlots: [UI_BASE_SLOT],
-    store: {
-      list(ctx): AssetListSummary[] {
-        return getUiStoreForAssetContext(ctx)
-          .list()
-          .map((summary) => ({
-            id: summary.id,
-            name: summary.name,
-            updatedAt: summary.updatedAt,
-            previewUrl: summary.previewUrl,
-            lineage: summary.lineage || [],
-          }))
-      },
-      exists(ctx, id) {
-        if (hasUnsafeRawId(id)) return false
-        return Boolean(getUiStoreForAssetContext(ctx).get(id))
-      },
-      rename(ctx, id, name) {
-        return getUiStoreForAssetContext(ctx).rename(id, name)
-      },
-      remove(ctx, id) {
-        return getUiStoreForAssetContext(ctx).deleteUiAsset(id)
-      },
-      resolveVersionFile(ctx, id, versionId, relPath) {
-        return getUiStoreForAssetContext(ctx).resolveAssetFile(id, versionId, relPath)
-      },
-      getVersionStore(ctx, id) {
-        return getUiStoreForAssetContext(ctx).getVersionStore(id)
-      },
-    },
-  }
-}
-
-export const uiAssetRegistryEntry: AssetRegistryEntry = createUiAssetRegistryEntry()

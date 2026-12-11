@@ -91,7 +91,13 @@ import {
   type RefineTargetKind,
 } from './editorStore'
 import { useBakeWriteBack } from './hooks/useBakeWriteBack'
-import { useCharacterJobs } from './hooks/useCharacterJobs'
+import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
+import { collectDirectionJobStates, useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useMaskUpload } from '@/workshops/shared/useMaskUpload'
+import {
+  toCharacterVersionPanelEntry,
+  WorkshopVersionsTab,
+} from '@/workshops/shared/WorkshopVersionsTab'
 import { useDraftAutosave } from './hooks/useDraftAutosave'
 import { useProcessedCharacter } from './hooks/useProcessedCharacter'
 import {
@@ -101,7 +107,6 @@ import {
 import { ActionParamsTab } from './inspector/ActionParamsTab'
 import { AnchorsParamsTab } from './inspector/AnchorsParamsTab'
 import { CharacterExportTab } from './inspector/CharacterExportTab'
-import { CharacterVersionsTab, toVersionPanelEntry } from './inspector/CharacterVersionsTab'
 import { MasterParamsTab } from './inspector/MasterParamsTab'
 import { PostProcessTab } from './inspector/PostProcessTab'
 import { RefineParamsTab } from './inspector/RefineParamsTab'
@@ -116,11 +121,6 @@ const EMPTY_ANCHORS: Partial<Record<Direction8, PixelBuffer>> = {}
 const EMPTY_ACTION_FRAMES: Partial<
   Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
 > = {}
-
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const resp = await fetch(dataUrl)
-  return resp.blob()
-}
 
 function viewToDraftSnapshot(view: CharacterView): CharacterDraftSnapshot {
   return {
@@ -397,7 +397,36 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   // ---------------- Jobs (SSE-backed via React Query) ----------------
 
-  const jobsState = useCharacterJobs(gameId, routeAssetId, activeAction, isDemo)
+  const rawJobs = useAssetJobs({
+    scope: !isDemo && gameId ? { kind: 'game', gameId } : null,
+    workshop: 'character',
+    assetId: routeAssetId,
+  })
+  const jobsState = useMemo(() => {
+    const actionJob = rawJobs.findActive('character.actions', (j) => {
+      const input = j.input as { actionType?: string } | undefined
+      return !input?.actionType || input.actionType === activeAction
+    })
+    return {
+      activeJobs: rawJobs.activeJobs,
+      runningJobsByCharId: rawJobs.runningJobsByAssetId,
+      masterJob: rawJobs.findActive(['character.master', 'character.editMaster']),
+      bibleJob: rawJobs.findActive('character.bible'),
+      auditJob: rawJobs.findActive('character.auditMaster'),
+      anchorsJob: rawJobs.findActive(['character.anchors', 'character.editAnchor']),
+      actionJob,
+      calibrateJob: rawJobs.findActive('character.calibrate'),
+      qaJob: rawJobs.findActive('character.qa'),
+      variantJob: rawJobs.findActive('character.variant'),
+      anchorDirJobStates: collectDirectionJobStates(
+        rawJobs.assetActiveJobs.filter(
+          (j) => j.kind === 'character.anchors' || j.kind === 'character.editAnchor'
+        )
+      ),
+      actionDirJobStates: collectDirectionJobStates(actionJob ? [actionJob] : []),
+      cancelJob: rawJobs.cancelJob,
+    }
+  }, [rawJobs, activeAction])
 
   // ---------------- Version Frame Buffers & Pixel Derivation (L-020 / L-026 / L-027) ----------------
 
@@ -602,8 +631,10 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   // ---------------- Version Entries & Helpers ----------------
 
+  const uploadMask = useMaskUpload(isDemo ? null : gameId)
+
   const allVersionEntries = useMemo<VersionPanelEntry[]>(
-    () => (activeView?.versions ?? []).map(toVersionPanelEntry),
+    () => (activeView?.versions ?? []).map(toCharacterVersionPanelEntry),
     [activeView?.versions]
   )
 
@@ -695,32 +726,22 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     }
   }, [isDemo, gameId, flushNow, queryClient, navigate])
 
-  const handleDeleteCharacter = useCallback(
-    async (idToDelete: string) => {
-      if (isDemo || !gameId) return
-      try {
-        await trpcClient.character.delete.mutate({ gameId, id: idToDelete })
-        await queryClient.invalidateQueries({
-          queryKey: trpc.character.list.queryKey({ gameId }),
-        })
-        toast.success('已删除角色')
-        if (idToDelete === routeAssetId) {
-          const remaining = (charListQuery.data ?? []).filter((c) => c.id !== idToDelete)
-          if (remaining[0]) {
-            navigate(
-              `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(remaining[0].id)}/master`,
-              { replace: true }
-            )
-          } else {
-            navigate(`/g/${encodeURIComponent(gameId)}/character`, { replace: true })
-          }
-        }
-      } catch (err) {
-        toast.error('删除角色失败', { description: formatErrorMessage(err) })
-      }
-    },
-    [isDemo, gameId, routeAssetId, charListQuery.data, queryClient, navigate]
-  )
+  const handleDeleteCharacter = useAssetDeleteAction({
+    enabled: !isDemo && Boolean(gameId),
+    items: charListQuery.data ?? [],
+    activeId: routeAssetId ?? null,
+    deleteAsset: (idToDelete) =>
+      trpcClient.character.delete.mutate({ gameId: gameId!, id: idToDelete }),
+    invalidate: () =>
+      queryClient.invalidateQueries({ queryKey: trpc.character.list.queryKey({ gameId: gameId! }) }),
+    buildFallbackPath: (next) =>
+      next
+        ? `/g/${encodeURIComponent(gameId!)}/character/${encodeURIComponent(next.id)}/master`
+        : `/g/${encodeURIComponent(gameId!)}/character`,
+    navigate,
+    successToast: () => '已删除角色',
+    errorTitle: '删除角色失败',
+  })
 
   const handleSelectCharacter = useCallback(
     (nextId: string) => {
@@ -831,23 +852,8 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
       if (isDemo || !gameId || !routeAssetId) return
       try {
         await flushNow()
-        let maskUploadId: string | null = null
-        let markupUploadId: string | null = null
-        if (overlay?.maskDataUrl) {
-          const blob = await dataUrlToBlob(overlay.maskDataUrl)
-          maskUploadId = (
-            await uploadFile(blob, gameId, { filename: 'master_mask.png', contentType: 'image/png' })
-          ).uploadId
-        }
-        if (overlay?.markupDataUrl) {
-          const blob = await dataUrlToBlob(overlay.markupDataUrl)
-          markupUploadId = (
-            await uploadFile(blob, gameId, {
-              filename: 'master_markup.png',
-              contentType: 'image/png',
-            })
-          ).uploadId
-        }
+        const maskUploadId = await uploadMask(overlay?.maskDataUrl, 'master_mask.png')
+        const markupUploadId = await uploadMask(overlay?.markupDataUrl, 'master_markup.png')
         await trpcClient.character.editMaster.mutate({
           gameId,
           characterId: routeAssetId,
@@ -860,7 +866,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         toast.error('定妆局部修改失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, masterImageSize]
+    [isDemo, gameId, routeAssetId, flushNow, masterImageSize, uploadMask]
   )
 
   const handleRunMasterAudit = useCallback(async () => {
@@ -995,26 +1001,8 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
       if (isDemo || !gameId || !routeAssetId) return
       try {
         await flushNow()
-        let maskUploadId: string | null = null
-        let markupUploadId: string | null = null
-        if (overlay?.maskDataUrl) {
-          const blob = await dataUrlToBlob(overlay.maskDataUrl)
-          maskUploadId = (
-            await uploadFile(blob, gameId, {
-              filename: `anchor_${dir}_mask.png`,
-              contentType: 'image/png',
-            })
-          ).uploadId
-        }
-        if (overlay?.markupDataUrl) {
-          const blob = await dataUrlToBlob(overlay.markupDataUrl)
-          markupUploadId = (
-            await uploadFile(blob, gameId, {
-              filename: `anchor_${dir}_markup.png`,
-              contentType: 'image/png',
-            })
-          ).uploadId
-        }
+        const maskUploadId = await uploadMask(overlay?.maskDataUrl, `anchor_${dir}_mask.png`)
+        const markupUploadId = await uploadMask(overlay?.markupDataUrl, `anchor_${dir}_markup.png`)
         await trpcClient.character.editAnchor.mutate({
           gameId,
           characterId: routeAssetId,
@@ -1029,7 +1017,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         toast.error(`修改 ${dir} 锚点失败`, { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
+    [isDemo, gameId, routeAssetId, flushNow, batchImageSize, uploadMask]
   )
 
   const handleGenerateActions = useCallback(
@@ -1951,12 +1939,18 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
             />
           }
           versionsContent={
-            <CharacterVersionsTab
-              view={activeView}
-              demoMode={isDemo}
-              onActivateVersion={handleActivateVersion}
-              onToggleStar={handleToggleStarVersion}
-              onDeleteVersion={handleDeleteVersion}
+            <WorkshopVersionsTab
+              entries={allVersionEntries}
+              disabled={isDemo}
+              disabledReason={
+                isDemo
+                  ? '演示模式仅展示内置范例版本，配置 API Key 后支持版本切换与星标保护'
+                  : undefined
+              }
+              emptyText="生成定妆、8 向锚点或动作后，每个槽位版本与批次都会自动保存于此。"
+              onActivate={(entry) => handleActivateVersion(entry.id)}
+              onToggleStar={(entry, starred) => handleToggleStarVersion(entry.id, starred)}
+              onDelete={(entry) => handleDeleteVersion(entry.id)}
             />
           }
           exportContent={

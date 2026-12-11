@@ -20,7 +20,6 @@ import { assertStepReady, MODULAR_STEPS } from '../../../shared/pipelines.js'
 import {
   getModularBodyTypeMeta,
   getModularPartSlotMeta,
-  normalizeStyleCapabilities,
   stylePackToLegacyCharacterStyle,
   type CharacterBible,
   type ChromaKeyColor,
@@ -37,13 +36,24 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import {
+  imageSizeSchema,
+  modelSettingsOverrideSchema,
+  modularBodyTypeSchema,
+  modularComposeModeSchema,
+  modularPartSlotSchema,
+  optionalIdSchema,
+  optionalUploadIdSchema,
+  optionalVersionIdSchema,
+  scaleClassSchema,
+} from '../../schemas/common.js'
 import {
   buildCharacterBible,
   pickSafestChromaKeyFromPng,
   syncBibleFromMasterImage,
 } from '../../services/characterDirector.js'
-import { formatGeminiError, parseDataUrl, toDataUrl } from '../../services/geminiClient.js'
+import { formatGeminiError, toDataUrl } from '../../services/geminiClient.js'
 import {
   auditModularComposition,
   composeModularImage,
@@ -53,45 +63,23 @@ import {
 } from '../../services/modularDirector.js'
 import type { StylePackGenerationContext } from '../../services/spriteGenerator.js'
 import type { CharacterStore } from '../../storage/characterStore.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-} from '../../storage/gameProjectStore.js'
+import { decodeDataUrl as dataUrlToBuffer } from '../../storage/fsUtils.js'
 import {
   MODULAR_REFERENCE_SLOT,
   sanitizeModularId,
   type ModularStore,
 } from '../../storage/modularStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
+import { lockCharacterConfigToStylePack } from '../../trpc/gameContext.js'
 import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
-import { lockCharacterConfigToStylePack } from './characterJobs.js'
-
-const modularBodyTypeSchema = z.enum([
-  'female_standard',
-  'male_standard',
-  'heavy_warrior',
-  'agile_youth',
-])
-const modularPartSlotSchema = z.enum(['outfit', 'weapon_main', 'head', 'back_or_offhand'])
-const modularComposeModeSchema = z.enum(['full_dress', 'swap_slot'])
-const scaleClassSchema = z.enum(['tiny', 'small', 'standard', 'tall', 'boss'])
-const imageSizeSchema = z.enum(['1K', '2K', '4K'])
-
-const modelSettingsOverrideSchema = z
-  .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
-    imageSize: imageSizeSchema.optional(),
-    batchImageSize: imageSizeSchema.optional(),
-  })
-  .optional()
-
-const optionalIdSchema = z.string().trim().min(1).max(64).nullable().optional()
-const optionalUploadIdSchema = z.string().trim().min(1).max(128).nullable().optional()
-const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullable().optional()
+import {
+  assertUploadExists,
+  isResumedInteraction,
+  readUploadAsDataUrl,
+  readVersionOrActiveImageDataUrl,
+  requireGameScope as requireScopedGameId,
+  resolveBaseGameJobContext,
+} from '../jobHelpers.js'
 
 export interface ResolvedModularJobGameContext {
   gameId: string
@@ -135,79 +123,29 @@ const DEFAULT_SERVICES: ModularJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedModularJobGameContext {
-  const game = loadGameProject(gameId)
-  if (!game) {
-    throw new Error(`游戏项目 "${gameId}" 不存在。`)
-  }
-  const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-  if (!stylePack) {
-    throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
-  }
-  const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
-    stylePack.capabilities,
-    stylePack.techSpecs.defaultSpriteSize
-  )
-  const anchorDataUrl = readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-  const stores = getGameScopedStores(game.id)
+  const base = resolveBaseGameJobContext(gameId)
   return {
-    gameId: game.id,
-    game,
-    stylePack,
-    capabilities,
-    styleContext: { pack: stylePack, anchorDataUrl },
-    modularStore: stores.modular,
-    characterStore: stores.characters,
+    gameId: base.gameId,
+    game: base.game,
+    stylePack: base.stylePack,
+    capabilities: base.capabilities,
+    styleContext: base.styleContext,
+    modularStore: base.stores.modular,
+    characterStore: base.stores.characters,
   }
 }
 
-function requireGameScope(scope: JobScope): string {
-  if (scope.kind !== 'game' || !scope.gameId) {
-    throw new Error('体模装备任务必须在具体游戏项目作用域内运行。')
-  }
-  return scope.gameId
-}
-
-function dataUrlToBuffer(dataUrl: string): Buffer {
-  const parsed = parseDataUrl(dataUrl)
-  return Buffer.from(parsed.data, 'base64')
-}
-
-function inferImageMimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase()
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  return 'image/png'
-}
-
-function readUploadAsDataUrl(
-  scope: JobScope,
-  uploadId: string | null | undefined,
-  uploadOptions?: UploadStorageOptions
-): string | null {
-  if (!uploadId) return null
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`未找到上传文件 "${uploadId}"，请重新上传后再试。`)
-  }
-  const buf = fs.readFileSync(filePath)
-  return toDataUrl(buf.toString('base64'), inferImageMimeFromPath(filePath))
-}
+const requireGameScope = (scope: JobScope): string => requireScopedGameId(scope, '体模装备任务')
 
 function readStoredAssetReferenceDataUrl(
   modularStore: ModularStore,
   assetId: string
 ): string | null {
-  const vStore = modularStore.getVersionStore(assetId)
-  const activeRef = vStore?.active(MODULAR_REFERENCE_SLOT)
-  if (!activeRef) return null
-  const rel = activeRef.files.image || Object.values(activeRef.files)[0]
-  if (!rel) return null
-  const resolved = modularStore.resolveVersionFile(assetId, activeRef.id, rel)
+  const activeRef = modularStore.getVersionStore(assetId)?.active(MODULAR_REFERENCE_SLOT)
+  const rel = activeRef ? activeRef.files.image || Object.values(activeRef.files)[0] : undefined
+  const resolved = activeRef && rel ? modularStore.resolveVersionFile(assetId, activeRef.id, rel) : null
   if (!resolved) return null
-  const buf = fs.readFileSync(resolved.absPath)
-  return toDataUrl(buf.toString('base64'), resolved.mimeType)
+  return toDataUrl(fs.readFileSync(resolved.absPath).toString('base64'), resolved.mimeType)
 }
 
 function readCharacterMasterDataUrl(
@@ -215,41 +153,76 @@ function readCharacterMasterDataUrl(
   characterId: string,
   versionId?: string | null
 ): { dataUrl: string; versionId: string } | null {
-  if (versionId) {
-    const vStore = characterStore.getVersionStore(characterId)
-    const entry = vStore?.get(versionId)
-    if (entry) {
-      const rel = entry.files.image || Object.values(entry.files)[0]
-      if (rel) {
-        const resolved = characterStore.resolveAssetFile(characterId, entry.id, rel)
-        if (resolved) {
-          const buf = fs.readFileSync(resolved.absPath)
-          return {
-            versionId: entry.id,
-            dataUrl: toDataUrl(buf.toString('base64'), resolved.mimeType),
-          }
-        }
-      }
-    }
-  }
-  const active = characterStore.readActiveFileBuffer(characterId, masterSlot(), 'image')
-  if (!active) return null
-  return {
-    versionId: active.versionId,
-    dataUrl: toDataUrl(active.buffer.toString('base64'), active.mimeType),
-  }
-}
-
-function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
+  const loaded = readVersionOrActiveImageDataUrl(characterStore, characterId, versionId, masterSlot())
+  return loaded ? { dataUrl: loaded.dataUrl, versionId: loaded.versionId } : null
 }
 
 // ============================================================================
 // Factory for All 4 Modular Job Kinds
 // ============================================================================
+
+export const modularBodyInputSchema = z.object({
+  bodyId: optionalIdSchema,
+  name: z.string().trim().max(120).optional(),
+  bodyType: modularBodyTypeSchema.optional(),
+  scaleClass: scaleClassSchema.optional(),
+  heightScale: z.number().min(0.35).max(2.0).optional(),
+  prompt: z.string().max(1500).optional(),
+  skinTone: z.string().max(200).optional(),
+  hairStyle: z.string().max(300).optional(),
+  referenceUploadId: optionalUploadIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const modularPartInputSchema = z.object({
+  partId: optionalIdSchema,
+  name: z.string().trim().max(120).optional(),
+  slot: modularPartSlotSchema.optional(),
+  prompt: z.string().max(1500).optional(),
+  paletteNote: z.string().max(300).optional(),
+  referenceUploadId: optionalUploadIdSchema,
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+const extractSlotSpecSchema = z.object({
+  slot: modularPartSlotSchema,
+  name: z.string().trim().max(120).optional(),
+  extraHint: z.string().trim().max(500).optional(),
+  partId: optionalIdSchema,
+})
+
+export const modularExtractPartsInputSchema = z.object({
+  characterId: optionalIdSchema,
+  masterVersionId: optionalVersionIdSchema,
+  sourceUploadId: optionalUploadIdSchema,
+  slots: z
+    .array(z.union([modularPartSlotSchema, extractSlotSpecSchema]))
+    .min(1, '请至少选择一个需要提取的装备槽位。')
+    .max(4),
+  extraHint: z.string().trim().max(500).optional(),
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const modularComposeInputSchema = z.object({
+  compositeId: optionalIdSchema,
+  name: z.string().trim().max(120).optional(),
+  mode: modularComposeModeSchema.optional(),
+  baseBodyId: z.string().trim().min(1, '请先选择一个标准素体。').max(64),
+  equippedPartIds: z.record(z.string(), z.string().trim().min(1).max(64)),
+  swapSlot: modularPartSlotSchema.nullable().optional(),
+  sourceCompositeId: optionalIdSchema,
+  sourceCharacterId: optionalIdSchema,
+  sourceMasterUploadId: optionalUploadIdSchema,
+  maskUploadId: optionalUploadIdSchema,
+  faceHairNote: z.string().max(400).optional(),
+  dressingNote: z.string().max(500).optional(),
+  skipAudit: z.boolean().optional(),
+  imageSize: imageSizeSchema.optional(),
+  models: modelSettingsOverrideSchema,
+})
 
 export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
@@ -259,19 +232,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. modular.body (`modular:body:<id>`)
   // --------------------------------------------------------------------------
-  const bodyInputSchema = z.object({
-    bodyId: optionalIdSchema,
-    name: z.string().trim().max(120).optional(),
-    bodyType: modularBodyTypeSchema.optional(),
-    scaleClass: scaleClassSchema.optional(),
-    heightScale: z.number().min(0.35).max(2.0).optional(),
-    prompt: z.string().max(1500).optional(),
-    skinTone: z.string().max(200).optional(),
-    hairStyle: z.string().max(300).optional(),
-    referenceUploadId: optionalUploadIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
   type BodyPrepared = {
     bodyId: string
     name: string
@@ -284,10 +244,10 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const bodyJob = defineJobKind<z.infer<typeof bodyInputSchema>, BodyPrepared>({
+  const bodyJob = defineJobKind<z.infer<typeof modularBodyInputSchema>, BodyPrepared>({
     kind: 'modular.body',
     step: 'bodies',
-    input: bodyInputSchema,
+    input: modularBodyInputSchema,
     locks: (input) => [`modular:body:${input.bodyId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -295,12 +255,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
       const overview = ctx.modularStore.getOverview()
       assertStepReady(MODULAR_STEPS, overview.progress, 'bodies')
 
-      if (input.referenceUploadId) {
-        const refPath = resolveUploadFilePath(scope, input.referenceUploadId, uploadOptions)
-        if (!fs.existsSync(refPath)) {
-          throw new Error(`未找到参考图上传文件 "${input.referenceUploadId}"，请重新上传。`)
-        }
-      }
+      assertUploadExists(scope, input.referenceUploadId, uploadOptions, '参考图')
 
       const existing = input.bodyId ? ctx.modularStore.loadBaseBody(input.bodyId) : null
       if (input.bodyId && !existing) {
@@ -431,16 +386,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 2. modular.part (`modular:part:<id>`)
   // --------------------------------------------------------------------------
-  const partInputSchema = z.object({
-    partId: optionalIdSchema,
-    name: z.string().trim().max(120).optional(),
-    slot: modularPartSlotSchema.optional(),
-    prompt: z.string().max(1500).optional(),
-    paletteNote: z.string().max(300).optional(),
-    referenceUploadId: optionalUploadIdSchema,
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
   type PartPrepared = {
     partId: string
     name: string
@@ -452,10 +397,10 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const partJob = defineJobKind<z.infer<typeof partInputSchema>, PartPrepared>({
+  const partJob = defineJobKind<z.infer<typeof modularPartInputSchema>, PartPrepared>({
     kind: 'modular.part',
     step: 'parts',
-    input: partInputSchema,
+    input: modularPartInputSchema,
     locks: (input) => [`modular:part:${input.partId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -463,12 +408,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
       const overview = ctx.modularStore.getOverview()
       assertStepReady(MODULAR_STEPS, overview.progress, 'parts')
 
-      if (input.referenceUploadId) {
-        const refPath = resolveUploadFilePath(scope, input.referenceUploadId, uploadOptions)
-        if (!fs.existsSync(refPath)) {
-          throw new Error(`未找到参考图上传文件 "${input.referenceUploadId}"，请重新上传。`)
-        }
-      }
+      assertUploadExists(scope, input.referenceUploadId, uploadOptions, '参考图')
 
       const existing = input.partId ? ctx.modularStore.loadEquipmentPart(input.partId) : null
       if (input.partId && !existing) {
@@ -594,26 +534,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 3. modular.extractParts (`modular:extract:<charId>` / per-slot child lock)
   // --------------------------------------------------------------------------
-  const extractSlotSpecSchema = z.object({
-    slot: modularPartSlotSchema,
-    name: z.string().trim().max(120).optional(),
-    extraHint: z.string().trim().max(500).optional(),
-    partId: optionalIdSchema,
-  })
-
-  const extractPartsInputSchema = z.object({
-    characterId: optionalIdSchema,
-    masterVersionId: optionalVersionIdSchema,
-    sourceUploadId: optionalUploadIdSchema,
-    slots: z
-      .array(z.union([modularPartSlotSchema, extractSlotSpecSchema]))
-      .min(1, '请至少选择一个需要提取的装备槽位。')
-      .max(4),
-    extraHint: z.string().trim().max(500).optional(),
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface PreparedExtractSlot {
     slot: ModularPartSlot
     name: string
@@ -634,12 +554,12 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   }
 
   const extractPartsJob = defineJobKind<
-    z.infer<typeof extractPartsInputSchema>,
+    z.infer<typeof modularExtractPartsInputSchema>,
     ExtractPartsPrepared
   >({
     kind: 'modular.extractParts',
     step: 'parts',
-    input: extractPartsInputSchema,
+    input: modularExtractPartsInputSchema,
     locks: (input) => {
       const sourceKey = input.characterId
         ? input.characterId
@@ -662,10 +582,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
       let sourceCharacterName: string | undefined
 
       if (input.sourceUploadId) {
-        const upPath = resolveUploadFilePath(scope, input.sourceUploadId, uploadOptions)
-        if (!fs.existsSync(upPath)) {
-          throw new Error(`未找到上传文件 "${input.sourceUploadId}"，请重新上传后再试。`)
-        }
+        assertUploadExists(scope, input.sourceUploadId, uploadOptions)
         sourceUploadId = input.sourceUploadId
       } else if (input.characterId) {
         const charRecord = ctx.characterStore.get(input.characterId)
@@ -823,24 +740,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 4. modular.compose (`modular:composite:<id>`)
   // --------------------------------------------------------------------------
-  const composeInputSchema = z.object({
-    compositeId: optionalIdSchema,
-    name: z.string().trim().max(120).optional(),
-    mode: modularComposeModeSchema.optional(),
-    baseBodyId: z.string().trim().min(1, '请先选择一个标准素体。').max(64),
-    equippedPartIds: z.record(z.string(), z.string().trim().min(1).max(64)),
-    swapSlot: modularPartSlotSchema.nullable().optional(),
-    sourceCompositeId: optionalIdSchema,
-    sourceCharacterId: optionalIdSchema,
-    sourceMasterUploadId: optionalUploadIdSchema,
-    maskUploadId: optionalUploadIdSchema,
-    faceHairNote: z.string().max(400).optional(),
-    dressingNote: z.string().max(500).optional(),
-    skipAudit: z.boolean().optional(),
-    imageSize: imageSizeSchema.optional(),
-    models: modelSettingsOverrideSchema,
-  })
-
   interface PinnedComposePart {
     slot: ModularPartSlot
     partId: string
@@ -870,10 +769,10 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
-  const composeJob = defineJobKind<z.infer<typeof composeInputSchema>, ComposePrepared>({
+  const composeJob = defineJobKind<z.infer<typeof modularComposeInputSchema>, ComposePrepared>({
     kind: 'modular.compose',
     step: 'compose',
-    input: composeInputSchema,
+    input: modularComposeInputSchema,
     locks: (input) => [`modular:composite:${input.targetCompositeId}`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
@@ -949,10 +848,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
 
       if (mode === 'swap_slot') {
         if (input.sourceMasterUploadId) {
-          const upPath = resolveUploadFilePath(scope, input.sourceMasterUploadId, uploadOptions)
-          if (!fs.existsSync(upPath)) {
-            throw new Error(`未找到换装底图上传文件 "${input.sourceMasterUploadId}"。`)
-          }
+          assertUploadExists(scope, input.sourceMasterUploadId, uploadOptions, '换装底图')
           sourceMasterUploadId = input.sourceMasterUploadId
         } else if (input.sourceCompositeId || (isExistingComposite && !input.sourceCharacterId)) {
           const refCompId = input.sourceCompositeId || targetCompositeId
@@ -977,12 +873,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
         }
       }
 
-      if (input.maskUploadId) {
-        const maskPath = resolveUploadFilePath(scope, input.maskUploadId, uploadOptions)
-        if (!fs.existsSync(maskPath)) {
-          throw new Error(`未找到遮罩上传文件 "${input.maskUploadId}"。`)
-        }
-      }
+      assertUploadExists(scope, input.maskUploadId, uploadOptions, '遮罩')
 
       return {
         title:

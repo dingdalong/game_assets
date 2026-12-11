@@ -67,21 +67,13 @@ import {
   type WalkEngineMode,
 } from '../../shared/types.js'
 import {
-  assertInsideDir,
-  assertSafeResourceId,
-  atomicWriteJson,
-  sanitizeId,
-} from './fsUtils.js'
-import { syncFilesToDisk } from './syncExport.js'
-import {
-  createVersionStore,
-  extractFirstFramePngBuffer,
-  type VersionStore,
-} from './versionStore.js'
+  createAssetStoreBase,
+  pickPrimaryVersionFile,
+} from './assetStoreBase.js'
+import { assertSafeResourceId, sanitizeId } from './fsUtils.js'
+import { extractFirstFramePngBuffer, type VersionStore } from './versionStore.js'
 
 export { buildImmutableAssetUrl }
-
-const ASSET_MANIFEST_FILE = 'asset.json'
 
 export interface ResolvedCapabilitiesContext {
   capabilities: StyleCapabilities
@@ -305,27 +297,6 @@ export function createCharacterStore(
   charactersRootDir: string,
   options: CharacterStoreOptions = {}
 ) {
-  const rootDir = path.resolve(charactersRootDir)
-  const gameId = options.gameId
-
-  const ensureRoot = () => {
-    fs.mkdirSync(rootDir, { recursive: true })
-  }
-
-  const getCharDir = (rawId: string): { safeId: string; dir: string } => {
-    const safeRaw = assertSafeCharId(rawId)
-    const safeId = sanitizeId(safeRaw, 'char', 64)
-    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
-      errorMessage: '非法角色目录路径，已拒绝操作。',
-    })
-    return { safeId, dir }
-  }
-
-  const manifestPathFor = (dir: string) => path.join(dir, ASSET_MANIFEST_FILE)
-
-  const versionStoreForDir = (dir: string): VersionStore<VersionMeta> =>
-    createVersionStore<VersionMeta>(dir, { limits: options.versionLimits })
-
   const resolveCaps = (
     override?: UpdateCharacterConfigOptions
   ): ResolvedCapabilitiesContext | null => {
@@ -351,11 +322,8 @@ export function createCharacterStore(
     )
   }
 
-  const assetUrl = (charId: string, versionId: string, relPath: string): string =>
-    buildImmutableAssetUrl(gameId, 'character', charId, versionId, relPath)
-
   const readRecordFromDir = (dir: string): CharacterRecord | null => {
-    const mPath = manifestPathFor(dir)
+    const mPath = path.join(dir, 'asset.json')
     if (!fs.existsSync(mPath)) return null
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8')) as Partial<CharacterRecord>
@@ -396,26 +364,6 @@ export function createCharacterStore(
       console.error(`[characterStore] Failed to parse asset manifest at ${mPath}:`, err)
       return null
     }
-  }
-
-  const writeRecordToDir = (dir: string, record: CharacterRecord): CharacterRecord => {
-    const next: CharacterRecord = {
-      ...record,
-      version: 3,
-      updatedAt: new Date().toISOString(),
-    }
-    atomicWriteJson(manifestPathFor(dir), next)
-    return next
-  }
-
-  const requireRecord = (id: string): { safeId: string; dir: string; record: CharacterRecord } => {
-    ensureRoot()
-    const { safeId, dir } = getCharDir(id)
-    const record = readRecordFromDir(dir)
-    if (!record) {
-      throw new Error(`角色 "${id}" 不存在。`)
-    }
-    return { safeId, dir, record }
   }
 
   const buildVersionInfo = (
@@ -466,30 +414,28 @@ export function createCharacterStore(
         const pe = preferred.entry
         const previewRel =
           pe.meta.baked?.file || pe.files.preview || pe.files.image || pe.files.strip
-        if (previewRel) {
-          previewUrl = assetUrl(charId, pe.id, previewRel)
-        }
-        if (!walkEngine) walkEngine = pe.meta.walkEngine
-        if (!videoResolution) videoResolution = pe.meta.videoResolution
-        if (cols === undefined) cols = pe.meta.cols
-        if (rows === undefined) rows = pe.meta.rows
-        if (frameCount === undefined) frameCount = pe.meta.frameCount
-        if (!chromaSource) chromaSource = pe.meta.chromaSource
+        if (previewRel) previewUrl = base.assetUrl(charId, pe.id, previewRel)
+        walkEngine ??= pe.meta.walkEngine
+        videoResolution ??= pe.meta.videoResolution
+        cols ??= pe.meta.cols
+        rows ??= pe.meta.rows
+        frameCount ??= pe.meta.frameCount
+        chromaSource ??= pe.meta.chromaSource
       }
       if (!hasVideo) {
         hasVideo = memberList.some((m) => Boolean(m.entry.meta.hasVideo || m.entry.files.video))
       }
     } else {
       const primaryRel = entry.files.image || entry.files.strip
-      if (primaryRel) imageUrl = assetUrl(charId, entry.id, primaryRel)
-      if (baked?.file) bakedUrl = assetUrl(charId, entry.id, baked.file)
-      if (entry.files.video) videoUrl = assetUrl(charId, entry.id, entry.files.video)
+      if (primaryRel) imageUrl = base.assetUrl(charId, entry.id, primaryRel)
+      if (baked?.file) bakedUrl = base.assetUrl(charId, entry.id, baked.file)
+      if (entry.files.video) videoUrl = base.assetUrl(charId, entry.id, entry.files.video)
 
       const previewRel =
         entry.files.preview ||
         (parsed?.kind !== 'action_dir' ? baked?.file : undefined) ||
         primaryRel
-      if (previewRel) previewUrl = assetUrl(charId, entry.id, previewRel)
+      if (previewRel) previewUrl = base.assetUrl(charId, entry.id, previewRel)
 
       if (parsed?.kind === 'anchor' || parsed?.kind === 'action_dir') {
         directions = [parsed.direction]
@@ -529,13 +475,11 @@ export function createCharacterStore(
   }
 
   const hydrateView = (dir: string, record: CharacterRecord): CharacterView => {
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const allEntries = vStore.list()
     const activeMap = vStore.getActiveMap()
-    const entryById = new Map<string, VersionEntry<VersionMeta>>()
-    for (const e of allEntries) entryById.set(e.id, e)
+    const entryById = new Map(allEntries.map((e) => [e.id, e]))
 
-    // Master
     let master: CharacterMasterAssetView | null = null
     const masterId = activeMap[masterSlot()]
     const masterEntry = masterId ? entryById.get(masterId) : undefined
@@ -544,17 +488,16 @@ export function createCharacterStore(
       const baked = masterEntry.meta.baked
       master = {
         versionId: masterEntry.id,
-        imageUrl: assetUrl(record.id, masterEntry.id, imgRel),
-        previewUrl: assetUrl(record.id, masterEntry.id, baked?.file || imgRel),
+        imageUrl: base.assetUrl(record.id, masterEntry.id, imgRel),
+        previewUrl: base.assetUrl(record.id, masterEntry.id, baked?.file || imgRel),
         chromaSource: masterEntry.meta.chromaSource || record.chromaHex,
-        ...(baked?.file ? { bakedUrl: assetUrl(record.id, masterEntry.id, baked.file) } : {}),
+        ...(baked?.file ? { bakedUrl: base.assetUrl(record.id, masterEntry.id, baked.file) } : {}),
         ...(baked?.processHash ? { bakedProcessHash: baked.processHash } : {}),
         ...(baked?.frameSize ? { bakedFrameSize: baked.frameSize } : {}),
         createdAt: masterEntry.createdAt,
       }
     }
 
-    // Anchors, Actions, Variants
     const anchors: Partial<Record<Direction8, CharacterAnchorAssetView>> = {}
     const actions: Record<ActionType, Partial<Record<Direction8, CharacterActionDirAssetView>>> = {}
     const variants: CharacterVariantView[] = []
@@ -568,9 +511,8 @@ export function createCharacterStore(
 
     for (const [slot, verId] of Object.entries(activeMap)) {
       const parsed = parseCharacterSlot(slot)
-      if (!parsed) continue
-      const entry = entryById.get(verId)
-      if (!entry) continue
+      const entry = parsed ? entryById.get(verId) : undefined
+      if (!parsed || !entry) continue
 
       if (parsed.kind === 'anchor') {
         const imgRel = entry.files.image || 'image.png'
@@ -579,10 +521,10 @@ export function createCharacterStore(
         anchors[parsed.direction] = {
           direction: parsed.direction,
           versionId: entry.id,
-          imageUrl: assetUrl(record.id, entry.id, imgRel),
-          previewUrl: assetUrl(record.id, entry.id, baked?.file || imgRel),
+          imageUrl: base.assetUrl(record.id, entry.id, imgRel),
+          previewUrl: base.assetUrl(record.id, entry.id, baked?.file || imgRel),
           chromaSource: entry.meta.chromaSource || record.chromaHex,
-          ...(baked?.file ? { bakedUrl: assetUrl(record.id, entry.id, baked.file) } : {}),
+          ...(baked?.file ? { bakedUrl: base.assetUrl(record.id, entry.id, baked.file) } : {}),
           ...(baked?.processHash ? { bakedProcessHash: baked.processHash } : {}),
           ...(baked?.frameSize ? { bakedFrameSize: baked.frameSize } : {}),
           createdAt: entry.createdAt,
@@ -595,46 +537,41 @@ export function createCharacterStore(
         const baked = entry.meta.baked
         const overrideUrls: Record<number, string> = {}
         for (const [idxStr, rel] of Object.entries(entry.meta.overrides || {})) {
-          if (rel) {
-            overrideUrls[Number(idxStr)] = assetUrl(record.id, entry.id, rel)
-          }
+          if (rel) overrideUrls[Number(idxStr)] = base.assetUrl(record.id, entry.id, rel)
         }
-        if (!actions[parsed.actionType]) actions[parsed.actionType] = {}
-        if (!activeVersions.actionDirs[parsed.actionType]) {
-          activeVersions.actionDirs[parsed.actionType] = {}
-        }
+        actions[parsed.actionType] ??= {}
+        activeVersions.actionDirs[parsed.actionType] ??= {}
         activeVersions.actionDirs[parsed.actionType][parsed.direction] = entry.id
         actions[parsed.actionType][parsed.direction] = {
           actionType: parsed.actionType,
           direction: parsed.direction,
           versionId: entry.id,
-          stripUrl: assetUrl(record.id, entry.id, stripRel),
-          previewUrl: assetUrl(record.id, entry.id, previewRel),
+          stripUrl: base.assetUrl(record.id, entry.id, stripRel),
+          previewUrl: base.assetUrl(record.id, entry.id, previewRel),
           cols: entry.meta.cols ?? 4,
           rows: entry.meta.rows ?? 1,
           frameCount: entry.meta.frameCount ?? entry.meta.cols ?? 4,
           chromaSource: entry.meta.chromaSource || record.chromaHex,
           ...(entry.meta.walkEngine ? { walkEngine: entry.meta.walkEngine } : {}),
           ...(entry.meta.videoResolution ? { videoResolution: entry.meta.videoResolution } : {}),
-          ...(entry.files.video ? { videoUrl: assetUrl(record.id, entry.id, entry.files.video) } : {}),
+          ...(entry.files.video ? { videoUrl: base.assetUrl(record.id, entry.id, entry.files.video) } : {}),
           ...(entry.meta.startNorm !== undefined ? { startNorm: entry.meta.startNorm } : {}),
           ...(entry.meta.periodNorm !== undefined ? { periodNorm: entry.meta.periodNorm } : {}),
           ...(entry.meta.framingProfile ? { framingProfile: entry.meta.framingProfile } : {}),
-          ...(baked?.file ? { bakedUrl: assetUrl(record.id, entry.id, baked.file) } : {}),
+          ...(baked?.file ? { bakedUrl: base.assetUrl(record.id, entry.id, baked.file) } : {}),
           ...(baked?.processHash ? { bakedProcessHash: baked.processHash } : {}),
           ...(baked?.frameSize ? { bakedFrameSize: baked.frameSize } : {}),
           overrideUrls,
           createdAt: entry.createdAt,
         }
       } else if (parsed.kind === 'variant') {
-        const imgRel = entry.files.image || 'image.png'
         variants.push({
           id: entry.meta.variantId || parsed.variantId,
           versionId: entry.id,
           kind: entry.meta.variantKind === 'palette_swap' ? 'palette_swap' : 'expression',
           label: entry.meta.variantLabel || entry.label,
           prompt: entry.meta.variantPrompt || '',
-          imageUrl: assetUrl(record.id, entry.id, imgRel),
+          imageUrl: base.assetUrl(record.id, entry.id, entry.files.image || 'image.png'),
           chromaSource: entry.meta.chromaSource || record.chromaHex,
           createdAt: entry.createdAt,
         })
@@ -651,7 +588,7 @@ export function createCharacterStore(
       .filter(([, dirMap]) => Object.keys(dirMap || {}).length > 0)
       .map(([act]) => act)
 
-    const viewWithoutProgress: Omit<CharacterView, 'progress'> = {
+    const tempView: CharacterView = {
       id: record.id,
       name: record.name,
       tags: record.tags,
@@ -678,22 +615,32 @@ export function createCharacterStore(
       variants,
       activeVersions,
       versions,
-    }
-
-    const tempView: CharacterView = {
-      ...viewWithoutProgress,
       progress: { hasMaster: false, hasAnchors: false, hasActions: false },
     }
     tempView.progress = summarizeCharacterProgress(tempView)
     return tempView
   }
 
+  const base = createAssetStoreBase<CharacterRecord, CharacterView>({
+    kind: 'character',
+    rootDir: charactersRootDir,
+    gameId: options.gameId,
+    idPrefix: 'char',
+    maxIdLength: 64,
+    entityLabel: '角色',
+    dirErrorLabel: '角色目录路径',
+    versionLimits: options.versionLimits,
+    defaultSyncSlug: 'pixel_hero',
+    prepareRecordForWrite: (record) => ({ ...record, version: 3 }),
+    readRecordFromDir,
+    hydrateView,
+  })
+
   const toSummary = (dir: string, record: CharacterRecord): CharacterSummary => {
-    const vStore = versionStoreForDir(dir)
+    const vStore = base.versionStoreForDir(dir)
     const allEntries = vStore.list()
     const activeMap = vStore.getActiveMap()
-    const entryById = new Map<string, VersionEntry<VersionMeta>>()
-    for (const e of allEntries) entryById.set(e.id, e)
+    const entryById = new Map(allEntries.map((e) => [e.id, e]))
 
     const actionCounts: Record<string, number> = {}
     let hasOverrides = false
@@ -711,20 +658,15 @@ export function createCharacterStore(
 
     const masterEntry = activeMap.master ? entryById.get(activeMap.master) : undefined
     const masterUrl = masterEntry
-      ? assetUrl(record.id, masterEntry.id, masterEntry.files.image || 'image.png')
+      ? base.assetUrl(record.id, masterEntry.id, masterEntry.files.image || 'image.png')
       : undefined
     const previewUrl = masterEntry
-      ? assetUrl(
+      ? base.assetUrl(
           record.id,
           masterEntry.id,
           masterEntry.meta.baked?.file || masterEntry.files.image || 'image.png'
         )
       : undefined
-
-    const progress = summarizeCharacterProgress(record, {
-      activeSlots: activeMap,
-      hasOverrides,
-    })
 
     return {
       id: record.id,
@@ -736,7 +678,7 @@ export function createCharacterStore(
       directionMode: record.config?.directionMode || 'mirror_5',
       stylePackId: record.config?.stylePackId ?? null,
       hasModularRecipe: Boolean(record.config?.modularRecipe?.baseBodyId),
-      progress,
+      progress: summarizeCharacterProgress(record, { activeSlots: activeMap, hasOverrides }),
       actionCounts,
       versionCount: allEntries.length,
       historyCount: allEntries.length,
@@ -750,12 +692,8 @@ export function createCharacterStore(
   // --- CRUD ---
 
   const list = (): CharacterSummary[] => {
-    ensureRoot()
-    const entries = fs.readdirSync(rootDir, { withFileTypes: true })
     const out: CharacterSummary[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
-      const dir = path.join(rootDir, ent.name)
+    for (const dir of base.listAssetDirs()) {
       const record = readRecordFromDir(dir)
       if (record) out.push(toSummary(dir, record))
     }
@@ -763,28 +701,19 @@ export function createCharacterStore(
   }
 
   const get = (id: string): CharacterRecord | null => {
-    ensureRoot()
-    const { dir } = getCharDir(id)
-    return readRecordFromDir(dir)
+    base.ensureRoot()
+    return readRecordFromDir(base.getAssetDir(id).dir)
   }
 
   const getView = (id: string): CharacterView | null => {
-    ensureRoot()
-    const { dir } = getCharDir(id)
+    base.ensureRoot()
+    const { dir } = base.getAssetDir(id)
     const record = readRecordFromDir(dir)
-    if (!record) return null
-    return hydrateView(dir, record)
+    return record ? hydrateView(dir, record) : null
   }
 
   const create = (input: CreateCharacterInput): CharacterView => {
-    ensureRoot()
-    const baseId = sanitizeId(input.id || input.name || 'char', 'char', 64)
-    let candidate = baseId
-    let suffix = 2
-    while (fs.existsSync(path.join(rootDir, candidate))) {
-      candidate = `${baseId}_${suffix++}`
-    }
-    const { safeId, dir } = getCharDir(candidate)
+    const { safeId, dir } = base.allocateUniqueDir(input.id || input.name || 'char')
     fs.mkdirSync(dir, { recursive: true })
 
     const capsCtx = resolveCaps({
@@ -794,10 +723,7 @@ export function createCharacterStore(
     const initialProcessConfig = clampProcessConfig(
       input.processConfig ||
         createDefaultCharacterProcessConfig(capsCtx?.capabilities, capsCtx?.defaultSpriteSize),
-      {
-        capabilities: input.capabilities,
-        defaultSpriteSize: input.defaultSpriteSize,
-      }
+      { capabilities: input.capabilities, defaultSpriteSize: input.defaultSpriteSize }
     )
 
     const now = new Date().toISOString()
@@ -823,45 +749,33 @@ export function createCharacterStore(
       lineage: Array.isArray(input.lineage) ? [...input.lineage] : [],
     }
 
-    const saved = writeRecordToDir(dir, record)
-
+    const saved = base.writeRecordToDir(dir, record)
     if (input.initialMasterPngBuffer) {
-      const vStore = versionStoreForDir(dir)
-      vStore.add({
+      base.versionStoreForDir(dir).add({
         slot: masterSlot(),
         label: input.initialMasterLabel?.trim() || '初始定妆图',
         files: { image: { filename: 'image.png', data: input.initialMasterPngBuffer } },
-        meta: {
-          ...(input.initialMasterInteractionId
-            ? { interactionId: input.initialMasterInteractionId }
-            : {}),
-        },
+        meta: input.initialMasterInteractionId
+          ? { interactionId: input.initialMasterInteractionId }
+          : {},
         fallbackChroma: saved.chromaHex,
       })
     }
-
     return hydrateView(dir, saved)
   }
 
   const rename = (id: string, name: string): CharacterView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const trimmed = name.trim()
     if (!trimmed) throw new Error('角色名称不能为空。')
     record.name = trimmed
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const duplicate = (sourceId: string, newName?: string): CharacterView => {
-    const { dir: srcDir, record: srcRecord } = requireRecord(sourceId)
+    const { dir: srcDir, record: srcRecord } = base.requireRecord(sourceId)
     const targetName = newName?.trim() || `${srcRecord.name} 副本`
-    const baseId = sanitizeId(`${srcRecord.id}_copy`, 'char', 64)
-    let candidate = baseId
-    let n = 2
-    while (fs.existsSync(path.join(rootDir, candidate))) {
-      candidate = `${baseId}_${n++}`
-    }
-    const { safeId, dir: dstDir } = getCharDir(candidate)
+    const { safeId, dir: dstDir } = base.allocateUniqueDir(`${srcRecord.id}_copy`)
     fs.cpSync(srcDir, dstDir, { recursive: true })
 
     const now = new Date().toISOString()
@@ -882,67 +796,87 @@ export function createCharacterStore(
         },
       ],
     }
-    const saved = writeRecordToDir(dstDir, cloned)
-    return hydrateView(dstDir, saved)
+    return hydrateView(dstDir, base.writeRecordToDir(dstDir, cloned))
   }
 
   const deleteCharacter = (id: string): boolean => {
-    ensureRoot()
-    const { dir } = getCharDir(id)
+    const safeId = assertSafeCharId(id)
+    base.ensureRoot()
+    const { dir } = base.getAssetDir(safeId)
     if (!fs.existsSync(dir)) return false
     fs.rmSync(dir, { recursive: true, force: true })
     return true
   }
 
-  // --- Separated Field-Specific Writers (Draft vs Job Isolation) ---
+  // --- Shared Field-Patch Helpers (Draft vs Job Isolation) ---
 
-  /**
-   * Update user-editable character metadata (`name`, `tags`, `config`, `processConfig`,
-   * `chromaHex`, `pinnedActions`, `actionFps`).
-   * Strictly clamps `processConfig` to the locked StylePack's `StyleCapabilities`,
-   * and NEVER overwrites task-owned `choreography`, `calibrations`, `bible`, or audit reports.
-   */
+  const applyConfigPatchToRecord = (
+    record: CharacterRecord,
+    patch: UpdateCharacterConfigPatch,
+    updateOptions?: UpdateCharacterConfigOptions
+  ): void => {
+    if (patch.name !== undefined) record.name = patch.name.trim() || record.name
+    if (patch.tags !== undefined) record.tags = patch.tags.map(String)
+    if (patch.config !== undefined) record.config = { ...record.config, ...patch.config }
+    if (patch.processConfig !== undefined) {
+      record.processConfig = clampProcessConfig(
+        { ...record.processConfig, ...patch.processConfig },
+        updateOptions
+      )
+    }
+    if (patch.chromaHex !== undefined) record.chromaHex = patch.chromaHex
+    if (patch.pinnedActions !== undefined) {
+      record.pinnedActions = normalizePinnedActions(patch.pinnedActions)
+    }
+    if (patch.actionFps !== undefined) record.actionFps = { ...record.actionFps, ...patch.actionFps }
+  }
+
+  const applyBatchCalibrationsToRecord = (
+    record: CharacterRecord,
+    vStore: VersionStore<VersionMeta>,
+    cal: Partial<CharacterCalibrationMap>
+  ): void => {
+    if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
+    if ('master' in cal) {
+      record.calibrations.master = cal.master
+      const activeMaster = vStore.active(masterSlot())
+      if (activeMaster) vStore.updateMeta(activeMaster.id, { calibration: cal.master })
+    }
+    if (cal.anchors) {
+      record.calibrations.anchors = { ...record.calibrations.anchors, ...cal.anchors }
+      for (const [d, anchorCal] of Object.entries(cal.anchors) as [
+        Direction8,
+        SpriteCalibrationAnchor | undefined,
+      ][]) {
+        const activeAnchor = vStore.active(anchorSlot(d))
+        if (activeAnchor) vStore.updateMeta(activeAnchor.id, { calibration: anchorCal })
+      }
+    }
+    if (cal.actions) {
+      for (const [act, dirMap] of Object.entries(cal.actions)) {
+        record.calibrations.actions[act] = {
+          ...(record.calibrations.actions[act] || {}),
+          ...(dirMap || {}),
+        }
+        for (const [d, actCal] of Object.entries(dirMap || {}) as [
+          Direction8,
+          SpriteCalibrationAnchor | undefined,
+        ][]) {
+          const activeAct = vStore.active(actionDirSlot(act, d))
+          if (activeAct) vStore.updateMeta(activeAct.id, { calibration: actCal })
+        }
+      }
+    }
+  }
+
   const updateConfig = (
     id: string,
     patch: UpdateCharacterConfigPatch,
     updateOptions?: UpdateCharacterConfigOptions
   ): CharacterView => {
-    const { dir, record } = requireRecord(id)
-
-    if (patch.name !== undefined) {
-      record.name = patch.name.trim() || record.name
-    }
-    if (patch.tags !== undefined) {
-      record.tags = patch.tags.map(String)
-    }
-    if (patch.config !== undefined) {
-      record.config = {
-        ...record.config,
-        ...patch.config,
-      }
-    }
-    if (patch.processConfig !== undefined) {
-      const merged: PixelProcessConfig = {
-        ...record.processConfig,
-        ...patch.processConfig,
-      }
-      record.processConfig = clampProcessConfig(merged, updateOptions)
-    }
-    if (patch.chromaHex !== undefined) {
-      record.chromaHex = patch.chromaHex
-    }
-    if (patch.pinnedActions !== undefined) {
-      record.pinnedActions = normalizePinnedActions(patch.pinnedActions)
-    }
-    if (patch.actionFps !== undefined) {
-      record.actionFps = {
-        ...record.actionFps,
-        ...patch.actionFps,
-      }
-    }
-
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    const { dir, record } = base.requireRecord(id)
+    applyConfigPatchToRecord(record, patch, updateOptions)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateBible = (
@@ -950,13 +884,10 @@ export function createCharacterStore(
     bible: CharacterBible | null,
     bibleOptions?: { chromaHex?: ChromaKeyColor }
   ): CharacterView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     record.bible = bible
-    if (bibleOptions?.chromaHex) {
-      record.chromaHex = bibleOptions.chromaHex
-    }
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    if (bibleOptions?.chromaHex) record.chromaHex = bibleOptions.chromaHex
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateChoreography = (
@@ -965,250 +896,110 @@ export function createCharacterStore(
     patch: UpdateChoreographyPatch
   ): CharacterView => {
     const act = sanitizeActionName(actionType)
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     const prev: CharacterActionChoreography = record.choreography[act] || {
       vfxMode: 'unified_baked_vfx',
     }
     const { heroPeakPngBuffer, ...restPatch } = patch
-    const next: CharacterActionChoreography = {
-      ...prev,
-      ...restPatch,
-    }
+    const next: CharacterActionChoreography = { ...prev, ...restPatch }
 
     if (heroPeakPngBuffer) {
-      const vStore = versionStoreForDir(dir)
+      const vStore = base.versionStoreForDir(dir)
       const targetVerId =
         next.heroPeakVersionId ||
         (next.heroDirection ? vStore.active(actionDirSlot(act, next.heroDirection))?.id : undefined)
       if (!targetVerId) {
         throw new Error('保存英雄峰值帧前请指定所属的英雄方向版本 ID。')
       }
-      vStore.putFile(targetVerId, 'hero_peak.png', heroPeakPngBuffer, {
-        fileKey: 'heroPeak',
-      })
+      vStore.putFile(targetVerId, 'hero_peak.png', heroPeakPngBuffer, { fileKey: 'heroPeak' })
       next.heroPeakVersionId = targetVerId
       next.heroPeakFile = 'hero_peak.png'
       next.heroPeakUpdatedAt = new Date().toISOString()
     }
 
-    record.choreography = {
-      ...record.choreography,
-      [act]: next,
-    }
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    record.choreography = { ...record.choreography, [act]: next }
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateRuler = (id: string, patch: UpdateRulerPatch): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
 
     if (patch.scope === 'master') {
-      if (patch.calibration) {
-        record.calibrations.master = patch.calibration
-      } else {
-        delete record.calibrations.master
-      }
+      if (patch.calibration) record.calibrations.master = patch.calibration
+      else delete record.calibrations.master
       const activeMaster = vStore.active(masterSlot())
-      if (activeMaster) {
-        vStore.updateMeta(activeMaster.id, { calibration: patch.calibration ?? undefined })
-      }
+      if (activeMaster) vStore.updateMeta(activeMaster.id, { calibration: patch.calibration ?? undefined })
     } else if (patch.scope === 'anchor') {
       const dirCode = assertValidDirection(patch.direction)
-      if (!record.calibrations.anchors) record.calibrations.anchors = {}
-      if (patch.calibration) {
-        record.calibrations.anchors[dirCode] = patch.calibration
-      } else {
-        delete record.calibrations.anchors[dirCode]
-      }
+      record.calibrations.anchors ??= {}
+      if (patch.calibration) record.calibrations.anchors[dirCode] = patch.calibration
+      else delete record.calibrations.anchors[dirCode]
       const activeAnchor = vStore.active(anchorSlot(dirCode))
-      if (activeAnchor) {
-        vStore.updateMeta(activeAnchor.id, { calibration: patch.calibration ?? undefined })
-      }
+      if (activeAnchor) vStore.updateMeta(activeAnchor.id, { calibration: patch.calibration ?? undefined })
     } else if (patch.scope === 'action') {
       const act = sanitizeActionName(patch.actionType)
       const dirCode = assertValidDirection(patch.direction)
-      if (!record.calibrations.actions) record.calibrations.actions = {}
-      if (!record.calibrations.actions[act]) record.calibrations.actions[act] = {}
-      if (patch.calibration) {
-        record.calibrations.actions[act][dirCode] = patch.calibration
-      } else {
-        delete record.calibrations.actions[act][dirCode]
-      }
+      record.calibrations.actions ??= {}
+      record.calibrations.actions[act] ??= {}
+      if (patch.calibration) record.calibrations.actions[act][dirCode] = patch.calibration
+      else delete record.calibrations.actions[act][dirCode]
       const activeAction = vStore.active(actionDirSlot(act, dirCode))
-      if (activeAction) {
-        vStore.updateMeta(activeAction.id, { calibration: patch.calibration ?? undefined })
-      }
+      if (activeAction) vStore.updateMeta(activeAction.id, { calibration: patch.calibration ?? undefined })
     } else if (patch.scope === 'batch') {
-      const cal = patch.calibrations
-      if ('master' in cal) {
-        record.calibrations.master = cal.master
-        const activeMaster = vStore.active(masterSlot())
-        if (activeMaster) vStore.updateMeta(activeMaster.id, { calibration: cal.master })
-      }
-      if (cal.anchors) {
-        record.calibrations.anchors = {
-          ...record.calibrations.anchors,
-          ...cal.anchors,
-        }
-        for (const [d, anchorCal] of Object.entries(cal.anchors) as [
-          Direction8,
-          SpriteCalibrationAnchor | undefined,
-        ][]) {
-          const activeAnchor = vStore.active(anchorSlot(d))
-          if (activeAnchor) vStore.updateMeta(activeAnchor.id, { calibration: anchorCal })
-        }
-      }
-      if (cal.actions) {
-        for (const [act, dirMap] of Object.entries(cal.actions)) {
-          if (!record.calibrations.actions[act]) record.calibrations.actions[act] = {}
-          record.calibrations.actions[act] = {
-            ...record.calibrations.actions[act],
-            ...(dirMap || {}),
-          }
-          for (const [d, actCal] of Object.entries(dirMap || {}) as [
-            Direction8,
-            SpriteCalibrationAnchor | undefined,
-          ][]) {
-            const activeAct = vStore.active(actionDirSlot(act, d))
-            if (activeAct) vStore.updateMeta(activeAct.id, { calibration: actCal })
-          }
-        }
-      }
+      applyBatchCalibrationsToRecord(record, vStore, patch.calibrations)
     }
 
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateOffsets = (id: string, params: UpdateOffsetsParams): CharacterView => {
     const act = sanitizeActionName(params.actionType)
     const dirCode = assertValidDirection(params.direction)
-    const { dir, record } = requireRecord(id)
-
-    if (!record.actionOffsets) record.actionOffsets = {}
-    if (!record.actionOffsets[act]) record.actionOffsets[act] = {}
+    const { dir, record } = base.requireRecord(id)
+    record.actionOffsets ??= {}
+    record.actionOffsets[act] ??= {}
     if (params.offsets && params.offsets.length > 0) {
       record.actionOffsets[act][dirCode] = params.offsets
     } else {
       delete record.actionOffsets[act][dirCode]
     }
-
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
-  /**
-   * Atomically apply a combined character draft patch (config, processConfig, bible, calibrations,
-   * and multi-action/direction offsets) in a single `asset.json` disk write.
-   */
   const applyDraftPatch = (
     id: string,
     patch: UpdateCharacterDraftPatch,
     updateOptions?: UpdateCharacterConfigOptions
   ): CharacterView => {
-    const { dir, record } = requireRecord(id)
-
-    if (patch.name !== undefined) {
-      record.name = patch.name.trim() || record.name
-    }
-    if (patch.tags !== undefined) {
-      record.tags = patch.tags.map(String)
-    }
-    if (patch.config !== undefined) {
-      record.config = {
-        ...record.config,
-        ...patch.config,
-      }
-    }
-    if (patch.processConfig !== undefined) {
-      const merged: PixelProcessConfig = {
-        ...record.processConfig,
-        ...patch.processConfig,
-      }
-      record.processConfig = clampProcessConfig(merged, updateOptions)
-    }
-    if (patch.chromaHex !== undefined) {
-      record.chromaHex = patch.chromaHex
-    }
-    if (patch.pinnedActions !== undefined) {
-      record.pinnedActions = normalizePinnedActions(patch.pinnedActions)
-    }
-    if (patch.actionFps !== undefined) {
-      record.actionFps = {
-        ...record.actionFps,
-        ...patch.actionFps,
-      }
-    }
-    if (patch.bible !== undefined) {
-      record.bible = patch.bible
-    }
+    const { dir, record } = base.requireRecord(id)
+    applyConfigPatchToRecord(record, patch, updateOptions)
+    if (patch.bible !== undefined) record.bible = patch.bible
     if (patch.calibrations !== undefined) {
-      const vStore = versionStoreForDir(dir)
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
-      const cal = patch.calibrations
-      if ('master' in cal) {
-        record.calibrations.master = cal.master
-        const activeMaster = vStore.active(masterSlot())
-        if (activeMaster) vStore.updateMeta(activeMaster.id, { calibration: cal.master })
-      }
-      if (cal.anchors) {
-        record.calibrations.anchors = {
-          ...record.calibrations.anchors,
-          ...cal.anchors,
-        }
-        for (const [d, anchorCal] of Object.entries(cal.anchors) as [
-          Direction8,
-          SpriteCalibrationAnchor | undefined,
-        ][]) {
-          const activeAnchor = vStore.active(anchorSlot(d))
-          if (activeAnchor) vStore.updateMeta(activeAnchor.id, { calibration: anchorCal })
-        }
-      }
-      if (cal.actions) {
-        for (const [act, dirMap] of Object.entries(cal.actions)) {
-          if (!record.calibrations.actions[act]) record.calibrations.actions[act] = {}
-          record.calibrations.actions[act] = {
-            ...record.calibrations.actions[act],
-            ...(dirMap || {}),
-          }
-          for (const [d, actCal] of Object.entries(dirMap || {}) as [
-            Direction8,
-            SpriteCalibrationAnchor | undefined,
-          ][]) {
-            const activeAct = vStore.active(actionDirSlot(act, d))
-            if (activeAct) vStore.updateMeta(activeAct.id, { calibration: actCal })
-          }
-        }
-      }
+      applyBatchCalibrationsToRecord(record, base.versionStoreForDir(dir), patch.calibrations)
     }
     if (patch.actionOffsets !== undefined) {
-      if (!record.actionOffsets) record.actionOffsets = {}
+      record.actionOffsets ??= {}
       for (const [rawAction, dirMap] of Object.entries(patch.actionOffsets)) {
         const act = sanitizeActionName(rawAction)
-        if (!record.actionOffsets[act]) record.actionOffsets[act] = {}
+        record.actionOffsets[act] ??= {}
         for (const [rawDir, offsets] of Object.entries(dirMap)) {
           const dirCode = assertValidDirection(rawDir)
-          if (offsets && offsets.length > 0) {
-            record.actionOffsets[act][dirCode] = offsets
-          } else {
-            delete record.actionOffsets[act][dirCode]
-          }
+          if (offsets && offsets.length > 0) record.actionOffsets[act][dirCode] = offsets
+          else delete record.actionOffsets[act][dirCode]
         }
       }
     }
-
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateFrameOverride = (id: string, params: UpdateFrameOverrideParams): CharacterView => {
     const act = sanitizeActionName(params.actionType)
     const dirCode = assertValidDirection(params.direction)
     const frameIdx = Math.max(0, Math.min(64, Math.floor(params.frameIdx)))
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const slot = actionDirSlot(act, dirCode)
 
     const targetEntry = params.versionId ? vStore.get(params.versionId) : vStore.active(slot)
@@ -1225,28 +1016,24 @@ export function createCharacterStore(
       vStore.deleteFile(targetEntry.id, relPath)
       delete nextOverrides[frameIdx]
     }
-
     vStore.updateMeta(targetEntry.id, {
       overrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
     })
-
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const commitBake = (
     id: string,
     params: CommitBakeParams
   ): { view: CharacterView; versionId: string; bakedUrl: string } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const targetEntry = params.versionId
       ? vStore.get(params.versionId)
       : vStore.active(params.slot)
     if (!targetEntry || targetEntry.slot !== params.slot) {
       throw new Error(`未找到槽位「${params.slot}」的有效版本，无法保存烘焙缓存。`)
     }
-
     const updated = vStore.putBaked(targetEntry.id, {
       processHash: params.processHash,
       pngBuffer: params.pngBuffer,
@@ -1256,11 +1043,11 @@ export function createCharacterStore(
       frameCount: params.frameCount,
     })
     const bakedRel = updated.meta.baked!.file
-    const saved = writeRecordToDir(dir, record)
+    const saved = base.writeRecordToDir(dir, record)
     return {
       view: hydrateView(dir, saved),
       versionId: updated.id,
-      bakedUrl: assetUrl(record.id, updated.id, bakedRel),
+      bakedUrl: base.assetUrl(record.id, updated.id, bakedRel),
     }
   }
 
@@ -1268,17 +1055,15 @@ export function createCharacterStore(
     id: string,
     report: MasterEntryAuditReport | null
   ): CharacterView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     record.masterEntryAudit = report
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const updateQaReport = (id: string, report: QAFrameReport | null): CharacterView => {
-    const { dir, record } = requireRecord(id)
+    const { dir, record } = base.requireRecord(id)
     record.lastQaReport = report
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   // --- Versioned Asset Writers (Called by Jobs & Mutations) ---
@@ -1287,17 +1072,11 @@ export function createCharacterStore(
     id: string,
     params: SaveMasterVersionParams
   ): { view: CharacterView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    if (params.bible !== undefined) record.bible = params.bible
+    if (params.interactionId !== undefined) record.masterInteractionId = params.interactionId
 
-    if (params.bible !== undefined) {
-      record.bible = params.bible
-    }
-    if (params.interactionId !== undefined) {
-      record.masterInteractionId = params.interactionId
-    }
-
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: masterSlot(),
       label:
         params.label?.trim() ||
@@ -1310,15 +1089,9 @@ export function createCharacterStore(
       jobId: params.jobId,
       fallbackChroma: params.fallbackChroma ?? record.chromaHex,
     })
-
-    // Invalidate stale master calibration & entry audit on new master pixels
-    if (record.calibrations) {
-      delete record.calibrations.master
-    }
+    if (record.calibrations) delete record.calibrations.master
     record.masterEntryAudit = null
-
-    const saved = writeRecordToDir(dir, record)
-    return { view: hydrateView(dir, saved), version }
+    return { view: hydrateView(dir, base.writeRecordToDir(dir, record)), version }
   }
 
   const saveAnchorVersion = (
@@ -1326,57 +1099,37 @@ export function createCharacterStore(
     params: SaveAnchorVersionParams
   ): { view: CharacterView; version: VersionEntry<VersionMeta> } => {
     const dirCode = assertValidDirection(params.direction)
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-
-    const version = vStore.add({
+    const { dir, record } = base.requireRecord(id)
+    const version = base.versionStoreForDir(dir).add({
       slot: anchorSlot(dirCode),
       label: params.label?.trim() || `${dirCode} 方向锚点`,
       files: { image: { filename: 'image.png', data: params.pngBuffer } },
-      meta: {
-        ...(params.chromaSource ? { chromaSource: params.chromaSource } : {}),
-      },
+      meta: params.chromaSource ? { chromaSource: params.chromaSource } : {},
       jobId: params.jobId,
       fallbackChroma: params.fallbackChroma ?? record.chromaHex,
     })
-
-    if (record.calibrations?.anchors) {
-      delete record.calibrations.anchors[dirCode]
-    }
-
-    const saved = writeRecordToDir(dir, record)
-    return { view: hydrateView(dir, saved), version }
+    if (record.calibrations?.anchors) delete record.calibrations.anchors[dirCode]
+    return { view: hydrateView(dir, base.writeRecordToDir(dir, record)), version }
   }
 
   const createAnchorsBatch = (
     id: string,
     params: CreateAnchorsBatchParams
   ): { view: CharacterView; version: VersionEntry<VersionMeta> } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-
+    const { dir, record } = base.requireRecord(id)
     const members: Record<string, string> = {}
-    let count = 0
     for (const d of DIRECTIONS_8) {
-      const verId = params.members[d]
-      if (verId) {
-        members[anchorSlot(d)] = verId
-        count++
-      }
+      if (params.members[d]) members[anchorSlot(d)] = params.members[d]!
     }
-    if (count === 0) {
-      throw new Error('创建锚点批次时至少需要包含一个方向的锚点版本。')
-    }
-
-    const version = vStore.addBatch({
+    const count = Object.keys(members).length
+    if (count === 0) throw new Error('创建锚点批次时至少需要包含一个方向的锚点版本。')
+    const version = base.versionStoreForDir(dir).addBatch({
       slot: anchorsBatchSlot(),
       label: params.label?.trim() || `锚点批次 (${count}向)`,
       members,
       jobId: params.jobId,
     })
-
-    const saved = writeRecordToDir(dir, record)
-    return { view: hydrateView(dir, saved), version }
+    return { view: hydrateView(dir, base.writeRecordToDir(dir, record)), version }
   }
 
   const saveActionDirVersion = (
@@ -1385,22 +1138,15 @@ export function createCharacterStore(
   ): { view: CharacterView; version: VersionEntry<VersionMeta> } => {
     const act = sanitizeActionName(params.actionType)
     const dirCode = assertValidDirection(params.direction)
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-
+    const { dir, record } = base.requireRecord(id)
     const previewBuf =
-      params.cols > 1
-        ? extractFirstFramePngBuffer(params.stripBuffer, params.cols)
-        : params.stripBuffer
+      params.cols > 1 ? extractFirstFramePngBuffer(params.stripBuffer, params.cols) : params.stripBuffer
 
     const files: Record<string, { filename: string; data: Buffer }> = {
       strip: { filename: 'strip.png', data: params.stripBuffer },
       preview: { filename: 'preview.png', data: previewBuf },
+      ...(params.videoBuffer ? { video: { filename: 'video.mp4', data: params.videoBuffer } } : {}),
     }
-    if (params.videoBuffer) {
-      files.video = { filename: 'video.mp4', data: params.videoBuffer }
-    }
-
     const engineLabel =
       params.walkEngine === 'nb3_mocap_strip'
         ? 'NB3 动捕'
@@ -1408,7 +1154,7 @@ export function createCharacterStore(
           ? 'AI 静图'
           : 'AI 视频'
 
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: actionDirSlot(act, dirCode),
       label: params.label?.trim() || `${act} · ${dirCode} (${engineLabel})`,
       files,
@@ -1428,13 +1174,9 @@ export function createCharacterStore(
       fallbackChroma: params.fallbackChroma ?? record.chromaHex,
     })
 
-    if (record.calibrations?.actions?.[act]) {
-      delete record.calibrations.actions[act][dirCode]
-    }
+    if (record.calibrations?.actions?.[act]) delete record.calibrations.actions[act][dirCode]
     record.pinnedActions = normalizePinnedActions(record.pinnedActions, [act])
-
-    const saved = writeRecordToDir(dir, record)
-    return { view: hydrateView(dir, saved), version }
+    return { view: hydrateView(dir, base.writeRecordToDir(dir, record)), version }
   }
 
   const createActionBatch = (
@@ -1442,40 +1184,27 @@ export function createCharacterStore(
     params: CreateActionBatchParams
   ): { view: CharacterView; version: VersionEntry<VersionMeta> } => {
     const act = sanitizeActionName(params.actionType)
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-
+    const { dir, record } = base.requireRecord(id)
     const members: Record<string, string> = {}
-    let count = 0
     for (const d of DIRECTIONS_8) {
-      const verId = params.members[d]
-      if (verId) {
-        members[actionDirSlot(act, d)] = verId
-        count++
-      }
+      if (params.members[d]) members[actionDirSlot(act, d)] = params.members[d]!
     }
-    if (count === 0) {
-      throw new Error(`创建动作「${act}」批次时至少需要包含一个方向版本。`)
-    }
-
-    const version = vStore.addBatch({
+    const count = Object.keys(members).length
+    if (count === 0) throw new Error(`创建动作「${act}」批次时至少需要包含一个方向版本。`)
+    const version = base.versionStoreForDir(dir).addBatch({
       slot: actionBatchSlot(act),
       label: params.label?.trim() || `${act} 批次 (${count}向)`,
       members,
       jobId: params.jobId,
     })
-
-    const saved = writeRecordToDir(dir, record)
-    return { view: hydrateView(dir, saved), version }
+    return { view: hydrateView(dir, base.writeRecordToDir(dir, record)), version }
   }
 
   const saveVariantVersion = (
     id: string,
     params: SaveVariantVersionParams
   ): { view: CharacterView; version: VersionEntry<VersionMeta>; variant: CharacterVariantView } => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-
+    const { dir, record } = base.requireRecord(id)
     const varKind: CharacterVariantKind =
       params.kind === 'palette_swap' ? 'palette_swap' : 'expression'
     const variantId = sanitizeId(
@@ -1485,30 +1214,22 @@ export function createCharacterStore(
       48
     )
     const label = params.label.trim() || (varKind === 'palette_swap' ? '阵营换色' : '表情差分')
-
-    const version = vStore.add({
+    const version = base.versionStoreForDir(dir).add({
       slot: variantSlot(variantId),
       label,
       files: { image: { filename: 'image.png', data: params.pngBuffer } },
-      meta: {
-        variantId,
-        variantKind: varKind,
-        variantLabel: label,
-        variantPrompt: params.prompt.trim(),
-      },
+      meta: { variantId, variantKind: varKind, variantLabel: label, variantPrompt: params.prompt.trim() },
       jobId: params.jobId,
       fallbackChroma: record.chromaHex,
     })
-
-    const saved = writeRecordToDir(dir, record)
-    const view = hydrateView(dir, saved)
+    const view = hydrateView(dir, base.writeRecordToDir(dir, record))
     const variant = view.variants.find((v) => v.id === variantId) || {
       id: variantId,
       versionId: version.id,
       kind: varKind,
       label,
       prompt: params.prompt.trim(),
-      imageUrl: assetUrl(record.id, version.id, 'image.png'),
+      imageUrl: base.assetUrl(record.id, version.id, 'image.png'),
       chromaSource: version.meta.chromaSource || record.chromaHex,
       createdAt: version.createdAt,
     }
@@ -1516,28 +1237,19 @@ export function createCharacterStore(
   }
 
   const deleteVariant = (id: string, variantId: string): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    const safeVariantId = sanitizeId(variantId, 'var', 48)
-    vStore.removeSlot(variantSlot(safeVariantId))
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
+    const { dir, record } = base.requireRecord(id)
+    base.versionStoreForDir(dir).removeSlot(variantSlot(sanitizeId(variantId, 'var', 48)))
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const forkVariant = (id: string, variantId: string, newName?: string): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const safeVariantId = sanitizeId(variantId, 'var', 48)
     const varEntry = vStore.active(variantSlot(safeVariantId))
-    if (!varEntry) {
-      throw new Error(`未找到角色变体：${variantId}`)
-    }
-    const imgRel = varEntry.files.image || 'image.png'
-    const resolved = vStore.resolveFile(varEntry.id, imgRel)
-    if (!resolved) {
-      throw new Error('角色变体图片文件缺失，无法派生新角色。')
-    }
-    const variantBuf = fs.readFileSync(resolved.absPath)
+    if (!varEntry) throw new Error(`未找到角色变体：${variantId}`)
+    const resolved = vStore.resolveFile(varEntry.id, varEntry.files.image || 'image.png')
+    if (!resolved) throw new Error('角色变体图片文件缺失，无法派生新角色。')
     const varLabel = varEntry.meta.variantLabel || varEntry.label
     const varPrompt = varEntry.meta.variantPrompt || ''
     const derivedName = newName?.trim() || `${record.name} · ${varLabel}`
@@ -1546,16 +1258,13 @@ export function createCharacterStore(
       id: sanitizeId(`${record.id}_${safeVariantId}`, 'char', 64),
       name: derivedName,
       tags: Array.from(new Set([...(record.tags || []), varLabel])),
-      config: {
-        ...record.config,
-        prompt: `${record.config.prompt} (${varLabel}: ${varPrompt})`.trim(),
-      },
+      config: { ...record.config, prompt: `${record.config.prompt} (${varLabel}: ${varPrompt})`.trim() },
       bible: record.bible ? { ...record.bible, name: derivedName } : null,
       chromaHex: record.chromaHex,
       processConfig: record.processConfig,
       pinnedActions: record.pinnedActions,
       actionFps: record.actionFps,
-      initialMasterPngBuffer: variantBuf,
+      initialMasterPngBuffer: fs.readFileSync(resolved.absPath),
       initialMasterLabel: `派生自 ${record.name} (${varLabel})`,
       lineage: [
         {
@@ -1570,106 +1279,52 @@ export function createCharacterStore(
   // --- Version Pointer & Lifecycle Operations ---
 
   const activateVersion = (id: string, versionId: string): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
+    const { dir, record } = base.requireRecord(id)
+    const vStore = base.versionStoreForDir(dir)
     const activated = vStore.activate(versionId)
     const parsed = parseCharacterSlot(activated.slot)
 
     if (parsed?.kind === 'master') {
-      if (activated.meta.interactionId !== undefined) {
-        record.masterInteractionId = activated.meta.interactionId
-      }
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
-      if (activated.meta.calibration) {
-        record.calibrations.master = activated.meta.calibration
-      } else {
-        delete record.calibrations.master
-      }
+      if (activated.meta.interactionId !== undefined) record.masterInteractionId = activated.meta.interactionId
+      record.calibrations ??= createEmptyCalibrationMap()
+      if (activated.meta.calibration) record.calibrations.master = activated.meta.calibration
+      else delete record.calibrations.master
     } else if (parsed?.kind === 'anchor') {
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
-      if (activated.meta.calibration) {
-        record.calibrations.anchors[parsed.direction] = activated.meta.calibration
-      } else {
-        delete record.calibrations.anchors[parsed.direction]
-      }
+      record.calibrations ??= createEmptyCalibrationMap()
+      if (activated.meta.calibration) record.calibrations.anchors[parsed.direction] = activated.meta.calibration
+      else delete record.calibrations.anchors[parsed.direction]
     } else if (parsed?.kind === 'action_dir') {
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
-      if (!record.calibrations.actions[parsed.actionType]) {
-        record.calibrations.actions[parsed.actionType] = {}
-      }
+      record.calibrations ??= createEmptyCalibrationMap()
+      record.calibrations.actions[parsed.actionType] ??= {}
       if (activated.meta.calibration) {
-        record.calibrations.actions[parsed.actionType][parsed.direction] =
-          activated.meta.calibration
+        record.calibrations.actions[parsed.actionType][parsed.direction] = activated.meta.calibration
       } else {
         delete record.calibrations.actions[parsed.actionType][parsed.direction]
       }
     } else if (parsed?.kind === 'anchors' && activated.members) {
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
+      record.calibrations ??= createEmptyCalibrationMap()
       for (const [mSlot, mId] of Object.entries(activated.members)) {
         const mParsed = parseCharacterSlot(mSlot)
         if (mParsed?.kind !== 'anchor') continue
         const mEntry = vStore.get(mId)
-        if (mEntry?.meta.calibration) {
-          record.calibrations.anchors[mParsed.direction] = mEntry.meta.calibration
-        } else {
-          delete record.calibrations.anchors[mParsed.direction]
-        }
+        if (mEntry?.meta.calibration) record.calibrations.anchors[mParsed.direction] = mEntry.meta.calibration
+        else delete record.calibrations.anchors[mParsed.direction]
       }
     } else if (parsed?.kind === 'action_batch' && activated.members) {
-      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
-      if (!record.calibrations.actions[parsed.actionType]) {
-        record.calibrations.actions[parsed.actionType] = {}
-      }
+      record.calibrations ??= createEmptyCalibrationMap()
+      record.calibrations.actions[parsed.actionType] ??= {}
       for (const [mSlot, mId] of Object.entries(activated.members)) {
         const mParsed = parseCharacterSlot(mSlot)
         if (mParsed?.kind !== 'action_dir') continue
         const mEntry = vStore.get(mId)
         if (mEntry?.meta.calibration) {
-          record.calibrations.actions[mParsed.actionType][mParsed.direction] =
-            mEntry.meta.calibration
+          record.calibrations.actions[mParsed.actionType][mParsed.direction] = mEntry.meta.calibration
         } else {
           delete record.calibrations.actions[mParsed.actionType][mParsed.direction]
         }
       }
     }
-
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const starVersion = (id: string, versionId: string, starred?: boolean): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.star(versionId, starred)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  const deleteVersion = (id: string, versionId: string): CharacterView => {
-    const { dir, record } = requireRecord(id)
-    const vStore = versionStoreForDir(dir)
-    vStore.remove(versionId)
-    const saved = writeRecordToDir(dir, record)
-    return hydrateView(dir, saved)
-  }
-
-  // --- File Resolution & Readers ---
-
-  const getVersionStore = (id: string): VersionStore<VersionMeta> | null => {
-    ensureRoot()
-    const { dir } = getCharDir(id)
-    if (!fs.existsSync(manifestPathFor(dir))) return null
-    return versionStoreForDir(dir)
-  }
-
-  const resolveAssetFile = (
-    id: string,
-    versionId: string,
-    relPath: string
-  ): { absPath: string; mimeType: string } | null => {
-    const { dir } = getCharDir(id)
-    if (!fs.existsSync(manifestPathFor(dir))) return null
-    return versionStoreForDir(dir).resolveFile(versionId, relPath)
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
   const resolveActiveFile = (
@@ -1682,25 +1337,15 @@ export function createCharacterStore(
     mimeType: string
     entry: VersionEntry<VersionMeta>
   } | null => {
-    const { dir } = getCharDir(id)
-    if (!fs.existsSync(manifestPathFor(dir))) return null
-    const vStore = versionStoreForDir(dir)
+    const { dir } = base.getAssetDir(id)
+    if (!fs.existsSync(base.manifestPathFor(dir))) return null
+    const vStore = base.versionStoreForDir(dir)
     const entry = vStore.active(slot)
-    if (!entry) return null
-    const relPath =
-      (fileKey ? entry.files[fileKey] : undefined) ||
-      entry.files.image ||
-      entry.files.strip ||
-      Object.values(entry.files)[0]
-    if (!relPath) return null
-    const resolved = vStore.resolveFile(entry.id, relPath)
-    if (!resolved) return null
-    return {
-      versionId: entry.id,
-      absPath: resolved.absPath,
-      mimeType: resolved.mimeType,
-      entry,
-    }
+    const relPath = entry ? pickPrimaryVersionFile(entry, fileKey) : null
+    const resolved = entry && relPath ? vStore.resolveFile(entry.id, relPath) : null
+    return entry && resolved
+      ? { versionId: entry.id, absPath: resolved.absPath, mimeType: resolved.mimeType, entry }
+      : null
   }
 
   const readActiveFileBuffer = (
@@ -1714,42 +1359,14 @@ export function createCharacterStore(
     entry: VersionEntry<VersionMeta>
   } | null => {
     const resolved = resolveActiveFile(id, slot, fileKey)
-    if (!resolved) return null
-    return {
-      versionId: resolved.versionId,
-      buffer: fs.readFileSync(resolved.absPath),
-      mimeType: resolved.mimeType,
-      entry: resolved.entry,
-    }
-  }
-
-  // --- Sync Export ---
-
-  const syncExport = (
-    id: string | null | undefined,
-    params: CharacterSyncExportParams
-  ): SyncExportResult => {
-    return syncFilesToDisk({
-      targetDir: params.targetDir,
-      createSubfolder: params.createSubfolder,
-      subfolderSlug: params.subfolderSlug || id || 'pixel_hero',
-      files: params.files,
-      onSynced: id
-        ? ({ outputDir, syncedAt }) => {
-            try {
-              const { dir } = getCharDir(id)
-              const record = readRecordFromDir(dir)
-              if (record) {
-                record.lastSyncedAt = syncedAt
-                record.lastSyncedDir = outputDir
-                writeRecordToDir(dir, record)
-              }
-            } catch {
-              // Non-fatal if exporting from an unsaved/demo character
-            }
-          }
-        : undefined,
-    })
+    return resolved
+      ? {
+          versionId: resolved.versionId,
+          buffer: fs.readFileSync(resolved.absPath),
+          mimeType: resolved.mimeType,
+          entry: resolved.entry,
+        }
+      : null
   }
 
   return {
@@ -1779,13 +1396,14 @@ export function createCharacterStore(
     deleteVariant,
     forkVariant,
     activateVersion,
-    starVersion,
-    deleteVersion,
-    getVersionStore,
-    resolveAssetFile,
+    starVersion: base.starVersion,
+    deleteVersion: base.deleteVersion,
+    getVersionStore: base.getVersionStore,
+    resolveAssetFile: base.resolveAssetFile,
     resolveActiveFile,
     readActiveFileBuffer,
-    syncExport,
+    syncExport: (id: string | null | undefined, params: CharacterSyncExportParams) =>
+      base.syncExport(id, params),
   }
 }
 

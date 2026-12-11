@@ -2,13 +2,13 @@ import fs from 'node:fs'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { CharacterView } from '../../../shared/character.js'
-import type { JobScope } from '../../../shared/jobs.js'
 import {
   normalizePinnedActions,
   type MotionClipMeta,
   type MotionLoopMode,
 } from '../../../shared/types.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import { jobScopeSchema } from '../../schemas/common.js'
 import {
   deleteCustomMotion,
   getMotionEntry,
@@ -17,18 +17,7 @@ import {
   registerCustomMotionFromBuffer,
 } from '../../services/motionLibrary.js'
 import { resolveTrpcJobScope } from '../gameContext.js'
-import { mapRouterError } from '../routerHelpers.js'
 import { gameProcedure, publicProcedure, router } from '../trpc.js'
-
-const uploadScopeSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('game'),
-    gameId: z.string().trim().min(1, '缺少 gameId。').max(64),
-  }),
-  z.object({
-    kind: z.literal('styles'),
-  }),
-])
 
 const motionLoopModeSchema = z.enum(['loop', 'oneshot_return', 'oneshot_hold'])
 
@@ -42,15 +31,13 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
   const verifyGameExists = deps.verifyGameExists ?? deps.uploadOptions?.verifyGameExists
 
   return router({
-    list: publicProcedure.query((): MotionClipMeta[] => {
-      return listMotionLibrary()
-    }),
+    list: publicProcedure.query((): MotionClipMeta[] => listMotionLibrary()),
 
     create: publicProcedure
       .input(
         z.object({
           uploadId: z.string().trim().min(1, '请先上传 .glb / .bvh 动作文件。').max(128),
-          scope: uploadScopeSchema,
+          scope: jobScopeSchema,
           id: z.string().trim().min(1).max(48).optional(),
           labelZh: z.string().trim().min(1, '请填写自定义动作名称。').max(32),
           filename: z.string().trim().min(1, '缺少文件名。').max(128),
@@ -65,16 +52,7 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
       )
       .mutation(({ input }): { motion: MotionClipMeta } => {
         const scope = resolveTrpcJobScope(input.scope, { verifyGameExists })
-        let filePath: string
-        try {
-          filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)
-        } catch (err) {
-          throw new TRPCError({
-            code: 'BAD_REQUEST',
-            message: err instanceof Error ? err.message : '非法的上传文件标识。',
-            cause: err,
-          })
-        }
+        const filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)
         if (!fs.existsSync(filePath)) {
           throw new TRPCError({
             code: 'NOT_FOUND',
@@ -82,38 +60,30 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
           })
         }
 
+        const buffer = fs.readFileSync(filePath)
+        const motion = registerCustomMotionFromBuffer({
+          id: input.id,
+          labelZh: input.labelZh,
+          filename: input.filename,
+          buffer,
+          clipName: input.clipName,
+          loopMode: input.loopMode as MotionLoopMode | undefined,
+          recommendedFps: input.recommendedFps,
+          yawOffsetDeg: input.yawOffsetDeg,
+          preserveVerticalArc: input.preserveVerticalArc,
+          promptHint: input.promptHint,
+          description: input.description,
+        })
         try {
-          const buffer = fs.readFileSync(filePath)
-          const motion = registerCustomMotionFromBuffer({
-            id: input.id,
-            labelZh: input.labelZh,
-            filename: input.filename,
-            buffer,
-            clipName: input.clipName,
-            loopMode: input.loopMode as MotionLoopMode | undefined,
-            recommendedFps: input.recommendedFps,
-            yawOffsetDeg: input.yawOffsetDeg,
-            preserveVerticalArc: input.preserveVerticalArc,
-            promptHint: input.promptHint,
-            description: input.description,
-          })
-          try {
-            fs.unlinkSync(filePath)
-          } catch {
-            // Ignore cleanup race
-          }
-          return { motion }
-        } catch (err) {
-          mapRouterError(err)
+          fs.unlinkSync(filePath)
+        } catch {
+          // Ignore cleanup race
         }
+        return { motion }
       }),
 
     delete: publicProcedure
-      .input(
-        z.object({
-          id: z.string().trim().min(1, '缺少动作 ID。').max(64),
-        })
-      )
+      .input(z.object({ id: z.string().trim().min(1, '缺少动作 ID。').max(64) }))
       .mutation(({ input }): { ok: true; id: string } => {
         if (isBuiltinMotion(input.id)) {
           throw new TRPCError({
@@ -187,9 +157,7 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
         const filtered = existing.pinnedActions.filter((act) => act !== input.motionId)
         return ctx.stores.characters.updateConfig(
           input.characterId,
-          {
-            pinnedActions: normalizePinnedActions(filtered),
-          },
+          { pinnedActions: normalizePinnedActions(filtered) },
           {
             capabilities: ctx.capabilities,
             defaultSpriteSize: ctx.stylePack.techSpecs.defaultSpriteSize,

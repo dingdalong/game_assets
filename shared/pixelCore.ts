@@ -953,48 +953,66 @@ export function sliceGridBuffer(buf: PixelBuffer, cols: number, rows: number): P
   return tiles
 }
 
+export function clampU8(v: number): number {
+  if (v <= 0) return 0
+  if (v >= 255) return 255
+  return Math.round(v)
+}
+
+export interface AlphaConnectedComponent {
+  id: number
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  area: number
+  cx: number
+  cy: number
+  mergedInto: number | null
+}
+
+export interface MergedAlphaComponentsResult {
+  labels: Int32Array
+  labelToRoot: Int32Array
+  hosts: AlphaConnectedComponent[]
+}
+
 /**
- * Pure TypeScript zero-DOM 8-connected alpha component frame slicer for transparent sprite strips
- * & VFX sheets where AI spacing between frames may be uneven.
- * - Finds all alpha-nonzero islands (`alpha >= alphaThreshold`).
- * - Merges tiny detached sparks / weapon tips into their nearest host frame.
- * - Sorts frames left-to-right (or row-major reading order) and centers each inside a uniform canvas.
+ * Shared 8-connected alpha component finder with tiny-fragment host merging,
+ * optional `expectedCount` pairwise merge-down, and horizontal/grid reading-order sort.
  */
-export function sliceFramesByConnectedComponents(
-  buf: PixelBuffer,
-  expectedCount?: number,
+export function findMergedAlphaComponents(
+  width: number,
+  height: number,
+  data: Uint8Array | Uint8ClampedArray,
   options?: {
     alphaThreshold?: number
+    minAreaPx?: number
+    mergeProximityPx?: number
+    expectedCount?: number
+    maxComponents?: number
     readingOrder?: 'horizontal' | 'grid'
-    paddingRatio?: number
-    uniformCell?: boolean
+    minRowBandPx?: number
   }
-): PixelBuffer[] {
-  const { width: w, height: h, data } = buf
+): MergedAlphaComponentsResult {
+  const w = width
+  const h = height
   const total = w * h
-  if (total === 0) return []
+  const emptyLabels = new Int32Array(total)
+  if (total === 0) {
+    return { labels: emptyLabels, labelToRoot: new Int32Array(1), hosts: [] }
+  }
 
   const alphaThreshold = options?.alphaThreshold ?? 16
+  const minAreaPx = options?.minAreaPx ?? Math.max(12, Math.round(total * 0.0003))
+  const mergeProximityPx =
+    options?.mergeProximityPx ?? Math.max(8, Math.round(Math.min(w, h) * 0.03))
   const readingOrder = options?.readingOrder ?? 'horizontal'
-  const paddingRatio = options?.paddingRatio ?? 0.08
-  const uniformCell = options?.uniformCell ?? true
-  const minAreaPx = Math.max(12, Math.round(total * 0.0003))
-  const mergeProximityPx = Math.max(8, Math.round(Math.min(w, h) * 0.03))
+  const minRowBandPx = options?.minRowBandPx ?? 12
 
-  const labels = new Int32Array(total)
+  const labels = emptyLabels
   const queue = new Int32Array(total)
-  interface Comp {
-    id: number
-    minX: number
-    maxX: number
-    minY: number
-    maxY: number
-    area: number
-    cx: number
-    cy: number
-    mergedInto: number | null
-  }
-  const comps: Comp[] = []
+  const comps: AlphaConnectedComponent[] = []
   let nextId = 1
 
   for (let start = 0; start < total; start++) {
@@ -1056,10 +1074,10 @@ export function sliceFramesByConnectedComponents(
   }
 
   if (comps.length === 0) {
-    return expectedCount && expectedCount > 0 ? sliceGridBuffer(buf, expectedCount, 1) : []
+    return { labels, labelToRoot: new Int32Array(nextId), hosts: [] }
   }
 
-  const bboxDist = (a: Comp, b: Comp): number => {
+  const bboxDist = (a: AlphaConnectedComponent, b: AlphaConnectedComponent): number => {
     const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX))
     const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY))
     return Math.hypot(dx, dy)
@@ -1067,13 +1085,13 @@ export function sliceFramesByConnectedComponents(
 
   const maxArea = Math.max(...comps.map((c) => c.area))
   const minorCutoff = Math.max(minAreaPx * 2, Math.round(maxArea * 0.08))
-  const hosts = comps.filter((c) => c.area >= minorCutoff)
-  if (hosts.length > 0) {
+  const majorHosts = comps.filter((c) => c.area >= minorCutoff)
+  if (majorHosts.length > 0) {
     for (const c of comps) {
       if (c.area >= minorCutoff) continue
-      let best: Comp | null = null
+      let best: AlphaConnectedComponent | null = null
       let bestD = Infinity
-      for (const hComp of hosts) {
+      for (const hComp of majorHosts) {
         if (hComp.id === c.id) continue
         const d = bboxDist(c, hComp)
         if (d < bestD) {
@@ -1093,11 +1111,11 @@ export function sliceFramesByConnectedComponents(
   }
 
   let active = comps.filter((c) => c.mergedInto === null && c.area >= minAreaPx)
-  if (expectedCount && expectedCount > 0) {
-    while (active.length > expectedCount) {
+  if (options?.expectedCount && options.expectedCount > 0) {
+    while (active.length > options.expectedCount) {
       active.sort((a, b) => a.area - b.area)
       const smallest = active[0]
-      let nearest: Comp | null = null
+      let nearest: AlphaConnectedComponent | null = null
       let bestD = Infinity
       for (let i = 1; i < active.length; i++) {
         const d = bboxDist(smallest, active[i])
@@ -1117,12 +1135,8 @@ export function sliceFramesByConnectedComponents(
     }
   }
 
-  if (active.length === 0) {
-    return expectedCount && expectedCount > 0 ? sliceGridBuffer(buf, expectedCount, 1) : []
-  }
-
   const byId = new Map(comps.map((c) => [c.id, c]))
-  const rootMap = new Int32Array(nextId)
+  const labelToRoot = new Int32Array(nextId)
   for (let id = 1; id < nextId; id++) {
     let cur = id
     let guard = 0
@@ -1131,15 +1145,56 @@ export function sliceFramesByConnectedComponents(
       if (!node || node.mergedInto === null) break
       cur = node.mergedInto
     }
-    rootMap[id] = cur
+    labelToRoot[id] = cur
   }
 
   if (readingOrder === 'horizontal') {
     active.sort((a, b) => a.cx - b.cx)
-  } else {
+  } else if (active.length > 0) {
     const heights = active.map((c) => c.maxY - c.minY + 1).sort((a, b) => a - b)
-    const band = Math.max(12, heights[Math.floor(heights.length / 2)] * 0.55)
+    const band = Math.max(minRowBandPx, heights[Math.floor(heights.length / 2)] * 0.55)
     active.sort((a, b) => (Math.abs(a.cy - b.cy) > band ? a.cy - b.cy : a.cx - b.cx))
+  }
+
+  const hosts =
+    options?.maxComponents && options.maxComponents > 0
+      ? active.slice(0, options.maxComponents)
+      : active
+  return { labels, labelToRoot, hosts }
+}
+
+/**
+ * Pure TypeScript zero-DOM 8-connected alpha component frame slicer for transparent sprite strips
+ * & VFX sheets where AI spacing between frames may be uneven.
+ * - Finds all alpha-nonzero islands (`alpha >= alphaThreshold`).
+ * - Merges tiny detached sparks / weapon tips into their nearest host frame.
+ * - Sorts frames left-to-right (or row-major reading order) and centers each inside a uniform canvas.
+ */
+export function sliceFramesByConnectedComponents(
+  buf: PixelBuffer,
+  expectedCount?: number,
+  options?: {
+    alphaThreshold?: number
+    readingOrder?: 'horizontal' | 'grid'
+    paddingRatio?: number
+    uniformCell?: boolean
+  }
+): PixelBuffer[] {
+  const { width: w, height: h, data } = buf
+  const total = w * h
+  if (total === 0) return []
+
+  const paddingRatio = options?.paddingRatio ?? 0.08
+  const uniformCell = options?.uniformCell ?? true
+  const { labels, labelToRoot: rootMap, hosts: active } = findMergedAlphaComponents(w, h, data, {
+    alphaThreshold: options?.alphaThreshold ?? 16,
+    readingOrder: options?.readingOrder ?? 'horizontal',
+    expectedCount,
+    minRowBandPx: 12,
+  })
+
+  if (active.length === 0) {
+    return expectedCount && expectedCount > 0 ? sliceGridBuffer(buf, expectedCount, 1) : []
   }
 
   const maxW = Math.max(...active.map((c) => c.maxX - c.minX + 1))

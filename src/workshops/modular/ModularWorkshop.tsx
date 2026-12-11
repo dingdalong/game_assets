@@ -16,10 +16,8 @@ import {
   MODULAR_PART_SLOTS,
   resolveWorldMetrics,
   type CharacterScaleClass,
-  type GeminiImageSize,
   type ModularBodyType,
   type ModularPartSlot,
-  type PaperDollRigConfig,
 } from '@shared/types'
 import {
   getFirstAccessibleStep,
@@ -30,19 +28,21 @@ import {
   type ModularStepId,
 } from '@shared/pipelines'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
-import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import type { CanvasOverlayExport } from '@/components/CanvasMarkupMaskOverlay'
 import { EmptyState } from '@/components/EmptyState'
 import { VersionPanel, type VersionPanelEntry } from '@/components/VersionPanel'
 import { formatErrorMessage } from '@/lib/format'
 import type { IconRarityFrame } from '@/lib/iconExport'
-import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
-import { useModularJobs } from './hooks/useModularJobs'
+import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
+import { useMaskUpload } from '@/workshops/shared/useMaskUpload'
+import { usePaperDollRigAutosave } from '@/workshops/shared/usePaperDollRigAutosave'
+import { useDefaultImageSize } from '@/workshops/shared/useWorkshopRouteGuards'
+import { WorkshopNoKeyBanner } from '@/workshops/shared/WorkshopChrome'
 import { ModularConfigTab } from './inspector/ModularConfigTab'
 import { ModularExportTab } from './inspector/ModularExportTab'
 import {
@@ -60,11 +60,6 @@ import type {
   ModularCompositeItem,
   ModularPartItem,
 } from './types'
-
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const resp = await fetch(dataUrl)
-  return resp.blob()
-}
 
 function stripEmptyEquipped(
   raw: Partial<Record<ModularPartSlot, string>>
@@ -247,13 +242,8 @@ export function ModularWorkshop() {
   const [composeStageView, setComposeStageView] = useState<'fusion' | 'paper_doll'>('fusion')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId | undefined>(undefined)
 
-  const [imageSize, setImageSize] = useState<GeminiImageSize>('1K')
-  const imageSizeInitRef = useRef(false)
-  useEffect(() => {
-    if (imageSizeInitRef.current || !statusQuery.data?.models) return
-    imageSizeInitRef.current = true
-    setImageSize(statusQuery.data.models.imageSize)
-  }, [statusQuery.data?.models])
+  const [imageSize, setImageSize] = useDefaultImageSize(statusQuery.data?.models?.imageSize)
+  const uploadMask = useMaskUpload(gameId)
 
   const [bodyForm, setBodyForm] = useState<BodyFormState>(DEFAULT_BODY_FORM)
   const [partForm, setPartForm] = useState<PartFormState>(DEFAULT_PART_FORM)
@@ -284,98 +274,29 @@ export function ModularWorkshop() {
   const [retryingExtract, setRetryingExtract] = useState(false)
 
   // PaperDollRig state (hydrated from server + debounced persistence)
-  const [paperDollDraft, setPaperDollDraft] = useState<PaperDollRigConfig | null>(null)
-  const [savingPaperDoll, setSavingPaperDoll] = useState(false)
-  const paperDollSaveTimerRef = useRef<number | null>(null)
-  const pendingPaperDollRef = useRef<PaperDollRigConfig | null>(null)
-
-  useEffect(() => {
-    if (overviewQuery.data?.paperDollRig) {
-      setPaperDollDraft(overviewQuery.data.paperDollRig)
-    } else if (!overviewQuery.isLoading) {
-      setPaperDollDraft(null)
-    }
-  }, [gameId, overviewQuery.data?.paperDollRig, overviewQuery.isLoading])
-
-  const effectivePaperDollRig = useMemo<PaperDollRigConfig>(() => {
-    const seeded = createDefaultPaperDollRig(bodies, parts)
-    if (!paperDollDraft) return seeded
-    const validBody =
-      paperDollDraft.baseBodyId && bodies.some((b) => b.id === paperDollDraft.baseBodyId)
-    return {
-      baseBodyId: validBody ? paperDollDraft.baseBodyId : seeded.baseBodyId,
-      equippedPartIds: paperDollDraft.equippedPartIds ?? seeded.equippedPartIds,
-      sockets: { ...seeded.sockets, ...(paperDollDraft.sockets ?? {}) },
-    }
-  }, [paperDollDraft, bodies, parts])
-
-  const persistPaperDollRig = useCallback(
-    async (rig: PaperDollRigConfig) => {
-      if (!gameId) return
-      setSavingPaperDoll(true)
-      try {
-        await trpcClient.modular.updatePaperDollRig.mutate({ gameId, paperDollRig: rig })
-        pendingPaperDollRef.current = null
-        void queryClient.invalidateQueries({
-          queryKey: trpc.modular.overview.queryKey({ gameId }),
-        })
-      } catch (err) {
-        toast.error('保存纸娃娃配置失败', { description: formatErrorMessage(err) })
-      } finally {
-        setSavingPaperDoll(false)
-      }
+  const {
+    paperDollRig: effectivePaperDollRig,
+    savingPaperDoll,
+    handlePaperDollRigChange,
+  } = usePaperDollRigAutosave({
+    gameId,
+    serverRig: overviewQuery.data?.paperDollRig,
+    isServerLoading: overviewQuery.isLoading,
+    bodies,
+    parts,
+    debounceMs: 450,
+    keepaliveUrl: '/api/trpc/modular.updatePaperDollRig',
+    keepaliveLabelPrefix: 'modular.updatePaperDollRig',
+    persist: async (targetGameId, rig) => {
+      await trpcClient.modular.updatePaperDollRig.mutate({
+        gameId: targetGameId,
+        paperDollRig: rig,
+      })
+      void queryClient.invalidateQueries({
+        queryKey: trpc.modular.overview.queryKey({ gameId: targetGameId }),
+      })
     },
-    [gameId, queryClient]
-  )
-
-  const handlePaperDollRigChange = useCallback(
-    (next: PaperDollRigConfig) => {
-      setPaperDollDraft(next)
-      pendingPaperDollRef.current = next
-      if (paperDollSaveTimerRef.current !== null) {
-        window.clearTimeout(paperDollSaveTimerRef.current)
-      }
-      paperDollSaveTimerRef.current = window.setTimeout(() => {
-        paperDollSaveTimerRef.current = null
-        void persistPaperDollRig(next)
-      }, 450)
-    },
-    [persistPaperDollRig]
-  )
-
-  // Flush pending PaperDollRig save on browser `pagehide` (keepalive) and unmount / route leave
-  useEffect(() => {
-    const flushOnPageHide = () => {
-      if (!pendingPaperDollRef.current || !gameId) return
-      if (paperDollSaveTimerRef.current !== null) {
-        window.clearTimeout(paperDollSaveTimerRef.current)
-        paperDollSaveTimerRef.current = null
-      }
-      sendKeepaliveJson(
-        '/api/trpc/modular.updatePaperDollRig',
-        { gameId, paperDollRig: pendingPaperDollRef.current },
-        { label: `modular.updatePaperDollRig(${gameId})` }
-      )
-    }
-
-    window.addEventListener('pagehide', flushOnPageHide)
-    return () => {
-      window.removeEventListener('pagehide', flushOnPageHide)
-      if (paperDollSaveTimerRef.current !== null) {
-        window.clearTimeout(paperDollSaveTimerRef.current)
-        paperDollSaveTimerRef.current = null
-      }
-      if (pendingPaperDollRef.current && gameId) {
-        const pending = pendingPaperDollRef.current
-        pendingPaperDollRef.current = null
-        void trpcClient.modular.updatePaperDollRig
-          .mutate({ gameId, paperDollRig: pending })
-          .catch((err) => {
-            console.warn('[ModularWorkshop] Failed to flush paperDollRig on unmount:', err)
-          })
-      }
-    }
-  }, [gameId])
+  })
 
   // ---------------- Sync Selection with URL & Collections ----------------
 
@@ -423,7 +344,25 @@ export function ModularWorkshop() {
 
   // ---------------- SSE Background Jobs ----------------
 
-  const jobsState = useModularJobs(gameId, false)
+  const rawJobs = useAssetJobs({
+    scope: gameId ? { kind: 'game', gameId } : null,
+    workshop: 'modular',
+  })
+  const jobsState = useMemo(
+    () => ({
+      modularJobs: rawJobs.workshopJobs,
+      activeJobs: rawJobs.activeJobs,
+      runningJobsByAssetId: rawJobs.runningJobsByAssetId,
+      bodyJob: rawJobs.findActive('modular.body'),
+      partJob: rawJobs.findActive('modular.part'),
+      extractJob: rawJobs.findActive('modular.extractParts'),
+      latestExtractJob: rawJobs.findLatestIssue('modular.extractParts'),
+      composeJob: rawJobs.findActive('modular.compose'),
+      cancelJob: rawJobs.cancelJob,
+      retryJob: rawJobs.retryJob,
+    }),
+    [rawJobs]
+  )
 
   // Auto-select newly created items when background jobs succeed (bounded seen-ID cache)
   const seenFinishedJobIdsRef = useRef<Set<string>>(new Set())
@@ -862,20 +801,13 @@ export function ModularWorkshop() {
     try {
       const effectiveMode =
         composeForm.mode === 'swap_slot' && activeComposite?.imageUrl ? 'swap_slot' : 'full_dress'
-      let maskUploadId: string | null = null
-      if (
+      const maskUploadId =
         effectiveMode === 'swap_slot' &&
         composeForm.swapMaskOpen &&
         swapMaskPayloadRef.current?.hasDrawing &&
         swapMaskPayloadRef.current.maskDataUrl
-      ) {
-        const blob = await dataUrlToBlob(swapMaskPayloadRef.current.maskDataUrl)
-        const uploaded = await uploadFile(blob, gameId, {
-          filename: 'swap_mask.png',
-          contentType: 'image/png',
-        })
-        maskUploadId = uploaded.uploadId
-      }
+          ? await uploadMask(swapMaskPayloadRef.current.maskDataUrl, 'swap_mask.png')
+          : null
 
       await trpcClient.modular.compose.mutate({
         gameId,
@@ -899,7 +831,7 @@ export function ModularWorkshop() {
     } finally {
       setSubmittingJob(false)
     }
-  }, [gameId, composeForm, activeComposite, imageSize])
+  }, [gameId, composeForm, activeComposite, imageSize, uploadMask])
 
   // ---------------- Left Column: Context-Aware AssetList ----------------
 
@@ -1316,18 +1248,11 @@ export function ModularWorkshop() {
       }
     >
       {apiUnconfigured && (
-        <div className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-          <span>
-            尚未配置 Gemini API Key：您仍可浏览已有资产、检验 RPG 背包图标、上传自绘素体/装备并配置 PaperDoll 挂点；配置 Key 后可调用 AI 生成与融合。
-          </span>
-          <button
-            type="button"
-            onClick={openSettings}
-            className="cursor-pointer rounded bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
-          >
-            配置 API Key
-          </button>
-        </div>
+        <WorkshopNoKeyBanner
+          className="mx-4 mt-4"
+          message="尚未配置 Gemini API Key：您仍可浏览已有资产、检验 RPG 背包图标、上传自绘素体/装备并配置 PaperDoll 挂点；配置 Key 后可调用 AI 生成与融合。"
+          onOpenSettings={openSettings}
+        />
       )}
 
       {overviewQuery.isLoading ? (

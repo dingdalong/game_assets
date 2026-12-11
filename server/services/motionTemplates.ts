@@ -30,7 +30,11 @@ import {
 } from '../../shared/skeletonCore.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { getMotionEntry, MOTION_TEMPLATE_CACHE_DIR } from './motionLibrary.js'
-import { renderSkinnedMannequinFrame } from './mannequinRasterizer.js'
+import {
+  blendPx,
+  drawFloorEllipseAlpha,
+  renderSkinnedMannequinFrame,
+} from './mannequinRasterizer.js'
 
 const TEMPLATE_CACHE_DIR = MOTION_TEMPLATE_CACHE_DIR
 const TEMPLATE_VERSION = 'v5_mesh'
@@ -88,23 +92,6 @@ function parseHexRgb(hex: string): RgbTuple {
   const clean = hex.replace('#', '')
   const n = parseInt(clean, 16)
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
-}
-
-function blendPx(png: PNG, x: number, y: number, r: number, g: number, b: number, alpha = 1): void {
-  if (x < 0 || y < 0 || x >= png.width || y >= png.height) return
-  const p = (y * png.width + x) * 4
-  if (alpha >= 0.999) {
-    png.data[p] = r
-    png.data[p + 1] = g
-    png.data[p + 2] = b
-    png.data[p + 3] = 255
-  } else {
-    const inv = 1 - alpha
-    png.data[p] = Math.round(r * alpha + png.data[p] * inv)
-    png.data[p + 1] = Math.round(g * alpha + png.data[p + 1] * inv)
-    png.data[p + 2] = Math.round(b * alpha + png.data[p + 2] * inv)
-    png.data[p + 3] = 255
-  }
 }
 
 function lerpRgb(a: RgbTuple, b: RgbTuple, t: number): RgbTuple {
@@ -333,38 +320,6 @@ function drawFilledPolygon(
   }
 }
 
-function drawFloorEllipseAlpha(
-  png: PNG,
-  cx: number,
-  cy: number,
-  rx: number,
-  ry: number,
-  rgb: RgbTuple,
-  alpha: number,
-  ringOnly = false
-): void {
-  if (alpha <= 0.005) return
-  const minX = Math.max(0, Math.floor(cx - rx - 1))
-  const maxX = Math.min(png.width - 1, Math.ceil(cx + rx + 1))
-  const minY = Math.max(0, Math.floor(cy - ry - 1))
-  const maxY = Math.min(png.height - 1, Math.ceil(cy + ry + 1))
-  for (let y = minY; y <= maxY; y++) {
-    const ny = (y - cy) / Math.max(1, ry)
-    for (let x = minX; x <= maxX; x++) {
-      const nx = (x - cx) / Math.max(1, rx)
-      const d2 = nx * nx + ny * ny
-      if (ringOnly) {
-        if (d2 >= 0.88 && d2 <= 1.03) {
-          blendPx(png, x, y, rgb[0], rgb[1], rgb[2], alpha)
-        }
-      } else if (d2 <= 1) {
-        const edgeFade = Math.max(0, 1 - d2 * 0.65)
-        blendPx(png, x, y, rgb[0], rgb[1], rgb[2], alpha * edgeFade)
-      }
-    }
-  }
-}
-
 /**
  * Map a video frame index (`0 .. totalFrames-1`) to the appropriate timestamp inside a 3D clip:
  * - `loop`: fits an integer number of complete seamless cycles (`computeTemplateLoopCycles`) into the 3s clip
@@ -423,7 +378,18 @@ function rasterizeProjectedFrame(png: PNG, projected: ProjectedPuppetFrame): voi
   if (projected.style === 'clay_mannequin') {
     const floorRx = Math.max(66, png.height * 0.25)
     const floorRy = Math.max(14, floorRx * 0.22)
-    drawFloorEllipseAlpha(png, projected.centerX, projected.groundY + 2, floorRx, floorRy, [148, 163, 184], 0.34, true)
+    drawFloorEllipseAlpha(
+      png,
+      projected.centerX,
+      projected.groundY + 2,
+      floorRx,
+      floorRy,
+      148,
+      163,
+      184,
+      0.34,
+      true
+    )
     drawThinLine(
       png,
       projected.centerX - floorRx,
@@ -439,7 +405,9 @@ function rasterizeProjectedFrame(png: PNG, projected: ProjectedPuppetFrame): voi
       projected.groundY + 3,
       projected.shadowRadiusX,
       projected.shadowRadiusY,
-      [71, 85, 105],
+      71,
+      85,
+      105,
       projected.shadowOpacity,
       false
     )

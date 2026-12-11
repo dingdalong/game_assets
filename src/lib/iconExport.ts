@@ -5,6 +5,7 @@
  */
 
 import JSZip from 'jszip'
+import { loadHtmlImage, stripDataUrlPrefix } from './download'
 import type { SyncExportFilePayload } from '@shared/types'
 
 export type IconRarityFrame = 'none' | 'common' | 'rare' | 'epic' | 'legendary'
@@ -116,16 +117,6 @@ export function computeCenteredSquareIconRect(
   const dx = Math.round((targetSize - dw) / 2)
   const dy = Math.round((targetSize - dh) / 2)
   return { dx, dy, dw, dh }
-}
-
-function loadHtmlImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('加载装备图片失败'))
-    img.src = src
-  })
 }
 
 /**
@@ -649,11 +640,6 @@ export interface IconPackExportItem {
   rarity?: IconRarityFrame
   fullBleed?: boolean
   pixelCrisp?: boolean
-}
-
-function stripDataUrlPrefix(dataUrl: string): string {
-  const idx = dataUrl.indexOf(',')
-  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl
 }
 
 /**

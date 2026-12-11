@@ -48,7 +48,6 @@ import {
 import {
   createPropStore,
   PROP_BASE_SLOT,
-  propAssetRegistryEntry,
   propVariantSlot,
   type PropSlot,
   type PropStore,
@@ -66,7 +65,6 @@ import { createStyleAssetRegistryEntry } from '../storage/stylePackStore.js'
 import {
   createUiStore,
   UI_BASE_SLOT,
-  uiAssetRegistryEntry,
   type UiSlot,
   type UiStore,
 } from '../storage/uiStore.js'
@@ -273,13 +271,23 @@ function getBundleAuditVersionStore(ctx: AssetScopeContext): {
   }
 }
 
+export interface StaticAssetResolverEntry {
+  kind: 'bundle'
+  workshop: 'bundle'
+  label: string
+  scopeKind: 'game'
+  primarySlot: string
+  exportSlots: readonly string[]
+  store: AssetStoreAdapter
+}
+
 /**
  * Internal read-only resolver for immutable Bundle Audit contact sheets served via
  * `GET /api/assets/bundle/audit/v/<versionId>/<relPath>?gameId=<gameId>`.
  * Kept outside `registry` Map so `listAssetRegistryEntries()` stays strictly the 6 AssetKinds.
  */
-const bundleAuditStaticEntry: AssetRegistryEntry = {
-  kind: 'character', // unused by assetRoutes (only scopeKind & store.resolveVersionFile are read)
+const bundleAuditStaticEntry: StaticAssetResolverEntry = {
+  kind: 'bundle',
   workshop: 'bundle',
   label: '整包巡检图',
   scopeKind: 'game',
@@ -315,7 +323,9 @@ export function registerAssetKind(entry: AssetRegistryEntry): void {
   registry.set(entry.kind, entry)
 }
 
-export function getAssetRegistryEntry(kind: string): AssetRegistryEntry | undefined {
+export function getAssetRegistryEntry(
+  kind: string
+): AssetRegistryEntry | StaticAssetResolverEntry | undefined {
   if (kind === 'bundle') return bundleAuditStaticEntry
   return registry.get(kind as AssetKind)
 }
@@ -828,83 +838,191 @@ export function readBundleExportMeta(ctx: AssetScopeContext): BundleExportMeta |
 }
 
 // ============================================================================
-// Phase 1 Registration: Character (`games/<gameId>/characters/`)
+// Unified Game Asset Adapter Factory (`character`, `modular`, `scene`, `prop`, `ui`)
 // ============================================================================
 
-function getCharacterStoreForContext(ctx: AssetScopeContext): {
-  safeGameId: string
-  store: CharacterStore
-} {
-  const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
-  const charactersDir = assertInsideDir(gameDir, path.join(gameDir, 'characters'), {
-    errorMessage: '非法角色目录路径。',
-  })
+interface CommonVersionedStore {
+  getVersionStore: (id: string) => VersionStore<VersionMeta> | null
+  activateVersion: (id: string, versionId: string) => unknown
+}
+
+interface GameAssetAdapterSpec<TStore extends CommonVersionedStore> {
+  kind: BundleWorkshopKind
+  label: string
+  subdir: string
+  dirErrorMessage: string
+  primarySlot: string
+  exportSlots: readonly string[]
+  createStore: (dir: string, safeGameId: string) => TStore
+  list: (store: TStore) => AssetListSummary[]
+  hasAsset: (store: TStore, id: string, slot?: string) => boolean
+  rename: (store: TStore, id: string, name: string, slot?: string) => unknown
+  remove: (store: TStore, id: string, slot?: string) => boolean
+  resolveVersionFile: (
+    store: TStore,
+    id: string,
+    versionId: string,
+    relPath: string
+  ) => { absPath: string; mimeType: string } | null
+  listManifestEntries: (store: TStore, safeGameId: string) => RawManifestSlotEntry[]
+  listOrphans?: (store: TStore) => BundleOrphanCharacter[]
+  describeActiveImage: (
+    store: TStore,
+    safeGameId: string,
+    id: string,
+    slot: string,
+    entry: VersionEntry<VersionMeta>
+  ) => {
+    name: string
+    categoryLabel: string
+    subKind?: string
+    chromaSource?: AssetChromaSource
+    href: string
+  } | null
+  commitUpscaledVersion: (
+    store: TStore,
+    safeGameId: string,
+    id: string,
+    slot: string,
+    pngBuffer: Buffer,
+    meta: CommitUpscaledVersionMeta
+  ) => CommittedUpscaledVersion
+}
+
+function createGameAssetAdapter<TStore extends CommonVersionedStore>(
+  spec: GameAssetAdapterSpec<TStore>
+): AssetRegistryEntry {
+  const getScopedStore = (ctx: AssetScopeContext): { safeGameId: string; store: TStore } => {
+    const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
+    const dir = assertInsideDir(gameDir, path.join(gameDir, spec.subdir), {
+      errorMessage: spec.dirErrorMessage,
+    })
+    return { safeGameId, store: spec.createStore(dir, safeGameId) }
+  }
+
   return {
-    safeGameId,
-    store: createCharacterStore(charactersDir, { gameId: safeGameId }),
+    kind: spec.kind,
+    workshop: spec.kind,
+    label: spec.label,
+    scopeKind: 'game',
+    primarySlot: spec.primarySlot,
+    exportSlots: spec.exportSlots,
+    store: {
+      list: (ctx) => spec.list(getScopedStore(ctx).store),
+      exists: (ctx, id, slot) => {
+        if (hasUnsafeRawId(id)) return false
+        return spec.hasAsset(getScopedStore(ctx).store, id, slot)
+      },
+      rename: (ctx, id, name, slot) => spec.rename(getScopedStore(ctx).store, id, name, slot),
+      remove: (ctx, id, slot) => spec.remove(getScopedStore(ctx).store, id, slot),
+      resolveVersionFile: (ctx, id, versionId, relPath) =>
+        spec.resolveVersionFile(getScopedStore(ctx).store, id, versionId, relPath),
+      getVersionStore: (ctx, id) => getScopedStore(ctx).store.getVersionStore(id),
+      activateVersion: (ctx, id, versionId) =>
+        getScopedStore(ctx).store.activateVersion(id, versionId),
+      listManifestEntries: (ctx) => {
+        const { safeGameId, store } = getScopedStore(ctx)
+        return spec.listManifestEntries(store, safeGameId)
+      },
+      ...(spec.listOrphans
+        ? { listOrphans: (ctx: AssetScopeContext) => spec.listOrphans!(getScopedStore(ctx).store) }
+        : {}),
+      resolveActiveImage(ctx, id, slot, versionId) {
+        const { safeGameId, store } = getScopedStore(ctx)
+        const vStore = store.getVersionStore(id)
+        if (!vStore) return null
+        const targetSlot = slot || spec.primarySlot
+        const resolved = resolveVersionImageFile(vStore, targetSlot, versionId)
+        if (!resolved) return null
+        const desc = spec.describeActiveImage(store, safeGameId, id, targetSlot, resolved.entry)
+        if (!desc) return null
+        return {
+          ...desc,
+          versionId: resolved.entry.id,
+          absPath: resolved.absPath,
+          mimeType: resolved.mimeType,
+        }
+      },
+      commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
+        const { safeGameId, store } = getScopedStore(ctx)
+        return spec.commitUpscaledVersion(
+          store,
+          safeGameId,
+          id,
+          slot || spec.primarySlot,
+          pngBuffer,
+          meta
+        )
+      },
+    },
   }
 }
 
-registerAssetKind({
-  kind: 'character',
-  workshop: 'character',
-  label: '角色',
-  scopeKind: 'game',
-  primarySlot: 'master',
-  exportSlots: ['master', 'anchors', 'actions'],
-  store: {
-    list(ctx) {
-      const { store } = getCharacterStoreForContext(ctx)
-      return store.list().map((summary) => {
-        const record = store.get(summary.id)
-        return {
-          id: summary.id,
-          name: summary.name,
-          updatedAt: summary.updatedAt,
-          previewUrl: summary.previewUrl,
-          lineage: record?.lineage || [],
-        }
-      })
-    },
-    exists(ctx, id, slot) {
-      if (hasUnsafeRawId(id)) return false
-      const { store } = getCharacterStoreForContext(ctx)
-      const view = store.getView(id)
-      if (!view) return false
+function workshopHref(safeGameId: string, workshop: BundleWorkshopKind, id: string, step: string) {
+  return `/g/${encodeURIComponent(safeGameId)}/${workshop}/${encodeURIComponent(id)}/${step}`
+}
+
+function buildUpscaleResult(
+  safeGameId: string,
+  kind: BundleWorkshopKind,
+  id: string,
+  slot: string,
+  version: VersionEntry<VersionMeta>,
+  imageUrl?: string
+): CommittedUpscaledVersion {
+  return {
+    ref: { kind, id, slot },
+    versionId: version.id,
+    imageUrl:
+      imageUrl ||
+      buildImmutableAssetUrl(safeGameId, kind, id, version.id, version.files.image || 'image.png'),
+    chromaSource: version.meta.chromaSource,
+  }
+}
+
+// ============================================================================
+// Registered Asset Kinds (5 Game-Scoped Workshops + 1 Global Style Scope)
+// ============================================================================
+
+registerAssetKind(
+  createGameAssetAdapter<CharacterStore>({
+    kind: 'character',
+    label: '角色',
+    subdir: 'characters',
+    dirErrorMessage: '非法角色目录路径。',
+    primarySlot: 'master',
+    exportSlots: ['master', 'anchors', 'actions'],
+    createStore: (dir, gameId) => createCharacterStore(dir, { gameId }),
+    list: (store) =>
+      store.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        updatedAt: s.updatedAt,
+        previewUrl: s.previewUrl,
+        lineage: store.get(s.id)?.lineage || [],
+      })),
+    hasAsset: (store, id, slot) => {
+      if (!store.getView(id)) return false
       if (!slot || slot === 'master') return true
-      const vStore = store.getVersionStore(id)
-      return Boolean(vStore && vStore.list(slot).length > 0)
+      return (store.getVersionStore(id)?.list(slot).length ?? 0) > 0
     },
-    rename(ctx, id, name) {
-      return getCharacterStoreForContext(ctx).store.rename(id, name)
-    },
-    remove(ctx, id, slot) {
-      const { store } = getCharacterStoreForContext(ctx)
+    rename: (store, id, name) => store.rename(id, name),
+    remove: (store, id, slot) => {
       if (slot?.startsWith('variant:')) {
         store.deleteVariant(id, slot.slice('variant:'.length))
         return true
       }
       return store.deleteCharacter(id)
     },
-    resolveVersionFile(ctx, id, versionId, relPath) {
-      return getCharacterStoreForContext(ctx).store.resolveAssetFile(id, versionId, relPath)
-    },
-    getVersionStore(ctx, id) {
-      return getCharacterStoreForContext(ctx).store.getVersionStore(id)
-    },
-    activateVersion(ctx, id, versionId) {
-      return getCharacterStoreForContext(ctx).store.activateVersion(id, versionId)
-    },
-    listManifestEntries(ctx) {
-      const { safeGameId, store } = getCharacterStoreForContext(ctx)
+    resolveVersionFile: (store, id, versionId, relPath) =>
+      store.resolveAssetFile(id, versionId, relPath),
+    listManifestEntries: (store, safeGameId) => {
       const out: RawManifestSlotEntry[] = []
       for (const summary of store.list()) {
         const view = store.getView(summary.id)
-        if (!view || !view.master) continue
-        const resolved = store.resolveActiveFile(summary.id, 'master')
-        if (!resolved || !fs.existsSync(resolved.absPath)) continue
-        const vStore = store.getVersionStore(summary.id)
-        const masterVersions = vStore ? vStore.list('master') : []
+        const resolved = view?.master ? store.resolveActiveFile(summary.id, 'master') : null
+        if (!view || !view.master || !resolved || !fs.existsSync(resolved.absPath)) continue
+        const versionCount = store.getVersionStore(summary.id)?.list('master').length ?? 0
         out.push({
           ref: { kind: 'character', id: summary.id, slot: 'master' },
           subKind: 'master',
@@ -914,24 +1032,25 @@ registerAssetKind({
           activeVersionId: view.master.versionId,
           chromaSource: view.master.chromaSource,
           absPath: resolved.absPath,
-          versionCount: masterVersions.length,
-          canRestorePrevious: masterVersions.length >= 2,
+          versionCount,
+          canRestorePrevious: versionCount >= 2,
           lineage: view.lineage || [],
-          href: `/g/${encodeURIComponent(safeGameId)}/character/${encodeURIComponent(summary.id)}/master`,
+          href: workshopHref(safeGameId, 'character', summary.id, 'master'),
           updatedAt: summary.updatedAt,
         })
       }
       return out
     },
-    listOrphans(ctx) {
-      const { store } = getCharacterStoreForContext(ctx)
+    listOrphans: (store) => {
       const orphans: BundleOrphanCharacter[] = []
       for (const summary of store.list()) {
         const view = store.getView(summary.id)
         if (!view) continue
         const resolved = store.resolveActiveFile(summary.id, 'master')
-        const anchorCount = Object.keys(view.anchors || {}).length
-        if ((!view.master || !resolved || !fs.existsSync(resolved.absPath)) && anchorCount === 0) {
+        if (
+          (!view.master || !resolved || !fs.existsSync(resolved.absPath)) &&
+          Object.keys(view.anchors || {}).length === 0
+        ) {
           orphans.push({
             id: summary.id,
             name: summary.name,
@@ -942,26 +1061,17 @@ registerAssetKind({
       }
       return orphans
     },
-    resolveActiveImage(ctx, id, slot, versionId) {
-      const { safeGameId, store } = getCharacterStoreForContext(ctx)
+    describeActiveImage: (store, safeGameId, id, slot, entry) => {
       const view = store.getView(id)
       if (!view) return null
-      const vStore = store.getVersionStore(id)
-      if (!vStore) return null
-      const resolved = resolveVersionImageFile(vStore, slot, versionId)
-      if (!resolved) return null
       return {
         name: view.name,
         categoryLabel: slot === 'master' ? '角色定妆原图' : `角色 (${slot})`,
-        versionId: resolved.entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        chromaSource: resolved.entry.meta.chromaSource ?? view.chromaHex,
-        href: `/g/${encodeURIComponent(safeGameId)}/character/${encodeURIComponent(view.id)}/master`,
+        chromaSource: entry.meta.chromaSource ?? view.chromaHex,
+        href: workshopHref(safeGameId, 'character', view.id, 'master'),
       }
     },
-    commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
-      const { safeGameId, store } = getCharacterStoreForContext(ctx)
+    commitUpscaledVersion: (store, safeGameId, id, slot, pngBuffer, meta) => {
       if (slot === 'master') {
         const saved = store.saveMasterVersion(id, {
           pngBuffer,
@@ -971,48 +1081,21 @@ registerAssetKind({
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma,
         })
-        return {
-          ref: { kind: 'character', id, slot: 'master' },
-          versionId: saved.version.id,
-          imageUrl:
-            saved.view.master?.imageUrl ||
-            buildImmutableAssetUrl(
-              safeGameId,
-              'character',
-              id,
-              saved.version.id,
-              saved.version.files.image || 'image.png'
-            ),
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'character', id, 'master', saved.version, saved.view.master?.imageUrl)
       }
       if (slot.startsWith('anchor:')) {
-        const direction = slot.slice('anchor:'.length) as Direction8
         const saved = store.saveAnchorVersion(id, {
-          direction,
+          direction: slot.slice('anchor:'.length) as Direction8,
           pngBuffer,
           label: meta.label,
           jobId: meta.jobId,
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma,
         })
-        return {
-          ref: { kind: 'character', id, slot },
-          versionId: saved.version.id,
-          imageUrl: buildImmutableAssetUrl(
-            safeGameId,
-            'character',
-            id,
-            saved.version.id,
-            saved.version.files.image || 'image.png'
-          ),
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'character', id, slot, saved.version)
       }
       const vStore = store.getVersionStore(id)
-      if (!vStore) {
-        throw new Error(`角色 "${id}" 不存在。`)
-      }
+      if (!vStore) throw new Error(`角色 "${id}" 不存在。`)
       const added = vStore.add({
         slot: slot as CharacterSingleSlot,
         label: meta.label,
@@ -1024,79 +1107,34 @@ registerAssetKind({
         jobId: meta.jobId,
         fallbackChroma: meta.fallbackChroma,
       })
-      return {
-        ref: { kind: 'character', id, slot },
-        versionId: added.id,
-        imageUrl: buildImmutableAssetUrl(
-          safeGameId,
-          'character',
-          id,
-          added.id,
-          added.files.image || 'image.png'
-        ),
-        chromaSource: added.meta.chromaSource,
-      }
+      return buildUpscaleResult(safeGameId, 'character', id, slot, added)
     },
-  },
-})
-
-// ============================================================================
-// Phase 2 Registration: Modular (`games/<gameId>/modular/`)
-// ============================================================================
-
-function getModularStoreForContext(ctx: AssetScopeContext): {
-  safeGameId: string
-  store: ModularStore
-} {
-  const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
-  const modularDir = assertInsideDir(gameDir, path.join(gameDir, 'modular'), {
-    errorMessage: '非法体模装备目录路径。',
   })
-  return {
-    safeGameId,
-    store: createModularStore(modularDir, { gameId: safeGameId }),
-  }
-}
+)
 
-registerAssetKind({
-  kind: 'modular',
-  workshop: 'modular',
-  label: '体模装备',
-  scopeKind: 'game',
-  primarySlot: MODULAR_IMAGE_SLOT,
-  exportSlots: [MODULAR_IMAGE_SLOT],
-  store: {
-    list(ctx) {
-      const { store } = getModularStoreForContext(ctx)
-      return store.listAllAssets().map((asset) => ({
-        id: asset.id,
-        name: asset.name,
-        updatedAt: asset.updatedAt,
-        previewUrl: asset.imageUrl,
-        lineage: asset.lineage || [],
-      }))
-    },
-    exists(ctx, id) {
-      if (hasUnsafeRawId(id)) return false
-      return Boolean(getModularStoreForContext(ctx).store.locateAsset(id))
-    },
-    rename(ctx, id, name) {
-      return getModularStoreForContext(ctx).store.renameAsset(id, name)
-    },
-    remove(ctx, id) {
-      return getModularStoreForContext(ctx).store.deleteAsset(id)
-    },
-    resolveVersionFile(ctx, id, versionId, relPath) {
-      return getModularStoreForContext(ctx).store.resolveVersionFile(id, versionId, relPath)
-    },
-    getVersionStore(ctx, id) {
-      return getModularStoreForContext(ctx).store.getVersionStore(id)
-    },
-    activateVersion(ctx, id, versionId) {
-      return getModularStoreForContext(ctx).store.activateVersion(id, versionId)
-    },
-    listManifestEntries(ctx) {
-      const { safeGameId, store } = getModularStoreForContext(ctx)
+registerAssetKind(
+  createGameAssetAdapter<ModularStore>({
+    kind: 'modular',
+    label: '体模装备',
+    subdir: 'modular',
+    dirErrorMessage: '非法体模装备目录路径。',
+    primarySlot: MODULAR_IMAGE_SLOT,
+    exportSlots: [MODULAR_IMAGE_SLOT],
+    createStore: (dir, gameId) => createModularStore(dir, { gameId }),
+    list: (store) =>
+      store.listAllAssets().map((a) => ({
+        id: a.id,
+        name: a.name,
+        updatedAt: a.updatedAt,
+        previewUrl: a.imageUrl,
+        lineage: a.lineage || [],
+      })),
+    hasAsset: (store, id) => Boolean(store.locateAsset(id)),
+    rename: (store, id, name) => store.renameAsset(id, name),
+    remove: (store, id) => store.deleteAsset(id),
+    resolveVersionFile: (store, id, versionId, relPath) =>
+      store.resolveVersionFile(id, versionId, relPath),
+    listManifestEntries: (store, safeGameId) => {
       const out: RawManifestSlotEntry[] = []
       for (const asset of store.listAllAssets()) {
         const resolved = store.resolveActiveImageFile(asset.subKind, asset.id)
@@ -1124,20 +1162,15 @@ registerAssetKind({
           versionCount,
           canRestorePrevious: versionCount >= 2,
           lineage: asset.lineage || [],
-          href: `/g/${encodeURIComponent(safeGameId)}/modular/${encodeURIComponent(asset.id)}/${step}`,
+          href: workshopHref(safeGameId, 'modular', asset.id, step),
           updatedAt: asset.updatedAt,
         })
       }
       return out
     },
-    resolveActiveImage(ctx, id, slot, versionId) {
-      const { safeGameId, store } = getModularStoreForContext(ctx)
+    describeActiveImage: (store, safeGameId, id, _slot, entry) => {
       const asset = store.getAsset(id)
       if (!asset) return null
-      const vStore = store.getVersionStore(id)
-      if (!vStore) return null
-      const resolved = resolveVersionImageFile(vStore, slot || MODULAR_IMAGE_SLOT, versionId)
-      if (!resolved) return null
       const step =
         asset.subKind === 'body' ? 'bodies' : asset.subKind === 'part' ? 'parts' : 'compose'
       const categoryLabel =
@@ -1150,16 +1183,11 @@ registerAssetKind({
         name: asset.name,
         categoryLabel,
         subKind: asset.subKind,
-        versionId: resolved.entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        chromaSource: resolved.entry.meta.chromaSource ?? asset.chromaSource,
-        href: `/g/${encodeURIComponent(safeGameId)}/modular/${encodeURIComponent(asset.id)}/${step}`,
+        chromaSource: entry.meta.chromaSource ?? asset.chromaSource,
+        href: workshopHref(safeGameId, 'modular', asset.id, step),
       }
     },
-    commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
-      const { safeGameId, store } = getModularStoreForContext(ctx)
-      const targetSlot = slot || MODULAR_IMAGE_SLOT
+    commitUpscaledVersion: (store, safeGameId, id, slot, pngBuffer, meta) => {
       const saved = store.saveAssetImageVersion(id, {
         pngBuffer,
         label: meta.label,
@@ -1167,29 +1195,12 @@ registerAssetKind({
         interactionId: meta.interactionId,
         chromaSource: meta.chromaSource,
         fallbackChroma: meta.fallbackChroma ?? 'transparent',
-        slot: targetSlot,
+        slot,
       })
-      return {
-        ref: { kind: 'modular', id, slot: targetSlot },
-        versionId: saved.version.id,
-        imageUrl:
-          saved.view.imageUrl ||
-          buildImmutableAssetUrl(
-            safeGameId,
-            'modular',
-            id,
-            saved.version.id,
-            saved.version.files.image || 'image.png'
-          ),
-        chromaSource: saved.version.meta.chromaSource,
-      }
+      return buildUpscaleResult(safeGameId, 'modular', id, slot, saved.version, saved.view.imageUrl)
     },
-  },
-})
-
-// ============================================================================
-// Phase 2 Registration: Style (`styles/<styleId>/`)
-// ============================================================================
+  })
+)
 
 registerAssetKind(
   createStyleAssetRegistryEntry({
@@ -1197,87 +1208,50 @@ registerAssetKind(
   })
 )
 
-// ============================================================================
-// Phase 3 Registration: Scene (`games/<gameId>/scenes/`)
-// ============================================================================
-
-function getSceneStoreForContext(ctx: AssetScopeContext): {
-  safeGameId: string
-  store: SceneStore
-} {
-  const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
-  const scenesDir = assertInsideDir(gameDir, path.join(gameDir, 'scenes'), {
-    errorMessage: '非法场景目录路径。',
-  })
-  return {
-    safeGameId,
-    store: createSceneStore(scenesDir, { gameId: safeGameId }),
-  }
-}
-
-registerAssetKind({
-  kind: 'scene',
-  workshop: 'scene',
-  label: '场景',
-  scopeKind: 'game',
-  primarySlot: SCENE_MASTER_SLOT,
-  exportSlots: [SCENE_MASTER_SLOT, SCENE_TILE_SLOT, SCENE_LAYERS_BATCH_SLOT],
-  store: {
-    list(ctx) {
-      const { store } = getSceneStoreForContext(ctx)
-      return store.list().map((summary) => ({
-        id: summary.id,
-        name: summary.name,
-        updatedAt: summary.updatedAt,
-        previewUrl: summary.previewUrl,
-        lineage: summary.lineage || [],
-      }))
-    },
-    exists(ctx, id, slot) {
-      if (hasUnsafeRawId(id)) return false
-      const { store } = getSceneStoreForContext(ctx)
+registerAssetKind(
+  createGameAssetAdapter<SceneStore>({
+    kind: 'scene',
+    label: '场景',
+    subdir: 'scenes',
+    dirErrorMessage: '非法场景目录路径。',
+    primarySlot: SCENE_MASTER_SLOT,
+    exportSlots: [SCENE_MASTER_SLOT, SCENE_TILE_SLOT, SCENE_LAYERS_BATCH_SLOT],
+    createStore: (dir, gameId) => createSceneStore(dir, { gameId }),
+    list: (store) =>
+      store.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        updatedAt: s.updatedAt,
+        previewUrl: s.previewUrl,
+        lineage: s.lineage || [],
+      })),
+    hasAsset: (store, id, slot) => {
       const scene = store.getView(id)
       if (!scene) return false
       if (!slot || slot === SCENE_MASTER_SLOT) return true
       if (slot === SCENE_TILE_SLOT) return Boolean(scene.activeTileVersionId || scene.tileUrl)
       if (slot.startsWith('object:')) {
-        const objId = slot.slice('object:'.length)
-        return (scene.extractedObjects || []).some((obj) => obj.id === objId)
+        return (scene.extractedObjects || []).some((obj) => obj.id === slot.slice('object:'.length))
       }
-      const vStore = store.getVersionStore(id)
-      return Boolean(vStore && vStore.list(slot).length > 0)
+      return (store.getVersionStore(id)?.list(slot).length ?? 0) > 0
     },
-    rename(ctx, id, name, slot) {
-      const { store } = getSceneStoreForContext(ctx)
-      if (slot?.startsWith('object:')) {
-        return store.renameSceneProp(id, slot.slice('object:'.length), name)
-      }
-      return store.rename(id, name)
-    },
-    remove(ctx, id, slot) {
-      const { store } = getSceneStoreForContext(ctx)
+    rename: (store, id, name, slot) =>
+      slot?.startsWith('object:')
+        ? store.updateExtractedObject(id, slot.slice('object:'.length), { name })
+        : store.rename(id, name),
+    remove: (store, id, slot) => {
       if (slot?.startsWith('object:')) {
         store.deleteExtractedObject(id, slot.slice('object:'.length))
         return true
       }
       if (slot === SCENE_TILE_SLOT) {
-        const vStore = store.getVersionStore(id)
-        if (!vStore) return false
-        return vStore.removeSlot(SCENE_TILE_SLOT) > 0
+        return (store.getVersionStore(id)?.removeSlot(SCENE_TILE_SLOT) ?? 0) > 0
       }
       return store.deleteScene(id)
     },
-    resolveVersionFile(ctx, id, versionId, relPath) {
-      return getSceneStoreForContext(ctx).store.resolveAssetFile(id, versionId, relPath)
-    },
-    getVersionStore(ctx, id) {
-      return getSceneStoreForContext(ctx).store.getVersionStore(id)
-    },
-    activateVersion(ctx, id, versionId) {
-      return getSceneStoreForContext(ctx).store.activateVersion(id, versionId)
-    },
-    listManifestEntries(ctx) {
-      const { safeGameId, store } = getSceneStoreForContext(ctx)
+    resolveVersionFile: (store, id, versionId, relPath) =>
+      store.resolveAssetFile(id, versionId, relPath),
+    listManifestEntries: (store, safeGameId) => {
       const out: RawManifestSlotEntry[] = []
       for (const summary of store.list()) {
         const scene = store.getView(summary.id)
@@ -1298,7 +1272,7 @@ registerAssetKind({
             versionCount: count,
             canRestorePrevious: count >= 2,
             lineage: scene.lineage || [],
-            href: `/g/${encodeURIComponent(safeGameId)}/scene/${encodeURIComponent(scene.id)}/master`,
+            href: workshopHref(safeGameId, 'scene', scene.id, 'master'),
             updatedAt: scene.updatedAt,
           })
         }
@@ -1324,7 +1298,7 @@ registerAssetKind({
                 label: scene.name,
               },
             ],
-            href: `/g/${encodeURIComponent(safeGameId)}/scene/${encodeURIComponent(scene.id)}/master`,
+            href: workshopHref(safeGameId, 'scene', scene.id, 'master'),
             updatedAt: scene.updatedAt,
           })
         }
@@ -1353,50 +1327,37 @@ registerAssetKind({
                 label: scene.name,
               },
             ],
-            href: `/g/${encodeURIComponent(safeGameId)}/scene/${encodeURIComponent(scene.id)}/layers`,
+            href: workshopHref(safeGameId, 'scene', scene.id, 'layers'),
             updatedAt: obj.updatedAt || obj.createdAt || scene.updatedAt,
           })
         }
       }
       return out
     },
-    resolveActiveImage(ctx, id, slot, versionId) {
-      const { safeGameId, store } = getSceneStoreForContext(ctx)
+    describeActiveImage: (store, safeGameId, id, slot, entry) => {
       const scene = store.getView(id)
       if (!scene) return null
-      const vStore = store.getVersionStore(id)
-      if (!vStore) return null
-      const targetSlot = slot || SCENE_MASTER_SLOT
-      const resolved = resolveVersionImageFile(vStore, targetSlot, versionId)
-      if (!resolved) return null
-
       let name = scene.name
       let categoryLabel = `场景定调 (${scene.aspectRatio})`
       let step = 'master'
-      if (targetSlot === SCENE_TILE_SLOT) {
+      if (slot === SCENE_TILE_SLOT) {
         name = `${scene.name} · 无缝地砖`
         categoryLabel = '无缝地砖'
-      } else if (targetSlot.startsWith('object:')) {
-        const objId = targetSlot.slice('object:'.length)
-        const obj = (scene.extractedObjects || []).find((item) => item.id === objId)
-        name = obj?.name || objId
+      } else if (slot.startsWith('object:')) {
+        const objId = slot.slice('object:'.length)
+        name = (scene.extractedObjects || []).find((item) => item.id === objId)?.name || objId
         categoryLabel = '场景提取物件'
         step = 'layers'
       }
       return {
         name,
         categoryLabel,
-        versionId: resolved.entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        chromaSource: resolved.entry.meta.chromaSource,
-        href: `/g/${encodeURIComponent(safeGameId)}/scene/${encodeURIComponent(scene.id)}/${step}`,
+        chromaSource: entry.meta.chromaSource,
+        href: workshopHref(safeGameId, 'scene', scene.id, step),
       }
     },
-    commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
-      const { safeGameId, store } = getSceneStoreForContext(ctx)
-      const targetSlot = slot || SCENE_MASTER_SLOT
-      if (targetSlot === SCENE_MASTER_SLOT) {
+    commitUpscaledVersion: (store, safeGameId, id, slot, pngBuffer, meta) => {
+      if (slot === SCENE_MASTER_SLOT) {
         const saved = store.saveMasterVersion(id, {
           pngBuffer,
           label: meta.label,
@@ -1405,14 +1366,9 @@ registerAssetKind({
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma,
         })
-        return {
-          ref: { kind: 'scene', id, slot: SCENE_MASTER_SLOT },
-          versionId: saved.version.id,
-          imageUrl: saved.view.masterUrl || '',
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'scene', id, SCENE_MASTER_SLOT, saved.version, saved.view.masterUrl)
       }
-      if (targetSlot === SCENE_TILE_SLOT) {
+      if (slot === SCENE_TILE_SLOT) {
         const saved = store.saveTileVersion(id, {
           pngBuffer,
           label: meta.label,
@@ -1421,34 +1377,21 @@ registerAssetKind({
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma,
         })
-        return {
-          ref: { kind: 'scene', id, slot: SCENE_TILE_SLOT },
-          versionId: saved.version.id,
-          imageUrl: saved.view.tileUrl || '',
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'scene', id, SCENE_TILE_SLOT, saved.version, saved.view.tileUrl)
       }
-      if (targetSlot.startsWith('object:')) {
-        const objectId = targetSlot.slice('object:'.length)
-        const saved = store.replaceExtractedObjectImage(id, objectId, {
+      if (slot.startsWith('object:')) {
+        const saved = store.replaceExtractedObjectImage(id, slot.slice('object:'.length), {
           pngBuffer,
           label: meta.label,
           jobId: meta.jobId,
           chromaSource: meta.chromaSource,
         })
-        return {
-          ref: { kind: 'scene', id, slot: targetSlot },
-          versionId: saved.version.id,
-          imageUrl: saved.object.imageUrl || '',
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'scene', id, slot, saved.version, saved.object.imageUrl)
       }
       const vStore = store.getVersionStore(id)
-      if (!vStore) {
-        throw new Error(`场景 "${id}" 不存在。`)
-      }
+      if (!vStore) throw new Error(`场景 "${id}" 不存在。`)
       const added = vStore.add({
-        slot: targetSlot as SceneSingleSlot,
+        slot: slot as SceneSingleSlot,
         label: meta.label,
         files: { image: { filename: 'image.png', data: pngBuffer } },
         meta: {
@@ -1458,76 +1401,53 @@ registerAssetKind({
         jobId: meta.jobId,
         fallbackChroma: meta.fallbackChroma,
       })
-      return {
-        ref: { kind: 'scene', id, slot: targetSlot },
-        versionId: added.id,
-        imageUrl: buildImmutableAssetUrl(
-          safeGameId,
-          'scene',
-          id,
-          added.id,
-          added.files.image || 'image.png'
-        ),
-        chromaSource: added.meta.chromaSource,
-      }
+      return buildUpscaleResult(safeGameId, 'scene', id, slot, added)
     },
-  },
-})
-
-// ============================================================================
-// Phase 4 Registration: Prop (`games/<gameId>/props/`) & UI (`games/<gameId>/ui_assets/`)
-// ============================================================================
-
-function getPropStoreForContext(ctx: AssetScopeContext): {
-  safeGameId: string
-  store: PropStore
-} {
-  const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
-  const propsDir = assertInsideDir(gameDir, path.join(gameDir, 'props'), {
-    errorMessage: '非法道具目录路径。',
   })
-  return {
-    safeGameId,
-    store: createPropStore(propsDir, { gameId: safeGameId }),
-  }
-}
+)
 
-registerAssetKind({
-  ...propAssetRegistryEntry,
-  store: {
-    ...propAssetRegistryEntry.store,
-    exists(ctx, id, slot) {
-      if (hasUnsafeRawId(id)) return false
-      const { store } = getPropStoreForContext(ctx)
+registerAssetKind(
+  createGameAssetAdapter<PropStore>({
+    kind: 'prop',
+    label: '道具与图标',
+    subdir: 'props',
+    dirErrorMessage: '非法道具目录路径。',
+    primarySlot: PROP_BASE_SLOT,
+    exportSlots: [PROP_BASE_SLOT],
+    createStore: (dir, gameId) => createPropStore(dir, { gameId }),
+    list: (store) =>
+      store.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        updatedAt: s.updatedAt,
+        previewUrl: s.previewUrl,
+        lineage: s.lineage || [],
+      })),
+    hasAsset: (store, id, slot) => {
       const prop = store.getView(id)
       if (!prop) return false
       if (!slot || slot === PROP_BASE_SLOT) return true
       if (slot.startsWith('variant:')) {
-        const varId = slot.slice('variant:'.length)
-        return (prop.variants || []).some((v) => v.id === varId)
+        return (prop.variants || []).some((v) => v.id === slot.slice('variant:'.length))
       }
-      const vStore = store.getVersionStore(id)
-      return Boolean(vStore && vStore.list(slot).length > 0)
+      return (store.getVersionStore(id)?.list(slot).length ?? 0) > 0
     },
-    rename(ctx, id, name, slot) {
+    rename: (store, id, name, slot) => {
       if (slot?.startsWith('variant:')) {
         throw new Error('道具状态变体暂不支持直接重命名，请重命名所属主道具或在道具工坊中调整。')
       }
-      return getPropStoreForContext(ctx).store.rename(id, name)
+      return store.rename(id, name)
     },
-    remove(ctx, id, slot) {
-      const { store } = getPropStoreForContext(ctx)
+    remove: (store, id, slot) => {
       if (slot?.startsWith('variant:')) {
         store.deleteVariant(id, slot.slice('variant:'.length))
         return true
       }
       return store.deleteProp(id)
     },
-    activateVersion(ctx, id, versionId) {
-      return getPropStoreForContext(ctx).store.activateVersion(id, versionId)
-    },
-    listManifestEntries(ctx) {
-      const { safeGameId, store } = getPropStoreForContext(ctx)
+    resolveVersionFile: (store, id, versionId, relPath) =>
+      store.resolveAssetFile(id, versionId, relPath),
+    listManifestEntries: (store, safeGameId) => {
       const out: RawManifestSlotEntry[] = []
       for (const prop of store.list()) {
         const resolvedBase = store.resolveActiveFile(prop.id, PROP_BASE_SLOT)
@@ -1545,11 +1465,10 @@ registerAssetKind({
             versionCount: count,
             canRestorePrevious: count >= 2,
             lineage: prop.lineage || [],
-            href: `/g/${encodeURIComponent(safeGameId)}/prop/${encodeURIComponent(prop.id)}/create`,
+            href: workshopHref(safeGameId, 'prop', prop.id, 'create'),
             updatedAt: prop.updatedAt,
           })
         }
-
         for (const variant of prop.variants || []) {
           const vSlot = propVariantSlot(variant.id)
           const vResolved = store.resolveActiveFile(prop.id, vSlot)
@@ -1573,26 +1492,20 @@ registerAssetKind({
                 label: prop.name,
               },
             ],
-            href: `/g/${encodeURIComponent(safeGameId)}/prop/${encodeURIComponent(prop.id)}/create`,
+            href: workshopHref(safeGameId, 'prop', prop.id, 'create'),
             updatedAt: variant.updatedAt || variant.createdAt || prop.updatedAt,
           })
         }
       }
       return out
     },
-    resolveActiveImage(ctx, id, slot, versionId) {
-      const { safeGameId, store } = getPropStoreForContext(ctx)
+    describeActiveImage: (store, safeGameId, id, slot, entry) => {
       const prop = store.getView(id)
       if (!prop) return null
-      const vStore = store.getVersionStore(id)
-      if (!vStore) return null
-      const targetSlot = (slot || PROP_BASE_SLOT) as PropSlot
-      const resolved = resolveVersionImageFile(vStore, targetSlot, versionId)
-      if (!resolved) return null
       let name = prop.name
       let categoryLabel = PROP_ICON_CATEGORY_META[prop.category]?.shortLabel || '道具/图标'
-      if (targetSlot.startsWith('variant:')) {
-        const varId = targetSlot.slice('variant:'.length)
+      if (slot.startsWith('variant:')) {
+        const varId = slot.slice('variant:'.length)
         const variant = (prop.variants || []).find((v) => v.id === varId)
         name = variant ? `${prop.name} · ${variant.label}` : `${prop.name} · ${varId}`
         categoryLabel = '道具状态变体'
@@ -1600,17 +1513,12 @@ registerAssetKind({
       return {
         name,
         categoryLabel,
-        versionId: resolved.entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        chromaSource: resolved.entry.meta.chromaSource ?? prop.chromaSource,
-        href: `/g/${encodeURIComponent(safeGameId)}/prop/${encodeURIComponent(prop.id)}/create`,
+        chromaSource: entry.meta.chromaSource ?? prop.chromaSource,
+        href: workshopHref(safeGameId, 'prop', prop.id, 'create'),
       }
     },
-    commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
-      const { safeGameId, store } = getPropStoreForContext(ctx)
-      const targetSlot = slot || PROP_BASE_SLOT
-      if (targetSlot === PROP_BASE_SLOT) {
+    commitUpscaledVersion: (store, safeGameId, id, slot, pngBuffer, meta) => {
+      if (slot === PROP_BASE_SLOT) {
         const saved = store.saveBaseVersion(id, {
           pngBuffer,
           label: meta.label,
@@ -1619,15 +1527,10 @@ registerAssetKind({
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma ?? 'transparent',
         })
-        return {
-          ref: { kind: 'prop', id, slot: PROP_BASE_SLOT },
-          versionId: saved.version.id,
-          imageUrl: saved.view.imageUrl || '',
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'prop', id, PROP_BASE_SLOT, saved.version, saved.view.imageUrl)
       }
-      if (targetSlot.startsWith('variant:')) {
-        const variantId = targetSlot.slice('variant:'.length)
+      if (slot.startsWith('variant:')) {
+        const variantId = slot.slice('variant:'.length)
         const existing = store.getView(id)
         if (!existing) throw new Error(`道具/图标资产 "${id}" 不存在。`)
         const variant = existing.variants.find((v) => v.id === variantId)
@@ -1643,58 +1546,40 @@ registerAssetKind({
           chromaSource: meta.chromaSource,
           fallbackChroma: meta.fallbackChroma ?? 'transparent',
         })
-        return {
-          ref: { kind: 'prop', id, slot: targetSlot },
-          versionId: saved.version.id,
-          imageUrl:
-            saved.variant.imageUrl ||
-            buildImmutableAssetUrl(
-              safeGameId,
-              'prop',
-              id,
-              saved.version.id,
-              saved.version.files.image || 'image.png'
-            ),
-          chromaSource: saved.version.meta.chromaSource,
-        }
+        return buildUpscaleResult(safeGameId, 'prop', id, slot, saved.version, saved.variant.imageUrl)
       }
-      throw new Error(`不支持超分道具槽位：${targetSlot}`)
+      throw new Error(`不支持超分道具槽位：${slot}`)
     },
-  },
-})
-
-function getUiStoreForContext(ctx: AssetScopeContext): {
-  safeGameId: string
-  store: UiStore
-} {
-  const { safeGameId, gameDir } = resolveGameDirForContext(ctx)
-  const uiDir = assertInsideDir(gameDir, path.join(gameDir, 'ui_assets'), {
-    errorMessage: '非法 UI 资产目录路径。',
   })
-  return {
-    safeGameId,
-    store: createUiStore(uiDir, { gameId: safeGameId }),
-  }
-}
+)
 
-registerAssetKind({
-  ...uiAssetRegistryEntry,
-  store: {
-    ...uiAssetRegistryEntry.store,
-    exists(ctx, id, slot) {
-      if (hasUnsafeRawId(id)) return false
-      const { store } = getUiStoreForContext(ctx)
-      const ui = store.get(id)
-      if (!ui) return false
+registerAssetKind(
+  createGameAssetAdapter<UiStore>({
+    kind: 'ui',
+    label: 'UI 组件',
+    subdir: 'ui_assets',
+    dirErrorMessage: '非法 UI 资产目录路径。',
+    primarySlot: UI_BASE_SLOT,
+    exportSlots: [UI_BASE_SLOT],
+    createStore: (dir, gameId) => createUiStore(dir, { gameId }),
+    list: (store) =>
+      store.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        updatedAt: s.updatedAt,
+        previewUrl: s.previewUrl,
+        lineage: s.lineage || [],
+      })),
+    hasAsset: (store, id, slot) => {
+      if (!store.get(id)) return false
       if (!slot || slot === UI_BASE_SLOT) return true
-      const vStore = store.getVersionStore(id)
-      return Boolean(vStore && vStore.list(slot).length > 0)
+      return (store.getVersionStore(id)?.list(slot).length ?? 0) > 0
     },
-    activateVersion(ctx, id, versionId) {
-      return getUiStoreForContext(ctx).store.activateVersion(id, versionId)
-    },
-    listManifestEntries(ctx) {
-      const { safeGameId, store } = getUiStoreForContext(ctx)
+    rename: (store, id, name) => store.rename(id, name),
+    remove: (store, id) => store.deleteUiAsset(id),
+    resolveVersionFile: (store, id, versionId, relPath) =>
+      store.resolveAssetFile(id, versionId, relPath),
+    listManifestEntries: (store, safeGameId) => {
       const out: RawManifestSlotEntry[] = []
       for (const ui of store.list()) {
         const resolved = store.resolveActiveFile(ui.id, UI_BASE_SLOT)
@@ -1713,39 +1598,26 @@ registerAssetKind({
           versionCount: count,
           canRestorePrevious: count >= 2,
           lineage: ui.lineage || [],
-          href: `/g/${encodeURIComponent(safeGameId)}/ui/${encodeURIComponent(ui.id)}/create`,
+          href: workshopHref(safeGameId, 'ui', ui.id, 'create'),
           updatedAt: ui.updatedAt,
         })
       }
       return out
     },
-    resolveActiveImage(ctx, id, slot, versionId) {
-      const { safeGameId, store } = getUiStoreForContext(ctx)
+    describeActiveImage: (store, safeGameId, id, _slot, entry) => {
       const ui = store.get(id)
       if (!ui) return null
-      const vStore = store.getVersionStore(id)
-      if (!vStore) return null
-      const targetSlot = (slot || UI_BASE_SLOT) as UiSlot
-      const resolved = resolveVersionImageFile(vStore, targetSlot, versionId)
-      if (!resolved) return null
       return {
         name: ui.name,
         categoryLabel: UI_CATEGORY_META[ui.category]?.shortLabel || 'UI 组件',
-        versionId: resolved.entry.id,
-        absPath: resolved.absPath,
-        mimeType: resolved.mimeType,
-        chromaSource: resolved.entry.meta.chromaSource ?? ui.chromaSource,
-        href: `/g/${encodeURIComponent(safeGameId)}/ui/${encodeURIComponent(ui.id)}/create`,
+        chromaSource: entry.meta.chromaSource ?? ui.chromaSource,
+        href: workshopHref(safeGameId, 'ui', ui.id, 'create'),
       }
     },
-    commitUpscaledVersion(ctx, id, slot, pngBuffer, meta) {
-      const { store } = getUiStoreForContext(ctx)
+    commitUpscaledVersion: (store, safeGameId, id, slot, pngBuffer, meta) => {
       const existing = store.get(id)
       if (!existing) throw new Error(`UI 资产 "${id}" 不存在。`)
-      const targetSlot = slot || UI_BASE_SLOT
-      if (targetSlot !== UI_BASE_SLOT) {
-        throw new Error(`不支持超分 UI 槽位：${targetSlot}`)
-      }
+      if (slot !== UI_BASE_SLOT) throw new Error(`不支持超分 UI 槽位：${slot}`)
       const saved = store.saveBaseVersion(id, {
         pngBuffer,
         outputMode: 'png_rgba',
@@ -1755,12 +1627,7 @@ registerAssetKind({
         jobId: meta.jobId,
         interactionId: meta.interactionId,
       })
-      return {
-        ref: { kind: 'ui', id, slot: UI_BASE_SLOT },
-        versionId: saved.version.id,
-        imageUrl: saved.view.imageUrl || '',
-        chromaSource: saved.version.meta.chromaSource,
-      }
+      return buildUpscaleResult(safeGameId, 'ui', id, UI_BASE_SLOT, saved.version, saved.view.imageUrl)
     },
-  },
-})
+  })
+)
