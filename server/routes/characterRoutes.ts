@@ -6,9 +6,11 @@ import {
   auditMasterConceptEntry,
   buildCharacterBible,
   evaluateSpriteSheetQA,
+  pickSafestChromaKeyFromPng,
   syncBibleFromBackImage,
   syncBibleFromMasterImage,
 } from '../services/characterDirector.js'
+import { parseDataUrl } from '../services/geminiClient.js'
 import { calibrateSpritesWithGemini } from '../services/spriteCalibrator.js'
 import {
   editMasterConcept,
@@ -120,11 +122,26 @@ export function createCharacterRouter(): Router {
         console.warn(
           `[PixelForge API] syncBibleFromMasterImage skipped (non-fatal): ${formatGeminiError(syncErr)}`
         )
+        try {
+          const picked = pickSafestChromaKeyFromPng(
+            Buffer.from(parseDataUrl(master.imageDataUrl).data, 'base64'),
+            master.chromaHex
+          ).chromaHex
+          lockedBible = { ...master.bible, recommendedChromaHex: picked }
+        } catch {
+          // ignore
+        }
       }
+      const verifiedChroma = lockedBible.recommendedChromaHex || master.chromaHex
       const totalCost = Number((master.estimatedCostUsd + 0.001).toFixed(4))
-      logApiDone('POST /api/generate/master', startedAt, `cost=$${totalCost}`)
+      logApiDone(
+        'POST /api/generate/master',
+        startedAt,
+        `chroma=${verifiedChroma}, cost=$${totalCost}`
+      )
       res.json({
         ...master,
+        chromaHex: verifiedChroma,
         bible: lockedBible,
         estimatedCostUsd: totalCost,
       })
@@ -188,6 +205,7 @@ export function createCharacterRouter(): Router {
       logApiDone('POST /api/generate/edit-master', startedAt, `cost=$${totalCost}`)
       res.json({
         ...result,
+        chromaHex: lockedBible.recommendedChromaHex || chromaHex,
         bible: lockedBible,
         estimatedCostUsd: totalCost,
       })

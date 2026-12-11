@@ -77,6 +77,7 @@ import {
   type MotionClipMeta,
   type MotionRenderStyle,
   type PixelProcessConfig,
+  type ProjectHistoryEntry,
   type QAFrameReport,
   type SpriteCalibrationAnchor,
   type SyncExportConfig,
@@ -175,6 +176,8 @@ interface AnimationStudioStageProps {
   qaReport: QAFrameReport | null
   qaBusy: boolean
   onGenerateDirections: (dirs: Direction8[]) => Promise<void>
+  actionHistorySnapshots?: ProjectHistoryEntry[]
+  onRestoreActionHistoryBatch?: (snapshotIds: string[]) => Promise<void>
   onRunQA: () => Promise<void>
   onApplyFrameEdit: (
     dir: Direction8,
@@ -486,6 +489,8 @@ export function AnimationStudioStage({
   qaReport,
   qaBusy,
   onGenerateDirections,
+  actionHistorySnapshots = [],
+  onRestoreActionHistoryBatch,
   onRunQA,
   onApplyFrameEdit,
   onResetFrameEdit,
@@ -641,6 +646,7 @@ export function AnimationStudioStage({
 
   // Progressive disclosure panel for generation parameters & tools
   const [genSettingsOpen, setGenSettingsOpen] = useState(false)
+  const [restoringActionHistory, setRestoringActionHistory] = useState(false)
 
   // Sandbox state (defaults to interactive 3-state playable preview: idle / walk / attack)
   const [sandboxMode, setSandboxMode] = useState<SandboxMode>('free')
@@ -1772,6 +1778,32 @@ export function AnimationStudioStage({
               )}
             </button>
 
+            {!demoMode && actionHistorySnapshots.length > 0 && onRestoreActionHistoryBatch && (
+              <button
+                type="button"
+                disabled={busy || restoringActionHistory}
+                onClick={async () => {
+                  setRestoringActionHistory(true)
+                  try {
+                    await onRestoreActionHistoryBatch(actionHistorySnapshots.map((s) => s.id))
+                  } finally {
+                    setRestoringActionHistory(false)
+                  }
+                }}
+                title={`一键还原「${actionLabelShort}」的上一版留档（${actionHistorySnapshots.map((s) => s.direction).join(' / ')} 共 ${actionHistorySnapshots.length} 向${actionHistorySnapshots.some((s) => s.hasVideo) ? ' · 含原视频' : ''}）；当前版本会自动备份，再点一次即可来回切回对比`}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors duration-150 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {restoringActionHistory ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="tabular-nums">
+                  还原上一版「{actionLabelShort}」({actionHistorySnapshots.length}向)
+                </span>
+              </button>
+            )}
+
             {!demoMode && (
               <button
                 type="button"
@@ -2314,6 +2346,11 @@ export function AnimationStudioStage({
                 {activeAction !== 'walk' && !isNb3MocapEngine && config.walkFrameCount !== 8 && (
                   <span className="text-[11px] text-amber-300">
                     「{actionLabelShort}」当前走 AI 生视频引擎并抽 {frameCount} 帧（也可切换右侧「NB3 四色3D动捕条」原生透明直出）
+                  </span>
+                )}
+                {activeAction === 'idle' && isNb3MocapEngine && (
+                  <span className="text-[11px] text-amber-300">
+                    提示：待机属于 1~2px 微呼吸动作，用静态「NB3 动捕条」不易看出起伏；待机推荐切回「AI 生视频 (Omni)」，「NB3 动捕条」更适合行走 / 攻击等大跨步动作。
                   </span>
                 )}
               </div>

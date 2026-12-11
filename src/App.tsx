@@ -247,7 +247,8 @@ const DEFAULT_PROCESS_CONFIG: PixelProcessConfig = {
   chromaHex: 'auto',
   chromaTolerance: 72,
   despillStrength: 65,
-  matchAnchorColor: true,
+  matchAnchorColor: false,
+  matchAnchorColorDirs: {},
   quantizeToGrid: true,
   targetSize: DEMO_PRESETS[0].recommendedSize,
   sampleMethod: 'majority',
@@ -2026,6 +2027,30 @@ export default function App() {
     }
   }
 
+  const handleRestoreActionHistoryBatch = async (snapshotIds: string[]) => {
+    if (!activeProjectId || snapshotIds.length === 0) return
+    setErrorBanner(null)
+    try {
+      let latest: ProjectManifest | null = null
+      for (const snapId of snapshotIds) {
+        latest = await apiRestoreProjectHistory(activeProjectId, snapId)
+      }
+      if (latest) {
+        await hydrateProjectFromManifest(latest)
+        await refreshSavedProjects()
+        notify({
+          level: 'success',
+          title: `已一键还原 ${snapshotIds.length} 个方向的上一版留档`,
+          detail: '切换前的当前版本也已自动备份进「留档」，再点一次即可来回切回对比。',
+        })
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '批量还原历史留档失败', detail: msg })
+    }
+  }
+
   const handleDeleteHistory = async (snapshotId: string) => {
     if (!activeProjectId) return
     try {
@@ -2590,9 +2615,13 @@ export default function App() {
         markupDataUrl: overlay?.markupDataUrl,
       })
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
+      const nextChromaHex = res.chromaHex || chromaHex
       setMasterInteractionId(res.interactionId)
       if (res.bible) {
         setBible(res.bible)
+      }
+      if (res.chromaHex) {
+        setChromaHex(res.chromaHex)
       }
       setRawMasterBuf(buf)
       setRawMasterDataUrl(res.imageDataUrl)
@@ -2605,6 +2634,7 @@ export default function App() {
         const projId = await ensurePersistentProject({
           nextInteractionId: res.interactionId,
           nextBible: res.bible ?? bible,
+          nextChroma: nextChromaHex,
         })
         if (projId) {
           const previewPx = processSpriteBatch([buf], resolvedProcessConfig).frames[0]
@@ -2620,6 +2650,7 @@ export default function App() {
           })
           const finalManifest = await apiUpdateProjectMeta(projId, {
             bible: res.bible ?? bible,
+            chromaHex: nextChromaHex,
             masterInteractionId: res.interactionId,
           })
           applySavedManifestMeta(finalManifest)
@@ -3239,7 +3270,8 @@ export default function App() {
     const actionNameZh =
       activeMeta?.labelZh || (ACTION_LABELS_ZH[action] || action).split(' ')[0]
     const isOmni =
-      config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || action !== 'walk'
+      config.walkEngine !== 'nb3_mocap_strip' &&
+      (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || action !== 'walk')
     const startedAt = Date.now()
     setBusy(true)
     setBusyLabel(`正在生成「${actionNameZh}」(${targetDirs.join(' / ')})…`)
@@ -4801,6 +4833,21 @@ export default function App() {
     () => actionCachedVideos[activeAction] || {},
     [actionCachedVideos, activeAction]
   )
+  const activeActionHistorySnapshots = useMemo(() => {
+    const seen = new Set<Direction8>()
+    const picked: ProjectHistoryEntry[] = []
+    for (const entry of activeHistory) {
+      if (entry.kind !== 'action_dir' || entry.actionType !== activeAction || !entry.direction) {
+        continue
+      }
+      if (seen.has(entry.direction)) continue
+      seen.add(entry.direction)
+      picked.push(entry)
+    }
+    return picked.sort(
+      (a, b) => DIRECTIONS_8.indexOf(a.direction!) - DIRECTIONS_8.indexOf(b.direction!)
+    )
+  }, [activeHistory, activeAction])
 
   const boundCharacterStyleSummary = useMemo(
     () => (config.stylePackId ? stylePacks.find((s) => s.id === config.stylePackId) || null : null),
@@ -5291,6 +5338,8 @@ export default function App() {
             qaReport={qaReport}
             qaBusy={qaBusy}
             onGenerateDirections={handleGenerateDirections}
+            actionHistorySnapshots={activeActionHistorySnapshots}
+            onRestoreActionHistoryBatch={handleRestoreActionHistoryBatch}
             onRunQA={handleRunQA}
             onApplyFrameEdit={handleApplyFrameEdit}
             onResetFrameEdit={handleResetFrameEdit}

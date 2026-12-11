@@ -154,6 +154,7 @@ export async function apiEditMaster(params: {
   interactionId: string
   imageDataUrl: string
   bible?: CharacterBible
+  chromaHex?: ChromaKeyColor
   estimatedCostUsd: number
 }> {
   return postJson('/api/generate/edit-master', params)

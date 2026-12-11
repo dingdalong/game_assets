@@ -38,7 +38,7 @@ import {
 
 const DEFAULT_PROJECTS_DIR = path.join(process.cwd(), 'projects')
 const STUDIO_CONFIG_FILENAME = '_studio_config.json'
-const MAX_HISTORY_SNAPSHOTS = 20
+const MAX_HISTORY_SNAPSHOTS = 40
 
 const FORBIDDEN_EXPORT_ROOTS = [
   '/',

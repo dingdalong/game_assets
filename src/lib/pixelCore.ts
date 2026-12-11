@@ -10,7 +10,7 @@
  *  6. Optional 1px crisp pixel outline & horizontal mirroring
  */
 
-import type { PixelProcessConfig, SpriteCalibrationAnchor } from '@shared/types'
+import type { Direction8, PixelProcessConfig, SpriteCalibrationAnchor } from '@shared/types'
 
 export interface PixelBuffer {
   width: number
@@ -2132,10 +2132,12 @@ function computeInteriorRgbStats(buf: PixelBuffer): InteriorRgbStats | null {
 
 /**
  * Harmonize a direction group's chroma-keyed video/action frames to its corresponding static 8-dir
- * NB3 anchor using one shared per-direction bounded Reinhard RGB + chroma-saturation transfer
- * ($0 local, 0% frame flicker):
+ * NB3 anchor using strictly **hue-locked luminance-only brightness calibration** ($0 local, 0% hue shift):
  * - Fits on the calmest (smallest-area) 1-2 frames in the group so huge glowing attack slash VFX never skew the fit;
- * - Clamps gain `[0.86..1.18]`, shift `[-18..+18]`, chroma `[0.92..1.18]`, and preserves deep ink outlines (`lum < 14`).
+ * - Computes ONE single scalar brightness gain (`lumGain`, clamped `[0.84..1.18]`) from mean luminance
+ *   and scales `(R, G, B)` by the EXACT SAME multiplier so `R:G:B` hue ratios stay 100% locked
+ *   (prevents cape-vs-armor viewing angle shifts from tinting silver armor reddish or greenish!);
+ * - Preserves deep dark ink outlines (`lum < 14`).
  */
 export function matchGroupFramesToAnchorColor(
   frames: PixelBuffer[],
@@ -2153,69 +2155,31 @@ export function matchGroupFramesToAnchorColor(
   }
   if (perFrameStats.length === 0) return frames
 
-  // Pick up to the 2 calmest (smallest opaque interior area) frames to avoid attack/spell VFX bursts skewing outfit color
+  // Pick up to the 2 calmest (smallest opaque interior area) frames to avoid attack/spell VFX bursts skewing brightness
   perFrameStats.sort((a, b) => a.st.n - b.st.n)
   const chosen = perFrameStats.slice(0, Math.min(2, perFrameStats.length))
   let sN = 0
   let sR = 0
   let sG = 0
   let sB = 0
-  let qR = 0
-  let qG = 0
-  let qB = 0
-  let sChroma = 0
   for (const item of chosen) {
     sN += item.st.n
     sR += item.st.sR
     sG += item.st.sG
     sB += item.st.sB
-    qR += item.st.qR
-    qG += item.st.qG
-    qB += item.st.qB
-    sChroma += item.st.sChroma
   }
   if (sN < 32) return frames
 
-  const smR = sR / sN
-  const smG = sG / sN
-  const smB = sB / sN
-  const sStdR = Math.sqrt(Math.max(4, qR / sN - smR * smR))
-  const sStdG = Math.sqrt(Math.max(4, qG / sN - smG * smG))
-  const sStdB = Math.sqrt(Math.max(4, qB / sN - smB * smB))
-  const sMeanChroma = sChroma / sN
-
-  const tmR = targetStats.sR / targetStats.n
-  const tmG = targetStats.sG / targetStats.n
-  const tmB = targetStats.sB / targetStats.n
-  const tStdR = Math.sqrt(Math.max(4, targetStats.qR / targetStats.n - tmR * tmR))
-  const tStdG = Math.sqrt(Math.max(4, targetStats.qG / targetStats.n - tmG * tmG))
-  const tStdB = Math.sqrt(Math.max(4, targetStats.qB / targetStats.n - tmB * tmB))
-  const tMeanChroma = targetStats.sChroma / targetStats.n
-
-  // Fast no-op when source already matches reference within negligible rounding tolerance
-  if (
-    Math.abs(tmR - smR) < 1.0 &&
-    Math.abs(tmG - smG) < 1.0 &&
-    Math.abs(tmB - smB) < 1.0 &&
-    Math.abs(tStdR / sStdR - 1) < 0.015 &&
-    Math.abs(tStdG / sStdG - 1) < 0.015 &&
-    Math.abs(tStdB / sStdB - 1) < 0.015 &&
-    Math.abs(tMeanChroma - sMeanChroma) < 1.5
-  ) {
-    return frames
-  }
+  const smLum = (0.299 * sR + 0.587 * sG + 0.114 * sB) / sN
+  const tmLum = (0.299 * targetStats.sR + 0.587 * targetStats.sG + 0.114 * targetStats.sB) / targetStats.n
+  if (smLum < 8 || tmLum < 8) return frames
 
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
-  const gR = 1 + (clamp(tStdR / sStdR, 0.86, 1.18) - 1) * strength
-  const gG = 1 + (clamp(tStdG / sStdG, 0.86, 1.18) - 1) * strength
-  const gB = 1 + (clamp(tStdB / sStdB, 0.86, 1.18) - 1) * strength
-  const shR = clamp(tmR - smR, -18, 18) * strength
-  const shG = clamp(tmG - smG, -18, 18) * strength
-  const shB = clamp(tmB - smB, -18, 18) * strength
-  const avgGain = (gR + gG + gB) / 3
-  const rawSatRatio =
-    sMeanChroma >= 8 && tMeanChroma >= 8 ? tMeanChroma / (sMeanChroma * avgGain) : 1
-  const satGain = 1 + (clamp(rawSatRatio, 0.92, 1.18) - 1) * strength
+  const rawGain = tmLum / smLum
+  if (Math.abs(rawGain - 1) < 0.012) {
+    return frames
+  }
+  const lumGain = 1 + (clamp(rawGain, 0.84, 1.18) - 1) * strength
 
   return frames.map((src) => {
     const out = clonePixelBuffer(src)
@@ -2226,17 +2190,12 @@ export function matchGroupFramesToAnchorColor(
       const g0 = d[i + 1]
       const b0 = d[i + 2]
       const lum0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
-      // Protect deep dark ink outlines (lum < 14) from lifting/washing out while applying full color restoration to midtones & highlights
-      const shiftWeight = clamp((lum0 - 14) / 36, 0.15, 1.0)
-      let r = (r0 - smR) * gR + smR + shR * shiftWeight
-      let g = (g0 - smG) * gG + smG + shG * shiftWeight
-      let b = (b0 - smB) * gB + smB + shB * shiftWeight
-      if (Math.abs(satGain - 1) > 0.005) {
-        const lum1 = 0.299 * r + 0.587 * g + 0.114 * b
-        r = lum1 + (r - lum1) * satGain
-        g = lum1 + (g - lum1) * satGain
-        b = lum1 + (b - lum1) * satGain
-      }
+      // Protect deep dark ink outlines (lum < 14) while scaling R, G, B by the EXACT SAME scalar to lock hue 100%
+      const weight = clamp((lum0 - 14) / 36, 0.15, 1.0)
+      const k = 1 + (lumGain - 1) * weight
+      const r = r0 * k
+      const g = g0 * k
+      const b = b0 * k
       d[i] = r <= 0 ? 0 : r >= 255 ? 255 : Math.round(r)
       d[i + 1] = g <= 0 ? 0 : g >= 255 ? 255 : Math.round(g)
       d[i + 2] = b <= 0 ? 0 : b >= 255 ? 255 : Math.round(b)
@@ -2783,14 +2742,15 @@ export function processSpriteBatch(
     })
   })
 
-  // 3b. Optional per-direction anchor color matching ($0 local Reinhard transfer, apples-to-apples at output pixel scale):
-  // restores Omni MP4 video brightness/saturation/cool-silver sheen back to the crisp NB3 8-dir anchor palette
-  // so static fallback directions and animated video directions blend seamlessly with zero color pop!
-  if (config.matchAnchorColor !== false && opts?.referenceAnchorsByGroup) {
+  // 3b. Optional per-direction hue-locked luminance matching ($0 local scalar brightness gain, OFF by default):
+  // Only runs on directions explicitly checked in `config.matchAnchorColorDirs[dir]`.
+  const enabledDirs = config.matchAnchorColorDirs
+  if (enabledDirs && opts?.referenceAnchorsByGroup) {
     const refs = opts.referenceAnchorsByGroup
     const groupIndices = new Map<string, number[]>()
     for (let i = 0; i < quantized.length; i++) {
       const gid = groupIds?.[i] ?? '__all__'
+      if (!enabledDirs[gid as Direction8]) continue
       const list = groupIndices.get(gid)
       if (list) list.push(i)
       else groupIndices.set(gid, [i])

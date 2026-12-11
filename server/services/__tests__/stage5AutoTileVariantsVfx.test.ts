@@ -24,6 +24,8 @@ import {
   buildCharacterExpressionPrompt,
   buildCharacterPaletteSwapPrompt,
 } from '../spriteGenerator.js'
+import { pickSafestChromaKeyFromPng } from '../characterDirector.js'
+import { sliceAlphaConnectedComponentsPng } from '../sceneLayerMetrics.js'
 import {
   alignVfxStripPngBuffer,
   buildVfxSheetPrompt,
@@ -323,5 +325,94 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
     expect(createdVfx.sheetCols).toBe(6)
     expect(createdVfx.frameCount).toBe(6)
     expect(createdVfx.fps).toBe(12)
+  })
+
+  it('picks safest chroma key directly from rendered PNG pixels ($0) and aligns mocap strips by core torso X + foot baseline', () => {
+    // 1. Crimson-caped silver paladin -> MUST choose #00FF00 green (NEVER #FF00FF magenta!)
+    const crimsonPaladin = makePng(128, 128, (x, y) => {
+      if (x >= 32 && x <= 96 && y >= 24 && y <= 104) {
+        return y > 56 ? [185, 32, 52, 255] : [205, 212, 224, 255]
+      }
+      return [0, 0, 0, 0]
+    })
+    const crimsonPick = pickSafestChromaKeyFromPng(crimsonPaladin, '#FF00FF')
+    expect(crimsonPick.chromaHex).toBe('#00FF00')
+    expect(crimsonPick.scores['#00FF00']).toBeLessThan(crimsonPick.scores['#FF00FF'])
+
+    // 2. Emerald-green forest ranger -> MUST choose #FF00FF magenta
+    const greenRanger = makePng(128, 128, (x, y) => {
+      if (x >= 32 && x <= 96 && y >= 24 && y <= 104) {
+        return [42, 178, 72, 255]
+      }
+      return [0, 0, 0, 0]
+    })
+    expect(pickSafestChromaKeyFromPng(greenRanger, '#00FF00').chromaHex).toBe('#FF00FF')
+
+    // 3. Crimson/magenta-red + forest-green hero -> MUST choose #00FFFF cyan
+    const redGreenHero = makePng(128, 128, (x, y) => {
+      if (x >= 32 && x <= 96 && y >= 24 && y <= 104) {
+        return x < 64 ? [205, 36, 86, 255] : [56, 185, 42, 255]
+      }
+      return [0, 0, 0, 0]
+    })
+    expect(pickSafestChromaKeyFromPng(redGreenHero, '#00FF00').chromaHex).toBe('#00FFFF')
+
+    // 4. torso_baseline alignment prevents billowing capes (like SW) from shoving character horizontally!
+    // Frame 0: compact torso centered at x=60 (x=48..72, y=20..100)
+    // Frame 1: identical torso centered at x=210 (x=198..222, y=20..100) + thin long billowing cape extending 34px right (x=223..256, y=68..96)
+    const swayingStrip = makePng(300, 120, (x, y) => {
+      // Frame 0 torso + legs
+      if (x >= 48 && x <= 72 && y >= 20 && y <= 100) return [190, 200, 215, 255]
+      // Frame 1 torso + legs
+      if (x >= 198 && x <= 222 && y >= 20 && y <= 100) return [190, 200, 215, 255]
+      // Frame 1 cape billowing right ONLY in lower half (below torso band!)
+      if (x >= 223 && x <= 256 && y >= 68 && y <= 96) return [180, 28, 42, 255]
+      return [0, 0, 0, 0]
+    })
+
+    const alignedFrames = sliceAlphaConnectedComponentsPng(swayingStrip, {
+      expectedCount: 2,
+      maxComponents: 2,
+      readingOrder: 'horizontal',
+      squareOutput: true,
+      paddingRatio: 0.1,
+      alignMode: 'torso_baseline',
+    })
+    expect(alignedFrames).toHaveLength(2)
+    const f0 = PNG.sync.read(alignedFrames[0].pngBuffer)
+    const f1 = PNG.sync.read(alignedFrames[1].pngBuffer)
+    // Shared uniform cell dimensions across all frames (0% scale drift!)
+    expect(f0.width).toBe(f1.width)
+    expect(f0.height).toBe(f1.height)
+
+    // Measure torso left-edge X (at y = mid-head/shoulder where cape isn't present) and bottom boot Y in both output frames
+    const measureTorsoEdgeAndFoot = (png: PNG) => {
+      let minY = png.height
+      let maxY = -1
+      for (let y = 0; y < png.height; y++) {
+        for (let x = 0; x < png.width; x++) {
+          if (png.data[(y * png.width + x) * 4 + 3] >= 128) {
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+          }
+        }
+      }
+      const probeY = minY + 12
+      let torsoLeft = png.width
+      let torsoRight = -1
+      for (let x = 0; x < png.width; x++) {
+        if (png.data[(probeY * png.width + x) * 4 + 3] >= 128) {
+          if (x < torsoLeft) torsoLeft = x
+          if (x > torsoRight) torsoRight = x
+        }
+      }
+      return { torsoCenterX: (torsoLeft + torsoRight) / 2, maxY }
+    }
+    const m0 = measureTorsoEdgeAndFoot(f0)
+    const m1 = measureTorsoEdgeAndFoot(f1)
+    // Torso horizontal center stays locked within <= 1px even with a 34px billowing cape!
+    expect(Math.abs(m0.torsoCenterX - m1.torsoCenterX)).toBeLessThanOrEqual(1)
+    // Shared ground foot baseline stays locked identically!
+    expect(m0.maxY).toBe(m1.maxY)
   })
 })

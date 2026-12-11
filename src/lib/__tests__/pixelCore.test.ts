@@ -1244,16 +1244,16 @@ Frame Time: 0.1
       expect(afterRestore.history).toHaveLength(2)
       expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[0]).toBe(220)
 
-      // 3. Rolling retention guard: never exceeds 20 snapshots on disk
-      for (let k = 0; k < 22; k++) {
+      // 3. Rolling retention guard: never exceeds 40 snapshots on disk
+      for (let k = 0; k < 42; k++) {
         store.saveProjectAnchor(created.id, {
           direction: 'E',
-          imageDataUrl: makePngDataUrl(k * 10, 100, 150),
+          imageDataUrl: makePngDataUrl((k * 10) % 255, 100, 150),
           label: `锚点留档 ${k}`,
         })
       }
       const capped = store.loadProject(created.id)!
-      expect(capped.history.length).toBeLessThanOrEqual(20)
+      expect(capped.history.length).toBeLessThanOrEqual(40)
 
       // 4. Path traversal & OS system directory security checks
       expect(store.resolveProjectAssetFile(created.id, '../_studio_config.json')).toBeNull()
@@ -3914,7 +3914,8 @@ Frame Time: 0.1
     expect(Math.abs(spearSpan!.coreMinY - plainSpan!.coreMinY)).toBeLessThanOrEqual(2)
     expect(Math.abs(spearSpan!.bodyHeight - plainSpan!.bodyHeight)).toBeLessThanOrEqual(2)
 
-    // 2. Anchor color matching: vibrant NB3 anchor vs slightly dull/grayish MP4 video frames + bright VFX peak frame
+    // 2. Hue-locked luminance calibration: uniformly dimmer MP4 video frames vs NB3 anchor + bright VFX peak frame,
+    //    AND strict zero-hue-shift guarantee when anchor is crimson-cape-heavy while walk exposes cool silver armor!
     const makeCharColors = (
       cape: string,
       hair: string,
@@ -3934,10 +3935,11 @@ Frame Time: 0.1
       return b
     }
 
-    const nb3Anchor = makeCharColors('#962834', '#D6AA6E', '#C5CAD4', '#0A0A0E')
-    const mp4Calm0 = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E')
-    const mp4Calm1 = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E')
-    const mp4PeakVfx = makeCharColors('#8A3032', '#CCA876', '#BFC4C8', '#0A0A0E', true)
+    // ~14% uniformly darker MP4 encoding (same hue ratios, lower brightness)
+    const nb3Anchor = makeCharColors('#A02A36', '#E0B472', '#CFD6E2', '#0A0A0E')
+    const mp4Calm0 = makeCharColors('#89242E', '#C09A62', '#B1B7C2', '#0A0A0E')
+    const mp4Calm1 = makeCharColors('#89242E', '#C09A62', '#B1B7C2', '#0A0A0E')
+    const mp4PeakVfx = makeCharColors('#89242E', '#C09A62', '#B1B7C2', '#0A0A0E', true)
 
     const matched = matchGroupFramesToAnchorColor([mp4Calm0, mp4Calm1, mp4PeakVfx], nb3Anchor)
     expect(matched).toHaveLength(3)
@@ -3949,16 +3951,16 @@ Frame Time: 0.1
     const distRgb = (a: number[], b: number[]) =>
       Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
-    // Crimson cape, golden hair, and cool silver armor all move closer to the NB3 anchor
+    // Uniform luminance lift moves cape & silver much closer to NB3 anchor brightness
     const targetCape = samplePx(nb3Anchor, 60, 88)
     const beforeCape = samplePx(mp4Calm0, 60, 88)
     const afterCape = samplePx(matched[0], 60, 88)
-    expect(distRgb(afterCape, targetCape)).toBeLessThan(distRgb(beforeCape, targetCape) * 0.65)
+    expect(distRgb(afterCape, targetCape)).toBeLessThan(distRgb(beforeCape, targetCape) * 0.5)
 
     const targetSilver = samplePx(nb3Anchor, 60, 58)
     const beforeSilver = samplePx(mp4Calm0, 60, 58)
     const afterSilver = samplePx(matched[0], 60, 58)
-    expect(distRgb(afterSilver, targetSilver)).toBeLessThan(distRgb(beforeSilver, targetSilver) * 0.65)
+    expect(distRgb(afterSilver, targetSilver)).toBeLessThan(distRgb(beforeSilver, targetSilver) * 0.5)
 
     // Deep dark ink outline stays crisp and dark (protected from milky washout)
     const afterOutline = samplePx(matched[0], 31, 58)
@@ -3967,6 +3969,58 @@ Frame Time: 0.1
     // Peak VFX frame receives the EXACT same torso color as calm frame 0 (0% frame-to-frame color flicker!)
     expect(samplePx(matched[2], 60, 88)).toEqual(afterCape)
     expect(samplePx(matched[2], 60, 58)).toEqual(afterSilver)
+
+    // NW crimson-cape regression guard: anchor is mostly red cape, walk frame exposes cool silver armor (B > R).
+    // Hue-locked scalar gain MUST NEVER shift silver armor toward red/pink!
+    const crimsonHeavyAnchor = createPixelBuffer(128, 128)
+    fillRect(crimsonHeavyAnchor, 24, 20, 80, 88, '#B82830') // huge crimson cape
+    const silverExposedWalk = createPixelBuffer(128, 128)
+    fillRect(silverExposedWalk, 24, 20, 80, 88, '#8E98A8') // cool neutral silver (R=142 < G=152 < B=168)
+    const [lockedWalk] = matchGroupFramesToAnchorColor([silverExposedWalk], crimsonHeavyAnchor)
+    const silverAfter = samplePx(lockedWalk, 64, 64)
+    // Cool hue ordering R < G < B and R/B ratio remain locked (ZERO reddish tint!)
+    expect(silverAfter[0]).toBeLessThan(silverAfter[1])
+    expect(silverAfter[1]).toBeLessThan(silverAfter[2])
+    const origRatioRB = 142 / 168
+    const afterRatioRB = silverAfter[0] / silverAfter[2]
+    expect(Math.abs(afterRatioRB - origRatioRB)).toBeLessThan(0.02)
+
+    // Per-direction opt-in (default OFF): legacy global `matchAnchorColor: true` WITHOUT `matchAnchorColorDirs`
+    // stays OFF; enabling only `E` adjusts ONLY `E` and leaves `NW` untouched!
+    const baseCfg = {
+      outputMode: 'hd_smooth' as const,
+      removeBackground: false,
+      chromaHex: '#00FF00' as const,
+      chromaTolerance: 72,
+      despillStrength: 65,
+      matchAnchorColor: true, // legacy flag ignored unless per-dir opted in
+      quantizeToGrid: false,
+      targetSize: 128 as const,
+      sampleMethod: 'majority' as const,
+      lockGlobalPalette: false,
+      maxColors: 32,
+      alignFeetBaseline: false,
+      verticalAlignMode: 'auto' as const,
+      footMarginPx: 0,
+      addOutline: false,
+      outlineColor: '#1A1528',
+    }
+    const batchDefaultOff = processSpriteBatch([mp4Calm0, mp4Calm1], baseCfg, ['NW', 'E'], {
+      referenceAnchorsByGroup: { NW: nb3Anchor, E: nb3Anchor },
+    })
+    expect(samplePx(batchDefaultOff.frames[0], 60, 58)).toEqual(beforeSilver)
+    expect(samplePx(batchDefaultOff.frames[1], 60, 58)).toEqual(beforeSilver)
+
+    const batchOnlyE = processSpriteBatch(
+      [mp4Calm0, mp4Calm1],
+      { ...baseCfg, matchAnchorColor: false, matchAnchorColorDirs: { E: true } },
+      ['NW', 'E'],
+      {
+        referenceAnchorsByGroup: { NW: nb3Anchor, E: nb3Anchor },
+      }
+    )
+    expect(samplePx(batchOnlyE.frames[0], 60, 58)).toEqual(beforeSilver) // NW stays untouched
+    expect(samplePx(batchOnlyE.frames[1], 60, 58)[0]).toBeGreaterThan(beforeSilver[0] + 6) // E lifted!
   })
 
   it('systemic height lock handles slim side-spear, crossguard, AND wide-caped front/back views identically, and resolveImmediateProcessConfig prevents stale small-size flashes', () => {
@@ -4030,6 +4084,9 @@ Frame Time: 0.1
 
     const sliderDrag = { ...hydratedHd256, chromaTolerance: 95, despillStrength: 40 }
     expect(resolveImmediateProcessConfig(sliderDrag, hydratedHd256)).toBe(hydratedHd256)
+
+    const perDirToggle = { ...hydratedHd256, matchAnchorColorDirs: { NW: true } }
+    expect(resolveImmediateProcessConfig(perDirToggle, hydratedHd256)).toBe(perDirToggle)
   })
 
   it('AI vision calibration grid, sanitization, pixel-edge snapping, crouching action lock & single-dir store invalidation work end-to-end', () => {

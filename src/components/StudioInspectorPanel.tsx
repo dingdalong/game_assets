@@ -703,24 +703,86 @@ export function StudioInspectorPanel({
                 </div>
               )}
 
-              <div className="space-y-1 border-t border-slate-800/60 pt-2.5">
-                <label className="flex cursor-pointer items-center justify-between text-xs font-medium text-slate-200">
-                  <span>锚点自动校色（对齐原画色调 · $0）</span>
-                  <input
-                    type="checkbox"
-                    checked={processConfig.matchAnchorColor !== false}
-                    onChange={(e) =>
-                      onProcessConfigChange({
-                        ...processConfig,
-                        matchAnchorColor: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 cursor-pointer accent-cyan-400"
-                  />
-                </label>
-                <p className="text-[11px] leading-relaxed text-slate-500">
-                  自动把视频动作的亮度与饱和度拉回同方向 8 向原画标准，消除 MP4 发灰与静图回退跳色。
-                </p>
+              <div className="space-y-2 border-t border-slate-800/60 pt-2.5">
+                {(() => {
+                  const dirMap = processConfig.matchAnchorColorDirs || {}
+                  const enabledCount = DIRECTIONS_8.filter((d) => Boolean(dirMap[d])).length
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-200">
+                          锚点亮度微调
+                          <span className="ml-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                            ({enabledCount}/8 · $0)
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allOn: Partial<Record<Direction8, boolean>> = {}
+                              for (const d of DIRECTIONS_8) allOn[d] = true
+                              onProcessConfigChange({
+                                ...processConfig,
+                                matchAnchorColor: false,
+                                matchAnchorColorDirs: allOn,
+                              })
+                            }}
+                            className="cursor-pointer rounded px-1.5 py-0.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-cyan-200"
+                          >
+                            全选
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onProcessConfigChange({
+                                ...processConfig,
+                                matchAnchorColor: false,
+                                matchAnchorColorDirs: {},
+                              })
+                            }
+                            className="cursor-pointer rounded px-1.5 py-0.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200"
+                          >
+                            清空
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {DIRECTIONS_8.map((dir) => {
+                          const active = Boolean(dirMap[dir])
+                          return (
+                            <button
+                              key={dir}
+                              type="button"
+                              aria-pressed={active}
+                              title={`${DIRECTION_LABELS_ZH[dir]}：${active ? '已开启等比明暗校准' : '已关闭（保持原画色彩）'}`}
+                              onClick={() =>
+                                onProcessConfigChange({
+                                  ...processConfig,
+                                  matchAnchorColor: false,
+                                  matchAnchorColorDirs: {
+                                    ...dirMap,
+                                    [dir]: !active,
+                                  },
+                                })
+                              }
+                              className={`cursor-pointer rounded-md border py-1 font-mono text-[11px] font-medium transition-colors duration-150 ${
+                                active
+                                  ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-200'
+                                  : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {dir}
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-500">
+                        默认全关；按方向单独勾选。仅做等比明暗校准（锁死 RGB 比例不改色相，绝不把银甲染偏），适合个别发灰方向按需开启。
+                      </p>
+                    </>
+                  )
+                })()}
               </div>
             </div>
 

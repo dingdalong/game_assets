@@ -1287,6 +1287,14 @@ export function sliceAlphaConnectedComponentsPng(
     readingOrder?: 'grid' | 'horizontal'
     paddingRatio?: number
     squareOutput?: boolean
+    /**
+     * Placement strategy inside each sliced frame canvas:
+     * - `'bbox_center'` (default): independent bbox centering per component (ideal for prop sheets).
+     * - `'torso_baseline'`: shared uniform square scale across all sliced frames, horizontally locked
+     *   to each sprite's median core-torso X (vertical band 22%..62%) and aligned on a shared ground
+     *   foot baseline so swaying capes/weapons NEVER push walk/idle frames sideways!
+     */
+    alignMode?: 'bbox_center' | 'torso_baseline'
   }
 ): SlicedAlphaComponent[] {
   const png = decodePngBuffer(pngBuffer)
@@ -1478,17 +1486,77 @@ export function sliceAlphaConnectedComponentsPng(
   }
 
   const finalHosts = activeHosts.slice(0, maxComponents)
+  const alignMode = options?.alignMode ?? 'bbox_center'
   const results: SlicedAlphaComponent[] = []
+
+  // Optional shared-scale torso-median + foot-baseline layout for animation strips
+  let sharedSide = 0
+  let sharedPad = 0
+  const torsoCoreRelX = new Map<number, number>()
+  if (alignMode === 'torso_baseline' && finalHosts.length > 0) {
+    let maxHalfW = 0
+    let maxH = 0
+    for (const host of finalHosts) {
+      const bw = host.maxX - host.minX + 1
+      const bh = host.maxY - host.minY + 1
+      const bandTop = host.minY + Math.floor(bh * 0.22)
+      const bandBot = Math.max(bandTop, host.minY + Math.floor(bh * 0.62))
+      // Histogram of opaque X pixels in the core torso band -> exact O(N) median immune to cape/spear tails
+      const hist = new Uint32Array(bw)
+      let bandCount = 0
+      for (let y = bandTop; y <= bandBot; y++) {
+        const srcRow = y * w
+        for (let x = host.minX; x <= host.maxX; x++) {
+          const sIdx = srcRow + x
+          if (labelToRoot[labels[sIdx]] !== host.id) continue
+          hist[x - host.minX]++
+          bandCount++
+        }
+      }
+      let coreRelX = (bw - 1) / 2
+      if (bandCount > 0) {
+        const half = bandCount / 2
+        let acc = 0
+        for (let rx = 0; rx < bw; rx++) {
+          acc += hist[rx]
+          if (acc >= half) {
+            coreRelX = rx
+            break
+          }
+        }
+      }
+      torsoCoreRelX.set(host.id, coreRelX)
+      const leftReach = coreRelX
+      const rightReach = Math.max(0, bw - 1 - coreRelX)
+      maxHalfW = Math.max(maxHalfW, leftReach, rightReach)
+      maxH = Math.max(maxH, bh)
+    }
+    const maxSpan = Math.max(Math.ceil(maxHalfW * 2) + 1, maxH)
+    sharedPad = Math.max(4, Math.round(maxSpan * paddingRatio))
+    sharedSide = maxSpan + sharedPad * 2
+  }
 
   for (let idx = 0; idx < finalHosts.length; idx++) {
     const host = finalHosts[idx]
     const bw = host.maxX - host.minX + 1
     const bh = host.maxY - host.minY + 1
-    const pad = Math.max(4, Math.round(Math.max(bw, bh) * paddingRatio))
-    const outW = squareOutput ? Math.max(bw, bh) + pad * 2 : bw + pad * 2
-    const outH = squareOutput ? Math.max(bw, bh) + pad * 2 : bh + pad * 2
-    const offsetX = Math.floor((outW - bw) / 2)
-    const offsetY = Math.floor((outH - bh) / 2)
+    let outW: number
+    let outH: number
+    let offsetX: number
+    let offsetY: number
+    if (alignMode === 'torso_baseline' && sharedSide > 0) {
+      outW = sharedSide
+      outH = sharedSide
+      const coreRelX = torsoCoreRelX.get(host.id) ?? (bw - 1) / 2
+      offsetX = Math.max(0, Math.min(outW - bw, Math.round(outW / 2 - coreRelX)))
+      offsetY = Math.max(0, Math.min(outH - bh, outH - sharedPad - bh))
+    } else {
+      const pad = Math.max(4, Math.round(Math.max(bw, bh) * paddingRatio))
+      outW = squareOutput ? Math.max(bw, bh) + pad * 2 : bw + pad * 2
+      outH = squareOutput ? Math.max(bw, bh) + pad * 2 : bh + pad * 2
+      offsetX = Math.floor((outW - bw) / 2)
+      offsetY = Math.floor((outH - bh) / 2)
+    }
 
     const out = new PNG({ width: outW, height: outH })
     out.data.fill(0)

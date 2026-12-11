@@ -565,8 +565,10 @@ export interface PixelProcessConfig {
   chromaTolerance: number
   /** Despill strength for removing magenta/green halo on outline edges (0-100) */
   despillStrength: number
-  /** Auto-match action/video RGB contrast & saturation to each direction's 8-dir NB3 anchor ($0 local Reinhard transfer, default true) */
+  /** Legacy global toggle (now defaults to false; prefer per-direction `matchAnchorColorDirs`) */
   matchAnchorColor?: boolean
+  /** Per-direction hue-locked luminance brightness calibration against 8-dir NB3 anchors ($0, all unchecked by default) */
+  matchAnchorColorDirs?: Partial<Record<Direction8, boolean>>
   /** Downsample high-res AI output into crisp logical pixel grid */
   quantizeToGrid: boolean
   /** Target pixel sprite canvas size */
@@ -599,6 +601,9 @@ export function resolveImmediateProcessConfig(
   current: PixelProcessConfig,
   deferred: PixelProcessConfig
 ): PixelProcessConfig {
+  const dirsChanged = DIRECTIONS_8.some(
+    (d) => Boolean(deferred.matchAnchorColorDirs?.[d]) !== Boolean(current.matchAnchorColorDirs?.[d])
+  )
   if (
     deferred.outputMode !== current.outputMode ||
     deferred.targetSize !== current.targetSize ||
@@ -606,6 +611,7 @@ export function resolveImmediateProcessConfig(
     deferred.removeBackground !== current.removeBackground ||
     deferred.chromaHex !== current.chromaHex ||
     deferred.matchAnchorColor !== current.matchAnchorColor ||
+    dirsChanged ||
     deferred.sampleMethod !== current.sampleMethod ||
     deferred.lockGlobalPalette !== current.lockGlobalPalette ||
     deferred.alignFeetBaseline !== current.alignFeetBaseline ||

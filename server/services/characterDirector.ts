@@ -165,7 +165,7 @@ const CHARACTER_BIBLE_SCHEMA = {
       type: 'string',
       enum: ['#FF00FF', '#00FF00', '#00FFFF'],
       description:
-        'Pick #FF00FF (magenta) by default; pick #00FF00 (green) if the character wears pink/magenta/purple; pick #00FFFF (cyan) if character uses both green and magenta.',
+        'Pick #00FF00 (green) whenever the character wears red, crimson, orange, pink, magenta, purple, or deep indigo/violet (e.g., red capes, crimson armor, pink/purple garments); pick #FF00FF (magenta) when the character wears green/emerald/teal/lime; pick #00FFFF (cyan) only when the character has both strong green and strong red/magenta.',
     },
     negativeConstraints: {
       type: 'string',
@@ -234,8 +234,9 @@ Rules:
 1. Explicitly describe BACK and SIDE details (back of hair, cape/backpack, boots) so North / NE / NW views don't invent random features.
 2. Specify an exact ${isHdPixel ? '10-16' : '6-10'} color hex palette.
 3. Choose recommendedChromaHex that has MAXIMUM contrast against the character's palette AND prevents background color-bounce tinting onto the character:
-   - Prefer "#00FF00" (chroma green) whenever the character wears purple, magenta, pink, deep indigo/violet clothing/armor, or uses cyberpunk/neon themes (prevents magenta neon glow or purple haze from bleeding onto dark indigo shoulders!).
-   - Otherwise prefer "#FF00FF" unless the character wears bright green/lime (in which case pick "#00FFFF").
+   - Prefer "#00FF00" (chroma green) whenever the character wears red, crimson, scarlet, orange, pink, magenta, purple, or deep indigo/violet clothing/armor/capes, or uses cyberpunk/neon themes (prevents magenta/pink spill from clashing with red capes or bleeding onto dark indigo armor!).
+   - Prefer "#FF00FF" (magenta) whenever the character wears green, emerald, olive, lime, or teal clothing/hair/armor without strong red/purple.
+   - Prefer "#00FFFF" (cyan) only if the character prominently features BOTH green AND red/magenta/purple.
 4. Never include floor shadows, ground tiles, environments, or borders in englishPrompt.
 5. ANATOMICAL LEFT/RIGHT CHIRALITY LOCK: Always populate characterRightSide and characterLeftSide strictly in the character's OWN body anatomy (NEVER confuse viewer screen sides with character body sides! In a front-facing S portrait, the VIEWER'S LEFT half of the image IS the character's RIGHT side, and the VIEWER'S RIGHT half IS the character's LEFT side). Record EVERY left/right difference — held weapons, shields, empty hands, single pauldrons, hair sweep/ponytail tail, eye-patches, scars, prosthetics, sash/belt buckles.
 6. ORIGINALITY LOCK: Always synthesize a 100% original character design with zero resemblance to recognizable commercial game, anime, or film IP characters or trademarked logos.`
@@ -286,10 +287,19 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
   const rawText = extractTextFromInteraction(interaction)
   const parsed = JSON.parse(rawText) as Partial<CharacterBible>
 
-  const validChroma: ChromaKeyColor =
+  let validChroma: ChromaKeyColor =
     parsed.recommendedChromaHex === '#00FF00' || parsed.recommendedChromaHex === '#00FFFF'
       ? parsed.recommendedChromaHex
       : '#FF00FF'
+
+  if (masterImageDataUrl) {
+    try {
+      const rawBuf = Buffer.from(parseDataUrl(masterImageDataUrl).data, 'base64')
+      validChroma = pickSafestChromaKeyFromPng(rawBuf, validChroma).chromaHex
+    } catch {
+      // Keep AI pick if image cannot be decoded
+    }
+  }
 
   return {
     name: parsed.name || '像素冒险者',
@@ -421,6 +431,14 @@ Record EVERY visible detail on each side (weapons, shields, empty hands, single 
   const rawText = extractTextFromInteraction(interaction)
   const patch = JSON.parse(rawText) as Partial<CharacterBible>
 
+  let verifiedChroma: ChromaKeyColor = currentBible.recommendedChromaHex
+  try {
+    const rawBuf = Buffer.from(rawMaster.data, 'base64')
+    verifiedChroma = pickSafestChromaKeyFromPng(rawBuf, currentBible.recommendedChromaHex).chromaHex
+  } catch {
+    // Keep existing chroma hex on non-PNG input
+  }
+
   return {
     ...currentBible,
     colorPalette:
@@ -435,7 +453,117 @@ Record EVERY visible detail on each side (weapons, shields, empty hands, single 
     silhouetteSummary: patch.silhouetteSummary || currentBible.silhouetteSummary,
     isAsymmetrical:
       typeof patch.isAsymmetrical === 'boolean' ? patch.isAsymmetrical : currentBible.isAsymmetrical,
+    recommendedChromaHex: verifiedChroma,
   }
+}
+
+/**
+ * Pure Node ($0) Real-Pixel Chroma-Key Safety Analyzer.
+ * Inspects every opaque foreground pixel of the actual rendered character PNG against the 3 standard
+ * chroma keys (`#00FF00` Green, `#FF00FF` Magenta, `#00FFFF` Cyan) in both HSV hue distance and RGB
+ * distance, selecting the backdrop color with the lowest color-spill risk (e.g., automatically picks
+ * `#00FF00` Green for red-caped / crimson / purple heroes and `#FF00FF` Magenta for green-clad heroes).
+ */
+export function pickSafestChromaKeyFromPng(
+  pngBuffer: Buffer,
+  preferredFallback: ChromaKeyColor = '#00FF00'
+): {
+  chromaHex: ChromaKeyColor
+  scores: Record<ChromaKeyColor, number>
+  sampledPixels: number
+} {
+  const candidates: Array<{ hex: ChromaKeyColor; rgb: [number, number, number]; hueDeg: number }> = [
+    { hex: '#00FF00', rgb: [0, 255, 0], hueDeg: 120 },
+    { hex: '#FF00FF', rgb: [255, 0, 255], hueDeg: 300 },
+    { hex: '#00FFFF', rgb: [0, 255, 255], hueDeg: 180 },
+  ]
+  const zeroScores: Record<ChromaKeyColor, number> = {
+    '#00FF00': 0,
+    '#FF00FF': 0,
+    '#00FFFF': 0,
+  }
+  let png: PNG
+  try {
+    png = PNG.sync.read(pngBuffer)
+  } catch {
+    return { chromaHex: preferredFallback, scores: zeroScores, sampledPixels: 0 }
+  }
+
+  const total = png.width * png.height
+  if (total === 0) {
+    return { chromaHex: preferredFallback, scores: zeroScores, sampledPixels: 0 }
+  }
+
+  const stride = Math.max(1, Math.floor(total / 24000))
+  const huePenalty = [0, 0, 0]
+  const nearRgb = [0, 0, 0]
+  let sampled = 0
+
+  for (let idx = 0; idx < total; idx += stride) {
+    const o = idx * 4
+    if (png.data[o + 3] < 160) continue
+    const r = png.data[o]
+    const g = png.data[o + 1]
+    const b = png.data[o + 2]
+    sampled++
+
+    const rf = r / 255
+    const gf = g / 255
+    const bf = b / 255
+    const max = Math.max(rf, gf, bf)
+    const min = Math.min(rf, gf, bf)
+    const delta = max - min
+    const sat = max > 0 ? delta / max : 0
+    const isChromatic = sat >= 0.2 && max >= 0.16
+    let hue = 0
+    if (isChromatic && delta > 1e-5) {
+      if (max === rf) hue = 60 * (((gf - bf) / delta) % 6)
+      else if (max === gf) hue = 60 * ((bf - rf) / delta + 2)
+      else hue = 60 * ((rf - gf) / delta + 4)
+      if (hue < 0) hue += 360
+    }
+
+    for (let c = 0; c < 3; c++) {
+      const cand = candidates[c]
+      const distRgb = Math.hypot(r - cand.rgb[0], g - cand.rgb[1], b - cand.rgb[2])
+      if (distRgb < 145) nearRgb[c] += (145 - distRgb) / 145
+      if (isChromatic) {
+        let dh = Math.abs(hue - cand.hueDeg)
+        if (dh > 180) dh = 360 - dh
+        // Smooth quadratic angular penalty inside ±85° weighted by chroma saturation
+        if (dh < 85) {
+          const t = 1 - dh / 85
+          huePenalty[c] += t * t * (0.4 + 0.6 * sat)
+        }
+      }
+    }
+  }
+
+  if (sampled < 20) {
+    return { chromaHex: preferredFallback, scores: zeroScores, sampledPixels: sampled }
+  }
+
+  const scores: Record<ChromaKeyColor, number> = {
+    '#00FF00': 0,
+    '#FF00FF': 0,
+    '#00FFFF': 0,
+  }
+  let bestHex: ChromaKeyColor = '#00FF00'
+  let bestScore = Infinity
+
+  for (let c = 0; c < 3; c++) {
+    const hex = candidates[c].hex
+    // Small tie-break prefers #00FF00 > #FF00FF > #00FFFF when two candidates are equally clean
+    const tieBreak = c * 0.002
+    const score = (huePenalty[c] * 2.4 + nearRgb[c] * 1.8) / sampled + tieBreak
+    scores[hex] = Number(score.toFixed(4))
+    if (score < bestScore) {
+      bestScore = score
+      bestHex = hex
+    }
+  }
+
+  return { chromaHex: bestHex, scores, sampledPixels: sampled }
 }
 
 const BACK_VISION_LOCK_SCHEMA = {

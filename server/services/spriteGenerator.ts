@@ -1355,6 +1355,7 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
       readingOrder: 'horizontal',
       squareOutput: true,
       paddingRatio: 0.1,
+      alignMode: 'torso_baseline',
     })
     if (sliced.length >= Math.max(2, frameCount - 1)) {
       const cellSize =
