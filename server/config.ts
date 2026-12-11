@@ -16,7 +16,7 @@ import {
   type NetworkProxyStatus,
   type StudioQualityTier,
 } from '../shared/types.js'
-import { getStudioConfig } from './storage/projectStore.js'
+import { getStudioConfig } from './storage/gameProjectStore.js'
 import {
   invalidateMacOsProxyCache,
   normalizeProxyInput,

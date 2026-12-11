@@ -1669,14 +1669,14 @@ export function PropIconWorkshopStage({
                           )
                         )}
                       </div>
-                      <div className="flex flex-col gap-2 sm:flex-row">
+                      <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
                           aria-label="状态变体简称"
                           value={variantLabel}
                           onChange={(e) => setVariantLabel(e.target.value)}
                           placeholder="状态名（如：打开态）"
-                          className="w-full rounded border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-rose-400 sm:w-32"
+                          className="w-full rounded border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-rose-400 sm:w-28"
                         />
                         <input
                           type="text"
@@ -1684,7 +1684,7 @@ export function PropIconWorkshopStage({
                           value={variantPrompt}
                           onChange={(e) => setVariantPrompt(e.target.value)}
                           placeholder={PROP_ICON_CATEGORY_META[selectedProp.category].defaultVariantHint}
-                          className="min-w-0 flex-1 rounded border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-rose-400"
+                          className="min-w-[160px] flex-1 rounded border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-rose-400"
                         />
                         <button
                           type="button"

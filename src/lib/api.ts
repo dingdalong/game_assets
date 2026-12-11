@@ -34,7 +34,6 @@ import type {
   MotionLoopMode,
   NineSliceMargins,
   PerspectiveMode,
-  PixelArtStyle,
   PixelProcessConfig,
   ProjectManifest,
   PropIconAsset,
@@ -849,8 +848,6 @@ export async function apiGenerateModularBody(params: {
   skinTone?: string
   hairStyle?: string
   stylePackId?: string | null
-  fallbackStyle?: PixelArtStyle
-  fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
 }): Promise<{ body: ModularBaseBody; estimatedCostUsd: number }> {
   return postJson<{ body: ModularBaseBody; estimatedCostUsd: number }>(
@@ -909,8 +906,6 @@ export async function apiGenerateModularPart(params: {
   prompt: string
   paletteNote?: string
   stylePackId?: string | null
-  fallbackStyle?: PixelArtStyle
-  fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
 }): Promise<{ part: ModularEquipmentPart; estimatedCostUsd: number }> {
   return postJson<{ part: ModularEquipmentPart; estimatedCostUsd: number }>(
@@ -961,8 +956,6 @@ export async function apiComposeModularCharacter(params: {
   faceHairNote?: string
   dressingNote?: string
   stylePackId?: string | null
-  fallbackStyle?: PixelArtStyle
-  fallbackPerspective?: PerspectiveMode
   models?: Partial<ModelSettings>
 }): Promise<ModularComposeResult> {
   return postJson<ModularComposeResult>('/api/modular/compose', params)
@@ -1053,7 +1046,6 @@ export async function apiGenerateSceneMaster(
     prompt?: string
     aspectRatio?: SceneAspectRatio
     stylePackId?: string | null
-    fallbackStyle?: PixelArtStyle
     imageSize?: GeminiImageSize
   }
 ): Promise<{ scene: SceneProject; estimatedCostUsd: number }> {
@@ -1068,7 +1060,6 @@ export async function apiGenerateSceneTile(
   params: {
     prompt?: string
     stylePackId?: string | null
-    fallbackStyle?: PixelArtStyle
     imageSize?: GeminiImageSize
     matchMasterScene?: boolean
   }
@@ -1110,7 +1101,6 @@ export async function apiGenerateSceneAutoTile(
     mode: SceneAutoTileMode
     prompt?: string
     stylePackId?: string | null
-    fallbackStyle?: PixelArtStyle
     imageSize?: GeminiImageSize
     matchMasterScene?: boolean
   }
@@ -1267,8 +1257,6 @@ export async function apiGeneratePropIcon(params: {
   stylePackId?: string | null
   seriesRefPropId?: string | null
   seriesRefPartId?: string | null
-  fallbackStyle?: PixelArtStyle
-  fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
 }): Promise<{ prop: PropIconAsset; estimatedCostUsd: number }> {
   return postJson<{ prop: PropIconAsset; estimatedCostUsd: number }>('/api/props/generate', params)
@@ -1340,7 +1328,6 @@ export async function apiGenerateUiAsset(params: {
   paletteNote?: string
   stylePackId?: string | null
   suiteRefAssetId?: string | null
-  fallbackStyle?: PixelArtStyle
   imageSize?: GeminiImageSize
 }): Promise<{ asset: UiAsset; estimatedCostUsd: number }> {
   return postJson<{ asset: UiAsset; estimatedCostUsd: number }>('/api/ui-assets/generate', params)

@@ -810,7 +810,7 @@ export const StudioTopBar = memo(function StudioTopBar({
         onModuleChange('style')
       }}
       title={`本项目已锁定风格「${activeGameStylePack.name}」，点击去风格实验室查看或微调`}
-      className="hidden cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/18 xl:inline-flex"
+      className="hidden cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/18 2xl:inline-flex"
     >
       <Lock className="h-2.5 w-2.5 text-amber-300" aria-hidden="true" />
       <span className="max-w-[150px] truncate">{activeGameStylePack.name}</span>

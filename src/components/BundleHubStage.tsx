@@ -712,11 +712,11 @@ export function BundleHubStage({
                     {matchedStylePackMeta ? ` · ${matchedStylePackMeta.name}` : ' · 全部本地资产'}
                   </span>
                   <span className="rounded-full border border-teal-500/35 bg-teal-500/12 px-2 py-0.5 text-[10px] font-medium text-teal-200">
-                    {matchedStylePackMeta ? '按画风包独立保存配置' : '全局混合配置'}
+                    按当前游戏项目独立保存
                   </span>
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  全局盘点 5 大工坊全部 10 类真实资产（含体模融合留档、场景物件、道具变体），支持跨模块血缘追踪、版本撤回、改名、换画风包、安全删除与原生 2K/4K 无损超分。
+                  全局盘点当前项目 5 大工坊全部 10 类真实资产（含体模融合留档、场景物件、道具变体），支持跨模块血缘追踪、版本撤回、改名、安全删除与按风格能力匹配的原生超分 / 整数倍放大。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1036,7 +1036,7 @@ export function BundleHubStage({
                   <span>全工坊统一资产管理器 · 血缘追踪 · 版本撤回 & 超分（2K / 4K / 8K / 像素整数倍）</span>
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  所有资产改名、切换画风包、版本撤回、安全删除与超分统一收敛于此；高清 2D 支持 Nano Banana 3 原生 2K/4K/8K 超分，像素画资产自动锁为本地 2×/4× 无损最近邻放大（$0）防止糊化。
+                  当前项目资产改名、版本撤回、安全删除与超分统一收敛于此；超分通道由项目锁定风格的「开放能力」决定（高清 2D 支持 Nano Banana 3 原生 2K/4K/8K 超分，像素画锁定本地 2×/4× 无损最近邻放大防止糊化）。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">

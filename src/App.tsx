@@ -633,7 +633,6 @@ export default function App() {
     completedUiSteps,
     customSceneTiles,
   } = useScenePropUiWorkshops({
-    config,
     models,
     activeStylePackId: activeGameStylePackId,
     modularParts,
@@ -1709,7 +1708,6 @@ export default function App() {
     setSaveState('demo')
     setLastSavedAt(null)
     setLastSyncResult(null)
-    void saveStudioWorkspaceConfig({ lastOpenedProjectId: null }).catch(() => {})
     setActivePresetId(preset.id)
     setPinnedActions([...CORE_STUDIO_ACTIONS])
     setActiveAction('walk')
@@ -5766,11 +5764,7 @@ export default function App() {
     setBusyLabel('Nano Banana 3 正在生成标准可复用体模…')
     const started = Date.now()
     try {
-      const res = await apiGenerateModularBody({
-        ...params,
-        fallbackStyle: config.style,
-        fallbackPerspective: config.perspective,
-      })
+      const res = await apiGenerateModularBody(params)
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       await refreshModularAssets()
       notify({
@@ -5850,11 +5844,7 @@ export default function App() {
     setBusyLabel('Nano Banana 3 正在生成原生透明装备件与图标…')
     const started = Date.now()
     try {
-      const res = await apiGenerateModularPart({
-        ...params,
-        fallbackStyle: config.style,
-        fallbackPerspective: config.perspective,
-      })
+      const res = await apiGenerateModularPart(params)
       addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       await refreshModularAssets()
       notify({
@@ -5989,8 +5979,6 @@ export default function App() {
         faceHairNote: params.faceHairNote,
         dressingNote: params.dressingNote,
         stylePackId: params.stylePackId,
-        fallbackStyle: config.style,
-        fallbackPerspective: config.perspective,
         models: { ...models, imageSize: params.imageSize },
       })
       addCost({ imageCalls: 1, textCalls: 2, estimatedUsd: res.estimatedCostUsd })
@@ -7062,7 +7050,12 @@ export default function App() {
         onStatusUpdated={(next) => {
           setStatus(next)
           setModels({ batchImageSize: '1K', ...next.models })
-          if (next.configured) setDemoMode(false)
+          if (next.configured) {
+            setDemoMode(false)
+            if (!activeGame && games.length > 0) {
+              void loadGameWorkspace(games[0].id)
+            }
+          }
         }}
         onModelsChange={setModels}
         syncExportConfig={syncExportConfig}

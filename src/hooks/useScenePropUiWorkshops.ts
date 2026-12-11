@@ -34,7 +34,6 @@ import {
 import type { NotifyInput } from '@/lib/notifications'
 import type { PropStep, SceneStep, StudioModule, UiStep } from '@/components/HeaderBar'
 import type {
-  CharacterConfig,
   GeminiImageSize,
   ModelSettings,
   ModularEquipmentPart,
@@ -77,7 +76,6 @@ export function createDraftScene(
 }
 
 export interface UseScenePropUiWorkshopsParams {
-  config: CharacterConfig
   models: ModelSettings
   activeStylePackId: string | null
   modularParts: ModularEquipmentPart[]
@@ -93,7 +91,6 @@ export interface UseScenePropUiWorkshopsParams {
 }
 
 export function useScenePropUiWorkshops({
-  config,
   models,
   activeStylePackId,
   modularParts,
@@ -270,10 +267,7 @@ export function useScenePropUiWorkshops({
           aspectRatio: params.aspectRatio,
           stylePackId: params.stylePackId,
         })
-        const res = await apiGenerateSceneMaster(persisted.id, {
-          ...params,
-          fallbackStyle: config.style,
-        })
+        const res = await apiGenerateSceneMaster(persisted.id, params)
         setActiveScene(res.scene)
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
@@ -295,7 +289,6 @@ export function useScenePropUiWorkshops({
     },
     [
       activeScene,
-      config.style,
       ensurePersistedScene,
       addCost,
       refreshScenes,
@@ -323,10 +316,7 @@ export function useScenePropUiWorkshops({
           tilePrompt: params.prompt,
           stylePackId: params.stylePackId,
         })
-        const res = await apiGenerateSceneTile(persisted.id, {
-          ...params,
-          fallbackStyle: config.style,
-        })
+        const res = await apiGenerateSceneTile(persisted.id, params)
         setActiveScene(res.scene)
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
@@ -353,7 +343,6 @@ export function useScenePropUiWorkshops({
     },
     [
       activeScene,
-      config.style,
       ensurePersistedScene,
       addCost,
       refreshScenes,
@@ -428,10 +417,7 @@ export function useScenePropUiWorkshops({
           ...activeScene,
           stylePackId: params.stylePackId,
         })
-        const res = await apiGenerateSceneAutoTile(persisted.id, {
-          ...params,
-          fallbackStyle: config.style,
-        })
+        const res = await apiGenerateSceneAutoTile(persisted.id, params)
         setActiveScene(res.scene)
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
@@ -456,7 +442,6 @@ export function useScenePropUiWorkshops({
     },
     [
       activeScene,
-      config.style,
       ensurePersistedScene,
       addCost,
       refreshScenes,
@@ -802,11 +787,7 @@ export function useScenePropUiWorkshops({
       setBusyLabel('Nano Banana 3 正在生成同画风游戏道具/图标…')
       const started = Date.now()
       try {
-        const res = await apiGeneratePropIcon({
-          ...params,
-          fallbackStyle: config.style,
-          fallbackPerspective: config.perspective,
-        })
+        const res = await apiGeneratePropIcon(params)
         setPropAssets((prev) => [res.prop, ...prev.filter((p) => p.id !== res.prop.id)])
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         notify({
@@ -827,7 +808,7 @@ export function useScenePropUiWorkshops({
         setBusyLabel('')
       }
     },
-    [config.style, config.perspective, addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [addCost, notify, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleGeneratePropVariant = useCallback(
@@ -992,10 +973,7 @@ export function useScenePropUiWorkshops({
       )
       const started = Date.now()
       try {
-        const res = await apiGenerateUiAsset({
-          ...params,
-          fallbackStyle: config.style,
-        })
+        const res = await apiGenerateUiAsset(params)
         setUiAssets((prev) => [res.asset, ...prev.filter((a) => a.id !== res.asset.id)])
         addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         notify({
@@ -1018,7 +996,7 @@ export function useScenePropUiWorkshops({
         setBusyLabel('')
       }
     },
-    [config.style, addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [addCost, notify, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleAuditUiAsset = useCallback(
