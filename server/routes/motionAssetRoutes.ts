@@ -6,8 +6,9 @@ import {
   type MotionRenderStyle,
   type PerspectiveMode,
 } from '../../shared/types.js'
+import { redactSensitiveText } from '../config.js'
 import { SHARED_MANNEQUIN_MESH_PATH } from '../services/mannequinRasterizer.js'
-import { getMotionAssetFile } from '../services/motionLibrary.js'
+import { getMotionAssetFile, getMotionEntry } from '../services/motionLibrary.js'
 import { ensureMotionTemplateMp4 } from '../services/motionTemplates.js'
 
 const VALID_DIRS = new Set<string>(DIRECTIONS_8)
@@ -61,6 +62,13 @@ export function createMotionAssetRouter(): Router {
         rawStyle === 'clay_mannequin' ? 'clay_mannequin' : 'openpose'
       const wantsDownload = req.query.download === '1' || req.query.download === 'true'
 
+      if (!getMotionEntry(req.params.id)) {
+        res.status(404).json({
+          error: `动作 "${req.params.id}" 不在动作库中，请先选择内置 CC0 动作或上传 .glb/.bvh 文件。`,
+        })
+        return
+      }
+
       const { mp4Path, fromCache } = await ensureMotionTemplateMp4(req.params.id, direction, {
         perspective,
         style,
@@ -81,7 +89,12 @@ export function createMotionAssetRouter(): Router {
         headers,
       })
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : String(err) })
+      const safeMsg = redactSensitiveText(err instanceof Error ? err.message : String(err))
+      const isNotFound = safeMsg.includes('不在动作库中') || safeMsg.includes('未找到动作')
+      console.error(
+        `[MotionAssets] !! GET /api/motions/${req.params.id}/template-video failed (${isNotFound ? 404 : 500}): ${safeMsg}`
+      )
+      res.status(isNotFound ? 404 : 500).json({ error: safeMsg })
     }
   })
 

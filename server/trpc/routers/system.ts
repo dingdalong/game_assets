@@ -20,6 +20,7 @@ import type {
   StudioStatusResponse,
   StudioWorkspaceConfig,
 } from '../../../shared/types.js'
+import { mapRouterError } from '../routerHelpers.js'
 import { publicProcedure, redactSensitiveText, router } from '../trpc.js'
 
 function readInstalledSdkVersion(): string {
@@ -71,7 +72,6 @@ const syncExportConfigPatchSchema = z.object({
 const updateStudioConfigInputSchema = z.object({
   defaultSyncExport: syncExportConfigPatchSchema.optional(),
   lastOpenedGameId: z.string().max(128).nullable().optional(),
-  lastOpenedProjectId: z.string().max(128).nullable().optional(),
   lastOpenedStylePackId: z.string().max(128).nullable().optional(),
   lastOpenedSceneId: z.string().max(128).nullable().optional(),
   qualityTier: z.enum(['preview_1k', 'production_2k']).optional(),
@@ -161,12 +161,14 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
           return buildStatus()
         } catch (err) {
           const message = scrubErrorText(formatGeminiError(err, input.proxyUrl), input.apiKey)
-          console.error(`[PixelForge tRPC] !! system.saveSettings failed: ${message}`)
-          throw new TRPCError({
-            code: 'BAD_REQUEST',
-            message,
-            cause: err,
-          })
+          try {
+            mapRouterError(new Error(message))
+          } catch (mapped) {
+            if (mapped instanceof TRPCError) {
+              throw new TRPCError({ code: mapped.code, message, cause: err })
+            }
+            throw mapped
+          }
         }
       }),
 
@@ -216,9 +218,6 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
             ...(input.lastOpenedGameId !== undefined
               ? { lastOpenedGameId: input.lastOpenedGameId }
               : {}),
-            ...(input.lastOpenedProjectId !== undefined
-              ? { lastOpenedProjectId: input.lastOpenedProjectId }
-              : {}),
             ...(input.lastOpenedStylePackId !== undefined
               ? { lastOpenedStylePackId: input.lastOpenedStylePackId }
               : {}),
@@ -232,13 +231,7 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
           }
           return patchStudioConfig(patch)
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          console.error(`[PixelForge tRPC] !! system.updateStudioConfig failed: ${message}`)
-          throw new TRPCError({
-            code: 'BAD_REQUEST',
-            message,
-            cause: err,
-          })
+          mapRouterError(err)
         }
       }),
   })

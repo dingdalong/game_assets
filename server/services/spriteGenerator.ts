@@ -17,6 +17,7 @@ import {
   estimateImageCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
+  redactSensitiveText,
 } from '../config.js'
 import { isAbortError } from '../jobs/jobContext.js'
 import {
@@ -221,7 +222,7 @@ ${buildMasterEntryRulesPromptBlock()}
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     bible,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(settings.imageSize),
   }
 }
 
@@ -364,15 +365,18 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
       if (patched.applied) {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal: fall back to raw model output if PNG diff patch cannot parse
+    } catch (err) {
+      console.warn(
+        '[spriteGenerator] Localized edit patch composite failed, falling back to raw output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: finalDataUrl,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, settings.imageSize),
+    estimatedCostUsd: estimateImageCostUsd(settings.imageSize),
   }
 }
 
@@ -495,8 +499,11 @@ export async function generateCharacterExpressionVariant(params: {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
         untouchedMeanDiff = patched.untouchedMeanDiff
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[spriteGenerator] Master edit patch composite failed, using raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
@@ -505,7 +512,7 @@ export async function generateCharacterExpressionVariant(params: {
     imageDataUrl: finalDataUrl,
     cutY,
     untouchedMeanDiff,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -561,7 +568,7 @@ export async function generateCharacterPaletteSwap(params: {
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -812,7 +819,7 @@ CRITICAL CONSISTENCY:
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, anchorSize),
+    estimatedCostUsd: estimateImageCostUsd(anchorSize),
   }
 }
 
@@ -939,15 +946,18 @@ ANATOMICAL CONSISTENCY:
       if (patched.applied) {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[spriteGenerator] Anchor edit patch composite failed, using raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: finalDataUrl,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, anchorSize),
+    estimatedCostUsd: estimateImageCostUsd(anchorSize),
   }
 }
 
@@ -1125,7 +1135,7 @@ STRICT RULES:
   return {
     interactionId: (interaction as { id?: string }).id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, keyframeSize),
+    estimatedCostUsd: estimateImageCostUsd(keyframeSize),
   }
 }
 
@@ -1267,8 +1277,11 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
       finalStripDataUrl = stitchHorizontalPngsToDataUrl(tiles.slice(0, frameCount), cellSize)
       resolvedCount = frameCount
     }
-  } catch {
-    // Non-fatal fallback: keep raw strip as-is
+  } catch (err) {
+    console.warn(
+      '[spriteGenerator] Strip frame normalization failed, keeping raw strip:',
+      redactSensitiveText(err instanceof Error ? err.message : String(err))
+    )
   }
 
   return {
@@ -1281,7 +1294,7 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
     frameCount: resolvedCount,
     chromaHex,
     usedMotionTemplate: true,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, stripImageSize),
+    estimatedCostUsd: estimateImageCostUsd(stripImageSize),
   }
 }
 
@@ -1524,6 +1537,6 @@ STRICT SPRITE SHEET RULES:
     rows,
     frameCount: config.walkFrameCount,
     chromaHex,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, stripSize),
+    estimatedCostUsd: estimateImageCostUsd(stripSize),
   }
 }

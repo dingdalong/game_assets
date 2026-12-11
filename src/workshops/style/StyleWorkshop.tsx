@@ -38,6 +38,7 @@ import {
 } from '@shared/pipelines'
 import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -336,9 +337,42 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     prevAiJobActiveRef.current = hasActiveTextMutatingJob
   }, [hasActiveTextMutatingJob, serverView, clearSaveTimer])
 
-  // Flush dirty draft on unmount
+  // Flush dirty draft on `pagehide` (keepalive with 60KB cap) and SPA unmount
   useEffect(() => {
+    const flushOnPageHide = () => {
+      if (!isDirtyRef.current || !draftRef.current?.id) return
+      const snapshot = draftRef.current
+      clearSaveTimer()
+      const payload = snapshot.parentStylePackId
+        ? {
+            id: snapshot.id,
+            name: snapshot.name.trim() || '未命名风格包',
+            sourceSummary: snapshot.sourceSummary,
+            overrides: snapshot.overrides || {},
+          }
+        : {
+            id: snapshot.id,
+            name: snapshot.name.trim() || '未命名风格包',
+            fusion: snapshot.fusion,
+            techSpecs: snapshot.techSpecs,
+            bible: snapshot.bible,
+            capabilities: snapshot.capabilities,
+            sourceSummary: snapshot.sourceSummary,
+          }
+      const fallbackPayload = {
+        id: snapshot.id,
+        name: snapshot.name.trim() || '未命名风格包',
+        ...(snapshot.parentStylePackId ? {} : { fusion: snapshot.fusion, techSpecs: snapshot.techSpecs }),
+      }
+      sendKeepaliveJson('/api/trpc/styles.update', payload, {
+        fallbackPayload,
+        label: `styles.update(${snapshot.id})`,
+      })
+    }
+
+    window.addEventListener('pagehide', flushOnPageHide)
     return () => {
+      window.removeEventListener('pagehide', flushOnPageHide)
       clearSaveTimer()
       if (isDirtyRef.current && draftRef.current) {
         const snapshot = draftRef.current

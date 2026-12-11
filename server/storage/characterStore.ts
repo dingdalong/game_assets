@@ -68,6 +68,7 @@ import {
 } from '../../shared/types.js'
 import {
   assertInsideDir,
+  assertSafeResourceId,
   atomicWriteJson,
   sanitizeId,
 } from './fsUtils.js'
@@ -125,6 +126,12 @@ export interface UpdateCharacterConfigPatch {
   chromaHex?: ChromaKeyColor
   pinnedActions?: ActionType[]
   actionFps?: Record<ActionType, number>
+}
+
+export interface UpdateCharacterDraftPatch extends UpdateCharacterConfigPatch {
+  bible?: CharacterBible | null
+  calibrations?: Partial<CharacterCalibrationMap>
+  actionOffsets?: Record<string, Record<string, FrameOffset[] | null>>
 }
 
 export interface UpdateCharacterConfigOptions {
@@ -291,19 +298,7 @@ function normalizeChoreographyMap(raw: unknown): CharacterChoreographyMap {
 }
 
 export function assertSafeCharId(rawId: string): string {
-  const trimmed = String(rawId || '').trim()
-  if (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new Error('非法角色 ID，已拒绝操作。')
-  }
-  return trimmed
+  return assertSafeResourceId(rawId, '角色 ID')
 }
 
 export function createCharacterStore(
@@ -1104,6 +1099,110 @@ export function createCharacterStore(
     return hydrateView(dir, saved)
   }
 
+  /**
+   * Atomically apply a combined character draft patch (config, processConfig, bible, calibrations,
+   * and multi-action/direction offsets) in a single `asset.json` disk write.
+   */
+  const applyDraftPatch = (
+    id: string,
+    patch: UpdateCharacterDraftPatch,
+    updateOptions?: UpdateCharacterConfigOptions
+  ): CharacterView => {
+    const { dir, record } = requireRecord(id)
+
+    if (patch.name !== undefined) {
+      record.name = patch.name.trim() || record.name
+    }
+    if (patch.tags !== undefined) {
+      record.tags = patch.tags.map(String)
+    }
+    if (patch.config !== undefined) {
+      record.config = {
+        ...record.config,
+        ...patch.config,
+      }
+    }
+    if (patch.processConfig !== undefined) {
+      const merged: PixelProcessConfig = {
+        ...record.processConfig,
+        ...patch.processConfig,
+      }
+      record.processConfig = clampProcessConfig(merged, updateOptions)
+    }
+    if (patch.chromaHex !== undefined) {
+      record.chromaHex = patch.chromaHex
+    }
+    if (patch.pinnedActions !== undefined) {
+      record.pinnedActions = normalizePinnedActions(patch.pinnedActions)
+    }
+    if (patch.actionFps !== undefined) {
+      record.actionFps = {
+        ...record.actionFps,
+        ...patch.actionFps,
+      }
+    }
+    if (patch.bible !== undefined) {
+      record.bible = patch.bible
+    }
+    if (patch.calibrations !== undefined) {
+      const vStore = versionStoreForDir(dir)
+      if (!record.calibrations) record.calibrations = createEmptyCalibrationMap()
+      const cal = patch.calibrations
+      if ('master' in cal) {
+        record.calibrations.master = cal.master
+        const activeMaster = vStore.active(masterSlot())
+        if (activeMaster) vStore.updateMeta(activeMaster.id, { calibration: cal.master })
+      }
+      if (cal.anchors) {
+        record.calibrations.anchors = {
+          ...record.calibrations.anchors,
+          ...cal.anchors,
+        }
+        for (const [d, anchorCal] of Object.entries(cal.anchors) as [
+          Direction8,
+          SpriteCalibrationAnchor | undefined,
+        ][]) {
+          const activeAnchor = vStore.active(anchorSlot(d))
+          if (activeAnchor) vStore.updateMeta(activeAnchor.id, { calibration: anchorCal })
+        }
+      }
+      if (cal.actions) {
+        for (const [act, dirMap] of Object.entries(cal.actions)) {
+          if (!record.calibrations.actions[act]) record.calibrations.actions[act] = {}
+          record.calibrations.actions[act] = {
+            ...record.calibrations.actions[act],
+            ...(dirMap || {}),
+          }
+          for (const [d, actCal] of Object.entries(dirMap || {}) as [
+            Direction8,
+            SpriteCalibrationAnchor | undefined,
+          ][]) {
+            const activeAct = vStore.active(actionDirSlot(act, d))
+            if (activeAct) vStore.updateMeta(activeAct.id, { calibration: actCal })
+          }
+        }
+      }
+    }
+    if (patch.actionOffsets !== undefined) {
+      if (!record.actionOffsets) record.actionOffsets = {}
+      for (const [rawAction, dirMap] of Object.entries(patch.actionOffsets)) {
+        const act = sanitizeActionName(rawAction)
+        if (!record.actionOffsets[act]) record.actionOffsets[act] = {}
+        for (const [rawDir, offsets] of Object.entries(dirMap)) {
+          const dirCode = assertValidDirection(rawDir)
+          if (offsets && offsets.length > 0) {
+            record.actionOffsets[act][dirCode] = offsets
+          } else {
+            delete record.actionOffsets[act][dirCode]
+          }
+        }
+      }
+    }
+
+    const saved = writeRecordToDir(dir, record)
+    return hydrateView(dir, saved)
+  }
+
   const updateFrameOverride = (id: string, params: UpdateFrameOverrideParams): CharacterView => {
     const act = sanitizeActionName(params.actionType)
     const dirCode = assertValidDirection(params.direction)
@@ -1666,6 +1765,7 @@ export function createCharacterStore(
     updateChoreography,
     updateRuler,
     updateOffsets,
+    applyDraftPatch,
     updateFrameOverride,
     commitBake,
     updateMasterEntryAudit,

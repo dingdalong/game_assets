@@ -1,56 +1,16 @@
 import { Router, type Request, type Response } from 'express'
-import type { JobEvent, JobScope } from '../../shared/jobs.js'
-import { jobEngine, type JobEngine } from '../jobs/jobEngine.js'
-import { sanitizeId } from '../storage/fsUtils.js'
-import { loadGameProject } from '../storage/gameProjectStore.js'
+import type { JobEvent } from '../../shared/jobs.js'
+import { jobEngine, toWireJobEvent, type JobEngine } from '../jobs/jobEngine.js'
+import { resolveHttpScope } from '../trpc/gameContext.js'
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000
+export const DEFAULT_SSE_SNAPSHOT_LIMIT = 100
 
 export interface JobStreamRouterOptions {
   engine?: JobEngine
   heartbeatIntervalMs?: number
+  snapshotLimit?: number
   verifyGameExists?: (gameId: string) => boolean
-}
-
-function resolveStreamScope(
-  req: Request,
-  options: JobStreamRouterOptions
-): { scope: JobScope } | { status: number; error: string } {
-  const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim() : ''
-  if (rawScope === 'styles') {
-    return { scope: { kind: 'styles' } }
-  }
-
-  const rawGameId =
-    (typeof req.query.gameId === 'string' && req.query.gameId.trim()) ||
-    (typeof req.header('x-game-id') === 'string' && req.header('x-game-id')!.trim()) ||
-    ''
-
-  if (!rawGameId) {
-    return {
-      status: 400,
-      error: '缺少任务流作用域：请提供 ?gameId=<id> 或 ?scope=styles。',
-    }
-  }
-
-  if (
-    rawGameId.includes('..') ||
-    rawGameId.includes('/') ||
-    rawGameId.includes('\\') ||
-    rawGameId.includes('\0')
-  ) {
-    return { status: 400, error: '非法的游戏项目 ID。' }
-  }
-
-  const safeGameId = sanitizeId(rawGameId, 'game', 48)
-  const exists = options.verifyGameExists
-    ? options.verifyGameExists(safeGameId)
-    : Boolean(loadGameProject(safeGameId))
-  if (!exists) {
-    return { status: 404, error: `游戏项目 "${safeGameId}" 不存在。` }
-  }
-
-  return { scope: { kind: 'game', gameId: safeGameId } }
 }
 
 /**
@@ -63,7 +23,11 @@ export function createJobStreamRouter(options: JobStreamRouterOptions = {}): Rou
   const heartbeatIntervalMs = Math.max(100, options.heartbeatIntervalMs ?? DEFAULT_SSE_HEARTBEAT_MS)
 
   router.get('/api/jobs/stream', (req: Request, res: Response) => {
-    const scopeResult = resolveStreamScope(req, options)
+    const scopeResult = resolveHttpScope(req, {
+      expectedScopeKind: 'any',
+      verifyGameExists: options.verifyGameExists,
+      missingScopeMessage: '缺少任务流作用域：请提供 ?gameId=<id> 或 ?scope=styles。',
+    })
     if ('error' in scopeResult) {
       res.status(scopeResult.status).json({ error: scopeResult.error })
       return
@@ -105,7 +69,7 @@ export function createJobStreamRouter(options: JobStreamRouterOptions = {}): Rou
 
     // Subscribe before reading snapshot so no delta between snapshot and subscribe is missed
     const unsubscribe = engine.subscribeScope(scope, (event) => {
-      writeEvent(event)
+      writeEvent(toWireJobEvent(event))
     })
 
     const heartbeatTimer = setInterval(writeHeartbeat, heartbeatIntervalMs)
@@ -132,11 +96,12 @@ export function createJobStreamRouter(options: JobStreamRouterOptions = {}): Rou
     res.on('close', cleanup)
     res.on('error', cleanup)
 
-    // Send initial full snapshot for this scope immediately on connect
+    // Send initial bounded wire snapshot for this scope immediately on connect
+    const snapshotLimit = Math.max(1, options.snapshotLimit ?? DEFAULT_SSE_SNAPSHOT_LIMIT)
     const snapshotEvent: JobEvent = {
       type: 'snapshot',
       scope,
-      jobs: engine.list(scope),
+      jobs: engine.list(scope, { limit: snapshotLimit, wire: true }),
       costSummary: engine.costSummary(scope),
       timestamp: new Date().toISOString(),
     }

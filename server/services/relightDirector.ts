@@ -440,6 +440,6 @@ export async function generateRelightMaps(params: {
       metalness: metalEntry.interactionId,
     },
     audit,
-    estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, imageSize) * 3).toFixed(4)),
+    estimatedCostUsd: Number((estimateImageCostUsd(imageSize) * 3).toFixed(4)),
   }
 }

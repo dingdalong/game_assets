@@ -1,4 +1,4 @@
-import express from 'express'
+import express, { type NextFunction, type Request, type Response } from 'express'
 import cors from 'cors'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -8,12 +8,17 @@ import {
   getKeySource,
   getMaskedApiKey,
   getNetworkProxyStatus,
+  redactSensitiveText,
 } from './config.js'
 import { createAssetRouter } from './assets/assetRoutes.js'
 import { recoverInterruptedOnStartup } from './jobs/jobEngine.js'
 import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
-import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
+import {
+  cleanupStaleUploadsOnStartup,
+  createUploadRouter,
+  startPeriodicUploadCleanup,
+} from './routes/uploadRoutes.js'
 import { appRouter } from './trpc/appRouter.js'
 import { createCharacterDraftFlushRouter } from './trpc/routers/character.js'
 import { createTrpcContext } from './trpc/trpc.js'
@@ -23,6 +28,7 @@ const PORT = Number(process.env.PORT || 3001)
 
 const startupRecovery = recoverInterruptedOnStartup()
 const startupUploadCleanup = cleanupStaleUploadsOnStartup()
+startPeriodicUploadCleanup()
 
 app.use(cors())
 
@@ -51,6 +57,27 @@ if (fs.existsSync(DIST_DIR)) {
     res.sendFile(path.join(DIST_DIR, 'index.html'))
   })
 }
+
+// Global Express fallback error handler: always log sanitized context and respond with JSON (never HTML)
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err)
+    return
+  }
+  const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string } | null
+  const rawStatus =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+        ? errObj.statusCode
+        : 500
+  const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500
+  const safeMsg = redactSensitiveText(
+    err instanceof Error ? err.message : String(errObj?.message || err || '内部服务器错误。')
+  )
+  console.error(`[PixelForge HTTP] !! ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`)
+  res.status(status).json({ error: safeMsg })
+})
 
 const server = app.listen(PORT, () => {
   console.log(`[PixelForge API] Listening on http://localhost:${PORT}`)

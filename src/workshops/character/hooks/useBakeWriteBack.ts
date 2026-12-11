@@ -55,6 +55,11 @@ export function useBakeWriteBack({
 }: UseBakeWriteBackParams): void {
   const writtenKeysRef = useRef<Set<string>>(new Set())
 
+  // Clear previously tracked bake keys whenever the active character changes so long sessions stay bounded
+  useEffect(() => {
+    writtenKeysRef.current.clear()
+  }, [characterId])
+
   useEffect(() => {
     if (demoMode || !gameId || !characterId || !view || view.id !== characterId) return
 
@@ -141,9 +146,12 @@ export function useBakeWriteBack({
               rows: item.rows,
               frameCount: item.frameCount,
             })
-          } catch {
+          } catch (err) {
             // Allow retry later if transient error occurred
             writtenKeysRef.current.delete(item.key)
+            if (!disposed && !(err instanceof DOMException && err.name === 'AbortError')) {
+              console.warn(`[useBakeWriteBack] Failed to commit bake cache for ${item.slot}:`, err)
+            }
           }
           if (disposed) return
           await new Promise((r) => window.setTimeout(r, 40))

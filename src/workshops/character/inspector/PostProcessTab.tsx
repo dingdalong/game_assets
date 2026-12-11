@@ -202,7 +202,6 @@ export function PostProcessTab({
                             for (const d of DIRECTIONS_8) allOn[d] = true
                             onProcessConfigChange({
                               ...processConfig,
-                              matchAnchorColor: false,
                               matchAnchorColorDirs: allOn,
                             })
                           }}
@@ -215,7 +214,6 @@ export function PostProcessTab({
                           onClick={() =>
                             onProcessConfigChange({
                               ...processConfig,
-                              matchAnchorColor: false,
                               matchAnchorColorDirs: {},
                             })
                           }
@@ -237,7 +235,6 @@ export function PostProcessTab({
                             onClick={() =>
                               onProcessConfigChange({
                                 ...processConfig,
-                                matchAnchorColor: false,
                                 matchAnchorColorDirs: {
                                   ...dirMap,
                                   [dir]: !active,

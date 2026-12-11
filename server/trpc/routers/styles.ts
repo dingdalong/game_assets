@@ -26,7 +26,6 @@ import {
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
 import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
 import { defaultGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
   defaultStyleStore,
@@ -36,6 +35,7 @@ import {
   type StylePackView,
   type StyleReferenceView,
 } from '../../storage/stylePackStore.js'
+import { assertSafeTrpcId } from '../gameContext.js'
 import {
   consumeUploadedFile,
   isPlainObject,
@@ -46,32 +46,7 @@ import { publicProcedure, router } from '../trpc.js'
 const STYLES_SCOPE: JobScope = { kind: 'styles' }
 
 function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
-  const trimmed = rawId.trim()
-  if (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: `非法的${label}。`,
-    })
-  }
-  const cleaned = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-  if (!cleaned) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: `非法的${label}。`,
-    })
-  }
-  return sanitizeId(trimmed, 'style', 48)
+  return assertSafeTrpcId(rawId, label, 'style', 48)
 }
 
 function consumeUploadedStyleBuffer(

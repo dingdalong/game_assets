@@ -12,9 +12,9 @@
  */
 
 import { Router, type Request, type Response } from 'express'
-import type { JobScope } from '../../shared/jobs.js'
-import { sanitizeId } from '../storage/fsUtils.js'
-import { loadGameProject } from '../storage/gameProjectStore.js'
+import { redactSensitiveText } from '../config.js'
+import { hasUnsafeRawId } from '../storage/fsUtils.js'
+import { resolveHttpScope } from '../trpc/gameContext.js'
 import { getAssetRegistryEntry, type AssetScopeContext } from './registry.js'
 
 export interface AssetRoutesOptions {
@@ -25,60 +25,8 @@ export interface AssetRoutesOptions {
 
 const IMMUTABLE_MAX_AGE_MS = 31_536_000 * 1000 // 365 days
 
-function hasUnsafePathChars(raw: string): boolean {
-  return (
-    raw.includes('..') ||
-    raw.includes('/') ||
-    raw.includes('\\') ||
-    raw.includes('\0')
-  )
-}
-
-function hasUnsafeAssetId(raw: string): boolean {
-  return !raw || raw.startsWith('.') || raw.startsWith('_') || hasUnsafePathChars(raw)
-}
-
-function resolveScopeFromAssetRequest(
-  req: Request,
-  expectedScopeKind: 'game' | 'styles',
-  options: AssetRoutesOptions
-): { scope: JobScope } | { status: number; error: string } {
-  const scopeParam = typeof req.query.scope === 'string' ? req.query.scope.trim() : ''
-  if (scopeParam === 'styles') {
-    if (expectedScopeKind !== 'styles') {
-      return { status: 400, error: '该资产类型属于具体游戏项目，请提供 gameId。' }
-    }
-    return { scope: { kind: 'styles' } }
-  }
-
-  if (expectedScopeKind === 'styles') {
-    return { status: 400, error: '风格资产请求请指定 ?scope=styles。' }
-  }
-
-  const rawGameId =
-    (typeof req.query.gameId === 'string' && req.query.gameId.trim()) ||
-    (typeof req.header('x-game-id') === 'string' && req.header('x-game-id')!.trim()) ||
-    ''
-
-  if (!rawGameId) {
-    return {
-      status: 400,
-      error: '缺少资产作用域：请提供 ?gameId=<id>（或 X-Game-Id）查询参数。',
-    }
-  }
-  if (hasUnsafePathChars(rawGameId)) {
-    return { status: 400, error: '非法的游戏项目 ID。' }
-  }
-
-  const safeGameId = sanitizeId(rawGameId, 'game', 48)
-  const exists = options.verifyGameExists
-    ? options.verifyGameExists(safeGameId)
-    : Boolean(loadGameProject(safeGameId))
-  if (!exists) {
-    return { status: 404, error: `游戏项目 "${safeGameId}" 不存在。` }
-  }
-
-  return { scope: { kind: 'game', gameId: safeGameId } }
+function hasUnsafeRelPath(raw: string): boolean {
+  return !raw || raw.includes('..') || raw.includes('\\') || raw.includes('\0')
 }
 
 function extractRelPath(rawParam: string | string[] | undefined): string {
@@ -106,17 +54,21 @@ export function createAssetRouter(options: AssetRoutesOptions = {}): Router {
         return
       }
 
-      const scopeResult = resolveScopeFromAssetRequest(req, entry.scopeKind, options)
+      const scopeResult = resolveHttpScope(req, {
+        expectedScopeKind: entry.scopeKind,
+        verifyGameExists: options.verifyGameExists,
+        missingScopeMessage: '缺少资产作用域：请提供 ?gameId=<id>（或 X-Game-Id）查询参数。',
+      })
       if ('error' in scopeResult) {
         res.status(scopeResult.status).json({ error: scopeResult.error })
         return
       }
 
-      if (hasUnsafeAssetId(id) || !versionId || hasUnsafePathChars(versionId)) {
+      if (hasUnsafeRawId(id) || hasUnsafeRawId(versionId)) {
         res.status(400).json({ error: '访问路径越界，已拒绝操作。' })
         return
       }
-      if (!relPath || relPath.includes('..') || relPath.includes('\\') || relPath.includes('\0')) {
+      if (hasUnsafeRelPath(relPath)) {
         res.status(400).json({ error: '访问路径越界，已拒绝操作。' })
         return
       }
@@ -131,8 +83,13 @@ export function createAssetRouter(options: AssetRoutesOptions = {}): Router {
       try {
         resolved = entry.store.resolveVersionFile(ctx, id, versionId, relPath)
       } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : '访问路径越界，已拒绝操作。',
+        const safeMsg = redactSensitiveText(err instanceof Error ? err.message : String(err))
+        const isClientError = safeMsg.includes('越界') || safeMsg.includes('非法')
+        console.error(
+          `[AssetRoutes] !! GET /api/assets/${kind}/${id}/v/${versionId}/${relPath} failed (${isClientError ? 400 : 500}): ${safeMsg}`
+        )
+        res.status(isClientError ? 400 : 500).json({
+          error: isClientError ? safeMsg : '读取资产文件失败。',
         })
         return
       }

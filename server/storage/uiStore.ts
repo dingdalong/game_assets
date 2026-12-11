@@ -39,6 +39,8 @@ import {
   assertInsideDir,
   atomicWriteJson,
   decodeDataUrl,
+  deduplicateLineage,
+  hasUnsafeRawId,
   sanitizeId,
 } from './fsUtils.js'
 import { syncFilesToDisk } from './syncExport.js'
@@ -278,18 +280,6 @@ export function sanitizeUiAssetId(raw: string): string {
   return sanitizeId(raw, 'ui', 48)
 }
 
-function hasUnsafeRawId(raw: string): boolean {
-  return (
-    !raw ||
-    raw.startsWith('.') ||
-    raw.startsWith('_') ||
-    raw.includes('..') ||
-    raw.includes('/') ||
-    raw.includes('\\') ||
-    raw.includes('\0')
-  )
-}
-
 function normalizeCategory(raw: unknown): UiAssetCategory {
   return VALID_CATEGORIES.has(raw as UiAssetCategory) ? (raw as UiAssetCategory) : 'panel'
 }
@@ -361,23 +351,7 @@ export function normalizeUiHudLayout(
 }
 
 function normalizeLineage(raw: unknown): AssetLineageEntry[] {
-  if (!Array.isArray(raw)) return []
-  const out: AssetLineageEntry[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue
-    const rec = item as Partial<AssetLineageEntry>
-    if (!rec.ref || typeof rec.ref.kind !== 'string' || typeof rec.ref.id !== 'string') continue
-    out.push({
-      ref: {
-        kind: rec.ref.kind,
-        id: rec.ref.id,
-        ...(rec.ref.slot ? { slot: rec.ref.slot } : {}),
-      },
-      relation: typeof rec.relation === 'string' && rec.relation ? rec.relation : 'derived_from',
-      ...(typeof rec.label === 'string' && rec.label ? { label: rec.label } : {}),
-    })
-  }
-  return out
+  return deduplicateLineage(raw)
 }
 
 function inferImageFilename(filename?: string, dataUrl?: string | null): string {

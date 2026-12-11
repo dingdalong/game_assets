@@ -30,6 +30,7 @@ import {
 } from '@shared/types'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -101,8 +102,8 @@ function buildPropUpdatePayload(gameId: string, snapshot: PropIconAsset) {
           fps: snapshot.fps ?? 10,
         }
       : {}),
-    prompt: snapshot.prompt,
-    paletteNote: snapshot.paletteNote ?? null,
+    prompt: snapshot.prompt.slice(0, 2000),
+    paletteNote: snapshot.paletteNote ? snapshot.paletteNote.slice(0, 500) : null,
   }
 }
 
@@ -479,17 +480,9 @@ export function PropWorkshop() {
       if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
       const payload = buildPropUpdatePayload(gameId, draftRef.current)
       clearSaveTimer()
-      isDirtyRef.current = false
-      try {
-        void fetch('/api/trpc/prop.update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        })
-      } catch {
-        // Best-effort flush during page unload
-      }
+      sendKeepaliveJson('/api/trpc/prop.update', payload, {
+        label: `prop.update(${draftRef.current.id})`,
+      })
     }
 
     window.addEventListener('pagehide', flushOnPageHide)
@@ -499,7 +492,9 @@ export function PropWorkshop() {
       if (isDirtyRef.current && draftRef.current?.id && gameId) {
         const snap = draftRef.current
         isDirtyRef.current = false
-        void trpcClient.prop.update.mutate(buildPropUpdatePayload(gameId, snap)).catch(() => {})
+        void trpcClient.prop.update.mutate(buildPropUpdatePayload(gameId, snap)).catch((err) => {
+          console.warn('[PropWorkshop] Failed to flush prop draft on unmount:', err)
+        })
       }
     }
   }, [clearSaveTimer, gameId])
@@ -850,7 +845,9 @@ export function PropWorkshop() {
       void trpcClient.prop.update
         .mutate({ gameId, id: propId, fps })
         .then(() => invalidatePropCaches(propId))
-        .catch(() => {})
+        .catch((err) => {
+          toast.error('更新特效帧率失败', { description: formatErrorMessage(err) })
+        })
     },
     [activeProp.id, gameId, handlePatchDraft, invalidatePropCaches]
   )

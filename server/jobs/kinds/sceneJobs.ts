@@ -34,7 +34,7 @@ import {
   type StyleCapabilities,
   type StylePack,
 } from '../../../shared/types.js'
-import { estimateImageCostUsd, IMAGE_MODEL, resolveModelSettings } from '../../config.js'
+import { estimateImageCostUsd, resolveModelSettings } from '../../config.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import {
   formatGeminiError,
@@ -1873,7 +1873,7 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               const billedUsd =
                 newCalls === kinds.length
                   ? maps.estimatedCostUsd
-                  : Number((estimateImageCostUsd(IMAGE_MODEL, imageSize) * newCalls).toFixed(4))
+                  : Number((estimateImageCostUsd(imageSize) * newCalls).toFixed(4))
               itemCtx.addCost(billedUsd)
             }
 

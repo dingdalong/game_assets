@@ -18,11 +18,13 @@ import {
   parseSkeletonFile,
   type SkeletonClip,
 } from '../../shared/skeletonCore.js'
+import { atomicWriteJson } from '../storage/fsUtils.js'
 
 const BUILTIN_DIR = path.join(process.cwd(), 'assets', 'motions')
 const BUILTIN_MANIFEST_PATH = path.join(BUILTIN_DIR, 'manifest.json')
 const CUSTOM_DIR = path.join(process.cwd(), 'library', 'motions')
 const CUSTOM_INDEX_PATH = path.join(CUSTOM_DIR, 'index.json')
+export const MOTION_TEMPLATE_CACHE_DIR = path.join(process.cwd(), '.cache', 'motion-templates')
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024 // 25 MB
 
 interface RawManifestMotion {
@@ -111,8 +113,7 @@ function loadCustomRecords(): StoredMotionRecord[] {
 }
 
 function saveCustomIndex(records: RawManifestMotion[]): void {
-  fs.mkdirSync(CUSTOM_DIR, { recursive: true })
-  fs.writeFileSync(CUSTOM_INDEX_PATH, `${JSON.stringify(records, null, 2)}\n`, 'utf8')
+  atomicWriteJson(CUSTOM_INDEX_PATH, records)
 }
 
 function loadParsedClip(record: StoredMotionRecord): SkeletonClip {
@@ -299,6 +300,10 @@ export function registerCustomMotionFromBuffer(params: {
   return toPublicMeta({ ...newMeta, absPath, format: parsed.format })
 }
 
+export function isBuiltinMotion(id: string): boolean {
+  return loadBuiltinRecords().some((r) => r.id === id)
+}
+
 export function deleteCustomMotion(id: string): boolean {
   const existing = loadCustomRecords()
   const target = existing.find((r) => r.id === id)
@@ -306,8 +311,34 @@ export function deleteCustomMotion(id: string): boolean {
 
   try {
     if (fs.existsSync(target.absPath)) fs.unlinkSync(target.absPath)
-  } catch {
-    // ignore unlink race
+  } catch (err) {
+    console.error(`[motionLibrary] Failed to unlink custom motion file ${target.absPath}:`, err)
+  }
+
+  // Purge in-memory parsed skeleton cache entries for this motion file
+  const prefix = `${target.absPath}::`
+  for (const key of parsedClipCache.keys()) {
+    if (key.startsWith(prefix)) {
+      parsedClipCache.delete(key)
+    }
+  }
+
+  // Purge rendered MP4 template caches referencing this deleted custom motion
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_')
+  if (fs.existsSync(MOTION_TEMPLATE_CACHE_DIR)) {
+    try {
+      const mp4Prefix = `${safeId}_`
+      for (const file of fs.readdirSync(MOTION_TEMPLATE_CACHE_DIR)) {
+        if (file.startsWith(mp4Prefix) && file.endsWith('.mp4')) {
+          fs.unlinkSync(path.join(MOTION_TEMPLATE_CACHE_DIR, file))
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[motionLibrary] Failed to clean template cache MP4s for deleted motion "${id}":`,
+        err
+      )
+    }
   }
 
   const remaining: RawManifestMotion[] = existing

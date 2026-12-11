@@ -35,6 +35,18 @@ vi.mock('../../services/geminiClient.js', async (importOriginal) => {
       }
       return actual.createGeminiClient(...args)
     }),
+    callGemini: vi.fn((params, options) =>
+      actual.callGemini(
+        params,
+        mockSdkState.client
+          ? {
+              ...options,
+              client: mockSdkState.client as never,
+              pollIntervalMs: 50,
+            }
+          : options
+      )
+    ),
   }
 })
 

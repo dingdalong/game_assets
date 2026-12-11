@@ -12,11 +12,12 @@ import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/u
 import {
   deleteCustomMotion,
   getMotionEntry,
+  isBuiltinMotion,
   listMotionLibrary,
   registerCustomMotionFromBuffer,
 } from '../../services/motionLibrary.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
-import { loadGameProject } from '../../storage/gameProjectStore.js'
+import { resolveTrpcJobScope } from '../gameContext.js'
+import { mapRouterError } from '../routerHelpers.js'
 import { gameProcedure, publicProcedure, router } from '../trpc.js'
 
 const uploadScopeSchema = z.discriminatedUnion('kind', [
@@ -36,42 +37,9 @@ export interface MotionsRouterDeps {
   verifyGameExists?: (gameId: string) => boolean
 }
 
-function validateMotionUploadScope(
-  rawScope: JobScope,
-  deps: MotionsRouterDeps
-): JobScope {
-  if (rawScope.kind === 'styles') {
-    return rawScope
-  }
-  const rawGameId = String(rawScope.gameId || '').trim()
-  if (
-    !rawGameId ||
-    rawGameId.startsWith('.') ||
-    rawGameId.startsWith('_') ||
-    rawGameId.includes('..') ||
-    rawGameId.includes('/') ||
-    rawGameId.includes('\\') ||
-    rawGameId.includes('\0')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: '非法的游戏项目 ID。',
-    })
-  }
-  const safeGameId = sanitizeId(rawGameId, 'game', 48)
-  const verify = deps.verifyGameExists ?? deps.uploadOptions?.verifyGameExists
-  const exists = verify ? verify(safeGameId) : Boolean(loadGameProject(safeGameId))
-  if (!exists) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `游戏项目 "${safeGameId}" 不存在。`,
-    })
-  }
-  return { kind: 'game', gameId: safeGameId }
-}
-
 export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
   const uploadOptions = deps.uploadOptions
+  const verifyGameExists = deps.verifyGameExists ?? deps.uploadOptions?.verifyGameExists
 
   return router({
     list: publicProcedure.query((): MotionClipMeta[] => {
@@ -96,7 +64,7 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
         })
       )
       .mutation(({ input }): { motion: MotionClipMeta } => {
-        const scope = validateMotionUploadScope(input.scope, deps)
+        const scope = resolveTrpcJobScope(input.scope, { verifyGameExists })
         let filePath: string
         try {
           filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)
@@ -136,11 +104,7 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
           }
           return { motion }
         } catch (err) {
-          throw new TRPCError({
-            code: 'BAD_REQUEST',
-            message: err instanceof Error ? err.message : String(err),
-            cause: err,
-          })
+          mapRouterError(err)
         }
       }),
 
@@ -151,11 +115,17 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
         })
       )
       .mutation(({ input }): { ok: true; id: string } => {
+        if (isBuiltinMotion(input.id)) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: '内置 CC0 动作不可删除，仅支持删除用户本地上传的自定义动作。',
+          })
+        }
         const ok = deleteCustomMotion(input.id)
         if (!ok) {
           throw new TRPCError({
             code: 'NOT_FOUND',
-            message: '仅支持删除用户本地上传的自定义动作（内置 CC0 动作不可删除）。',
+            message: `未找到自定义动作 "${input.id}"。`,
           })
         }
         return { ok: true, id: input.id }

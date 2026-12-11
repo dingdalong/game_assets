@@ -58,14 +58,10 @@ const VERSIONS_MANIFEST_FILE = 'versions.json'
 const VERSIONS_DIR_NAME = 'v'
 const SAFE_VERSION_ID_RE = /^[a-zA-Z0-9_-]+$/
 
-let versionIdSeq = 0
-
 function generateVersionId(): string {
-  versionIdSeq = (versionIdSeq + 1) % 1_000_000
   const ts = Date.now().toString(36)
-  const seq = versionIdSeq.toString(36).padStart(3, '0')
-  const rand = crypto.randomBytes(3).toString('hex')
-  return `v_${ts}_${seq}_${rand}`
+  const rand = crypto.randomBytes(4).toString('hex')
+  return `v_${ts}_${rand}`
 }
 
 /**
@@ -368,12 +364,37 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
     }
   }
 
+  const cleanupOrphanVersionDirs = (manifest: VersionStoreManifest<TMeta>): number => {
+    if (!fs.existsSync(versionsRootDir)) return 0
+    const knownIds = new Set(manifest.entries.map((e) => e.id))
+    let removed = 0
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(versionsRootDir, { withFileTypes: true })
+    } catch (err) {
+      console.error(`[versionStore] Failed to scan orphan version dirs in ${versionsRootDir}:`, err)
+      return 0
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || knownIds.has(ent.name)) continue
+      try {
+        const orphanDir = assertInsideDir(versionsRootDir, path.join(versionsRootDir, ent.name))
+        fs.rmSync(orphanDir, { recursive: true, force: true })
+        removed++
+      } catch (err) {
+        console.error(`[versionStore] Failed to remove orphan version dir ${ent.name}:`, err)
+      }
+    }
+    return removed
+  }
+
   /**
    * Two-phase retention pruning (Revision 11):
    * 1. Prune unstarred, non-active BATCH versions exceeding their slot cap FIRST,
    *    releasing stale member references.
    * 2. Collect all member version IDs still referenced by retained batches.
    * 3. Prune unstarred, non-active, non-batch-referenced SINGLE versions exceeding their slot cap.
+   * 4. Sweep any unreferenced orphan directories inside `v/`.
    */
   const pruneManifest = (manifest: VersionStoreManifest<TMeta>): void => {
     const activeIds = new Set(Object.values(manifest.active))
@@ -440,21 +461,23 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
       }
     }
 
-    if (evictedIds.length === 0) return
+    if (evictedIds.length > 0) {
+      const keptAll = new Set<string>([...keptBatchIds, ...keptSingleIds])
+      manifest.entries = manifest.entries.filter((e) => keptAll.has(e.id))
 
-    const keptAll = new Set<string>([...keptBatchIds, ...keptSingleIds])
-    manifest.entries = manifest.entries.filter((e) => keptAll.has(e.id))
-
-    for (const id of evictedIds) {
-      try {
-        const dir = getVersionDir(id)
-        if (fs.existsSync(dir)) {
-          fs.rmSync(dir, { recursive: true, force: true })
+      for (const id of evictedIds) {
+        try {
+          const dir = getVersionDir(id)
+          if (fs.existsSync(dir)) {
+            fs.rmSync(dir, { recursive: true, force: true })
+          }
+        } catch (err) {
+          console.error(`[versionStore] Failed to remove evicted version ${id}:`, err)
         }
-      } catch (err) {
-        console.error(`[versionStore] Failed to remove evicted version ${id}:`, err)
       }
     }
+
+    cleanupOrphanVersionDirs(manifest)
   }
 
   const add = (params: AddVersionParams<TMeta>): VersionEntry<TMeta> => {
@@ -605,8 +628,30 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
       clearDivergedActiveBatches(manifest, entry.slot, entry.id)
     }
 
+    pruneManifest(manifest)
     writeManifest(manifest)
     return entry
+  }
+
+  /**
+   * Remove stale active pointers matching `predicate` (e.g. obsolete `layer:<oldId>` / `relight:<oldId>`
+   * after scene re-decomposition) and immediately run retention pruning so evicted batches no longer
+   * leave permanently pinned zombie versions.
+   */
+  const deactivateStaleSlots = (predicate: (slot: string) => boolean): string[] => {
+    const manifest = readManifest()
+    const removed: string[] = []
+    for (const slot of Object.keys(manifest.active)) {
+      if (predicate(slot)) {
+        delete manifest.active[slot]
+        removed.push(slot)
+      }
+    }
+    pruneManifest(manifest)
+    if (removed.length > 0 || fs.existsSync(manifestPath)) {
+      writeManifest(manifest)
+    }
+    return removed
   }
 
   const updateMeta = (
@@ -746,7 +791,11 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
     if (!entry) {
       throw new Error(`未找到指定版本：${versionId}`)
     }
-    entry.starred = typeof starred === 'boolean' ? starred : !entry.starred
+    const nextStarred = typeof starred === 'boolean' ? starred : !entry.starred
+    entry.starred = nextStarred
+    if (!nextStarred) {
+      pruneManifest(manifest)
+    }
     writeManifest(manifest)
     return entry
   }
@@ -780,6 +829,7 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+    pruneManifest(manifest)
     writeManifest(manifest)
     return entry
   }
@@ -860,10 +910,17 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
     }
   }
 
+  const cleanupOrphans = (): number => {
+    const manifest = readManifest()
+    return cleanupOrphanVersionDirs(manifest)
+  }
+
   return {
     add,
     addBatch,
     activate,
+    deactivateStaleSlots,
+    cleanupOrphans,
     updateMeta,
     putFile,
     deleteFile,

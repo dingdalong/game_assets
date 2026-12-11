@@ -29,11 +29,41 @@ import {
   type SkeletonClip,
 } from '../../shared/skeletonCore.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
-import { getMotionEntry } from './motionLibrary.js'
+import { getMotionEntry, MOTION_TEMPLATE_CACHE_DIR } from './motionLibrary.js'
 import { renderSkinnedMannequinFrame } from './mannequinRasterizer.js'
 
-const TEMPLATE_CACHE_DIR = path.join(process.cwd(), '.cache', 'motion-templates')
+const TEMPLATE_CACHE_DIR = MOTION_TEMPLATE_CACHE_DIR
 const TEMPLATE_VERSION = 'v5_mesh'
+export const MAX_CACHED_TEMPLATE_MP4S = 64
+
+function pruneTemplateCacheLru(maxFiles = MAX_CACHED_TEMPLATE_MP4S): void {
+  try {
+    if (!fs.existsSync(TEMPLATE_CACHE_DIR)) return
+    const files: Array<{ absPath: string; mtimeMs: number }> = []
+    for (const ent of fs.readdirSync(TEMPLATE_CACHE_DIR, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.mp4')) continue
+      const absPath = path.join(TEMPLATE_CACHE_DIR, ent.name)
+      try {
+        const st = fs.statSync(absPath)
+        files.push({ absPath, mtimeMs: st.mtimeMs })
+      } catch {
+        // skip disappearing file
+      }
+    }
+    if (files.length <= maxFiles) return
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    const toRemove = files.length - maxFiles
+    for (let i = 0; i < toRemove; i++) {
+      try {
+        fs.unlinkSync(files[i].absPath)
+      } catch (err) {
+        console.error(`[motionTemplates] Failed to evict LRU template ${files[i].absPath}:`, err)
+      }
+    }
+  } catch (err) {
+    console.error('[motionTemplates] Failed to prune template cache:', err)
+  }
+}
 
 let staleCacheCleaned = false
 function cleanupStaleTemplateCachesOnce(): void {
@@ -562,6 +592,9 @@ export async function ensureMotionTemplateMp4(
   await fs.promises.mkdir(TEMPLATE_CACHE_DIR, { recursive: true })
   const outPath = path.join(TEMPLATE_CACHE_DIR, `${cacheKey}.mp4`)
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 2048) {
+    // Touch mtime on hit for LRU freshness
+    const now = new Date()
+    await fs.promises.utimes(outPath, now, now).catch(() => {})
     return { mp4Path: outPath, cacheKey, fromCache: true }
   }
 
@@ -620,6 +653,7 @@ export async function ensureMotionTemplateMp4(
       { maxBuffer: 4 * 1024 * 1024 }
     )
     await fs.promises.rename(tmpOut, outPath)
+    pruneTemplateCacheLru()
     return { mp4Path: outPath, cacheKey, fromCache: false }
   } catch (err) {
     await fs.promises.unlink(tmpOut).catch(() => {})

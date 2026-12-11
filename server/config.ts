@@ -194,7 +194,6 @@ export function estimateTextCostUsd(units = 1): number {
 }
 
 export function estimateImageCostUsd(
-  _model: GeminiImageModel,
   imageSize: GeminiImageSize | '512' | '8K'
 ): number {
   return estimateImageUnitUsd(imageSize)

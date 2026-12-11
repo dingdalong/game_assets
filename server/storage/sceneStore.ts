@@ -48,8 +48,11 @@ import type {
 } from '../../shared/types.js'
 import {
   assertInsideDir,
+  assertSafeResourceId,
   atomicWriteJson,
   decodeDataUrl,
+  deduplicateLineage,
+  resolvePngBuffer,
   sanitizeId,
 } from './fsUtils.js'
 import { syncFilesToDisk } from './syncExport.js'
@@ -644,50 +647,7 @@ export function summarizeSceneProgress(scene: {
 // ============================================================================
 
 function assertSafeLookupId(rawId: string): string {
-  const trimmed = String(rawId || '').trim()
-  if (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new Error('非法场景目录路径，已拒绝操作。')
-  }
-  return trimmed
-}
-
-function resolvePngBuffer(input: { pngBuffer?: Buffer; imageDataUrl?: string }): Buffer {
-  if (input.pngBuffer && input.pngBuffer.length > 0) {
-    return Buffer.isBuffer(input.pngBuffer) ? input.pngBuffer : Buffer.from(input.pngBuffer)
-  }
-  if (input.imageDataUrl) {
-    return decodeDataUrl(input.imageDataUrl)
-  }
-  throw new Error('缺少有效的 PNG 图像数据。')
-}
-
-function deduplicateLineage(entries: readonly AssetLineageEntry[]): AssetLineageEntry[] {
-  const seen = new Set<string>()
-  const out: AssetLineageEntry[] = []
-  for (const entry of entries) {
-    if (!entry?.ref?.kind || !entry?.ref?.id) continue
-    const key = `${entry.ref.kind}:${entry.ref.id}:${entry.ref.slot ?? ''}:${entry.relation}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({
-      ref: {
-        kind: entry.ref.kind,
-        id: entry.ref.id,
-        ...(entry.ref.slot ? { slot: entry.ref.slot } : {}),
-      },
-      relation: entry.relation,
-      ...(entry.label ? { label: entry.label } : {}),
-    })
-  }
-  return out
+  return assertSafeResourceId(rawId, '场景目录路径')
 }
 
 function normalizeRelightMood(raw: unknown): RelightMoodId | undefined {
@@ -1534,7 +1494,8 @@ export function createSceneStore(
       if (!fs.existsSync(dir)) return false
       fs.rmSync(dir, { recursive: true, force: true })
       return true
-    } catch {
+    } catch (err) {
+      console.error(`[sceneStore] Failed to delete scene "${id}":`, err)
       return false
     }
   }
@@ -2077,6 +2038,20 @@ export function createSceneStore(
       return { view: hydrateView(dir, record), batch }
     }
 
+    // Clear obsolete `layer:<oldId>` / `relight:<oldId>` active pointers from previous decompositions
+    // so they do not become permanent zombie slots blocking retention eviction once old batches age out.
+    const activeLayerIds = new Set(layersSnapshot.map((l) => l.id))
+    vStore.deactivateStaleSlots((slot) => {
+      if (slot.startsWith('layer:')) {
+        return !activeLayerIds.has(slot.slice('layer:'.length))
+      }
+      if (slot.startsWith('relight:')) {
+        const lid = slot.slice('relight:'.length)
+        return lid !== SCENE_RELIGHT_MASTER_LAYER_ID && !activeLayerIds.has(lid)
+      }
+      return false
+    })
+
     const saved = writeRecordToDir(dir, {
       ...record,
       layers: layersSnapshot,
@@ -2599,6 +2574,18 @@ export function createSceneStore(
       }
       nextRecord.recompositeVersionId = null
       nextRecord.partSegSourceBatchId = entry.files.partSeg ? entry.id : null
+
+      const restoredLayerIds = new Set(nextRecord.layers.map((l) => l.id))
+      vStore.deactivateStaleSlots((slot) => {
+        if (slot.startsWith('layer:')) {
+          return !restoredLayerIds.has(slot.slice('layer:'.length))
+        }
+        if (slot.startsWith('relight:')) {
+          const lid = slot.slice('relight:'.length)
+          return lid !== SCENE_RELIGHT_MASTER_LAYER_ID && !restoredLayerIds.has(lid)
+        }
+        return false
+      })
     } else if (parsed?.kind === 'layer') {
       const layerMeta = entry.meta.extra?.layerMeta as Partial<PersistedSceneLayerMeta> | undefined
       if (layerMeta) {

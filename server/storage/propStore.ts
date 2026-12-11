@@ -40,8 +40,12 @@ import type {
 } from '../assets/registry.js'
 import {
   assertInsideDir,
+  assertSafeResourceId,
   atomicWriteJson,
   decodeDataUrl,
+  deduplicateLineage,
+  hasUnsafeRawId,
+  resolvePngBuffer,
   sanitizeId,
 } from './fsUtils.js'
 import { syncFilesToDisk } from './syncExport.js'
@@ -322,25 +326,8 @@ interface PersistedPropRecord {
   updatedAt: string
 }
 
-function hasUnsafeRawId(raw: string): boolean {
-  const trimmed = String(raw || '').trim()
-  return (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  )
-}
-
 function assertSafeLookupId(raw: string): string {
-  const trimmed = String(raw || '').trim()
-  if (hasUnsafeRawId(trimmed)) {
-    throw new Error('非法道具目录路径，已拒绝操作。')
-  }
-  return trimmed
+  return assertSafeResourceId(raw, '道具目录路径')
 }
 
 function normalizeCategory(raw: unknown): PropIconCategory {
@@ -378,38 +365,6 @@ function clampWorldHeightRatio(raw: unknown, category: PropIconCategory): number
     return Number(Math.max(0.15, Math.min(3.5, raw)).toFixed(3))
   }
   return category === 'world_prop' ? 0.55 : undefined
-}
-
-function deduplicateLineage(entries: readonly AssetLineageEntry[]): AssetLineageEntry[] {
-  const seen = new Set<string>()
-  const out: AssetLineageEntry[] = []
-  for (const entry of entries) {
-    if (!entry?.ref?.kind || !entry?.ref?.id) continue
-    const key = `${entry.ref.kind}:${entry.ref.id}:${entry.ref.slot ?? ''}:${entry.relation}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({
-      ref: {
-        kind: entry.ref.kind,
-        id: entry.ref.id,
-        ...(entry.ref.slot ? { slot: entry.ref.slot } : {}),
-      },
-      relation: entry.relation,
-      ...(entry.label ? { label: entry.label } : {}),
-    })
-  }
-  return out
-}
-
-function resolvePngBuffer(input: { pngBuffer?: Buffer; imageDataUrl?: string }): Buffer {
-  if (input.pngBuffer && Buffer.isBuffer(input.pngBuffer) && input.pngBuffer.length > 0) {
-    return input.pngBuffer
-  }
-  if (input.imageDataUrl && input.imageDataUrl.trim()) {
-    const decoded = decodeDataUrl(input.imageDataUrl)
-    if (decoded.length > 0) return decoded
-  }
-  throw new Error('缺少有效的图像数据。')
 }
 
 // ============================================================================
@@ -946,7 +901,8 @@ export function createPropStore(
       if (!fs.existsSync(dir)) return false
       fs.rmSync(dir, { recursive: true, force: true })
       return true
-    } catch {
+    } catch (err) {
+      console.error(`[propStore] Failed to delete prop "${id}":`, err)
       return false
     }
   }

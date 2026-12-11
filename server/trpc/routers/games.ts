@@ -1,7 +1,6 @@
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
 import {
   defaultGameProjectStore,
   type GameProjectStore,
@@ -17,42 +16,9 @@ import type {
   StylePack,
   UiHudThemeBinding,
 } from '../../../shared/types.js'
-import { isPlainObject } from '../routerHelpers.js'
+import { assertSafeTrpcId } from '../gameContext.js'
+import { isPlainObject, mapRouterError } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
-
-function assertSafePathId(
-  rawId: string,
-  label: string,
-  fallbackPrefix: string,
-  maxLength = 48
-): string {
-  const trimmed = rawId.trim()
-  if (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: `非法的${label}。`,
-    })
-  }
-  const cleaned = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-  if (!cleaned) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: `非法的${label}。`,
-    })
-  }
-  return sanitizeId(trimmed, fallbackPrefix, maxLength)
-}
 
 const getGameInputSchema = z.object({
   id: z.string().trim().min(1, '缺少游戏项目 ID。').max(128),
@@ -125,7 +91,7 @@ export function createGamesRouter(deps: GamesRouterDeps = {}) {
     list: publicProcedure.query((): GameProjectSummary[] => gameStore.listGameProjects()),
 
     get: publicProcedure.input(getGameInputSchema).query(({ input }): GameProjectDetail => {
-      const safeId = assertSafePathId(input.id, '游戏项目 ID', 'game', 48)
+      const safeId = assertSafeTrpcId(input.id, '游戏项目 ID', 'game', 48)
       const game = gameStore.loadGameProject(safeId)
       if (!game) {
         throw new TRPCError({
@@ -144,8 +110,14 @@ export function createGamesRouter(deps: GamesRouterDeps = {}) {
 
     create: publicProcedure.input(createGameInputSchema).mutation(({ input }): GameProjectDetail => {
       const safeCustomId =
-        input.id !== undefined ? assertSafePathId(input.id, '游戏项目 ID', 'game', 48) : undefined
-      const safeStylePackId = assertSafePathId(input.stylePackId, '风格包 ID', 'style', 48)
+        input.id !== undefined ? assertSafeTrpcId(input.id, '游戏项目 ID', 'game', 48) : undefined
+      const safeStylePackId = assertSafeTrpcId(input.stylePackId, '风格包 ID', 'style', 48)
+      if (!styleStore.loadStylePack(safeStylePackId)) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: `所选风格包 "${safeStylePackId}" 不存在。`,
+        })
+      }
       try {
         const game = gameStore.createGameProject({
           id: safeCustomId,
@@ -156,18 +128,12 @@ export function createGamesRouter(deps: GamesRouterDeps = {}) {
         gameStore.updateStudioConfig({ lastOpenedGameId: game.id })
         return buildDetail(game)
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        console.error(`[PixelForge tRPC] !! games.create failed: ${message}`)
-        throw new TRPCError({
-          code: 'BAD_REQUEST',
-          message,
-          cause: err,
-        })
+        mapRouterError(err)
       }
     }),
 
     update: publicProcedure.input(updateGameInputSchema).mutation(({ input }): GameProjectDetail => {
-      const safeId = assertSafePathId(input.id, '游戏项目 ID', 'game', 48)
+      const safeId = assertSafeTrpcId(input.id, '游戏项目 ID', 'game', 48)
       const existing = gameStore.loadGameProject(safeId)
       if (!existing) {
         throw new TRPCError({
@@ -194,18 +160,12 @@ export function createGamesRouter(deps: GamesRouterDeps = {}) {
         const updated = gameStore.updateGameProject(existing.id, patch)
         return buildDetail(updated)
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        console.error(`[PixelForge tRPC] !! games.update failed (id=${existing.id}): ${message}`)
-        throw new TRPCError({
-          code: 'BAD_REQUEST',
-          message,
-          cause: err,
-        })
+        mapRouterError(err)
       }
     }),
 
     delete: publicProcedure.input(deleteGameInputSchema).mutation(({ input }): DeleteGameResult => {
-      const safeId = assertSafePathId(input.id, '游戏项目 ID', 'game', 48)
+      const safeId = assertSafeTrpcId(input.id, '游戏项目 ID', 'game', 48)
       const existing = gameStore.loadGameProject(safeId)
       if (!existing) {
         throw new TRPCError({

@@ -317,7 +317,8 @@ async function fetchImageUrlToPngBase64(
     ctx.putImageData(imgData, 0, 0)
     const dataUrl = canvas.toDataURL('image/png')
     return dataUrl.split(',')[1] || null
-  } catch {
+  } catch (err) {
+    console.warn(`[bundleExport] Failed to fetch/grade PNG "${url}":`, err)
     return null
   }
 }
@@ -327,7 +328,8 @@ async function fetchTextUrl(url: string): Promise<string | null> {
     const resp = await fetch(url)
     if (!resp.ok) return null
     return await resp.text()
-  } catch {
+  } catch (err) {
+    console.warn(`[bundleExport] Failed to fetch text asset "${url}":`, err)
     return null
   }
 }
@@ -877,8 +879,8 @@ export async function buildFullGameBundleFiles(params: {
           pixelMargins,
         })
         exportedUiCount++
-      } catch {
-        // skip broken UI texture gracefully
+      } catch (err) {
+        console.warn(`[bundleExport] Skipping unreadable UI texture "${asset.id}":`, err)
       }
     }
     if (unityEntries.length > 0 && selection.targetEngine !== 'godot4') {

@@ -2478,19 +2478,13 @@ export function snapCalibrationToPixels(
  * Passing `groupIds` (e.g. direction name per frame) normalizes EACH direction's median core
  * body height to the exact same target height while preserving intra-direction walk bob!
  */
-// Bounded FIFO cache (max 72 frames ~= 1 full 8x8 action + 8 anchors) for chroma-matted raw frames.
+// WeakMap keyed by raw PixelBuffer so evicted/unreferenced frames are GC'd automatically with zero retention.
 // Downstream steps in processSpriteBatch never mutate `matted` frames, so size/align/brightness
-// switches skip expensive 512/768px chroma BFS + fringe peeling in 0ms without hoarding >300MB across actions!
-const MAX_CHROMA_MATTE_CACHE = 72
-const chromaMatteCache = new Map<PixelBuffer, { key: string; matted: PixelBuffer }>()
+// switches skip expensive 512/768px chroma BFS + fringe peeling in 0ms without pinning freed buffers.
+const chromaMatteCache = new WeakMap<PixelBuffer, { key: string; matted: PixelBuffer }>()
 
 function setChromaMatteCache(frame: PixelBuffer, key: string, matted: PixelBuffer): void {
-  if (chromaMatteCache.has(frame)) chromaMatteCache.delete(frame)
   chromaMatteCache.set(frame, { key, matted })
-  if (chromaMatteCache.size > MAX_CHROMA_MATTE_CACHE) {
-    const oldest = chromaMatteCache.keys().next().value
-    if (oldest) chromaMatteCache.delete(oldest)
-  }
 }
 
 export function processSpriteBatch(
@@ -2506,7 +2500,7 @@ export function processSpriteBatch(
     fixedTargetBodyPx?: number
     /**
      * Optional static reference anchor per groupId (e.g. NB3 8-direction anchors) used to eliminate
-     * Omni MP4 video desaturation/color drift relative to native transparent PNG art when `matchAnchorColor !== false`.
+     * Omni MP4 video desaturation/color drift relative to native transparent PNG art for directions enabled in `matchAnchorColorDirs`.
      */
     referenceAnchorsByGroup?: Partial<Record<string, PixelBuffer>>
     /**

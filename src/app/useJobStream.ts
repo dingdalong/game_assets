@@ -330,7 +330,8 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
       let event: JobEvent
       try {
         event = JSON.parse(msg.data) as JobEvent
-      } catch {
+      } catch (err) {
+        console.warn('[useJobStream] Failed to parse SSE event payload:', err)
         return
       }
 

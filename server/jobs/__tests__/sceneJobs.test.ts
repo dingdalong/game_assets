@@ -11,7 +11,7 @@ import {
   type SceneDecompositionPlan,
   type StylePack,
 } from '../../../shared/types.js'
-import { estimateImageCostUsd, IMAGE_MODEL } from '../../config.js'
+import { estimateImageCostUsd } from '../../config.js'
 import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
@@ -530,7 +530,7 @@ describe('scene.relight — Bug #2 partial failure preservation & narrowToItems 
               metalness: `int_m_${layerKey}`,
             },
             audit: m.audit,
-            estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, '1K') * 3).toFixed(4)),
+            estimatedCostUsd: Number((estimateImageCostUsd('1K') * 3).toFixed(4)),
           }
         },
       },
@@ -619,7 +619,7 @@ describe('scene.relight — Bug #2 partial failure preservation & narrowToItems 
               metalness: 'int_m_combo',
             },
             audit: maps.audit,
-            estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, '1K') * 3).toFixed(4)),
+            estimatedCostUsd: Number((estimateImageCostUsd('1K') * 3).toFixed(4)),
           }
         },
       },

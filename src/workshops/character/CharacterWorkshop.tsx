@@ -58,6 +58,8 @@ import { composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { usePrefsStore } from '@/app/prefsStore'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { clearActionBuildCache } from '@/lib/pixelEngine'
+import { invalidateCachedSkeletonClip } from '@/lib/skeletonClipCache'
 import { uploadFile } from '@/app/uploadFile'
 import { REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
 import { formatErrorMessage } from '@/lib/format'
@@ -362,9 +364,26 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const [referenceUploadId, setReferenceUploadId] = useState<string | null>(null)
   const [referencePreviewUrl, setReferencePreviewUrl] = useState<string | null>(null)
+  const prevRefPreviewUrlRef = useRef<string | null>(null)
+  useEffect(() => {
+    const prev = prevRefPreviewUrlRef.current
+    if (prev && prev !== referencePreviewUrl && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev)
+    }
+    prevRefPreviewUrlRef.current = referencePreviewUrl
+  }, [referencePreviewUrl])
+  useEffect(() => {
+    return () => {
+      if (prevRefPreviewUrlRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(prevRefPreviewUrlRef.current)
+        prevRefPreviewUrlRef.current = null
+      }
+    }
+  }, [])
   useEffect(() => {
     setReferenceUploadId(null)
     setReferencePreviewUrl(null)
+    clearActionBuildCache()
   }, [activeCharacterId])
 
   const persistedInspectorTab = usePrefsStore((s) => s.inspectorTab)
@@ -1156,6 +1175,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
   const handleDeleteCustomMotion = useCallback(
     async (motionId: string) => {
       await trpcClient.motions.delete.mutate({ id: motionId })
+      invalidateCachedSkeletonClip(motionId)
       await queryClient.invalidateQueries({ queryKey: trpc.motions.list.queryKey() })
       toast.success('已删除自定义动作')
     },

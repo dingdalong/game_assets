@@ -30,6 +30,7 @@ import {
   type ModularStepId,
 } from '@shared/pipelines'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import type { CanvasOverlayExport } from '@/components/CanvasMarkupMaskOverlay'
 import { EmptyState } from '@/components/EmptyState'
@@ -256,6 +257,23 @@ export function ModularWorkshop() {
 
   const [bodyForm, setBodyForm] = useState<BodyFormState>(DEFAULT_BODY_FORM)
   const [partForm, setPartForm] = useState<PartFormState>(DEFAULT_PART_FORM)
+  const prevExtractPreviewUrlRef = useRef<string | null>(null)
+  useEffect(() => {
+    const nextUrl = partForm.extractSourcePreviewUrl || null
+    const prevUrl = prevExtractPreviewUrlRef.current
+    if (prevUrl && prevUrl !== nextUrl && prevUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(prevUrl)
+    }
+    prevExtractPreviewUrlRef.current = nextUrl
+  }, [partForm.extractSourcePreviewUrl])
+  useEffect(() => {
+    return () => {
+      if (prevExtractPreviewUrlRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(prevExtractPreviewUrlRef.current)
+        prevExtractPreviewUrlRef.current = null
+      }
+    }
+  }, [])
   const [composeForm, setComposeForm] = useState<ComposeFormState>(DEFAULT_COMPOSE_FORM)
   const swapMaskPayloadRef = useRef<CanvasOverlayExport | null>(null)
 
@@ -325,9 +343,24 @@ export function ModularWorkshop() {
     [persistPaperDollRig]
   )
 
-  // Flush pending PaperDollRig save on unmount / route leave
+  // Flush pending PaperDollRig save on browser `pagehide` (keepalive) and unmount / route leave
   useEffect(() => {
+    const flushOnPageHide = () => {
+      if (!pendingPaperDollRef.current || !gameId) return
+      if (paperDollSaveTimerRef.current !== null) {
+        window.clearTimeout(paperDollSaveTimerRef.current)
+        paperDollSaveTimerRef.current = null
+      }
+      sendKeepaliveJson(
+        '/api/trpc/modular.updatePaperDollRig',
+        { gameId, paperDollRig: pendingPaperDollRef.current },
+        { label: `modular.updatePaperDollRig(${gameId})` }
+      )
+    }
+
+    window.addEventListener('pagehide', flushOnPageHide)
     return () => {
+      window.removeEventListener('pagehide', flushOnPageHide)
       if (paperDollSaveTimerRef.current !== null) {
         window.clearTimeout(paperDollSaveTimerRef.current)
         paperDollSaveTimerRef.current = null
@@ -337,7 +370,9 @@ export function ModularWorkshop() {
         pendingPaperDollRef.current = null
         void trpcClient.modular.updatePaperDollRig
           .mutate({ gameId, paperDollRig: pending })
-          .catch(() => {})
+          .catch((err) => {
+            console.warn('[ModularWorkshop] Failed to flush paperDollRig on unmount:', err)
+          })
       }
     }
   }, [gameId])
@@ -390,13 +425,17 @@ export function ModularWorkshop() {
 
   const jobsState = useModularJobs(gameId, false)
 
-  // Auto-select newly created items when background jobs succeed
+  // Auto-select newly created items when background jobs succeed (bounded seen-ID cache)
   const seenFinishedJobIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     for (const job of jobsState.modularJobs) {
       if (job.state !== 'succeeded' && job.state !== 'partial') continue
       if (seenFinishedJobIdsRef.current.has(job.id)) continue
       seenFinishedJobIdsRef.current.add(job.id)
+      if (seenFinishedJobIdsRef.current.size > 200) {
+        const oldest = seenFinishedJobIdsRef.current.values().next().value
+        if (oldest !== undefined) seenFinishedJobIdsRef.current.delete(oldest)
+      }
       const targetId = job.target?.assetId
       if (!targetId) continue
       if (job.kind === 'modular.body') {

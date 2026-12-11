@@ -474,15 +474,14 @@ describe('pixelCore true-pixel post-processing engine', () => {
     const afterRatioRB = silverAfter[0] / silverAfter[2]
     expect(Math.abs(afterRatioRB - origRatioRB)).toBeLessThan(0.02)
 
-    // Per-direction opt-in (default OFF): legacy global `matchAnchorColor: true` WITHOUT `matchAnchorColorDirs`
-    // stays OFF; enabling only `E` adjusts ONLY `E` and leaves `NW` untouched!
+    // Per-direction opt-in (default OFF): without `matchAnchorColorDirs` stays OFF;
+    // enabling only `E` adjusts ONLY `E` and leaves `NW` untouched!
     const baseCfg = {
       outputMode: 'hd_smooth' as const,
       removeBackground: false,
       chromaHex: '#00FF00' as const,
       chromaTolerance: 72,
       despillStrength: 65,
-      matchAnchorColor: true, // legacy flag ignored unless per-dir opted in
       quantizeToGrid: false,
       targetSize: 128 as const,
       sampleMethod: 'majority' as const,
@@ -502,7 +501,7 @@ describe('pixelCore true-pixel post-processing engine', () => {
 
     const batchOnlyE = processSpriteBatch(
       [mp4Calm0, mp4Calm1],
-      { ...baseCfg, matchAnchorColor: false, matchAnchorColorDirs: { E: true } },
+      { ...baseCfg, matchAnchorColorDirs: { E: true } },
       ['NW', 'E'],
       {
         referenceAnchorsByGroup: { NW: nb3Anchor, E: nb3Anchor },
@@ -546,7 +545,6 @@ describe('pixelCore true-pixel post-processing engine', () => {
       chromaHex: 'auto' as const,
       chromaTolerance: 72,
       despillStrength: 65,
-      matchAnchorColor: true,
       quantizeToGrid: true,
       targetSize: 96,
       sampleMethod: 'majority' as const,

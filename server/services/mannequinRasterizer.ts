@@ -25,15 +25,15 @@ export const SHARED_MANNEQUIN_MESH_PATH = path.join(
   'mannequin_mesh.glb'
 )
 
-let cachedMesh: LoadedMannequinMesh | null | undefined
+let cachedMesh: LoadedMannequinMesh | null = null
 
 /**
  * Load and cache the shared CC0 13,743-triangle skinned mannequin mesh from `assets/motions/mannequin_mesh.glb`.
+ * Never caches transient load failures so a subsequent retry can recover automatically.
  */
 export function loadSharedMannequinMesh(): LoadedMannequinMesh | null {
-  if (cachedMesh !== undefined) return cachedMesh
+  if (cachedMesh) return cachedMesh
   if (!fs.existsSync(SHARED_MANNEQUIN_MESH_PATH)) {
-    cachedMesh = null
     return null
   }
   try {
@@ -43,7 +43,6 @@ export function loadSharedMannequinMesh(): LoadedMannequinMesh | null {
     return cachedMesh
   } catch (err) {
     console.error('[mannequinRasterizer] Failed to load shared mannequin mesh:', err)
-    cachedMesh = null
     return null
   }
 }

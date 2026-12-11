@@ -37,6 +37,7 @@ import {
   estimateTextCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
+  redactSensitiveText,
 } from '../config.js'
 import { safeParseJsonObject } from './characterDirector.js'
 import {
@@ -502,8 +503,11 @@ export async function generatePropIconAsset(params: {
         finalDataUrl = toDataUrl(res.pngBuffer.toString('base64'), 'image/png')
         aligned = true
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[propDirector] Prop silhouette alignment failed, using raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
@@ -511,7 +515,7 @@ export async function generatePropIconAsset(params: {
     imageDataUrl: finalDataUrl,
     interactionId: getInteractionId(interaction),
     ...(isVfx ? { sheetCols: vfxFrames, sheetRows: 1, frameCount: vfxFrames, aligned } : {}),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -616,15 +620,18 @@ export async function editPropIconAsset(params: {
       if (patched.applied) {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[propDirector] Localized edit patch composite failed, using raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
   return {
     imageDataUrl: finalDataUrl,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -722,15 +729,18 @@ export async function generatePropStateVariant(params: {
       if (patched.applied) {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[propDirector] Localized edit patch composite failed, using raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
   return {
     imageDataUrl: finalDataUrl,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 

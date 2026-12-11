@@ -395,7 +395,6 @@ export function createDefaultCharacterProcessConfig(
     chromaHex: 'auto',
     chromaTolerance: 90,
     despillStrength: 70,
-    matchAnchorColor: false,
     matchAnchorColorDirs: {},
     quantizeToGrid: isPixel,
     targetSize,

@@ -39,6 +39,7 @@ import {
   estimateTextCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
+  redactSensitiveText,
 } from '../config.js'
 import { safeParseJsonObject } from './characterDirector.js'
 import {
@@ -380,7 +381,7 @@ export async function generateBaseBody(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -462,7 +463,7 @@ export async function generateEquipmentPart(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -527,7 +528,7 @@ export async function extractEquipmentPartFromImage(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -866,8 +867,11 @@ export async function composeModularImage(
       if (patched.applied) {
         imageDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal fallback to raw model output
+    } catch (err) {
+      console.warn(
+        '[modularDirector] Localized edit patch composite failed, falling back to raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
@@ -927,6 +931,6 @@ export async function composeModularImage(
     indexedParts,
     baseImageUrlForPrompt,
     effectiveMode,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }

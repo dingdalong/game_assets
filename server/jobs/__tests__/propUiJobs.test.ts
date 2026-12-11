@@ -14,7 +14,7 @@ import {
 } from '../../../shared/types.js'
 import { createAssetRouter } from '../../assets/assetRoutes.js'
 import { findDownstreamLineage, getAssetRegistryEntry } from '../../assets/registry.js'
-import { estimateImageCostUsd, estimateTextCostUsd, IMAGE_MODEL } from '../../config.js'
+import { estimateImageCostUsd, estimateTextCostUsd } from '../../config.js'
 import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
@@ -594,7 +594,7 @@ describe('Phase 4 UI Workshop: versionStore, uiJobs, L-015 peeling & assetRoutes
     })
     const rasterDone = await env.engine.waitForJob(env.scope, rasterJob.id)
     expect(rasterDone.state).toBe('succeeded')
-    expect(rasterDone.costUsd).toBeCloseTo(estimateImageCostUsd(IMAGE_MODEL, '1K'), 4)
+    expect(rasterDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
 
     const rasterUiId = rasterDone.target!.assetId!
     const rasterView = env.stores.ui.get(rasterUiId)!
@@ -1164,7 +1164,7 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     })
     const genDone = await env.engine.waitForJob(env.scope, genJob.id)
     expect(genDone.state).toBe('succeeded')
-    expect(genDone.costUsd).toBeCloseTo(estimateImageCostUsd(IMAGE_MODEL, '1K'), 4)
+    expect(genDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
 
     const propId = genDone.target!.assetId!
     const createdProp = env.stores.props.getView(propId)!
@@ -1211,7 +1211,7 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     })
     const varDone = await env.engine.waitForJob(env.scope, varJob.id)
     expect(varDone.state).toBe('succeeded')
-    expect(varDone.costUsd).toBeCloseTo(estimateImageCostUsd(IMAGE_MODEL, '1K'), 4)
+    expect(varDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
     const withVariant = env.stores.props.getView(propId)!
     expect(withVariant.variants).toHaveLength(1)
     expect(withVariant.variants[0].label).toBe('冰霜附魔')

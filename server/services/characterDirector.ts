@@ -13,7 +13,7 @@ import {
   type QAFrameReport,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateTextCostUsd } from '../config.js'
+import { estimateTextCostUsd, redactSensitiveText } from '../config.js'
 import {
   buildMasterEntryAuditChecklist,
   buildMasterEntryRulesPromptBlock,
@@ -260,8 +260,11 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     try {
       const rawBuf = Buffer.from(parseDataUrl(masterImageDataUrl).data, 'base64')
       validChroma = pickSafestChromaKeyFromPng(rawBuf, validChroma).chromaHex
-    } catch {
-      // Keep AI pick if image cannot be decoded
+    } catch (err) {
+      console.warn(
+        '[characterDirector] Chroma auto-pick failed on master image, keeping AI choice:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
@@ -401,8 +404,11 @@ Record EVERY visible detail on each side (weapons, shields, empty hands, single 
   try {
     const rawBuf = Buffer.from(rawMaster.data, 'base64')
     verifiedChroma = pickSafestChromaKeyFromPng(rawBuf, currentBible.recommendedChromaHex).chromaHex
-  } catch {
-    // Keep existing chroma hex on non-PNG input
+  } catch (err) {
+    console.warn(
+      '[characterDirector] Chroma verification failed on master PNG, keeping existing key:',
+      redactSensitiveText(err instanceof Error ? err.message : String(err))
+    )
   }
 
   return {

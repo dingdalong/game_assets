@@ -503,8 +503,6 @@ export interface PixelProcessConfig {
   chromaTolerance: number
   /** Despill strength for removing magenta/green halo on outline edges (0-100) */
   despillStrength: number
-  /** Legacy global toggle (now defaults to false; prefer per-direction `matchAnchorColorDirs`) */
-  matchAnchorColor?: boolean
   /** Per-direction hue-locked luminance brightness calibration against 8-dir NB3 anchors ($0, all unchecked by default) */
   matchAnchorColorDirs?: Partial<Record<Direction8, boolean>>
   /** Downsample high-res AI output into crisp logical pixel grid */
@@ -548,7 +546,6 @@ export function resolveImmediateProcessConfig(
     deferred.quantizeToGrid !== current.quantizeToGrid ||
     deferred.removeBackground !== current.removeBackground ||
     deferred.chromaHex !== current.chromaHex ||
-    deferred.matchAnchorColor !== current.matchAnchorColor ||
     dirsChanged ||
     deferred.sampleMethod !== current.sampleMethod ||
     deferred.lockGlobalPalette !== current.lockGlobalPalette ||
@@ -750,7 +747,6 @@ export interface StylePackWorkspaceProfile {
 export interface StudioWorkspaceConfig {
   defaultSyncExport: SyncExportConfig
   lastOpenedGameId?: string | null
-  lastOpenedProjectId?: string | null
   lastOpenedStylePackId?: string | null
   lastOpenedSceneId?: string | null
   globalColorGrade?: ColorGradeConfig
@@ -1583,7 +1579,6 @@ export function clampProcessConfigToCapabilities(
     outputMode: caps.outputMode,
     targetSize,
     removeBackground: caps.allowChromaKey ? cfg.removeBackground : true,
-    matchAnchorColor: caps.allowAnchorLuminanceMatch ? cfg.matchAnchorColor : false,
     matchAnchorColorDirs: caps.allowAnchorLuminanceMatch ? (cfg.matchAnchorColorDirs || {}) : {},
     alignFeetBaseline: caps.allowFeetAlign ? cfg.alignFeetBaseline : true,
     quantizeToGrid: isPixel,

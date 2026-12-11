@@ -1089,8 +1089,8 @@ Frame Time: 0.1
 
   it('supports Nano Banana 3 native transparent RGBA compositing and non-pixel HD 2D soft-alpha smooth pipeline', () => {
     // 1. Nano Banana 3 pricing check
-    expect(estimateImageCostUsd('gemini-nano-banana-3', '1K')).toBeCloseTo(0.0336, 4)
-    expect(estimateImageCostUsd('gemini-nano-banana-3', '2K')).toBeCloseTo(0.0504, 4)
+    expect(estimateImageCostUsd('1K')).toBeCloseTo(0.0336, 4)
+    expect(estimateImageCostUsd('2K')).toBeCloseTo(0.0504, 4)
 
     // 2. Soft-alpha chroma matting preserves smooth intermediate alpha & unmixes green spill
     const greenShot = createPixelBuffer(64, 64)
@@ -1207,8 +1207,8 @@ Frame Time: 0.1
   it('computes unified Nano Banana 3 & Omni 1.2 Flash unit costs and approx labels across frontend and backend', () => {
     expect(estimateImageUnitUsd('1K')).toBe(0.0336)
     expect(estimateImageUnitUsd('2K')).toBe(0.0504)
-    expect(estimateImageCostUsd('gemini-nano-banana-3', '1K')).toBe(estimateImageUnitUsd('1K'))
-    expect(estimateImageCostUsd('gemini-nano-banana-3', '2K')).toBe(estimateImageUnitUsd('2K'))
+    expect(estimateImageCostUsd('1K')).toBe(estimateImageUnitUsd('1K'))
+    expect(estimateImageCostUsd('2K')).toBe(estimateImageUnitUsd('2K'))
 
     expect(estimateVideoUnitUsd('720p', 3)).toBe(0.21)
     expect(estimateVideoUnitUsd('360p', 3)).toBe(0.069)
@@ -1242,7 +1242,7 @@ Frame Time: 0.1
     expect(estimateImageUnitUsd('1K')).toBeCloseTo(0.0336, 4)
     expect(estimateImageUnitUsd('2K')).toBeCloseTo(0.0504, 4)
     expect(estimateImageUnitUsd('4K')).toBeCloseTo(0.1134, 4)
-    expect(estimateImageCostUsd('gemini-nano-banana-3', '4K')).toBeCloseTo(0.1134, 4)
+    expect(estimateImageCostUsd('4K')).toBeCloseTo(0.1134, 4)
     expect(formatUsdApprox(estimateImageUnitUsd('4K'))).toBe('~$0.11')
     expect(estimateVideoUnitUsd('1080p', 3)).toBeCloseTo(0.312, 4)
     expect(

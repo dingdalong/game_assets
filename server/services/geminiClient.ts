@@ -433,8 +433,7 @@ export interface GeminiBatchResult<T, R> {
  */
 export async function runGeminiBatch<T, R>(
   items: readonly T[],
-  worker: (item: T, index: number) => Promise<R>,
-  _options?: { maxConcurrency?: number; abortOnQuota?: boolean }
+  worker: (item: T, index: number) => Promise<R>
 ): Promise<GeminiBatchResult<T, R>> {
   const succeeded: GeminiBatchSucceededItem<T, R>[] = []
   const failed: GeminiBatchFailedItem<T>[] = []

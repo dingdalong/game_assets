@@ -15,7 +15,6 @@ import {
   clampProcessConfigToCapabilities,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
-  normalizeStyleCapabilities,
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
@@ -25,6 +24,7 @@ import {
   type PixelProcessConfig,
   type SyncExportResult,
 } from '../../../shared/types.js'
+import { redactSensitiveText } from '../../config.js'
 import {
   jobEngine,
   type JobEngine,
@@ -32,21 +32,19 @@ import {
 } from '../../jobs/jobEngine.js'
 import {
   characterJobKinds,
-  lockCharacterConfigToStylePack,
   type CharacterJobKinds,
 } from '../../jobs/kinds/characterJobs.js'
 import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { extractActionStripFromVideoBuffer } from '../../services/videoActionPipeline.js'
 import { assertSafeCharId, type UpdateRulerPatch } from '../../storage/characterStore.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
+import { updateGameProject } from '../../storage/gameProjectStore.js'
 import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-  updateGameProject,
-} from '../../storage/gameProjectStore.js'
-import { loadStylePack } from '../../storage/stylePackStore.js'
+  applyCharacterDraftPatch,
+  lockCharacterConfigToStylePack,
+  resolveGameContext,
+  resolveHttpScope,
+} from '../gameContext.js'
 import {
   consumeUploadedBuffer,
   isPlainObject,
@@ -452,34 +450,19 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
       )
       .mutation(({ ctx, input }): CharacterView => {
         try {
-          const existing = ctx.stores.characters.get(input.id)
-          if (!existing) {
-            throw new TRPCError({
-              code: 'NOT_FOUND',
-              message: `角色 "${input.id}" 不存在。`,
-            })
-          }
-          const lockedConfigPatch = input.config
-            ? lockCharacterConfigToStylePack(
-                { ...existing.config, ...input.config },
-                ctx.stylePack
-              )
-            : undefined
-
-          const updated = ctx.stores.characters.updateConfig(
+          const updated = applyCharacterDraftPatch(
+            ctx.stores.characters,
             input.id,
+            ctx.stylePack,
+            ctx.capabilities,
             {
               ...(input.name !== undefined ? { name: input.name } : {}),
               ...(input.tags !== undefined ? { tags: input.tags } : {}),
-              ...(lockedConfigPatch !== undefined ? { config: lockedConfigPatch } : {}),
+              ...(input.config !== undefined ? { config: input.config } : {}),
               ...(input.processConfig !== undefined ? { processConfig: input.processConfig } : {}),
               ...(input.chromaHex !== undefined ? { chromaHex: input.chromaHex } : {}),
               ...(input.pinnedActions !== undefined ? { pinnedActions: input.pinnedActions } : {}),
               ...(input.actionFps !== undefined ? { actionFps: input.actionFps } : {}),
-            },
-            {
-              capabilities: ctx.capabilities,
-              defaultSpriteSize: ctx.stylePack.techSpecs.defaultSpriteSize,
             }
           )
           return alignViewToGameStyle(updated, ctx)
@@ -1026,130 +1009,109 @@ export function createCharacterDraftFlushRouter(): Router {
   const expressRouter = Router()
 
   expressRouter.post('/api/characters/:id/flush-draft', (req: Request, res: Response) => {
+    let charId: string
     try {
-      const charId = assertSafeCharId(String(req.params.id || ''))
-      const parsedBody = flushDraftBodySchema.safeParse(
-        req.body && typeof req.body === 'object' ? req.body : {}
-      )
-      if (!parsedBody.success) {
-        const msg = parsedBody.error.issues
-          .slice(0, 3)
-          .map((i) => `${i.path.length ? `${i.path.join('.')}: ` : ''}${i.message}`)
-          .join('；')
-        res.status(400).json({ error: msg ? `草稿参数校验失败：${msg}` : '草稿参数校验失败。' })
-        return
-      }
-      const body = parsedBody.data
-      const rawGameId =
-        (typeof req.query.gameId === 'string' && req.query.gameId.trim()) ||
-        (typeof req.header('x-game-id') === 'string' && req.header('x-game-id')!.trim()) ||
-        (typeof body.gameId === 'string' && body.gameId.trim()) ||
-        ''
-      if (
-        !rawGameId ||
-        rawGameId.startsWith('.') ||
-        rawGameId.startsWith('_') ||
-        rawGameId.includes('..') ||
-        rawGameId.includes('/') ||
-        rawGameId.includes('\\') ||
-        rawGameId.includes('\0')
-      ) {
-        res.status(400).json({ error: '缺少或非法的 gameId。' })
-        return
-      }
-      const safeGameId = sanitizeId(rawGameId, 'game', 48)
-      const game = loadGameProject(safeGameId)
-      if (!game) {
-        res.status(404).json({ error: `游戏项目 "${safeGameId}" 不存在。` })
-        return
-      }
-      const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-      if (!stylePack) {
-        res.status(500).json({ error: `风格包 "${game.stylePackId}" 缺失。` })
-        return
-      }
-      const capabilities = normalizeStyleCapabilities(
-        stylePack.fusion.artRoute,
-        stylePack.capabilities,
-        stylePack.techSpecs.defaultSpriteSize
-      )
-      const stores = getGameScopedStores(game.id)
-      const existing = stores.characters.get(charId)
-      if (!existing) {
-        res.status(404).json({ error: `角色 "${charId}" 不存在。` })
-        return
-      }
+      charId = assertSafeCharId(String(req.params.id || ''))
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '非法角色 ID。' })
+      return
+    }
 
-      let latestId = existing.id
-      let latestUpdatedAt = existing.updatedAt
+    const parsedBody = flushDraftBodySchema.safeParse(
+      req.body && typeof req.body === 'object' ? req.body : {}
+    )
+    if (!parsedBody.success) {
+      const msg = parsedBody.error.issues
+        .slice(0, 3)
+        .map((i) => `${i.path.length ? `${i.path.join('.')}: ` : ''}${i.message}`)
+        .join('；')
+      res.status(400).json({ error: msg ? `草稿参数校验失败：${msg}` : '草稿参数校验失败。' })
+      return
+    }
 
-      const hasConfigPatch =
+    const body = parsedBody.data
+    const scopeResult = resolveHttpScope(req, {
+      expectedScopeKind: 'game',
+      bodyGameId: typeof body.gameId === 'string' ? body.gameId : undefined,
+      missingScopeMessage: '缺少或非法的 gameId。',
+    })
+    if ('error' in scopeResult) {
+      res.status(scopeResult.status).json({ error: scopeResult.error })
+      return
+    }
+    if (scopeResult.scope.kind !== 'game') {
+      res.status(400).json({ error: '缺少或非法的 gameId。' })
+      return
+    }
+
+    try {
+      const gameCtx = resolveGameContext(scopeResult.scope.gameId)
+      const hasAnyPatch =
         body.name !== undefined ||
         body.tags !== undefined ||
         body.config !== undefined ||
         body.processConfig !== undefined ||
         body.chromaHex !== undefined ||
         body.pinnedActions !== undefined ||
-        body.actionFps !== undefined
+        body.actionFps !== undefined ||
+        body.bible !== undefined ||
+        body.calibrations !== undefined ||
+        body.actionOffsets !== undefined
 
-      if (hasConfigPatch) {
-        const lockedConfig = body.config
-          ? lockCharacterConfigToStylePack({ ...existing.config, ...body.config }, stylePack)
-          : undefined
-        const updated = stores.characters.updateConfig(
-          charId,
-          {
-            ...(body.name !== undefined ? { name: body.name } : {}),
-            ...(body.tags !== undefined ? { tags: body.tags } : {}),
-            ...(lockedConfig !== undefined ? { config: lockedConfig } : {}),
-            ...(body.processConfig !== undefined ? { processConfig: body.processConfig } : {}),
-            ...(body.chromaHex !== undefined ? { chromaHex: body.chromaHex } : {}),
-            ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
-            ...(body.actionFps !== undefined ? { actionFps: body.actionFps } : {}),
-          },
-          {
-            capabilities,
-            defaultSpriteSize: stylePack.techSpecs.defaultSpriteSize,
-          }
-        )
-        latestId = updated.id
-        latestUpdatedAt = updated.updatedAt
-      }
-
-      if (body.bible !== undefined) {
-        const updated = stores.characters.updateBible(charId, body.bible, {
-          chromaHex: body.chromaHex,
-        })
-        latestId = updated.id
-        latestUpdatedAt = updated.updatedAt
-      }
-
-      if (body.calibrations !== undefined) {
-        const updated = stores.characters.updateRuler(charId, {
-          scope: 'batch',
-          calibrations: body.calibrations,
-        })
-        latestId = updated.id
-        latestUpdatedAt = updated.updatedAt
-      }
-
-      if (body.actionOffsets !== undefined) {
-        for (const [actionType, dirMap] of Object.entries(body.actionOffsets)) {
-          for (const [dir, offsets] of Object.entries(dirMap)) {
-            const updated = stores.characters.updateOffsets(charId, {
-              actionType,
-              direction: dir as Direction8,
-              offsets: offsets as FrameOffset[] | null,
-            })
-            latestId = updated.id
-            latestUpdatedAt = updated.updatedAt
-          }
+      if (!hasAnyPatch) {
+        const existing = gameCtx.stores.characters.get(charId)
+        if (!existing) {
+          res.status(404).json({ error: `角色 "${charId}" 不存在。` })
+          return
         }
+        res.json({ ok: true, id: existing.id, updatedAt: existing.updatedAt })
+        return
       }
 
-      res.json({ ok: true, id: latestId, updatedAt: latestUpdatedAt })
+      const updated = applyCharacterDraftPatch(
+        gameCtx.stores.characters,
+        charId,
+        gameCtx.stylePack,
+        gameCtx.capabilities,
+        {
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.tags !== undefined ? { tags: body.tags } : {}),
+          ...(body.config !== undefined ? { config: body.config } : {}),
+          ...(body.processConfig !== undefined ? { processConfig: body.processConfig } : {}),
+          ...(body.chromaHex !== undefined ? { chromaHex: body.chromaHex } : {}),
+          ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
+          ...(body.actionFps !== undefined ? { actionFps: body.actionFps } : {}),
+          ...(body.bible !== undefined ? { bible: body.bible } : {}),
+          ...(body.calibrations !== undefined ? { calibrations: body.calibrations } : {}),
+          ...(body.actionOffsets !== undefined
+            ? {
+                actionOffsets: body.actionOffsets as Record<
+                  string,
+                  Record<string, FrameOffset[] | null>
+                >,
+              }
+            : {}),
+        }
+      )
+
+      res.json({ ok: true, id: updated.id, updatedAt: updated.updatedAt })
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+      const safeMsg = redactSensitiveText(err instanceof Error ? err.message : String(err))
+      if (err instanceof TRPCError) {
+        const status =
+          err.code === 'BAD_REQUEST' ? 400 : err.code === 'NOT_FOUND' ? 404 : 500
+        if (status >= 500) {
+          console.error(
+            `[PixelForge HTTP] !! POST /api/characters/${charId}/flush-draft failed (${status}): ${safeMsg}`
+          )
+        }
+        res.status(status).json({ error: safeMsg })
+        return
+      }
+      console.error(
+        `[PixelForge HTTP] !! POST /api/characters/${charId}/flush-draft failed (500): ${safeMsg}`
+      )
+      res.status(500).json({ error: safeMsg })
     }
   })
 

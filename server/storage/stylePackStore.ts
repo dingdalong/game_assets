@@ -53,6 +53,7 @@ import {
   assertInsideDir,
   atomicWriteJson,
   decodeDataUrl,
+  hasUnsafeRawId,
   sanitizeId,
 } from './fsUtils.js'
 import { createVersionStore, type VersionStore } from './versionStore.js'
@@ -216,19 +217,6 @@ export interface AddStyleReferenceParams {
 
 export function sanitizeStylePackId(raw: string): string {
   return sanitizeId(raw, 'style', 48)
-}
-
-function hasUnsafeRawId(raw: string): boolean {
-  const trimmed = String(raw || '').trim()
-  return (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  )
 }
 
 function inferImageExtension(mimeType?: string, explicitExt?: string): string {

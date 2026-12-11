@@ -896,7 +896,7 @@ export async function generateUiAsset(params: {
     outputMode: 'png_rgba',
     aspectRatio,
     suggestedSliceMargins,
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
     interactionId: getInteractionId(interaction),
   }
 }

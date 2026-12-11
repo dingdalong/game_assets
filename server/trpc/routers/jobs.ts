@@ -1,9 +1,6 @@
-import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import type { JobScope } from '../../../shared/jobs.js'
 import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
-import { sanitizeId } from '../../storage/fsUtils.js'
-import { loadGameProject } from '../../storage/gameProjectStore.js'
+import { resolveTrpcJobScope } from '../gameContext.js'
 import { mapRouterError as mapJobEngineError } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
 
@@ -24,40 +21,10 @@ export interface JobsRouterOptions {
   verifyGameExists?: (gameId: string) => boolean
 }
 
-function resolveValidatedScope(
-  scope: z.infer<typeof jobScopeSchema>,
-  options: JobsRouterOptions
-): JobScope {
-  if (scope.kind === 'styles') {
-    return { kind: 'styles' }
-  }
-  const rawId = scope.gameId
-  if (
-    rawId.includes('..') ||
-    rawId.includes('/') ||
-    rawId.includes('\\') ||
-    rawId.includes('\0')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message: '非法的游戏项目 ID。',
-    })
-  }
-  const safeId = sanitizeId(rawId, 'game', 48)
-  const exists = options.verifyGameExists
-    ? options.verifyGameExists(safeId)
-    : Boolean(loadGameProject(safeId))
-  if (!exists) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `游戏项目 "${safeId}" 不存在。`,
-    })
-  }
-  return { kind: 'game', gameId: safeId }
-}
-
 export function createJobsRouter(options: JobsRouterOptions = {}) {
   const engine = options.engine ?? jobEngine
+  const resolveScope = (scope: z.infer<typeof jobScopeSchema>) =>
+    resolveTrpcJobScope(scope, options)
 
   return router({
     list: publicProcedure
@@ -69,10 +36,11 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
         })
       )
       .query(({ input }) => {
-        const scope = resolveValidatedScope(input.scope, options)
+        const scope = resolveScope(input.scope)
         return engine.list(scope, {
           includeHidden: input.includeHidden,
-          limit: input.limit,
+          limit: input.limit ?? 100,
+          wire: true,
         })
       }),
 
@@ -84,7 +52,7 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
         })
       )
       .mutation(({ input }) => {
-        const scope = resolveValidatedScope(input.scope, options)
+        const scope = resolveScope(input.scope)
         try {
           return engine.cancel(scope, input.jobId)
         } catch (err) {
@@ -100,7 +68,7 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
         })
       )
       .mutation(async ({ input }) => {
-        const scope = resolveValidatedScope(input.scope, options)
+        const scope = resolveScope(input.scope)
         try {
           return await engine.retry(scope, input.jobId)
         } catch (err) {
@@ -117,7 +85,7 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
         })
       )
       .mutation(({ input }) => {
-        const scope = resolveValidatedScope(input.scope, options)
+        const scope = resolveScope(input.scope)
         try {
           return engine.hide(scope, input.jobId, input.hidden)
         } catch (err) {
@@ -132,7 +100,7 @@ export function createJobsRouter(options: JobsRouterOptions = {}) {
         })
       )
       .query(({ input }) => {
-        const scope = resolveValidatedScope(input.scope, options)
+        const scope = resolveScope(input.scope)
         return engine.costSummary(scope)
       }),
   })

@@ -337,7 +337,6 @@ export function createGameProjectStore(
         createSubfolder: true,
       },
       lastOpenedGameId: null,
-      lastOpenedProjectId: null,
       lastOpenedStylePackId: null,
       lastOpenedSceneId: null,
       qualityTier: 'preview_1k',
@@ -352,13 +351,13 @@ export function createGameProjectStore(
           ...(parsed.defaultSyncExport || {}),
         },
         lastOpenedGameId: parsed.lastOpenedGameId ?? null,
-        lastOpenedProjectId: parsed.lastOpenedProjectId ?? null,
         lastOpenedStylePackId: parsed.lastOpenedStylePackId ?? null,
         lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
         qualityTier: parsed.qualityTier === 'production_2k' ? 'production_2k' : 'preview_1k',
         autoCalibrateOnGenerate: parsed.autoCalibrateOnGenerate !== false,
       }
-    } catch {
+    } catch (err) {
+      console.error(`[gameProjectStore] Failed to parse studio config ${studioConfigPath}:`, err)
       return defaults
     }
   }
@@ -373,10 +372,6 @@ export function createGameProjectStore(
       },
       lastOpenedGameId:
         patch.lastOpenedGameId !== undefined ? patch.lastOpenedGameId : current.lastOpenedGameId,
-      lastOpenedProjectId:
-        patch.lastOpenedProjectId !== undefined
-          ? patch.lastOpenedProjectId
-          : current.lastOpenedProjectId,
       lastOpenedStylePackId:
         patch.lastOpenedStylePackId !== undefined
           ? patch.lastOpenedStylePackId

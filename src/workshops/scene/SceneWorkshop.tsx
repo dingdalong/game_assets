@@ -33,6 +33,7 @@ import {
 import { usePrefsStore } from '@/app/prefsStore'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -83,8 +84,8 @@ function buildSceneUpdatePayload(gameId: string, snapshot: SceneDraftSnapshot) {
     aspectRatio: snapshot.aspectRatio,
     sceneHeightHeroes: snapshot.sceneHeightHeroes,
     tileSpanUnits: snapshot.tileSpanUnits,
-    masterPrompt: snapshot.masterPrompt,
-    tilePrompt: snapshot.tilePrompt,
+    masterPrompt: snapshot.masterPrompt.slice(0, 2000),
+    tilePrompt: snapshot.tilePrompt.slice(0, 2000),
     ...(snapshot.relightMood !== undefined ? { relightMood: snapshot.relightMood } : {}),
     ...(snapshot.relightSettings !== undefined
       ? { relightSettings: snapshot.relightSettings }
@@ -462,19 +463,23 @@ export function SceneWorkshop() {
   useEffect(() => {
     const flushOnPageHide = () => {
       if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
-      const payload = buildSceneUpdatePayload(gameId, draftRef.current)
-      clearSaveTimer()
-      isDirtyRef.current = false
-      try {
-        void fetch('/api/trpc/scene.update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        })
-      } catch {
-        // Best-effort flush during page unload
+      const snap = draftRef.current
+      const payload = buildSceneUpdatePayload(gameId, snap)
+      const fallbackPayload = {
+        gameId,
+        id: snap.id,
+        name: payload.name,
+        aspectRatio: payload.aspectRatio,
+        sceneHeightHeroes: payload.sceneHeightHeroes,
+        tileSpanUnits: payload.tileSpanUnits,
+        masterPrompt: payload.masterPrompt,
+        tilePrompt: payload.tilePrompt,
       }
+      clearSaveTimer()
+      sendKeepaliveJson('/api/trpc/scene.update', payload, {
+        fallbackPayload,
+        label: `scene.update(${snap.id})`,
+      })
     }
 
     window.addEventListener('pagehide', flushOnPageHide)
@@ -484,7 +489,9 @@ export function SceneWorkshop() {
       if (isDirtyRef.current && draftRef.current?.id && gameId) {
         const snap = draftRef.current
         isDirtyRef.current = false
-        void trpcClient.scene.update.mutate(buildSceneUpdatePayload(gameId, snap)).catch(() => {})
+        void trpcClient.scene.update.mutate(buildSceneUpdatePayload(gameId, snap)).catch((err) => {
+          console.warn('[SceneWorkshop] Failed to flush scene draft on unmount:', err)
+        })
       }
     }
   }, [clearSaveTimer, gameId])

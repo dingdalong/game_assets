@@ -1,38 +1,17 @@
-import { initTRPC, TRPCError } from '@trpc/server'
+import { initTRPC } from '@trpc/server'
 import type { CreateExpressContextOptions } from '@trpc/server/adapters/express'
 import type { Request, Response } from 'express'
 import { ZodError, z } from 'zod'
 import { redactSensitiveText } from '../config.js'
 import { formatGeminiError } from '../services/geminiClient.js'
-import type { StylePackGenerationContext } from '../services/spriteGenerator.js'
-import { sanitizeId } from '../storage/fsUtils.js'
-import {
-  findGamesReferencingStylePack,
-  getGameScopedStores,
-  loadGameProject,
-  type GameScopedStores,
-} from '../storage/gameProjectStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
-import {
-  normalizeStyleCapabilities,
-  type GameProject,
-  type StyleCapabilities,
-  type StylePack,
-} from '../../shared/types.js'
+import { resolveGameContext, type ResolvedGameContext } from './gameContext.js'
 
 export interface TrpcContext {
   req?: Request
   res?: Response
 }
 
-export interface GameTrpcContext extends TrpcContext {
-  gameId: string
-  game: GameProject
-  stylePack: StylePack
-  capabilities: StyleCapabilities
-  styleContext: StylePackGenerationContext
-  stores: GameScopedStores
-}
+export interface GameTrpcContext extends TrpcContext, ResolvedGameContext {}
 
 export function createTrpcContext(opts?: CreateExpressContextOptions): TrpcContext {
   return {
@@ -173,44 +152,10 @@ const gameIdInputSchema = z.object({
 export const gameProcedure = publicProcedure
   .input(gameIdInputSchema)
   .use(async ({ ctx, input, next }) => {
-    const rawId = input.gameId
-    if (rawId.includes('..') || rawId.includes('/') || rawId.includes('\\') || rawId.includes('\0')) {
-      throw new TRPCError({
-        code: 'BAD_REQUEST',
-        message: '非法的游戏项目 ID。',
-      })
-    }
-    const safeId = sanitizeId(rawId, 'game', 48)
-    const game = loadGameProject(safeId)
-    if (!game) {
-      throw new TRPCError({
-        code: 'NOT_FOUND',
-        message: `游戏项目 "${safeId}" 不存在。`,
-      })
-    }
-    const stylePack = loadStylePack(game.stylePackId, findGamesReferencingStylePack)
-    if (!stylePack) {
-      throw new TRPCError({
-        code: 'INTERNAL_SERVER_ERROR',
-        message: `游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失，请检查风格库。`,
-      })
-    }
-    const capabilities = normalizeStyleCapabilities(
-      stylePack.fusion.artRoute,
-      stylePack.capabilities,
-      stylePack.techSpecs.defaultSpriteSize
-    )
-    const anchorDataUrl = readStyleAnchorDataUrl(stylePack.id, 'neutral_char')
-
+    const resolved = resolveGameContext(input.gameId)
     const nextCtx: GameTrpcContext = {
       ...ctx,
-      gameId: game.id,
-      game,
-      stylePack,
-      capabilities,
-      styleContext: { pack: stylePack, anchorDataUrl },
-      stores: getGameScopedStores(game.id),
+      ...resolved,
     }
-
     return next({ ctx: nextCtx })
   })

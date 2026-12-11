@@ -3,6 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { Direction8 } from '@shared/types'
 import type { CharacterView } from '@shared/character'
 import { trpc, trpcClient } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { pixelBufferToPngBlob } from '@/lib/exporters'
 import {
@@ -66,13 +67,93 @@ const DEFAULT_DRAFT_FLUSH_DEPS: DraftFlushDeps = {
   encodePng: pixelBufferToPngBlob,
 }
 
+function buildSparseCalibrationsDiff(
+  next: NonNullable<CharacterDraftPatch['calibrations']>,
+  base: CharacterDraftSnapshot['calibrations'] | undefined
+): Partial<NonNullable<CharacterDraftPatch['calibrations']>> | undefined {
+  const diff: Partial<NonNullable<CharacterDraftPatch['calibrations']>> = {}
+  let hasDiff = false
+
+  if ('master' in next && !stableEqual(next.master, base?.master)) {
+    diff.master = next.master
+    hasDiff = true
+  }
+
+  if (next.anchors) {
+    const anchorDiff: NonNullable<CharacterDraftPatch['calibrations']>['anchors'] = {}
+    const baseAnchors = base?.anchors ?? {}
+    for (const key of new Set([...Object.keys(baseAnchors), ...Object.keys(next.anchors)])) {
+      const dir = key as Direction8
+      if (!stableEqual(baseAnchors[dir], next.anchors[dir])) {
+        anchorDiff[dir] = next.anchors[dir]
+        hasDiff = true
+      }
+    }
+    if (Object.keys(anchorDiff).length > 0) {
+      diff.anchors = anchorDiff
+    }
+  }
+
+  if (next.actions) {
+    const actionsDiff: NonNullable<CharacterDraftPatch['calibrations']>['actions'] = {}
+    const baseActions = base?.actions ?? {}
+    for (const act of new Set([...Object.keys(baseActions), ...Object.keys(next.actions)])) {
+      const prevDirs = baseActions[act] ?? {}
+      const nextDirs = next.actions[act] ?? {}
+      const dirDiff: Partial<
+        Record<Direction8, NonNullable<(typeof nextDirs)[Direction8]> | undefined>
+      > = {}
+      for (const d of new Set([...Object.keys(prevDirs), ...Object.keys(nextDirs)])) {
+        const dir = d as Direction8
+        if (!stableEqual(prevDirs[dir], nextDirs[dir])) {
+          dirDiff[dir] = nextDirs[dir]
+          hasDiff = true
+        }
+      }
+      if (Object.keys(dirDiff).length > 0) {
+        actionsDiff[act] = dirDiff
+      }
+    }
+    if (Object.keys(actionsDiff).length > 0) {
+      diff.actions = actionsDiff
+    }
+  }
+
+  return hasDiff ? diff : undefined
+}
+
+function buildSparseActionOffsetsDiff(
+  next: NonNullable<CharacterDraftPatch['actionOffsets']>,
+  base: CharacterDraftSnapshot['actionOffsets'] | undefined
+): Record<string, Record<string, unknown>> | undefined {
+  const diff: Record<string, Record<string, unknown>> = {}
+  const baseOffsets = base ?? {}
+  for (const act of new Set([...Object.keys(baseOffsets), ...Object.keys(next)])) {
+    const prevDirs = baseOffsets[act] ?? {}
+    const nextDirs = next[act] ?? {}
+    const dirDiff: Record<string, unknown> = {}
+    for (const d of new Set([...Object.keys(prevDirs), ...Object.keys(nextDirs)])) {
+      const dir = d as Direction8
+      if (!stableEqual(prevDirs[dir], nextDirs[dir])) {
+        dirDiff[dir] = nextDirs[dir] ?? null
+      }
+    }
+    if (Object.keys(dirDiff).length > 0) {
+      diff[act] = dirDiff
+    }
+  }
+  return Object.keys(diff).length > 0 ? diff : undefined
+}
+
 /**
- * Build the JSON payload sent via `fetch('/api/characters/:id/flush-draft', { keepalive: true })`
- * during `pagehide`, covering config, processConfig, bible, calibrations, and actionOffsets.
+ * Build the sparse JSON payload sent via `fetch('/api/characters/:id/flush-draft', { keepalive: true })`
+ * during `pagehide`, covering only changed fields (including sparse diffs of `calibrations` and
+ * `actionOffsets`) to stay well under the browser 64 KiB keepalive cap.
  */
 export function buildDraftKeepalivePayload(
   gameId: string,
-  patch: CharacterDraftPatch | null
+  patch: CharacterDraftPatch | null,
+  baseline?: CharacterDraftSnapshot | null
 ): Record<string, unknown> | null {
   if (!patch) return null
   const keepalivePayload: Record<string, unknown> = { gameId }
@@ -102,14 +183,53 @@ export function buildDraftKeepalivePayload(
     hasFields = true
   }
   if (patch.calibrations !== undefined) {
-    keepalivePayload.calibrations = patch.calibrations
-    hasFields = true
+    const sparseCal = baseline
+      ? buildSparseCalibrationsDiff(patch.calibrations, baseline.calibrations)
+      : patch.calibrations
+    if (sparseCal) {
+      keepalivePayload.calibrations = sparseCal
+      hasFields = true
+    }
   }
   if (patch.actionOffsets !== undefined) {
-    keepalivePayload.actionOffsets = patch.actionOffsets
-    hasFields = true
+    const sparseOffsets = baseline
+      ? buildSparseActionOffsetsDiff(patch.actionOffsets, baseline.actionOffsets)
+      : patch.actionOffsets
+    if (sparseOffsets) {
+      keepalivePayload.actionOffsets = sparseOffsets
+      hasFields = true
+    }
   }
   return hasFields ? keepalivePayload : null
+}
+
+function buildSlimDraftKeepaliveFallback(
+  gameId: string,
+  patch: CharacterDraftPatch
+): Record<string, unknown> | undefined {
+  const slim: Record<string, unknown> = { gameId }
+  let hasFields = false
+  if (patch.name !== undefined && patch.name.trim()) {
+    slim.name = patch.name.trim()
+    hasFields = true
+  }
+  if (patch.config !== undefined) {
+    slim.config = patch.config
+    hasFields = true
+  }
+  if (patch.processConfig !== undefined) {
+    slim.processConfig = patch.processConfig
+    hasFields = true
+  }
+  if (patch.pinnedActions !== undefined) {
+    slim.pinnedActions = patch.pinnedActions
+    hasFields = true
+  }
+  if (patch.actionFps !== undefined) {
+    slim.actionFps = patch.actionFps
+    hasFields = true
+  }
+  return hasFields ? slim : undefined
 }
 
 /**
@@ -401,35 +521,45 @@ export function useDraftAutosave(
     }
   }, [gameId, characterId, demoMode, flushNow])
 
-  // Synchronous keepalive flush on browser `pagehide`
+  // Synchronous keepalive flush on browser `pagehide` (with 60KB cap & slim fallback),
+  // plus gentle `beforeunload` warning when binary pixel frame overrides have not flushed yet.
   useEffect(() => {
     if (demoMode || !gameId || !characterId) return
     const onPageHide = () => {
       const state = useCharacterEditorStore.getState()
       if (state.characterId !== characterId) return
-      const keepalivePayload = buildDraftKeepalivePayload(gameId, selectDraftPatch(state))
-      if (!keepalivePayload) return
+      const patch = selectDraftPatch(state)
+      const keepalivePayload = buildDraftKeepalivePayload(gameId, patch, state.committed)
+      if (!keepalivePayload || !patch) return
 
-      try {
-        void fetch(
-          `/api/characters/${encodeURIComponent(characterId)}/flush-draft?gameId=${encodeURIComponent(gameId)}`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-game-id': gameId,
-            },
-            body: JSON.stringify(keepalivePayload),
-            keepalive: true,
-          }
-        )
-      } catch {
-        // Best effort during unload
+      sendKeepaliveJson(
+        `/api/characters/${encodeURIComponent(characterId)}/flush-draft?gameId=${encodeURIComponent(gameId)}`,
+        keepalivePayload,
+        {
+          headers: { 'x-game-id': gameId },
+          fallbackPayload: buildSlimDraftKeepaliveFallback(gameId, patch),
+          label: `character.flushDraft(${characterId})`,
+        }
+      )
+    }
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const state = useCharacterEditorStore.getState()
+      if (
+        state.characterId === characterId &&
+        Object.keys(state.pendingFrameOverrides).length > 0
+      ) {
+        e.preventDefault()
+        e.returnValue = ''
       }
     }
 
     window.addEventListener('pagehide', onPageHide)
-    return () => window.removeEventListener('pagehide', onPageHide)
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('beforeunload', onBeforeUnload)
+    }
   }, [gameId, characterId, demoMode])
 
   return {

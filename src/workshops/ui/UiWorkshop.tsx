@@ -34,6 +34,7 @@ import {
 import { usePrefsStore } from '@/app/prefsStore'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -96,9 +97,9 @@ function buildUiUpdatePayload(gameId: string, snapshot: UiDraftSnapshot) {
     category: snapshot.category,
     outputMode: snapshot.outputMode,
     aspectRatio: snapshot.aspectRatio,
-    prompt: snapshot.prompt,
-    paletteNote: snapshot.paletteNote ?? '',
-    suiteRefAssetId: snapshot.suiteRefAssetId ?? null,
+    prompt: snapshot.prompt.slice(0, 2000),
+    paletteNote: (snapshot.paletteNote ?? '').slice(0, 500),
+    suiteRefAssetId: snapshot.suiteRefAssetId || null,
     sliceMargins: snapshot.sliceMargins,
   }
 }
@@ -267,6 +268,23 @@ export function UiWorkshop() {
   const [stretchH, setStretchH] = useState(168)
 
   const [referenceUpload, setReferenceUpload] = useState<UploadedRefPreview | null>(null)
+  const prevUiRefPreviewUrlRef = useRef<string | null>(null)
+  useEffect(() => {
+    const nextUrl = referenceUpload?.previewUrl ?? null
+    const prevUrl = prevUiRefPreviewUrlRef.current
+    if (prevUrl && prevUrl !== nextUrl && prevUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(prevUrl)
+    }
+    prevUiRefPreviewUrlRef.current = nextUrl
+  }, [referenceUpload?.previewUrl])
+  useEffect(() => {
+    return () => {
+      if (prevUiRefPreviewUrlRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(prevUiRefPreviewUrlRef.current)
+        prevUiRefPreviewUrlRef.current = null
+      }
+    }
+  }, [])
   const [uploadingRef, setUploadingRef] = useState(false)
   const [uploadingAsset, setUploadingAsset] = useState(false)
   const [submittingJob, setSubmittingJob] = useState(false)
@@ -503,17 +521,9 @@ export function UiWorkshop() {
       if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
       const payload = buildUiUpdatePayload(gameId, draftRef.current)
       clearSaveTimer()
-      isDirtyRef.current = false
-      try {
-        void fetch('/api/trpc/ui.update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        })
-      } catch {
-        // Best-effort flush during page unload
-      }
+      sendKeepaliveJson('/api/trpc/ui.update', payload, {
+        label: `ui.update(${draftRef.current.id})`,
+      })
     }
     window.addEventListener('pagehide', flushOnPageHide)
     return () => {
@@ -522,7 +532,9 @@ export function UiWorkshop() {
       if (isDirtyRef.current && draftRef.current?.id && gameId) {
         const snap = draftRef.current
         isDirtyRef.current = false
-        void trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap)).catch(() => {})
+        void trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap)).catch((err) => {
+          console.warn('[UiWorkshop] Failed to flush UI draft on unmount:', err)
+        })
       }
     }
   }, [clearSaveTimer, gameId])

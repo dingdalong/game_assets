@@ -89,7 +89,6 @@ describe('StyleCapabilities normalization & safe processConfig clamping', () => 
       chromaHex: 'auto',
       chromaTolerance: 72,
       despillStrength: 65,
-      matchAnchorColor: false,
       matchAnchorColorDirs: { N: true, NW: true },
       quantizeToGrid: true,
       targetSize: 512,

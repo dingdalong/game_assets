@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { DEFAULT_COLOR_GRADE_CONFIG, type ColorGradeConfig } from '@shared/types'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 
 export type GradeSaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
 
@@ -80,16 +81,14 @@ export function sendColorGradeKeepalive(
   snapshot: ColorGradeConfig,
   fetchFn: typeof fetch = fetch
 ): void {
-  try {
-    void fetchFn('/api/trpc/bundle.updateColorGrade', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gameId: targetGameId, colorGrade: snapshot }),
-      keepalive: true,
-    })
-  } catch {
-    // Best-effort flush during page unload
-  }
+  sendKeepaliveJson(
+    '/api/trpc/bundle.updateColorGrade',
+    { gameId: targetGameId, colorGrade: snapshot },
+    {
+      label: `bundle.updateColorGrade(${targetGameId})`,
+      fetchFn,
+    }
+  )
 }
 
 /**
@@ -179,7 +178,6 @@ export function useColorGradeAutosave({
       const targetGameId = latestGameIdRef.current
       if (!dirtyRef.current || !targetGameId || disabledRef.current) return
       const snapshot = latestDraftRef.current
-      dirtyRef.current = false
       clearTimer()
       sendColorGradeKeepalive(targetGameId, snapshot)
     }

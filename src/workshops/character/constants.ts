@@ -29,7 +29,6 @@ export const DEFAULT_CHARACTER_PROCESS_CONFIG: PixelProcessConfig = {
   chromaHex: 'auto',
   chromaTolerance: 72,
   despillStrength: 65,
-  matchAnchorColor: false,
   matchAnchorColorDirs: {},
   quantizeToGrid: true,
   targetSize: 96,

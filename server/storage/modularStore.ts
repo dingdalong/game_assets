@@ -38,8 +38,10 @@ import {
 } from '../../shared/types.js'
 import {
   assertInsideDir,
+  assertSafeResourceId,
   atomicWriteJson,
   decodeDataUrl,
+  deduplicateLineage,
   sanitizeId,
 } from './fsUtils.js'
 import { createVersionStore, type VersionStore } from './versionStore.js'
@@ -294,27 +296,6 @@ function subKindToPrefix(subKind: ModularAssetSubKind): 'body' | 'part' | 'compo
   return subKind
 }
 
-function deduplicateLineage(entries: readonly AssetLineageEntry[]): AssetLineageEntry[] {
-  const seen = new Set<string>()
-  const out: AssetLineageEntry[] = []
-  for (const entry of entries) {
-    if (!entry?.ref?.kind || !entry?.ref?.id) continue
-    const key = `${entry.ref.kind}:${entry.ref.id}:${entry.ref.slot ?? ''}:${entry.relation}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({
-      ref: {
-        kind: entry.ref.kind,
-        id: entry.ref.id,
-        ...(entry.ref.slot ? { slot: entry.ref.slot } : {}),
-      },
-      relation: entry.relation,
-      ...(entry.label ? { label: entry.label } : {}),
-    })
-  }
-  return out
-}
-
 function buildPartLineage(
   extractedFromProjectId: string | null | undefined,
   extractedFromCharacterName?: string,
@@ -369,17 +350,7 @@ function buildCompositeLineage(
 }
 
 function assertSafeAssetId(rawId: string): string {
-  const trimmed = String(rawId || '').trim()
-  if (
-    !trimmed ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
-    throw new Error('非法模块化资产路径')
-  }
-  return trimmed
+  return assertSafeResourceId(rawId, '模块化资产路径')
 }
 
 export interface ModularStoreOptions {
@@ -520,7 +491,8 @@ export function createModularStore(
         createdAt: String(parsed.createdAt || now),
         updatedAt: String(parsed.updatedAt || now),
       }
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to parse body manifest ${metaPath}:`, err)
       return null
     }
   }
@@ -590,7 +562,8 @@ export function createModularStore(
         createdAt: String(parsed.createdAt || now),
         updatedAt: String(parsed.updatedAt || now),
       }
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to parse part manifest ${metaPath}:`, err)
       return null
     }
   }
@@ -655,7 +628,8 @@ export function createModularStore(
         createdAt: String(parsed.createdAt || now),
         updatedAt: String(parsed.updatedAt || now),
       }
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to parse composite manifest ${metaPath}:`, err)
       return null
     }
   }
@@ -908,7 +882,8 @@ export function createModularStore(
       if (!fs.existsSync(dir)) return false
       fs.rmSync(dir, { recursive: true, force: true })
       return true
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to delete body "${id}":`, err)
       return false
     }
   }
@@ -1118,7 +1093,8 @@ export function createModularStore(
       if (!fs.existsSync(dir)) return false
       fs.rmSync(dir, { recursive: true, force: true })
       return true
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to delete equipment part "${id}":`, err)
       return false
     }
   }
@@ -1356,7 +1332,8 @@ export function createModularStore(
       if (!fs.existsSync(dir)) return false
       fs.rmSync(dir, { recursive: true, force: true })
       return true
-    } catch {
+    } catch (err) {
+      console.error(`[modularStore] Failed to delete composite "${id}":`, err)
       return false
     }
   }

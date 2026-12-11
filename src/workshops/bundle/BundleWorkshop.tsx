@@ -27,6 +27,7 @@ import {
 } from '@shared/types'
 import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { sendKeepaliveJson } from '@/app/keepaliveClient'
 import {
   buildFullGameBundleFiles,
   exportFullGameBundleZipBlob,
@@ -351,17 +352,11 @@ export function BundleWorkshop() {
       }
       const targetId = latestGameIdRef.current
       const rig = latestPaperDollRef.current
-      paperDollDirtyRef.current = false
-      try {
-        void fetch('/api/trpc/bundle.updatePaperDollRig', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ gameId: targetId, paperDollRig: rig }),
-          keepalive: true,
-        })
-      } catch {
-        // Best-effort flush during page unload
-      }
+      sendKeepaliveJson(
+        '/api/trpc/bundle.updatePaperDollRig',
+        { gameId: targetId, paperDollRig: rig },
+        { label: `bundle.updatePaperDollRig(${targetId})` }
+      )
     }
     window.addEventListener('pagehide', flushPaperDollOnPageHide)
     return () => {
@@ -377,7 +372,9 @@ export function BundleWorkshop() {
             gameId: latestGameIdRef.current,
             paperDollRig: latestPaperDollRef.current,
           })
-          .catch(() => {})
+          .catch((err) => {
+            console.warn('[BundleWorkshop] Failed to flush paperDollRig on unmount:', err)
+          })
       }
     }
   }, [])
@@ -412,7 +409,12 @@ export function BundleWorkshop() {
         paperDollDirtyRef.current = false
         void trpcClient.bundle.updatePaperDollRig
           .mutate({ gameId: targetId, paperDollRig: next })
-          .catch(() => {})
+          .catch((err) => {
+            if (latestGameIdRef.current === targetId) {
+              paperDollDirtyRef.current = true
+            }
+            toast.error('保存纸娃娃配置失败', { description: formatErrorMessage(err) })
+          })
       }, 420)
     },
     [gameId, demoMode]

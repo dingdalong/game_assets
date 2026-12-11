@@ -33,7 +33,12 @@ import {
 } from '../../shared/types.js'
 import { inspectPngFileMetrics, inspectPngMetrics } from '../services/bundleDirector.js'
 import { createCharacterStore, type CharacterStore } from '../storage/characterStore.js'
-import { assertInsideDir, atomicWriteJson, sanitizeId } from '../storage/fsUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteJson,
+  hasUnsafeRawId,
+  sanitizeId,
+} from '../storage/fsUtils.js'
 import { findGamesReferencingStylePack } from '../storage/gameProjectStore.js'
 import {
   createModularStore,
@@ -231,19 +236,6 @@ export interface BundleExportMeta {
 }
 
 const registry = new Map<AssetKind, AssetRegistryEntry>()
-
-function hasUnsafeRawId(raw: string): boolean {
-  const trimmed = String(raw || '').trim()
-  return (
-    !trimmed ||
-    trimmed.startsWith('.') ||
-    trimmed.startsWith('_') ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  )
-}
 
 function resolveGameDirForContext(ctx: AssetScopeContext): {
   safeGameId: string
@@ -829,7 +821,8 @@ export function readBundleExportMeta(ctx: AssetScopeContext): BundleExportMeta |
       }
     }
     return null
-  } catch {
+  } catch (err) {
+    console.error('[registry] Failed to read bundle export meta:', err)
     return null
   }
 }

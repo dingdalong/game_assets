@@ -45,7 +45,6 @@ import {
 } from '../config.js'
 import {
   callGemini,
-  createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
@@ -294,7 +293,6 @@ ${fusionNote?.trim() ? `5. User Fusion / Emphasis Note: """${fusionNote.trim()}"
       store: false,
     },
     {
-      client: createGeminiClient(),
       lane: 'text',
       label: 'style:extract',
       callLabel: callLabel ?? 'style-extract',
@@ -471,7 +469,6 @@ Return the updated Style Bible JSON.`
       store: false,
     },
     {
-      client: createGeminiClient(),
       lane: 'text',
       label: 'style:refine',
       callLabel: callLabel ?? 'style-refine',
@@ -595,7 +592,6 @@ ${framingNote}`
       response_format: responseFormat,
     },
     {
-      client: createGeminiClient(),
       lane: 'image',
       label: `style:benchmark:${slot}`,
       callLabel: callLabel ?? 'benchmark-image',
@@ -611,7 +607,7 @@ ${framingNote}`
   return {
     interactionId: (interaction as { id?: string })?.id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    costUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    costUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -686,7 +682,6 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
       store: false,
     },
     {
-      client: createGeminiClient(),
       lane: 'text',
       label: 'style:audit',
       callLabel: callLabel ?? 'style-audit',

@@ -18,7 +18,7 @@ import {
 } from '../../../shared/types.js'
 import { createAssetRouter } from '../../assets/assetRoutes.js'
 import { findDownstreamLineage, getAssetRegistryEntry } from '../../assets/registry.js'
-import { estimateImageCostUsd, estimateTextCostUsd, IMAGE_MODEL } from '../../config.js'
+import { estimateImageCostUsd, estimateTextCostUsd } from '../../config.js'
 import { getUploadsDirForScope } from '../../routes/uploadRoutes.js'
 import { createCharacterStore } from '../../storage/characterStore.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
@@ -503,12 +503,12 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
     const generateBaseBodyMock = vi.fn(async () => ({
       imageDataUrl: h.transparentDataUrl,
       interactionId: 'int_body_1',
-      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+      estimatedCostUsd: estimateImageCostUsd('1K'),
     }))
     const generateEquipmentPartMock = vi.fn(async () => ({
       imageDataUrl: h.greenDataUrl,
       interactionId: 'int_part_1',
-      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+      estimatedCostUsd: estimateImageCostUsd('1K'),
     }))
 
     const kinds = registerModularJobKinds(engine, {
@@ -533,7 +533,7 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
     expect(bodyFinal.state).toBe('succeeded')
     expect(bodyFinal.locks).toHaveLength(1)
     expect(bodyFinal.locks[0]).toMatch(/^modular:body:/)
-    expect(bodyFinal.costUsd).toBeCloseTo(estimateImageCostUsd(IMAGE_MODEL, '1K'), 4)
+    expect(bodyFinal.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
     expect(generateBaseBodyMock).toHaveBeenCalledWith(
       expect.objectContaining({
         bodyType: 'female_standard',
@@ -603,7 +603,7 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
       return {
         imageDataUrl: params.slot === 'outfit' ? h.transparentDataUrl : h.greenDataUrl,
         interactionId: `int_ext_${params.slot}`,
-        estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+        estimatedCostUsd: estimateImageCostUsd('1K'),
       }
     })
 
@@ -707,7 +707,7 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
         })),
         baseImageUrlForPrompt: params.bodyDataUrl,
         effectiveMode: params.mode,
-        estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+        estimatedCostUsd: estimateImageCostUsd('1K'),
       })
     )
     const buildBibleMock = vi.fn(async () => builtBible)

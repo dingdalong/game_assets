@@ -6,9 +6,9 @@
  * - Two-stage Mutually-Exclusive Registered Layer Decomposition (`v1beta`):
  *   1. Gemini 4 Vision inspects the master scene and outputs a mutually-exclusive physical depth plan
  *      (whole objects stay intact, distant backdrop decouples from walkable ground, every object belongs to ONE layer).
- *   2. Nano Banana 3 extracts each layer independently via `runGeminiBatch` (strict max 3 concurrent,
- *      explicit `background: 'opaque'` for Layer 0 and `background: 'transparent'` for Layers 1..N,
- *      fail-fast 429/503 circuit breaker preserving already-paid layers).
+ *   2. Nano Banana 3 extracts each layer independently via `runGeminiBatch` (backed by process-wide
+ *      `geminiScheduler` image lane cap <= 3 and 60s per-lane 429/503 circuit breaker preserving
+ *      already-paid layers; explicit `background: 'opaque'` for Layer 0 and `'transparent'` for Layers 1..N).
  *   3. Pure Node (`pngjs`) pixel overlap, alpha hygiene & 0-offset recomposite verification enforces objective QA.
  * - Supports targeted single-layer regeneration (`单层重拆/补抽`) and standalone transparent prop extraction.
  */
@@ -36,6 +36,7 @@ import {
   estimateTextCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
+  redactSensitiveText,
 } from '../config.js'
 import { isAbortError } from '../jobs/jobContext.js'
 import { safeParseJsonObject } from './characterDirector.js'
@@ -663,7 +664,7 @@ export async function generateScenePartSegMap(params: {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     pngBuffer,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, '1K'),
+    estimatedCostUsd: estimateImageCostUsd('1K'),
   }
 }
 
@@ -857,7 +858,7 @@ export async function generateMasterScene(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -977,15 +978,18 @@ Output a 100% OPAQUE edge-to-edge ${params.aspectRatio} PNG with ZERO characters
       if (patched.applied) {
         finalDataUrl = toDataUrl(patched.compositedPngBuffer.toString('base64'), 'image/png')
       }
-    } catch {
-      // Non-fatal: fall back to raw model output if PNG diff patch cannot parse
+    } catch (err) {
+      console.warn(
+        '[sceneDirector] Localized edit patch composite failed, falling back to raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
   return {
     imageDataUrl: finalDataUrl,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -1056,7 +1060,7 @@ export async function generateSeamlessGroundTile(params: {
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -1196,7 +1200,11 @@ export async function extractSingleSceneLayer(params: {
   let transparentRatio = 0
   try {
     transparentRatio = measurePngAlphaStats(decodePngBuffer(pngBuffer)).transparentRatio
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[sceneDirector] Alpha stats inspection failed, defaulting transparentRatio to 0:',
+      redactSensitiveText(err instanceof Error ? err.message : String(err))
+    )
     transparentRatio = 0
   }
 
@@ -1209,7 +1217,7 @@ export async function extractSingleSceneLayer(params: {
     pngBuffer,
     transparentRatio,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -1612,7 +1620,7 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
           propRaw.mimeType.toLowerCase().includes('png') ? 'image/png' : propRaw.mimeType
         ),
         interactionId,
-        estimatedCostUsd: Number((estimateImageCostUsd(IMAGE_MODEL, imageSize) * 1.5).toFixed(4)),
+        estimatedCostUsd: Number((estimateImageCostUsd(imageSize) * 1.5).toFixed(4)),
       }
     }
     const only = imgs[0]
@@ -1622,7 +1630,7 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
     return {
       imageDataUrl: toDataUrl(cleanPropB64, 'image/png'),
       interactionId,
-      estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+      estimatedCostUsd: estimateImageCostUsd(imageSize),
     }
   }
 
@@ -1667,7 +1675,7 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -1815,7 +1823,7 @@ ${styleNote}`
     interactionId: getInteractionId(interaction),
     estimatedCostUsd: Number(
       (
-        estimateImageCostUsd(IMAGE_MODEL, imageSize) *
+        estimateImageCostUsd(imageSize) *
         (removeFromBackdrop && cleanedSceneDataUrl ? 1.5 : 1)
       ).toFixed(4)
     ),
@@ -1929,7 +1937,7 @@ MENDING RULES (CRITICAL):
     beforeMetrics,
     afterMetrics,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }
 
@@ -2227,8 +2235,11 @@ export async function generateSceneAutoTile(params: {
           aligned = true
         }
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn(
+        '[sceneDirector] Layer/prop alignment failed, falling back to raw model output:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
     }
   }
 
@@ -2238,6 +2249,6 @@ export async function generateSceneAutoTile(params: {
     rows: params.mode === 'platform_3tile' ? 1 : 3,
     aligned,
     interactionId: getInteractionId(interaction),
-    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+    estimatedCostUsd: estimateImageCostUsd(imageSize),
   }
 }

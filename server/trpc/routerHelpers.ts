@@ -16,6 +16,26 @@ import type { SyncExportFilePayload } from '../../shared/types.js'
 import { JobLockConflictError } from '../jobs/jobEngine.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../routes/uploadRoutes.js'
 
+export type DomainErrorCode =
+  | 'BAD_REQUEST'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'FORBIDDEN'
+  | 'PRECONDITION_FAILED'
+
+/**
+ * Explicit typed domain error mapped directly to a tRPC error code without fragile keyword matching.
+ */
+export class DomainError extends Error {
+  readonly code: DomainErrorCode
+
+  constructor(code: DomainErrorCode, message: string) {
+    super(message)
+    this.name = 'DomainError'
+    this.code = code
+  }
+}
+
 export function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val)
 }
@@ -26,9 +46,13 @@ const BAD_REQUEST_ERROR_KEYWORDS = [
   '非法',
   '越界',
   '不能为空',
+  '为空',
   '不能删除',
+  '不可删除',
   '无法删除',
   '不能切换',
+  '不可更换',
+  '已锁定',
   '不能修改',
   '不能超过',
   '不能隐藏',
@@ -48,12 +72,24 @@ const BAD_REQUEST_ERROR_KEYWORDS = [
   '要求源图',
   '不支持',
   '暂不支持',
+  '暂仅支持',
+  '仅支持',
+  '格式无效',
+  '未检测到',
+  '不包含',
   '无法重试',
   '没有需要重试',
 ] as const
 
 export function mapRouterError(err: unknown): never {
   if (err instanceof TRPCError) throw err
+  if (err instanceof DomainError) {
+    throw new TRPCError({
+      code: err.code,
+      message: err.message,
+      cause: err,
+    })
+  }
   if (err instanceof StepNotReadyError) {
     throw new TRPCError({
       code: 'PRECONDITION_FAILED',

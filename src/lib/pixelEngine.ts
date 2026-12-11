@@ -236,6 +236,11 @@ interface ActionBuildCacheEntry {
 // from recomputing 64-frame chroma + Lanczos3 batches twice back-to-back on every load/slider edit!).
 const actionBuildCache: ActionBuildCacheEntry[] = []
 
+/** Clear cached 8-direction processed action frames (e.g. when switching active character). */
+export function clearActionBuildCache(): void {
+  actionBuildCache.length = 0
+}
+
 function shallowEqualProcessConfig(a: PixelProcessConfig, b: PixelProcessConfig): boolean {
   if (a === b) return true
   if (
@@ -244,7 +249,6 @@ function shallowEqualProcessConfig(a: PixelProcessConfig, b: PixelProcessConfig)
     a.chromaHex !== b.chromaHex ||
     a.chromaTolerance !== b.chromaTolerance ||
     a.despillStrength !== b.despillStrength ||
-    a.matchAnchorColor !== b.matchAnchorColor ||
     a.quantizeToGrid !== b.quantizeToGrid ||
     a.targetSize !== b.targetSize ||
     a.sampleMethod !== b.sampleMethod ||

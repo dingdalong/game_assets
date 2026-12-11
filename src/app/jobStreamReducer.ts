@@ -126,6 +126,23 @@ function applyCostDelta(
   }
 }
 
+export const MAX_CLIENT_CACHED_JOBS = 200
+
+function capVisibleJobs(jobs: JobRecord[], maxJobs = MAX_CLIENT_CACHED_JOBS): JobRecord[] {
+  if (jobs.length <= maxJobs) return jobs
+  const running: JobRecord[] = []
+  const terminal: JobRecord[] = []
+  for (const job of jobs) {
+    if (job.state === 'running') {
+      running.push(job)
+    } else {
+      terminal.push(job)
+    }
+  }
+  const terminalCap = Math.max(0, maxJobs - running.length)
+  return sortJobsDesc([...running, ...terminal.slice(0, terminalCap)])
+}
+
 function upsertVisibleJob(jobs: JobRecord[], nextJob: JobRecord): JobRecord[] {
   const idx = jobs.findIndex((j) => j.id === nextJob.id)
   if (nextJob.hidden) {
@@ -133,11 +150,11 @@ function upsertVisibleJob(jobs: JobRecord[], nextJob: JobRecord): JobRecord[] {
     return jobs.filter((j) => j.id !== nextJob.id)
   }
   if (idx === -1) {
-    return sortJobsDesc([nextJob, ...jobs])
+    return capVisibleJobs(sortJobsDesc([nextJob, ...jobs]))
   }
   const updated = [...jobs]
   updated[idx] = nextJob
-  return sortJobsDesc(updated)
+  return capVisibleJobs(sortJobsDesc(updated))
 }
 
 /**
@@ -150,7 +167,7 @@ export function reduceJobStreamEvent(
   event: JobEvent
 ): JobStreamCacheState {
   if (event.type === 'snapshot') {
-    const visibleJobs = sortJobsDesc(event.jobs.filter((job) => !job.hidden))
+    const visibleJobs = capVisibleJobs(sortJobsDesc(event.jobs.filter((job) => !job.hidden)))
     return {
       scope: event.scope,
       jobs: visibleJobs,
