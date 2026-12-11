@@ -663,7 +663,7 @@ describe('engine exporters & server template renderer', () => {
     expect(greenStripped.data[(16 * 32 + 16) * 4 + 3]).toBe(255)
   })
 
-  it('renders offline 720p skinned mannequin & OpenPose templates, builds run prompts, and exports multi-action Godot .tres', () => {
+  it('renders offline 720p skinned mannequin & OpenPose templates, builds run prompts, and exports multi-action Godot .tres', async () => {
     // 0. Shared CC0 13,743-triangle skinned mannequin mesh loads cleanly
     const sharedMesh = loadSharedMannequinMesh()
     expect(sharedMesh).not.toBeNull()
@@ -723,11 +723,11 @@ describe('engine exporters & server template renderer', () => {
     }
 
     // 2. Real ffmpeg-static 720p 3D CC0 MP4 encoding & local disk cache hit (default style is now OpenPose)
-    const first = ensureMotionTemplateMp4('run', 'E')
+    const first = await ensureMotionTemplateMp4('run', 'E')
     expect(fs.existsSync(first.mp4Path)).toBe(true)
     expect(fs.statSync(first.mp4Path).size).toBeGreaterThan(10000)
     expect(first.cacheKey).toContain('run_E_topdown_34_openpose_y0_v5_mesh')
-    const second = ensureMotionTemplateMp4('run', 'E')
+    const second = await ensureMotionTemplateMp4('run', 'E')
     expect(second.fromCache).toBe(true)
     const catalog = listMotionLibrary()
     const catalogIds = catalog.map((m) => m.id)
@@ -802,7 +802,7 @@ describe('engine exporters & server template renderer', () => {
     expect(opFrame.data[0]).toBe(0)
     expect(opFrame.data[1]).toBe(0)
     expect(opFrame.data[2]).toBe(0)
-    const opMp4 = ensureMotionTemplateMp4('jump', 'E', { style: 'openpose' })
+    const opMp4 = await ensureMotionTemplateMp4('jump', 'E', { style: 'openpose' })
     expect(fs.existsSync(opMp4.mp4Path)).toBe(true)
     expect(fs.statSync(opMp4.mp4Path).size).toBeGreaterThan(4000)
     expect(opMp4.cacheKey).toContain('jump_E_topdown_34_openpose')
@@ -1441,7 +1441,7 @@ Frame Time: 0.1
     expect(formatUsdApprox(5 * estimateVideoUnitUsd('720p', 3))).toBe('~$1.05')
   })
 
-  it('picks populated studio step/action when hydrating saved projects and normalizes hex colors', () => {
+  it('picks populated studio step/action when hydrating saved projects and normalizes hex colors', async () => {
     expect(normalizeHexColor('F2F4F8')).toBe('#F2F4F8')
     expect(normalizeHexColor(' #1e1c2a ')).toBe('#1E1C2A')
     expect(normalizeHexColor('#abc')).toBe('#ABC')
@@ -1540,7 +1540,7 @@ Frame Time: 0.1
 
     // 6. Oversized QA/reference PNG compaction keeps aspect ratio & caps longest edge <= 1024px
     const bigSheet = new PNG({ width: 2048, height: 1024 })
-    const compacted = compactReferencePngBase64(
+    const compacted = await compactReferencePngBase64(
       PNG.sync.write(bigSheet).toString('base64'),
       'image/png',
       1024,

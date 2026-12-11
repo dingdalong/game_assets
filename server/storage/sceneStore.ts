@@ -28,33 +28,19 @@ import {
   recordAssetFileSnapshot,
   restoreAssetFileSnapshot,
 } from './historyUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  resolveInsideDir,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_SCENES_DIR = path.join(process.cwd(), 'scenes')
 
 export function sanitizeSceneId(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `scene_${Date.now().toString(36)}`
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
-}
-
-function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
-  const commaIdx = dataUrlOrB64.indexOf(',')
-  const payload =
-    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
-      ? dataUrlOrB64.slice(commaIdx + 1)
-      : dataUrlOrB64
-  return Buffer.from(payload, 'base64')
+  return sanitizeId(raw, 'scene', 48)
 }
 
 export interface CreateSceneInput {
@@ -95,11 +81,9 @@ export function createSceneStore(
 
   const getSceneDir = (rawId: string) => {
     const safeId = sanitizeSceneId(rawId)
-    const dir = path.resolve(rootDir, safeId)
-    const resolvedRoot = path.resolve(rootDir)
-    if (!dir.startsWith(`${resolvedRoot}${path.sep}`)) {
-      throw new Error('非法场景目录路径')
-    }
+    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
+      errorMessage: '非法场景目录路径',
+    })
     return { safeId, dir }
   }
 
@@ -256,7 +240,7 @@ export function createSceneStore(
       ...stripTransientUrls(scene),
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(manifestPath(dir), `${JSON.stringify(updated, null, 2)}\n`)
+    atomicWriteJson(manifestPath(dir), updated)
     return hydrateUrls(updated)
   }
 
@@ -378,7 +362,7 @@ export function createSceneStore(
     const { dir } = getSceneDir(existing.id)
     const rel = 'master.png'
     recordAssetFileSnapshot(dir, rel, '更新场景原画前自动留档')
-    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, rel), decodeDataUrl(imageDataUrl))
     return writeScene(dir, {
       ...existing,
       masterFile: rel,
@@ -397,7 +381,7 @@ export function createSceneStore(
     const { dir } = getSceneDir(existing.id)
     const rel = 'tile.png'
     recordAssetFileSnapshot(dir, rel, '更新无缝地表砖前自动留档')
-    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, rel), decodeDataUrl(imageDataUrl))
     return writeScene(dir, {
       ...existing,
       tileFile: rel,
@@ -422,7 +406,7 @@ export function createSceneStore(
     const { dir } = getSceneDir(existing.id)
     const rel = 'auto_tile.png'
     recordAssetFileSnapshot(dir, rel, '更新自动砖块套装前自动留档')
-    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(input.imageDataUrl))
+    atomicWriteFile(path.join(dir, rel), decodeDataUrl(input.imageDataUrl))
     const autoTile: SceneAutoTileAsset = {
       mode: input.mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3',
       prompt: input.prompt.trim(),
@@ -473,7 +457,7 @@ export function createSceneStore(
     const savedLayers: SceneLayerAsset[] = layersInput.map((item, idx) => {
       const layerId = sanitizeSceneId(item.id || `layer_${item.index ?? idx}`)
       const rel = `layers/${layerId}.png`
-      atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(item.imageDataUrl))
+      atomicWriteFile(path.join(dir, rel), decodeDataUrl(item.imageDataUrl))
       return {
         id: layerId,
         index: item.index ?? idx,
@@ -554,7 +538,7 @@ export function createSceneStore(
     if (fs.existsSync(fullPath)) {
       recordAssetFileSnapshot(dir, rel, `单层重拆「${layerInput.label}」前自动留档`)
     }
-    atomicWriteFile(fullPath, decodeDataUrlOrBase64(layerInput.imageDataUrl))
+    atomicWriteFile(fullPath, decodeDataUrl(layerInput.imageDataUrl))
     const now = new Date().toISOString()
 
     const prev = existing.layers.find((l) => l.id === layerId)
@@ -626,7 +610,7 @@ export function createSceneStore(
     const { dir } = getSceneDir(existing.id)
     const propId = `prop_${Date.now().toString(36)}`
     const rel = `props/${propId}.png`
-    atomicWriteFile(path.join(dir, rel), decodeDataUrlOrBase64(input.imageDataUrl))
+    atomicWriteFile(path.join(dir, rel), decodeDataUrl(input.imageDataUrl))
     const prop: ScenePropCutout = {
       id: propId,
       name: input.name.trim() || '场景物件',
@@ -685,7 +669,7 @@ export function createSceneStore(
     if (!target) throw new Error('场景提取物件不存在')
     const { dir } = getSceneDir(existing.id)
     recordAssetFileSnapshot(dir, target.file, label || '更新场景提取物件前自动留档')
-    atomicWriteFile(path.join(dir, target.file), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, target.file), decodeDataUrl(imageDataUrl))
     return writeScene(dir, existing)
   }
 
@@ -737,11 +721,7 @@ export function createSceneStore(
   const resolveSceneAssetPath = (id: string, relPath: string): string | null => {
     try {
       const { dir } = getSceneDir(id)
-      const cleaned = relPath.replace(/^\/+/, '')
-      if (!cleaned || cleaned.includes('..') || cleaned.includes('\\')) return null
-      const target = path.resolve(dir, cleaned)
-      if (!target.startsWith(`${dir}${path.sep}`)) return null
-      return target
+      return resolveInsideDir(dir, relPath)
     } catch {
       return null
     }

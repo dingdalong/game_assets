@@ -30,6 +30,11 @@ import {
   requireGameContext,
   type ResolvedGameContext,
 } from './routeUtils.js'
+import {
+  assertLegacyJobNotAborted,
+  resolveLegacyGameScope,
+  withLegacyJob,
+} from '../jobs/legacyJobAdapter.js'
 
 function itemKey(kind: UpscalableAssetKind, id: string, parentId?: string): string {
   return parentId ? `${kind}:${parentId}:${id}` : `${kind}:${id}`
@@ -584,280 +589,311 @@ export function createBundleRouter(): Router {
     })
   })
 
-  router.post('/api/bundle/audit', async (req, res) => {
-    const ctx = requireGameContext(req, res)
-    if (!ctx) return
-    const startedAt = logApiStart('POST /api/bundle/audit', ctx.game.id)
-    try {
-      const { models } = (req.body || {}) as { models?: Partial<ModelSettings> }
-      const { response, filePathByKey } = collectBundleInventory(ctx)
-      if (response.items.length === 0) {
-        res.status(400).json({ error: '当前游戏项目暂无可巡检的本地资产，请先在任意工坊生成资产。' })
-        return
-      }
-
-      const buckets: Array<BundleAssetInventoryItem['module']> = [
-        'character',
-        'scene',
-        'modular',
-        'prop',
-        'ui',
-      ]
-      const ordered: BundleAssetInventoryItem[] = []
-      const seen = new Set<string>()
-      let round = 0
-      while (ordered.length < 15 && round < 10) {
-        let addedInRound = false
-        for (const mod of buckets) {
-          const list = response.items.filter((i) => i.module === mod)
-          if (round < list.length) {
-            const candidate = list[round]
-            const key = itemKey(candidate.kind, candidate.id, candidate.parentId)
-            if (!seen.has(key)) {
-              seen.add(key)
-              ordered.push(candidate)
-              addedInRound = true
-              if (ordered.length >= 15) break
-            }
+  router.post(
+    '/api/bundle/audit',
+    withLegacyJob(
+      {
+        kind: 'legacy.bundle.audit',
+        resolveScope: resolveLegacyGameScope,
+        title: '跨资产整包风格巡检',
+        target: { workshop: 'bundle' },
+      },
+      async (req, res) => {
+        const ctx = requireGameContext(req, res)
+        if (!ctx) return
+        const startedAt = logApiStart('POST /api/bundle/audit', ctx.game.id)
+        try {
+          const { models } = (req.body || {}) as { models?: Partial<ModelSettings> }
+          const { response, filePathByKey } = collectBundleInventory(ctx)
+          if (response.items.length === 0) {
+            res.status(400).json({ error: '当前游戏项目暂无可巡检的本地资产，请先在任意工坊生成资产。' })
+            return
           }
+
+          const buckets: Array<BundleAssetInventoryItem['module']> = [
+            'character',
+            'scene',
+            'modular',
+            'prop',
+            'ui',
+          ]
+          const ordered: BundleAssetInventoryItem[] = []
+          const seen = new Set<string>()
+          let round = 0
+          while (ordered.length < 15 && round < 10) {
+            let addedInRound = false
+            for (const mod of buckets) {
+              const list = response.items.filter((i) => i.module === mod)
+              if (round < list.length) {
+                const candidate = list[round]
+                const key = itemKey(candidate.kind, candidate.id, candidate.parentId)
+                if (!seen.has(key)) {
+                  seen.add(key)
+                  ordered.push(candidate)
+                  addedInRound = true
+                  if (ordered.length >= 15) break
+                }
+              }
+            }
+            if (!addedInRound) break
+            round++
+          }
+
+          const assetsWithBuffers: Array<{ item: BundleAssetInventoryItem; pngBuffer: Buffer }> = []
+          for (const item of ordered) {
+            const abs = filePathByKey.get(itemKey(item.kind, item.id, item.parentId))
+            if (!abs || !fs.existsSync(abs)) continue
+            assetsWithBuffers.push({ item, pngBuffer: fs.readFileSync(abs) })
+          }
+          if (assetsWithBuffers.length === 0) {
+            res.status(400).json({ error: '未能读取到可巡检的 PNG 资产文件。' })
+            return
+          }
+
+          const styleAnchorBuffer = ctx.styleContext.anchorDataUrl
+            ? decodeBase64DataUrl(ctx.styleContext.anchorDataUrl)
+            : null
+
+          const settings = { ...getModelSettings(), ...(models || {}) }
+          const { audit, estimatedCostUsd } = await auditCrossAssetBundle({
+            stylePack: ctx.stylePack,
+            styleAnchorBuffer,
+            assets: assetsWithBuffers,
+            settings,
+          })
+
+          assertLegacyJobNotAborted()
+
+          if (audit.contactSheetDataUrl) {
+            const sheetBuf = decodeBase64DataUrl(audit.contactSheetDataUrl)
+            audit.contactSheetUrl = ctx.stores.characters.saveBundleAuditSheetPng(ctx.game.id, sheetBuf)
+          }
+
+          const { contactSheetDataUrl: _omitSheet, ...persistedAudit } = audit
+          updateGameProject(ctx.game.id, { lastBundleAudit: persistedAudit })
+
+          logApiDone(
+            'POST /api/bundle/audit',
+            startedAt,
+            `assets=${assetsWithBuffers.length}, overall=${audit.overallScore}, issues=${audit.issues.length}`
+          )
+          res.json({ audit, estimatedCostUsd })
+        } catch (err) {
+          const error = logApiError('POST /api/bundle/audit', startedAt, err)
+          res.status(500).json({ error })
         }
-        if (!addedInRound) break
-        round++
       }
-
-      const assetsWithBuffers: Array<{ item: BundleAssetInventoryItem; pngBuffer: Buffer }> = []
-      for (const item of ordered) {
-        const abs = filePathByKey.get(itemKey(item.kind, item.id, item.parentId))
-        if (!abs || !fs.existsSync(abs)) continue
-        assetsWithBuffers.push({ item, pngBuffer: fs.readFileSync(abs) })
-      }
-      if (assetsWithBuffers.length === 0) {
-        res.status(400).json({ error: '未能读取到可巡检的 PNG 资产文件。' })
-        return
-      }
-
-      const styleAnchorBuffer = ctx.styleContext.anchorDataUrl
-        ? decodeBase64DataUrl(ctx.styleContext.anchorDataUrl)
-        : null
-
-      const settings = { ...getModelSettings(), ...(models || {}) }
-      const { audit, estimatedCostUsd } = await auditCrossAssetBundle({
-        stylePack: ctx.stylePack,
-        styleAnchorBuffer,
-        assets: assetsWithBuffers,
-        settings,
-      })
-
-      if (audit.contactSheetDataUrl) {
-        const sheetBuf = decodeBase64DataUrl(audit.contactSheetDataUrl)
-        audit.contactSheetUrl = ctx.stores.characters.saveBundleAuditSheetPng(ctx.game.id, sheetBuf)
-      }
-
-      const { contactSheetDataUrl: _omitSheet, ...persistedAudit } = audit
-      updateGameProject(ctx.game.id, { lastBundleAudit: persistedAudit })
-
-      logApiDone(
-        'POST /api/bundle/audit',
-        startedAt,
-        `assets=${assetsWithBuffers.length}, overall=${audit.overallScore}, issues=${audit.issues.length}`
-      )
-      res.json({ audit, estimatedCostUsd })
-    } catch (err) {
-      const error = logApiError('POST /api/bundle/audit', startedAt, err)
-      res.status(500).json({ error })
-    }
-  })
-
-  router.post('/api/assets/upscale', async (req, res) => {
-    const ctx = requireGameContext(req, res)
-    if (!ctx) return
-    const { assetKind, assetId, parentId, targetSize = '2K' } = (req.body || {}) as {
-      assetKind?: UpscalableAssetKind
-      assetId?: string
-      parentId?: string
-      targetSize?: AssetUpscaleTargetSize
-    }
-    const validTargets: readonly AssetUpscaleTargetSize[] = [
-      '2K',
-      '4K',
-      '8K',
-      'pixel_2x',
-      'pixel_4x',
-    ]
-    const safeTarget: AssetUpscaleTargetSize = validTargets.includes(targetSize)
-      ? targetSize
-      : ctx.capabilities.upscaleMode === 'pixel_nearest'
-        ? 'pixel_2x'
-        : '2K'
-    const startedAt = logApiStart(
-      'POST /api/assets/upscale',
-      `${ctx.game.id}, kind=${assetKind || '?'}, id=${assetId || '?'}, target=${safeTarget}`
     )
-    try {
-      if (!assetKind || !assetId) {
-        res.status(400).json({ error: '缺少待超分的资产类型或 ID。' })
-        return
-      }
+  )
 
-      const isPixelRoute = ctx.capabilities.upscaleMode === 'pixel_nearest'
-      if (isPixelRoute && safeTarget !== 'pixel_2x' && safeTarget !== 'pixel_4x') {
-        res.status(400).json({
-          error:
-            '当前项目风格为像素艺术路线：禁止使用 AI 2K/4K/8K 超分，请使用本地 2× / 4× 整数倍无损放大（$0）。',
-        })
-        return
-      }
-      if (!isPixelRoute && (safeTarget === 'pixel_2x' || safeTarget === 'pixel_4x')) {
-        res.status(400).json({
-          error: '当前项目风格为高清 2D 路线，请使用 AI 2K / 4K / 8K 超分。',
-        })
-        return
-      }
-
-      const { stores } = ctx
-      let sourceDataUrl: string | null = null
-      if (assetKind === 'character_master') {
-        const resolved = stores.characters.resolveProjectAssetFile(assetId, 'master.png')
-        if (resolved && fs.existsSync(resolved.absPath)) {
-          sourceDataUrl = `data:image/png;base64,${fs.readFileSync(resolved.absPath).toString('base64')}`
+  router.post(
+    '/api/assets/upscale',
+    withLegacyJob(
+      {
+        kind: 'legacy.bundle.upscale',
+        resolveScope: resolveLegacyGameScope,
+        title: (req) => `资产超分（${String(req.body?.targetSize || '2K')}）`,
+        target: { workshop: 'bundle' },
+        summarizeInput: (req) => ({
+          assetKind: req.body?.assetKind,
+          assetId: req.body?.assetId,
+          targetSize: req.body?.targetSize,
+        }),
+      },
+      async (req, res) => {
+        const ctx = requireGameContext(req, res)
+        if (!ctx) return
+        const { assetKind, assetId, parentId, targetSize = '2K' } = (req.body || {}) as {
+          assetKind?: UpscalableAssetKind
+          assetId?: string
+          parentId?: string
+          targetSize?: AssetUpscaleTargetSize
         }
-      } else if (assetKind === 'modular_body') {
-        sourceDataUrl = stores.modular.readBaseBodyDataUrl(assetId)
-      } else if (assetKind === 'modular_part') {
-        sourceDataUrl = stores.modular.readEquipmentPartDataUrl(assetId)
-      } else if (assetKind === 'modular_composite') {
-        sourceDataUrl = stores.modular.readCompositeDataUrl(assetId)
-      } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
-        const scene = stores.scenes.loadScene(assetId)
-        const rel = assetKind === 'scene_master' ? scene?.masterFile : scene?.tileFile
-        if (scene && rel) {
-          sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, rel)
+        const validTargets: readonly AssetUpscaleTargetSize[] = [
+          '2K',
+          '4K',
+          '8K',
+          'pixel_2x',
+          'pixel_4x',
+        ]
+        const safeTarget: AssetUpscaleTargetSize = validTargets.includes(targetSize)
+          ? targetSize
+          : ctx.capabilities.upscaleMode === 'pixel_nearest'
+            ? 'pixel_2x'
+            : '2K'
+        const startedAt = logApiStart(
+          'POST /api/assets/upscale',
+          `${ctx.game.id}, kind=${assetKind || '?'}, id=${assetId || '?'}, target=${safeTarget}`
+        )
+        try {
+          if (!assetKind || !assetId) {
+            res.status(400).json({ error: '缺少待超分的资产类型或 ID。' })
+            return
+          }
+
+          const isPixelRoute = ctx.capabilities.upscaleMode === 'pixel_nearest'
+          if (isPixelRoute && safeTarget !== 'pixel_2x' && safeTarget !== 'pixel_4x') {
+            res.status(400).json({
+              error:
+                '当前项目风格为像素艺术路线：禁止使用 AI 2K/4K/8K 超分，请使用本地 2× / 4× 整数倍无损放大（$0）。',
+            })
+            return
+          }
+          if (!isPixelRoute && (safeTarget === 'pixel_2x' || safeTarget === 'pixel_4x')) {
+            res.status(400).json({
+              error: '当前项目风格为高清 2D 路线，请使用 AI 2K / 4K / 8K 超分。',
+            })
+            return
+          }
+
+          const { stores } = ctx
+          let sourceDataUrl: string | null = null
+          if (assetKind === 'character_master') {
+            const resolved = stores.characters.resolveProjectAssetFile(assetId, 'master.png')
+            if (resolved && fs.existsSync(resolved.absPath)) {
+              sourceDataUrl = `data:image/png;base64,${fs.readFileSync(resolved.absPath).toString('base64')}`
+            }
+          } else if (assetKind === 'modular_body') {
+            sourceDataUrl = stores.modular.readBaseBodyDataUrl(assetId)
+          } else if (assetKind === 'modular_part') {
+            sourceDataUrl = stores.modular.readEquipmentPartDataUrl(assetId)
+          } else if (assetKind === 'modular_composite') {
+            sourceDataUrl = stores.modular.readCompositeDataUrl(assetId)
+          } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
+            const scene = stores.scenes.loadScene(assetId)
+            const rel = assetKind === 'scene_master' ? scene?.masterFile : scene?.tileFile
+            if (scene && rel) {
+              sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, rel)
+            }
+          } else if (assetKind === 'scene_prop' && parentId) {
+            const scene = stores.scenes.loadScene(parentId)
+            const sp = scene?.props.find((p) => p.id === assetId)
+            if (scene && sp) {
+              sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, sp.file)
+            }
+          } else if (assetKind === 'prop') {
+            sourceDataUrl = stores.props.readBaseImageDataUrl(assetId)
+          } else if (assetKind === 'prop_variant' && parentId) {
+            const prop = stores.props.loadProp(parentId)
+            const variant = prop?.variants.find((v) => v.id === assetId)
+            const full = prop && variant ? stores.props.resolveAssetPath(prop.id, variant.file) : null
+            if (full && fs.existsSync(full)) {
+              sourceDataUrl = `data:image/png;base64,${fs.readFileSync(full).toString('base64')}`
+            }
+          } else if (assetKind === 'ui') {
+            sourceDataUrl = stores.ui.readBaseImageDataUrl(assetId)
+          }
+
+          if (!sourceDataUrl) {
+            res.status(404).json({ error: '未找到对应的源资产图片，无法执行超分。' })
+            return
+          }
+
+          const upscaled = await upscaleImageWithNanoBanana3({
+            imageDataUrl: sourceDataUrl,
+            targetSize: safeTarget,
+            isPixelStyle: isPixelRoute,
+          })
+
+          assertLegacyJobNotAborted()
+
+          const snapLabel =
+            upscaled.mode === 'pixel_nearest'
+              ? `像素整数倍无损放大 (${safeTarget === 'pixel_4x' ? '4×' : '2×'})`
+              : `Nano Banana 3 原生超分 (${safeTarget})`
+
+          let updatedImageUrl = ''
+          if (assetKind === 'character_master') {
+            const proj = stores.characters.saveProjectMaster(assetId, {
+              imageDataUrl: upscaled.imageDataUrl,
+              label: snapLabel,
+            })
+            const ver = encodeURIComponent(proj.updatedAt)
+            updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(ctx.game.id)}&v=${ver}`
+          } else if (assetKind === 'modular_body') {
+            const body = stores.modular.replaceBodyImage(
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = body.imageUrl || ''
+          } else if (assetKind === 'modular_part') {
+            const part = stores.modular.replacePartImage(
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = part.imageUrl || ''
+          } else if (assetKind === 'modular_composite') {
+            const comp = stores.modular.replaceCompositeImage(
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = comp.imageUrl || ''
+          } else if (assetKind === 'scene_master') {
+            const scene = stores.scenes.saveSceneMaster(assetId, upscaled.imageDataUrl)
+            updatedImageUrl = scene.masterUrl || ''
+          } else if (assetKind === 'scene_tile') {
+            const scene = stores.scenes.saveSceneTile(assetId, upscaled.imageDataUrl)
+            updatedImageUrl = scene.tileUrl || ''
+          } else if (assetKind === 'scene_prop' && parentId) {
+            const scene = stores.scenes.replaceScenePropImage(
+              parentId,
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = scene.props.find((p) => p.id === assetId)?.imageUrl || ''
+          } else if (assetKind === 'prop') {
+            const prop = stores.props.replacePropImage(
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = prop.imageUrl || ''
+          } else if (assetKind === 'prop_variant' && parentId) {
+            const prop = stores.props.replaceVariantImage(
+              parentId,
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = prop.variants.find((v) => v.id === assetId)?.imageUrl || ''
+          } else if (assetKind === 'ui') {
+            const ui = stores.ui.replaceUiImage(
+              assetId,
+              upscaled.imageDataUrl,
+              `${snapLabel} 前留档`
+            )
+            updatedImageUrl = ui.imageUrl || ''
+          }
+
+          const payload: AssetUpscaleResult = {
+            assetKind,
+            assetId,
+            beforeWidth: upscaled.beforeWidth,
+            beforeHeight: upscaled.beforeHeight,
+            afterWidth: upscaled.afterWidth,
+            afterHeight: upscaled.afterHeight,
+            targetSize: safeTarget,
+            mode: upscaled.mode,
+            imageUrl: updatedImageUrl,
+            estimatedCostUsd: upscaled.estimatedCostUsd,
+          }
+          logApiDone(
+            'POST /api/assets/upscale',
+            startedAt,
+            `${payload.beforeWidth}x${payload.beforeHeight} -> ${payload.afterWidth}x${payload.afterHeight}, cost=$${payload.estimatedCostUsd}`
+          )
+          res.json(payload)
+        } catch (err) {
+          const error = logApiError('POST /api/assets/upscale', startedAt, err)
+          res.status(500).json({ error })
         }
-      } else if (assetKind === 'scene_prop' && parentId) {
-        const scene = stores.scenes.loadScene(parentId)
-        const sp = scene?.props.find((p) => p.id === assetId)
-        if (scene && sp) {
-          sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, sp.file)
-        }
-      } else if (assetKind === 'prop') {
-        sourceDataUrl = stores.props.readBaseImageDataUrl(assetId)
-      } else if (assetKind === 'prop_variant' && parentId) {
-        const prop = stores.props.loadProp(parentId)
-        const variant = prop?.variants.find((v) => v.id === assetId)
-        const full = prop && variant ? stores.props.resolveAssetPath(prop.id, variant.file) : null
-        if (full && fs.existsSync(full)) {
-          sourceDataUrl = `data:image/png;base64,${fs.readFileSync(full).toString('base64')}`
-        }
-      } else if (assetKind === 'ui') {
-        sourceDataUrl = stores.ui.readBaseImageDataUrl(assetId)
       }
-
-      if (!sourceDataUrl) {
-        res.status(404).json({ error: '未找到对应的源资产图片，无法执行超分。' })
-        return
-      }
-
-      const upscaled = await upscaleImageWithNanoBanana3({
-        imageDataUrl: sourceDataUrl,
-        targetSize: safeTarget,
-        isPixelStyle: isPixelRoute,
-      })
-
-      const snapLabel =
-        upscaled.mode === 'pixel_nearest'
-          ? `像素整数倍无损放大 (${safeTarget === 'pixel_4x' ? '4×' : '2×'})`
-          : `Nano Banana 3 原生超分 (${safeTarget})`
-
-      let updatedImageUrl = ''
-      if (assetKind === 'character_master') {
-        const proj = stores.characters.saveProjectMaster(assetId, {
-          imageDataUrl: upscaled.imageDataUrl,
-          label: snapLabel,
-        })
-        const ver = encodeURIComponent(proj.updatedAt)
-        updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(ctx.game.id)}&v=${ver}`
-      } else if (assetKind === 'modular_body') {
-        const body = stores.modular.replaceBodyImage(
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = body.imageUrl || ''
-      } else if (assetKind === 'modular_part') {
-        const part = stores.modular.replacePartImage(
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = part.imageUrl || ''
-      } else if (assetKind === 'modular_composite') {
-        const comp = stores.modular.replaceCompositeImage(
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = comp.imageUrl || ''
-      } else if (assetKind === 'scene_master') {
-        const scene = stores.scenes.saveSceneMaster(assetId, upscaled.imageDataUrl)
-        updatedImageUrl = scene.masterUrl || ''
-      } else if (assetKind === 'scene_tile') {
-        const scene = stores.scenes.saveSceneTile(assetId, upscaled.imageDataUrl)
-        updatedImageUrl = scene.tileUrl || ''
-      } else if (assetKind === 'scene_prop' && parentId) {
-        const scene = stores.scenes.replaceScenePropImage(
-          parentId,
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = scene.props.find((p) => p.id === assetId)?.imageUrl || ''
-      } else if (assetKind === 'prop') {
-        const prop = stores.props.replacePropImage(
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = prop.imageUrl || ''
-      } else if (assetKind === 'prop_variant' && parentId) {
-        const prop = stores.props.replaceVariantImage(
-          parentId,
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = prop.variants.find((v) => v.id === assetId)?.imageUrl || ''
-      } else if (assetKind === 'ui') {
-        const ui = stores.ui.replaceUiImage(
-          assetId,
-          upscaled.imageDataUrl,
-          `${snapLabel} 前留档`
-        )
-        updatedImageUrl = ui.imageUrl || ''
-      }
-
-      const payload: AssetUpscaleResult = {
-        assetKind,
-        assetId,
-        beforeWidth: upscaled.beforeWidth,
-        beforeHeight: upscaled.beforeHeight,
-        afterWidth: upscaled.afterWidth,
-        afterHeight: upscaled.afterHeight,
-        targetSize: safeTarget,
-        mode: upscaled.mode,
-        imageUrl: updatedImageUrl,
-        estimatedCostUsd: upscaled.estimatedCostUsd,
-      }
-      logApiDone(
-        'POST /api/assets/upscale',
-        startedAt,
-        `${payload.beforeWidth}x${payload.beforeHeight} -> ${payload.afterWidth}x${payload.afterHeight}, cost=$${payload.estimatedCostUsd}`
-      )
-      res.json(payload)
-    } catch (err) {
-      const error = logApiError('POST /api/assets/upscale', startedAt, err)
-      res.status(500).json({ error })
-    }
-  })
+    )
+  )
 
   router.post('/api/assets/manage', (req, res) => {
     const ctx = requireGameContext(req, res)

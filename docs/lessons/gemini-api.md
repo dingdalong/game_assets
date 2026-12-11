@@ -113,3 +113,27 @@ Verified · Seen: 1× (2026-12-11)
 部分非官方评测文档写出的 `thinking_level: 'low'`、`image_size: '1024x512'`/`width`/`height` 以及原生 `reference_type` / `image_metadata` 硬遮罩字段，在当前 `v1beta` Interactions API 实测均直接返回 HTTP 400。`gemini-nano-banana-3` 的思考深度仅允许 `'minimal' | 'medium' | 'high'`（通过 `resolveNb3ThinkingLevel` 统一映射），宽高只接受枚举档位 + `aspect_ratio`（含 `'4:1'`/`'21:9'`），硬遮罩须改为「图 2 传黑白掩码 + 服务端 `applyLocalizedEditPatch` 强制锁定掩码外原图像素（0 漂移）」，改动后须实机核验 400 零触发与掩码外 `diff === 0`。 [types.ts](../../shared/types.ts) · [localizedPatchComposite.ts](../../server/services/localizedPatchComposite.ts)
 
 Verified · Seen: 1× (2026-12-11)
+
+<a id="l-028"></a>
+
+### L-028 图像与视频交互须以 `background: true` + `store: true` 提交才能经 `interactions.cancel(id)` 真中止
+
+`v1beta` Interactions API 中 `ai.interactions.cancel(id)` 仅对仍在运行的后台交互生效（前台直连或 `store: false` 断流后服务端仍可能继续计费），且 `background: true` 不可与 `automatic_continuation: false` 同传（SDK 会在发包前抛错）。实测 `gemini-nano-banana-3`（`512`）与 `gemini-omni-1.2-flash`（`360p`/`3s`）以 `background: true, store: true` 提交均在 ~2s 返回 `status: "in_progress"`，立即调用 `ai.interactions.cancel(id)` 均返回 HTTP 200、`status: "cancelled"`（双 `l`）与 `usage: null`，后续复查 `interactions.get(id)` 均保持 `cancelled` 且无媒体产出。需支持远程取消的任务必须走 `runBackgroundInteraction` 并在拿到 `id` 后才标记可取消，变更后用最小参数实测图像与视频的取消态与零产出。 [geminiClient.ts](../../server/services/geminiClient.ts)
+
+Verified · Seen: 1× (2026-12-11)
+
+<a id="l-029"></a>
+
+### L-029 `@google/genai` 的 `interactions` 默认重试 `429` 且 `maxRetries` 会覆盖 `retries`，须显式传 `retries` 与 `retry_codes: ['5XX']`
+
+`@google/genai@3.7.0` 中 `interactions.create/get/cancel` 默认按 `retry_codes: ['408', '409', '429', '5XX']` 退避重试 4 次；且 `toGoogleGenAIRequestOptions` 一旦收到兼容字段 `maxRetries`，就会直接覆盖显式传入的 `retries` 且保留含 `429` 的默认 `retry_codes`，导致 SDK 在底层反复重试 429 并绕过本地熔断器。封装 `interactions.create/get/cancel` 时必须显式传入 `retries`（如 `{ strategy: 'attempt-count-backoff', maxRetries: 1, retryConnectionErrors: true }`，禁用时用 `{ strategy: 'none' }`）和 `retry_codes: ['5XX']`，不要透传 `maxRetries`，改动后用单测核验 429 零自动重试。 [geminiClient.ts](../../server/services/geminiClient.ts)
+
+Verified · Seen: 1× (2026-12-11)
+
+<a id="l-030"></a>
+
+### L-030 Node 26 `Request.clone()` 经 `WeakRef` 跨 GC 静默丢弃 `AbortSignal`，须用 `AsyncLocalStorage` 透传活信号给 `proxyFetch`
+
+`@google/genai@3.7.0` 在 `sdk._do()` 每次发包前会调用 `request.clone()`；而在 Node v26（Undici）中，`Request.prototype.clone()` 为克隆请求的 `signal` 创建的内部 `AbortController` 仅以 `WeakRef` 保存在 `dependentControllerMap` 且缺少强引用保活，跨事件循环后只要发生任意 V8 GC 就会导致 `cloned.signal` 永远收不到 `abort`，使 `proxyFetch` 仅依赖 `input.signal` 时在响应头前或长连接中途取消卡死。`createGeminiClient` 必须通过模块级 `activeFetchSignalStorage`（`AsyncLocalStorage`）分别包裹 `interactions.create/get/cancel`（其中 `cancel()` 严禁继承已中止的 job signal），并在自定义 `fetch` 包装中合并原始活信号传给 `createProxyAwareFetch`；同时 `isAbortError` 须兼容 SDK 包装的 `APIUserAbortError` / `RequestAbortedError` 及 `cause` 链，改动后用 `NODE_OPTIONS=--expose-gc` 下的本地挂起服务预响应头取消单测核验。 [geminiClient.ts](../../server/services/geminiClient.ts) · [jobContext.ts](../../server/jobs/jobContext.ts) · [geminiBatch.test.ts](../../server/services/__tests__/geminiBatch.test.ts)
+
+Verified · Seen: 1× (2026-12-11)

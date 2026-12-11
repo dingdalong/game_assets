@@ -13,21 +13,23 @@ import {
   type TurnaroundResult,
   type WalkStripResult,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
+import { syncBibleFromBackImage } from './characterDirector.js'
 import {
   buildMasterEntryRulesPromptBlock,
-  getPerspectivePromptText,
-  getStylePromptText,
-  syncBibleFromBackImage,
-} from './characterDirector.js'
-import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
-} from './styleDirector.js'
+  getPerspectivePromptText,
+  getStylePromptText,
+} from './promptBlocks.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
-  GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
   runBackgroundInteraction,
   runGeminiBatch,
@@ -54,8 +56,6 @@ import {
   applyLocalizedEditPatch,
   buildUpperHeadLockMaskPng,
 } from './localizedPatchComposite.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 function transparentImageResponseFormat(
   imageSize: GeminiImageSize,
@@ -177,14 +177,14 @@ ${buildMasterEntryRulesPromptBlock()}
 
   if (activeStylePack && styleContext?.anchorDataUrl) {
     const rawStyleRef = parseDataUrl(styleContext.anchorDataUrl)
-    const styleRef = compactReferencePngBase64(rawStyleRef.data, rawStyleRef.mime_type, 512)
+    const styleRef = await compactReferencePngBase64(rawStyleRef.data, rawStyleRef.mime_type, 512)
     input.push({ type: 'image', data: styleRef.data, mime_type: styleRef.mime_type })
     imageRoleNotes.push(buildStyleOnlyReferenceInstruction(input.length, activeStylePack, 'character'))
   }
 
   if (config.referenceImageDataUrl) {
     const rawRef = parseDataUrl(config.referenceImageDataUrl)
-    const ref = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
+    const ref = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
     imageRoleNotes.push(
       `Image ${input.length} is the visual character inspiration (preserve this character's identity, costume, hairstyle, and local colors while rendering strictly in the locked game art style).`
@@ -268,22 +268,22 @@ Keep all unmarked areas identical in pose, colors, proportions, framing, and 100
 Keep the exact same pose (facing straight forward South), camera perspective, art rendering style, proportions, framing, and 100% NATIVE TRANSPARENT alpha background with NO floor shadow, NO fake checkerboard, and NO borders.`
 
   const format = transparentImageResponseFormat(settings.imageSize, '1:1')
-  const buildImageInput = () => {
+  const buildImageInput = async () => {
     const parsed = parseDataUrl(currentMasterDataUrl)
     const imgPart =
       parsed.data.length > 4_000_000
-        ? compactReferencePngBase64(parsed.data, parsed.mime_type, 1024)
+        ? await compactReferencePngBase64(parsed.data, parsed.mime_type, 1024)
         : parsed
     const parts: Array<Record<string, unknown>> = [
       { type: 'image', data: imgPart.data, mime_type: imgPart.mime_type },
     ]
     if (hasMask && maskDataUrl) {
       const parsedMask = parseDataUrl(maskDataUrl)
-      const maskPart = compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
+      const maskPart = await compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
       parts.push({ type: 'image', data: maskPart.data, mime_type: maskPart.mime_type })
     } else if (hasMarkup && markupDataUrl) {
       const parsedMarkup = parseDataUrl(markupDataUrl)
-      const markupPart = compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
+      const markupPart = await compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
       parts.push({ type: 'image', data: markupPart.data, mime_type: markupPart.mime_type })
     }
     parts.push({ type: 'text', text: textPrompt })
@@ -304,7 +304,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
     } catch {
       interaction = await ai.interactions.create({
         model: IMAGE_MODEL,
-        input: buildImageInput(),
+        input: await buildImageInput(),
         generation_config: { thinking_level: editThinking } as never,
         response_format: format as never,
       })
@@ -312,7 +312,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
   } else {
     interaction = await ai.interactions.create({
       model: IMAGE_MODEL,
-      input: buildImageInput(),
+      input: await buildImageInput(),
       generation_config: { thinking_level: editThinking } as never,
       response_format: format as never,
     })
@@ -422,9 +422,9 @@ export async function generateCharacterExpressionVariant(params: {
 
   const compactMaster =
     raw.data.length > 4_000_000
-      ? compactReferencePngBase64(raw.data, raw.mime_type, 1024)
+      ? await compactReferencePngBase64(raw.data, raw.mime_type, 1024)
       : raw
-  const compactMask = compactReferencePngBase64(maskPngBuffer.toString('base64'), 'image/png', 1024)
+  const compactMask = await compactReferencePngBase64(maskPngBuffer.toString('base64'), 'image/png', 1024)
   const prompt = buildCharacterExpressionPrompt({
     expressionLabel: params.expressionLabel,
     expressionPrompt: params.expressionPrompt,
@@ -498,7 +498,7 @@ export async function generateCharacterPaletteSwap(params: {
   const raw = parseDataUrl(params.masterDataUrl)
   const compactMaster =
     raw.data.length > 4_000_000
-      ? compactReferencePngBase64(raw.data, raw.mime_type, 1024)
+      ? await compactReferencePngBase64(raw.data, raw.mime_type, 1024)
       : raw
   const prompt = buildCharacterPaletteSwapPrompt({
     paletteLabel: params.paletteLabel,
@@ -677,14 +677,14 @@ export async function generateTurnaroundSheet(params: {
     if (dir === 'N') {
       try {
         workingBible = await syncBibleFromBackImage(workingBible, res.imageDataUrl, settings)
-        totalCostUsd += 0.001
+        totalCostUsd += estimateTextCostUsd()
       } catch {
         // Non-fatal: keep existing bible if back vision lock hits transient error
       }
     }
   }
 
-  // Wave 2: Remaining directions via unified 3-way batch with 429/503 fail-fast preservation
+  // Wave 2: Remaining directions via unified batch (process-wide concurrency governed by geminiScheduler)
   const backAnchorDataUrl = tileByDir.N || null
   const wave2Batch = await runGeminiBatch(
     wave2,
@@ -698,8 +698,7 @@ export async function generateTurnaroundSheet(params: {
         chromaHex,
         settings,
         stylePack,
-      }),
-    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
+      })
   )
 
   for (const ok of wave2Batch.succeeded) {
@@ -827,11 +826,11 @@ export async function generateSingleDirectionAnchor(params: {
   const ai = createGeminiClient()
   const { masterDataUrl, backAnchorDataUrl, direction, config, bible, settings, stylePack } = params
   const rawMaster = parseDataUrl(masterDataUrl)
-  const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const useBackRef = Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')
   const backCompact =
     useBackRef && backAnchorDataUrl
-      ? (() => {
+      ? await (async () => {
           const parsed = parseDataUrl(backAnchorDataUrl)
           return compactReferencePngBase64(parsed.data, parsed.mime_type, 512)
         })()
@@ -952,12 +951,12 @@ export async function editSingleDirectionAnchor(params: {
     markupDataUrl,
   } = params
   const rawAnchor = parseDataUrl(currentAnchorDataUrl)
-  const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 1024)
+  const anchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 1024)
   const rawMaster = parseDataUrl(masterDataUrl)
-  const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const backCompact =
     backAnchorDataUrl && direction !== 'S' && direction !== 'N'
-      ? (() => {
+      ? await (async () => {
           const parsed = parseDataUrl(backAnchorDataUrl)
           return compactReferencePngBase64(parsed.data, parsed.mime_type, 512)
         })()
@@ -975,12 +974,12 @@ export async function editSingleDirectionAnchor(params: {
   let guideRoleLine = ''
   if (hasMask && maskDataUrl) {
     const parsedMask = parseDataUrl(maskDataUrl)
-    const compactMask = compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
+    const compactMask = await compactReferencePngBase64(parsedMask.data, parsedMask.mime_type, 1024)
     inputParts.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
     guideRoleLine = `\n- Image ${inputParts.length}: STRICT BINARY EDIT MASK (WHITE = the ONLY region allowed to change; BLACK = keep 100% identical to Image 1!).`
   } else if (hasMarkup && markupDataUrl) {
     const parsedMarkup = parseDataUrl(markupDataUrl)
-    const compactMarkup = compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
+    const compactMarkup = await compactReferencePngBase64(parsedMarkup.data, parsedMarkup.mime_type, 1024)
     inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
     guideRoleLine = `\n- Image ${inputParts.length}: VISUAL MARKUP GUIDE showing red circles/arrows over Image 1 pointing to the exact area to fix (leave ZERO red marker ink in the output!).`
   }
@@ -1085,7 +1084,7 @@ async function generateContrastiveWalkKeyframe(params: {
   } = params
 
   const rawAnchor = parseDataUrl(anchorDataUrl)
-  const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
+  const anchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
   const poseGuideBase64 = renderSingleWalkPoseGuideBase64(direction, phase)
   const isFrontOrBack = direction === 'S' || direction === 'N'
   const isBackDiagonal = direction === 'NE' || direction === 'NW'
@@ -1149,7 +1148,7 @@ STRICT RULES:
         throw new Error('Contrastive Step B requires Step A reference image for front/back views.')
       }
       const rawStepA = parseDataUrl(stepADataUrl)
-      const stepA = compactReferencePngBase64(rawStepA.data, rawStepA.mime_type, 512)
+      const stepA = await compactReferencePngBase64(rawStepA.data, rawStepA.mime_type, 512)
       inputParts.push({ type: 'image', data: stepA.data, mime_type: stepA.mime_type })
       inputParts.push({ type: 'image', data: poseGuideBase64, mime_type: 'image/png' })
 
@@ -1284,9 +1283,9 @@ export async function generateNb3MocapStrip(params: {
     throw new Error('3D 四色人偶动捕连环条渲染失败：请检查 3D 骨架文件兼容性。')
   }
 
-  const compactGuide = compactReferencePngBase64(guidePngBuf.toString('base64'), 'image/png', 1536)
+  const compactGuide = await compactReferencePngBase64(guidePngBuf.toString('base64'), 'image/png', 1536)
   const rawAnchor = parseDataUrl(anchorDataUrl)
-  const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
+  const compactAnchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
 
   const renderMode: SourceRenderMode =
     stylePack?.techSpecs.sourceRenderMode || config.sourceRenderMode || 'native_pixel'
@@ -1554,9 +1553,9 @@ export async function generateWalkStrip(params: {
   // 6-frame walk cycle: single 3:2 grid
   const ai = createGeminiClient()
   const rawMaster = parseDataUrl(masterDataUrl)
-  const master = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const rawAnchor = parseDataUrl(anchorDataUrl)
-  const anchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
+  const anchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
   const gaitGuideBase64 = renderWalkGaitGuideBase64(direction, config.walkFrameCount)
 
   const cols = 3
@@ -1655,7 +1654,6 @@ export async function generateWalkBatch(params: {
     bible,
     chromaHex,
     settings,
-    concurrency = GEMINI_BATCH_MAX_CONCURRENCY,
   } = params
 
   const batch = await runGeminiBatch(
@@ -1673,8 +1671,7 @@ export async function generateWalkBatch(params: {
         chromaHex,
         settings,
       })
-    },
-    { maxConcurrency: Math.min(GEMINI_BATCH_MAX_CONCURRENCY, concurrency) }
+    }
   )
 
   return {

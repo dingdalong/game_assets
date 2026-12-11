@@ -8,11 +8,10 @@
 
 import { PNG } from 'pngjs'
 import type { GeminiImageSize, SceneAspectRatio } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import { estimateImageCostUsd, getNb3ThinkingLevel, IMAGE_MODEL } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
-  GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
   runBackgroundInteraction,
   runGeminiBatch,
@@ -20,8 +19,6 @@ import {
 } from './geminiClient.js'
 import { decodePngBuffer, resizePngToMatch } from './sceneLayerMetrics.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 export type RelightMapKind = 'normals' | 'depth' | 'metalness'
 
@@ -190,7 +187,7 @@ export async function generateRelightMaps(params: {
   const imageSize: GeminiImageSize = params.imageSize || '1K'
   const raw = parseDataUrl(params.sourceImageDataUrl)
   const rawBuf = Buffer.from(raw.data, 'base64')
-  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
 
   const kinds: RelightMapKind[] = ['normals', 'depth', 'metalness']
   const batch = await runGeminiBatch(
@@ -226,8 +223,7 @@ export async function generateRelightMaps(params: {
         throw new Error(`生成 HD-2D 重光照贴图 (${kind}) 失败：模型未返回图像。`)
       }
       return Buffer.from(img.data, 'base64')
-    },
-    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
+    }
   )
 
   if (batch.failed.length > 0 || batch.succeeded.length < 3) {

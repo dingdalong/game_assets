@@ -38,12 +38,16 @@ import {
   type StylePack,
   type StyleTechSpecs,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
-  GEMINI_BATCH_MAX_CONCURRENCY,
   parseDataUrl,
   runGeminiBatch,
   toDataUrl,
@@ -52,11 +56,17 @@ import {
 } from './geminiClient.js'
 import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
-import { getPerspectivePromptText } from './characterDirector.js'
+import {
+  buildStyleGrammarPromptBlock,
+  buildStyleOnlyReferenceInstruction,
+  type StyleAssetCategory,
+} from './promptBlocks.js'
 
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
-
-export type StyleAssetCategory = 'character' | 'scene_tile' | 'prop_item' | 'ui_frame'
+export {
+  buildStyleGrammarPromptBlock,
+  buildStyleOnlyReferenceInstruction,
+  type StyleAssetCategory,
+}
 
 export const DEFAULT_BENCHMARK_PROMPTS: Record<
   StyleBenchmarkSlot,
@@ -87,82 +97,6 @@ export const DEFAULT_BENCHMARK_PROMPTS: Record<
     prompt:
       'A clean empty rectangular 9-slice RPG dialog/status window frame with symmetrical ornamental corners and a calm dark low-noise interior ready for readable game text (ZERO text inside)',
   },
-}
-
-/**
- * Compile universal, category-aware style rules from a StylePack.
- * Enforces "lock HOW to draw, free WHAT is drawn" + explicit anti-copy content firewall.
- */
-export function buildStyleGrammarPromptBlock(
-  pack: Pick<StylePack, 'fusion' | 'techSpecs' | 'bible'>,
-  category: StyleAssetCategory
-): string {
-  const { bible, techSpecs, fusion } = pack
-  const isPixel = fusion.artRoute === 'pixel'
-  const perspText = getPerspectivePromptText(techSpecs.perspective)
-
-  const categorySubRule: Record<StyleAssetCategory, string> = {
-    character:
-      'ASSET CATEGORY RULE (PLAYABLE CHARACTER / NPC): Occupy the highest gameplay readability tier — crispest outer silhouette separation, full value range from deep tinted darks to bright focal highlights, clear limb separation, 100% native transparent RGBA background with ZERO floor/drop shadow. Give this character its OWN distinct 60-30-10 local color palette while sharing the exact global shadow temperature and rendering craft.',
-    scene_tile:
-      'ASSET CATEGORY RULE (SEAMLESS ENVIRONMENT GROUND TILE): Recede behind characters — compress contrast and saturation 20–35% softer than characters, use soft internal shading/color-hold lines with ZERO heavy dark outer borders, fill 100% edge-to-edge as a seamlessly tileable top-down ground texture with even diffuse lighting and ZERO characters, props, borders, or text.',
-    prop_item:
-      'ASSET CATEGORY RULE (GAME PROP / PICKUP): Match the exact material specular language, brushwork/pixel density, and camera angle of the Style Pack with clean readable outer contour, centered on 100% native transparent RGBA background with ZERO cast shadow or ground plane.',
-    ui_frame:
-      'ASSET CATEGORY RULE (2D FLAT GAME UI FRAME): Strict flat orthographic 2D front view (ZERO 3D camera perspective), symmetrical clean 9-slice stretchable border geometry inheriting ONLY the worldbuilding ornamental trim and material craft of the Style Pack, calm low-noise interior ready for text overlay, ZERO letters/numbers/text inside, 100% native transparent RGBA outside the frame.',
-  }
-
-  const lines = [
-    'LOCKED GAME-WIDE ART DIRECTION (STYLE BIBLE — APPLY VISUAL CRAFT ONLY):',
-    `- Rendering Craft & Medium: ${bible.renderingCraft}`,
-    `- Linework & Contours: ${bible.lineworkRules}`,
-    `- Lighting & Shading: ${bible.lightingAndShading}`,
-    `- Proportion & Texel Scale: ${bible.proportionAndScale}`,
-    `- Material Rendering Grammar: ${bible.materialLanguage}`,
-    `- Gameplay Value Hierarchy: ${bible.valueHierarchy}`,
-    `- Color Discipline: ${bible.colorDiscipline}`,
-    `- Worldbuilding Motifs: ${bible.worldMotifs}`,
-    category === 'ui_frame'
-      ? '- Camera: Strict flat 2D orthographic UI view (zero perspective tilt).'
-      : `- Camera Perspective: ${perspText}`,
-    `- ${categorySubRule[category]}`,
-    `- Craft Avoid List: ${bible.negativeStyleRules}`,
-    isPixel
-      ? `- Pixel Fidelity Lock: Authentic hard-edged pixel clusters targeting ${techSpecs.defaultSpriteSize}px character scale (${techSpecs.tileUnitPx}px tile grid), zero soft blur or mixed pixel sizes.`
-      : `- High-Res 2D Fidelity Lock: Crisp smooth non-pixel 2D game art targeting ${techSpecs.defaultSpriteSize}px scale (${techSpecs.tileUnitPx}px tile grid), zero pixelation or photographic blur.`,
-  ]
-
-  if (bible.excludedContentTags.length > 0) {
-    lines.push(
-      `- ANTI-COPY CONTENT FIREWALL (STRICTLY FORBIDDEN FROM SOURCE REFERENCE): NEVER copy, inherit, or bleed ANY of these unrelated source-subject elements into the new artwork: ${bible.excludedContentTags.join(', ')}. Transfer ONLY drawing craft, line weight, brushwork/pixel clusters, lighting angle, and shading grammar.`
-    )
-  }
-
-  lines.push(
-    '- ORIGINALITY FIREWALL: Design strictly original game art with zero recognizable copyrighted commercial game, anime, or movie IP characters, logos, or trademarked emblems.'
-  )
-
-  return lines.join('\n')
-}
-
-/**
- * Natural-language role binding for Nano Banana 3 multi-image generation so a Neutral Style Anchor
- * locks visual craft without contaminating the new asset's subject, silhouette, or local colors.
- */
-export function buildStyleOnlyReferenceInstruction(
-  imageIndex: number,
-  pack: Pick<StylePack, 'name' | 'bible'>,
-  category: StyleAssetCategory
-): string {
-  const antiCopy =
-    pack.bible.excludedContentTags.length > 0
-      ? ` NEVER copy the reference image's outfit, hairstyle, colors, or banned elements (${pack.bible.excludedContentTags.join(', ')}).`
-      : ` NEVER copy the reference image's specific outfit, face, hair, or local color palette.`
-  const scopeNote =
-    category === 'character'
-      ? 'Match ONLY its exact rendering medium, line thickness, shading transitions, lighting direction, head-to-body scale, and brushwork/pixel craft while drawing a 100% NEW character design.'
-      : `Match ONLY its exact rendering medium, brushwork/pixel density, lighting direction, and material finish while following the ${category} category rules.`
-  return `Image ${imageIndex} is the STYLE-ONLY ANCHOR for game style pack "${pack.name}". ${scopeNote}${antiCopy}`
 }
 
 const STYLE_EXTRACT_SCHEMA = {
@@ -309,7 +243,7 @@ export async function extractStyleFromReferences(params: {
   const input: Array<Record<string, unknown>> = []
   for (const dataUrl of referenceImages.slice(0, 3)) {
     const raw = parseDataUrl(dataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
   }
 
@@ -442,7 +376,7 @@ ${fusionNote?.trim() ? `5. User Fusion / Emphasis Note: """${fusionNote.trim()}"
     fusion: { ...DEFAULT_STYLE_FUSION, ...fusion },
     techSpecs,
     bible,
-    estimatedCostUsd: 0.002,
+    estimatedCostUsd: estimateTextCostUsd(2),
   }
 }
 
@@ -517,7 +451,7 @@ Return the updated Style Bible JSON.`
         ? parsed.excludedContentTags.map((t) => String(t).trim()).filter(Boolean)
         : pack.bible.excludedContentTags,
     },
-    estimatedCostUsd: 0.001,
+    estimatedCostUsd: estimateTextCostUsd(),
   }
 }
 
@@ -559,7 +493,7 @@ async function generateSingleBenchmarkImage(params: {
   const styleRefUrl = styleAnchorDataUrl || (slot === 'neutral_char' ? sourceRefDataUrl : null)
   if (styleRefUrl) {
     const rawRef = parseDataUrl(styleRefUrl)
-    const compact = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
+    const compact = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, pack, category))
   }
@@ -655,11 +589,11 @@ export async function auditStyleBenchmarks(params: {
   const ai = createGeminiClient()
   const input: Array<Record<string, unknown>> = []
 
-  samples.forEach((s) => {
+  for (const s of samples) {
     const raw = parseDataUrl(s.imageDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-  })
+  }
 
   const slotList = samples.map((s, idx) => `Image ${idx + 1}: ${s.labelZh} (${s.slot})`).join('\n')
   const prompt = `You are a strict Commercial Game Art Director auditing ${samples.length} freshly generated style-benchmark assets for Style Pack "${pack.name}".
@@ -712,7 +646,7 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
         ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
         : [],
     },
-    estimatedCostUsd: 0.001,
+    estimatedCostUsd: estimateTextCostUsd(),
   }
 }
 
@@ -799,8 +733,7 @@ export async function generateStyleBenchmarkBoard(params: {
         styleAnchorDataUrl: neutralAnchorUrl,
       })
       return { ...meta, imageDataUrl: res.imageDataUrl, costUsd: res.costUsd }
-    },
-    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
+    }
   )
 
   for (const ok of batch.succeeded) {

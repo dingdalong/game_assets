@@ -31,7 +31,12 @@ import {
   type PixelArtStyle,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -45,16 +50,14 @@ import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
   buildCharacterBible,
-  getPerspectivePromptText,
   syncBibleFromMasterImage,
 } from './characterDirector.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
-} from './styleDirector.js'
+  getPerspectivePromptText,
+} from './promptBlocks.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 /** Fallback visual style note when user works in Free Mode without a StylePack */
 function buildFreeStyleBlock(
@@ -298,7 +301,7 @@ export async function generateBaseBody(params: {
 
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'character'))
   }
@@ -373,7 +376,7 @@ export async function generateEquipmentPart(params: {
 
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'prop_item'))
   }
@@ -430,7 +433,7 @@ export async function extractEquipmentPartFromImage(params: {
   const imageSize = params.imageSize || '1K'
 
   const raw = parseDataUrl(params.sourceImageDataUrl)
-  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
   const input: Array<Record<string, unknown>> = [
     { type: 'image', data: compact.data, mime_type: compact.mime_type },
   ]
@@ -528,19 +531,20 @@ async function auditModularComposition(params: {
   const ai = createGeminiClient()
   const input: Array<Record<string, unknown>> = []
 
-  const addImg = (dataUrl: string, maxPx = 512) => {
+  const addImg = async (dataUrl: string, maxPx = 512) => {
     const raw = parseDataUrl(dataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, maxPx)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, maxPx)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     return input.length
   }
 
-  const baseIdx = addImg(params.baseImageDataUrl, 384)
-  const partTags = params.parts.map((p) => {
-    const idx = addImg(p.imageDataUrl, 384)
-    return `Image ${idx}: ${getModularPartSlotMeta(p.slot).label} ("${p.name}")`
-  })
-  const resultIdx = addImg(params.composedImageDataUrl, 512)
+  const baseIdx = await addImg(params.baseImageDataUrl, 384)
+  const partTags: string[] = []
+  for (const p of params.parts) {
+    const idx = await addImg(p.imageDataUrl, 384)
+    partTags.push(`Image ${idx}: ${getModularPartSlotMeta(p.slot).label} ("${p.name}")`)
+  }
+  const resultIdx = await addImg(params.composedImageDataUrl, 512)
 
   const prompt = `You are a strict 2D Game Art Director auditing a modular character dressing composition (${params.mode === 'swap_slot' ? 'localized single-slot swap' : 'full Base Body dressing'}).
 - Image ${baseIdx}: ${params.mode === 'swap_slot' ? 'Previous Dressed Character' : 'Base Body Mannequin'}
@@ -604,7 +608,7 @@ Return strict JSON with concise Chinese summary & suggestions.`
         ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
         : [],
     },
-    costUsd: 0.001,
+    costUsd: estimateTextCostUsd(),
   }
 }
 
@@ -661,7 +665,7 @@ export async function composeModularCharacter(params: {
 
   // Image 1: Primary structural anchor (Base Body in full_dress; Current Master in swap_slot)
   const rawBase = parseDataUrl(baseImageUrlForPrompt)
-  const compactBase = compactReferencePngBase64(rawBase.data, rawBase.mime_type, 768)
+  const compactBase = await compactReferencePngBase64(rawBase.data, rawBase.mime_type, 768)
   input.push({ type: 'image', data: compactBase.data, mime_type: compactBase.mime_type })
   roleNotes.push(
     isSwap
@@ -687,7 +691,7 @@ export async function composeModularCharacter(params: {
 
   for (const item of activePartsForModel) {
     const rawPart = parseDataUrl(item.dataUrl)
-    const compactPart = compactReferencePngBase64(rawPart.data, rawPart.mime_type, 640)
+    const compactPart = await compactReferencePngBase64(rawPart.data, rawPart.mime_type, 640)
     input.push({ type: 'image', data: compactPart.data, mime_type: compactPart.mime_type })
     const idx = input.length
     const slotMeta = getModularPartSlotMeta(item.part.slot)
@@ -706,7 +710,7 @@ export async function composeModularCharacter(params: {
   // Optional Hard Mask in swap_slot mode to strictly confine equipment replacement
   if (isSwap && maskDataUrl) {
     const rawMask = parseDataUrl(maskDataUrl)
-    const compactMask = compactReferencePngBase64(rawMask.data, rawMask.mime_type, 768)
+    const compactMask = await compactReferencePngBase64(rawMask.data, rawMask.mime_type, 768)
     input.push({ type: 'image', data: compactMask.data, mime_type: compactMask.mime_type })
     roleNotes.push(
       `Image ${input.length} is a STRICT BINARY EDIT MASK (WHITE = the ONLY region allowed to change for this equipment swap; BLACK = keep 100% pixel-identical to Image 1!).`
@@ -716,7 +720,7 @@ export async function composeModularCharacter(params: {
   // Optional Style Anchor (only when StylePack has a neutral anchor) to reinforce cohesive shading
   if (stylePack && styleAnchorDataUrl) {
     const rawAnchor = parseDataUrl(styleAnchorDataUrl)
-    const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 384)
+    const compactAnchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 384)
     input.push({ type: 'image', data: compactAnchor.data, mime_type: compactAnchor.mime_type })
     roleNotes.push(
       `Image ${input.length} is ONLY a game-wide rendering/shading craft reference for Style Pack "${stylePack.name}" (copy ZERO clothing/face from it; match ONLY its ink line weight and lighting softness).`
@@ -829,10 +833,10 @@ export async function composeModularCharacter(params: {
   }
 
   let bible: CharacterBible = await buildCharacterBible(syntheticConfig, settings, null, stylePack)
-  totalCost += 0.001
+  totalCost += estimateTextCostUsd()
   try {
     bible = await syncBibleFromMasterImage(bible, imageDataUrl, settings)
-    totalCost += 0.001
+    totalCost += estimateTextCostUsd()
   } catch {
     // non-fatal fallback to initial bible
   }

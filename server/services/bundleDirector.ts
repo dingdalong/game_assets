@@ -29,6 +29,7 @@ import {
   type StylePack,
   type UpscalableAssetKind,
 } from '../../shared/types.js'
+import { estimateTextCostUsd, IMAGE_MODEL } from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -39,10 +40,8 @@ import {
   toUserInput,
   withGeminiRetry,
 } from './geminiClient.js'
-import { buildStyleGrammarPromptBlock } from './styleDirector.js'
+import { buildStyleGrammarPromptBlock } from './promptBlocks.js'
 import { peelOpaqueOuterBackdropPng } from './uiDirector.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 export interface PngMetrics {
   width: number
@@ -594,6 +593,6 @@ Return strict JSON matching the schema in clear, practical Chinese.`,
         '推荐启用统一引擎 LUT 进一步拉齐暗部色相与主体高光层次。',
       contactSheetDataUrl,
     },
-    estimatedCostUsd: 0.002,
+    estimatedCostUsd: estimateTextCostUsd(2),
   }
 }

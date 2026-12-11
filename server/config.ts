@@ -49,8 +49,11 @@ let runtimeConfiguredProxyUrl: string = (() => {
   }
 })()
 
+export const IMAGE_MODEL = 'gemini-nano-banana-3' as const satisfies GeminiImageModel
+export const TEXT_CALL_UNIT_USD = 0.001
+
 let runtimeModels: ModelSettings = {
-  imageModel: 'gemini-nano-banana-3',
+  imageModel: IMAGE_MODEL,
   textModel: (process.env.GEMINI_TEXT_MODEL as GeminiTextModel) || 'gemini-4-hydrogen',
   videoModel: (process.env.GEMINI_VIDEO_MODEL as GeminiVideoModel) || 'gemini-omni-1.2-flash',
   imageSize: '1K',
@@ -123,11 +126,23 @@ export function getModelSettings(): ModelSettings {
   return { ...runtimeModels }
 }
 
+export function resolveModelSettings(overrides?: Partial<ModelSettings> | null): ModelSettings {
+  const base = getModelSettings()
+  if (!overrides) return base
+  return {
+    imageModel: IMAGE_MODEL,
+    textModel: overrides.textModel ?? base.textModel,
+    videoModel: overrides.videoModel ?? base.videoModel,
+    imageSize: overrides.imageSize ?? base.imageSize,
+    batchImageSize: overrides.batchImageSize ?? base.batchImageSize,
+  }
+}
+
 export function updateModelSettings(patch: Partial<ModelSettings>): ModelSettings {
   runtimeModels = {
     ...runtimeModels,
     ...patch,
-    imageModel: 'gemini-nano-banana-3',
+    imageModel: IMAGE_MODEL,
   }
   return { ...runtimeModels }
 }
@@ -146,6 +161,11 @@ export function getNb3ThinkingLevel(
 ): Nb3ThinkingLevel {
   const tier = overrideTier ?? getStudioConfig().qualityTier ?? 'preview_1k'
   return resolveNb3ThinkingLevel(taskKind, tier)
+}
+
+export function estimateTextCostUsd(units = 1): number {
+  const safeUnits = Number.isFinite(units) && units > 0 ? units : 1
+  return Number((TEXT_CALL_UNIT_USD * safeUnits).toFixed(4))
 }
 
 export function estimateImageCostUsd(

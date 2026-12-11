@@ -1,9 +1,32 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { GoogleGenAI } from '@google/genai'
+import { GoogleGenAI, type GoogleGenAIRequestOptions, type RetryConfig } from '@google/genai'
+import type { GeminiLane } from '../../shared/jobs.js'
 import { getApiKey, getNetworkProxyStatus } from '../config.js'
+import {
+  GeminiCircuitOpenError,
+  geminiScheduler,
+  inferGeminiLane,
+  isGeminiCircuitOpenError,
+  isGeminiQuotaOrCapacityError,
+  unwrapErrorChain,
+  type GeminiScheduler,
+} from '../jobs/geminiScheduler.js'
+import {
+  createAbortError,
+  getJobContext,
+  isAbortError,
+  mergeAbortSignals,
+} from '../jobs/jobContext.js'
 import { createProxyAwareFetch, DEFAULT_CONNECT_TIMEOUT_MS } from './proxyFetch.js'
+
+export {
+  GeminiCircuitOpenError,
+  isGeminiCircuitOpenError,
+  isGeminiQuotaOrCapacityError,
+}
 
 const DEFAULT_PENDING_INTERACTIONS_DIR = path.resolve(
   process.cwd(),
@@ -11,12 +34,79 @@ const DEFAULT_PENDING_INTERACTIONS_DIR = path.resolve(
   'pending_interactions'
 )
 const PENDING_INTERACTION_TTL_MS = 30 * 60 * 1000 // 30 minutes
+const REMOTE_CANCEL_TIMEOUT_MS = 10_000
+
+// Carries the original caller AbortSignal across @google/genai's internal `Request.clone()`,
+// avoiding Node 26 Undici WeakRef GC silently dropping cloned Request.signal abort events.
+const activeFetchSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>()
 
 export interface GeminiClientOptions {
   proxyUrl?: string
   maxRetries?: number
   connectTimeoutMs?: number
   timeoutMs?: number
+  /** Optional default scheduler lane; otherwise inferred per request payload */
+  lane?: GeminiLane
+  /** Optional custom scheduler instance (defaults to process-wide geminiScheduler) */
+  scheduler?: GeminiScheduler
+  /** Optional default AbortSignal merged with per-request signal and JobContext.signal */
+  signal?: AbortSignal
+  /** Optional default scheduler queue priority */
+  priority?: number
+}
+
+/**
+ * Build SDK v3.7+ RetryConfig + retry_codes that explicitly excludes 429 so
+ * SDK retries never bypass our per-lane circuit breaker.
+ */
+export function buildSdkRetryOptions(maxRetries = 1): {
+  retries: RetryConfig
+  retry_codes: string[]
+} {
+  const clamped = Math.max(0, Math.floor(maxRetries))
+  if (clamped === 0) {
+    return {
+      retries: { strategy: 'none' },
+      retry_codes: ['5XX'],
+    }
+  }
+  return {
+    retries: {
+      strategy: 'attempt-count-backoff',
+      maxRetries: clamped,
+      retryConnectionErrors: true,
+    },
+    retry_codes: ['5XX'],
+  }
+}
+
+function buildSanitizedRequestOptions(
+  defaultMaxRetries: number,
+  reqOpts: Record<string, unknown> | undefined,
+  signal?: AbortSignal
+): GoogleGenAIRequestOptions {
+  const rest: Record<string, unknown> = { ...(reqOpts ?? {}) }
+  const legacyMaxRetries =
+    typeof rest.maxRetries === 'number' ? rest.maxRetries : undefined
+  // @google/genai's toGoogleGenAIRequestOptions lets legacy `maxRetries` overwrite `retries`
+  // while keeping default retry_codes (which includes 429). Always strip it.
+  delete rest.maxRetries
+
+  const baseRetry = buildSdkRetryOptions(legacyMaxRetries ?? defaultMaxRetries)
+  const merged: GoogleGenAIRequestOptions = {
+    retries: baseRetry.retries,
+    retry_codes: baseRetry.retry_codes,
+    ...(rest as GoogleGenAIRequestOptions),
+  }
+  if (!merged.retry_codes) {
+    merged.retry_codes = ['5XX']
+  }
+  if (signal) {
+    merged.signal = signal
+  } else {
+    delete merged.signal
+  }
+  return merged
 }
 
 export function createGeminiClient(
@@ -30,10 +120,21 @@ export function createGeminiClient(
     )
   }
   const network = getNetworkProxyStatus(options?.proxyUrl)
-  const customFetch = createProxyAwareFetch({
+  const rawProxyFetch = createProxyAwareFetch({
     proxyUrl: network.effectiveProxyUrl,
     connectTimeoutMs: options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
   })
+  const customFetch: typeof fetch = (input, init) => {
+    const liveSignal = mergeAbortSignals(
+      activeFetchSignalStorage.getStore(),
+      init?.signal,
+      input instanceof Request ? input.signal : undefined
+    )
+    if (!liveSignal) {
+      return rawProxyFetch(input, init)
+    }
+    return rawProxyFetch(input, { ...(init ?? {}), signal: liveSignal })
+  }
   const ai = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
@@ -43,29 +144,73 @@ export function createGeminiClient(
     },
   })
 
-  // Cap SDK's default 4x connection-error retries (~59s blind hang when unreachable)
-  // to 1 quick retry (or caller-specified value) so dead networks fail clearly in ~8-16s.
   const maxRetries = options?.maxRetries ?? 1
+  const scheduler = options?.scheduler ?? geminiScheduler
+
   const origCreate = ai.interactions.create.bind(ai.interactions)
   ai.interactions.create = ((
     params: Parameters<typeof origCreate>[0],
     reqOpts?: Parameters<typeof origCreate>[1]
-  ) =>
-    origCreate(params, {
-      maxRetries,
-      ...reqOpts,
-    })) as typeof ai.interactions.create
+  ) => {
+    const reqRecord = reqOpts as Record<string, unknown> | undefined
+    const paramsRecord = params as unknown as Record<string, unknown>
+    const lane = options?.lane ?? inferGeminiLane(paramsRecord)
+    const effectiveSignal = mergeAbortSignals(
+      reqOpts?.signal,
+      options?.signal,
+      getJobContext()?.signal
+    )
+    const isBackground = Boolean(paramsRecord?.background)
+
+    return scheduler.enqueue(
+      lane,
+      async ({ signal }) => {
+        if (!isBackground) {
+          getJobContext()?.markItemCancellable(false)
+        }
+        const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, signal)
+        return activeFetchSignalStorage.run(signal, () => origCreate(params, mergedOpts))
+      },
+      {
+        signal: effectiveSignal,
+        priority: options?.priority,
+      }
+    )
+  }) as typeof ai.interactions.create
 
   const origGet = ai.interactions.get.bind(ai.interactions)
   ai.interactions.get = ((
     id: Parameters<typeof origGet>[0],
     params?: Parameters<typeof origGet>[1],
     reqOpts?: Parameters<typeof origGet>[2]
-  ) =>
-    origGet(id, params as never, {
-      maxRetries,
-      ...reqOpts,
-    })) as typeof ai.interactions.get
+  ) => {
+    const reqRecord = reqOpts as Record<string, unknown> | undefined
+    const effectiveSignal = mergeAbortSignals(
+      reqOpts?.signal,
+      options?.signal,
+      getJobContext()?.signal
+    )
+    const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, effectiveSignal)
+    return activeFetchSignalStorage.run(effectiveSignal, () =>
+      origGet(id, params as never, mergedOpts)
+    )
+  }) as typeof ai.interactions.get
+
+  const origCancel = ai.interactions.cancel.bind(ai.interactions)
+  ai.interactions.cancel = ((
+    id: Parameters<typeof origCancel>[0],
+    params?: Parameters<typeof origCancel>[1],
+    reqOpts?: Parameters<typeof origCancel>[2]
+  ) => {
+    const reqRecord = reqOpts as Record<string, unknown> | undefined
+    // Never merge the job's own AbortSignal into cancel(): cancel() runs precisely
+    // after the job's AbortSignal has already been aborted.
+    const cancelSignal = reqOpts?.signal ?? undefined
+    const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, cancelSignal)
+    return activeFetchSignalStorage.run(cancelSignal, () =>
+      origCancel(id, params as never, mergedOpts)
+    )
+  }) as typeof ai.interactions.cancel
 
   return ai
 }
@@ -213,22 +358,13 @@ export function extractVideoFromInteraction(
   return found
 }
 
-function unwrapErrorChain(err: unknown): string {
-  const parts: string[] = []
-  let cur: unknown = err
-  let depth = 0
-  while (cur && depth < 4) {
-    const msg = cur instanceof Error ? cur.message : String(cur)
-    if (msg && !parts.some((p) => p.includes(msg))) {
-      parts.push(msg)
-    }
-    cur = cur instanceof Error ? (cur as { cause?: unknown }).cause : undefined
-    depth++
-  }
-  return parts.join(' | ') || String(err)
-}
-
 export function formatGeminiError(err: unknown, overrideProxyUrl?: string): string {
+  if (isGeminiCircuitOpenError(err)) {
+    return err.message
+  }
+  if (isAbortError(err)) {
+    return '任务已取消'
+  }
   const msg = unwrapErrorChain(err)
   if (msg.includes('API_KEY_INVALID') || msg.includes('401') || msg.includes('403')) {
     return `Gemini API Key 鉴权失败（请检查 Key 是否正确，或在 Google AI Studio 确认已绑定计费账户并领取 Ultra 赠送额度）。原始信息：${msg}`
@@ -264,23 +400,6 @@ export function formatGeminiError(err: unknown, overrideProxyUrl?: string): stri
   return msg
 }
 
-export function isGeminiQuotaOrCapacityError(err: unknown): boolean {
-  const msg = unwrapErrorChain(err).toLowerCase()
-  return (
-    msg.includes('429') ||
-    msg.includes('resource_exhausted') ||
-    msg.includes('quota') ||
-    msg.includes('rate limit') ||
-    msg.includes('too many requests') ||
-    msg.includes('503') ||
-    msg.includes('unavailable') ||
-    msg.includes('overloaded') ||
-    msg.includes('service unavailable')
-  )
-}
-
-export const GEMINI_BATCH_MAX_CONCURRENCY = 3
-
 export interface GeminiBatchSucceededItem<T, R> {
   item: T
   index: number
@@ -309,22 +428,14 @@ export interface GeminiBatchResult<T, R> {
 }
 
 /**
- * Unified rate-limit-safe Gemini batch runner (strict max 3 concurrent requests).
- * - Never exceeds `GEMINI_BATCH_MAX_CONCURRENCY` (3) in-flight calls to avoid API rate-limit bursts.
- * - On any 429/503 quota or capacity error, immediately trips a circuit breaker so zero queued
- *   items are dispatched, while preserving every already-completed paid result in `succeeded`.
+ * Batch runner backed by `Promise.allSettled`; process-wide concurrency caps and
+ * per-lane 60s circuit breaking are enforced by `geminiScheduler`.
  */
 export async function runGeminiBatch<T, R>(
   items: readonly T[],
   worker: (item: T, index: number) => Promise<R>,
-  options?: { maxConcurrency?: number; abortOnQuota?: boolean }
+  _options?: { maxConcurrency?: number; abortOnQuota?: boolean }
 ): Promise<GeminiBatchResult<T, R>> {
-  const maxConcurrency = Math.max(
-    1,
-    Math.min(GEMINI_BATCH_MAX_CONCURRENCY, options?.maxConcurrency ?? GEMINI_BATCH_MAX_CONCURRENCY)
-  )
-  const abortOnQuota = options?.abortOnQuota ?? true
-
   const succeeded: GeminiBatchSucceededItem<T, R>[] = []
   const failed: GeminiBatchFailedItem<T>[] = []
   const skipped: GeminiBatchSkippedItem<T>[] = []
@@ -333,43 +444,37 @@ export async function runGeminiBatch<T, R>(
     return { succeeded, failed, skipped, abortedByQuota: false }
   }
 
-  let nextCursor = 0
   let abortedByQuota = false
   let abortReason: string | undefined
 
-  const runner = async () => {
-    while (true) {
-      if (abortedByQuota) break
-      const index = nextCursor++
-      if (index >= items.length) break
-      const item = items[index]
-      try {
-        const value = await worker(item, index)
-        succeeded.push({ item, index, value })
-      } catch (err) {
-        const isQuotaError = isGeminiQuotaOrCapacityError(err)
-        const message = formatGeminiError(err)
-        failed.push({ item, index, error: err, message, isQuotaError })
-        if (abortOnQuota && isQuotaError && !abortedByQuota) {
-          abortedByQuota = true
-          abortReason = message
-        }
+  const settled = await Promise.allSettled(
+    items.map((item, index) => Promise.resolve().then(() => worker(item, index)))
+  )
+
+  for (let index = 0; index < settled.length; index++) {
+    const outcome = settled[index]
+    const item = items[index]
+    if (outcome.status === 'fulfilled') {
+      succeeded.push({ item, index, value: outcome.value })
+      continue
+    }
+    const err = outcome.reason
+    if (isGeminiCircuitOpenError(err)) {
+      skipped.push({ item, index })
+      abortedByQuota = true
+      if (!abortReason) {
+        abortReason = formatGeminiError(err)
       }
+      continue
+    }
+    const isQuotaError = isGeminiQuotaOrCapacityError(err)
+    const message = formatGeminiError(err)
+    failed.push({ item, index, error: err, message, isQuotaError })
+    if (isQuotaError && !abortedByQuota) {
+      abortedByQuota = true
+      abortReason = message
     }
   }
-
-  const workerCount = Math.min(maxConcurrency, items.length)
-  await Promise.all(Array.from({ length: workerCount }, () => runner()))
-
-  if (nextCursor < items.length) {
-    for (let i = nextCursor; i < items.length; i++) {
-      skipped.push({ item: items[i], index: i })
-    }
-  }
-
-  succeeded.sort((a, b) => a.index - b.index)
-  failed.sort((a, b) => a.index - b.index)
-  skipped.sort((a, b) => a.index - b.index)
 
   return {
     succeeded,
@@ -380,18 +485,46 @@ export async function runGeminiBatch<T, R>(
   }
 }
 
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError(signal))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /**
  * Retry wrapper for transient server/socket errors when calling Gemini API.
- * Skips redundant retries on deterministic local connect failures (ECONNREFUSED / CONNECT_TIMEOUT)
- * and 429 quota exhaustion so unreachable/throttled calls fail fast instead of burning retries.
+ * Skips redundant retries on aborts, open circuits, deterministic local connect failures,
+ * and 429 quota exhaustion so unreachable/throttled calls fail fast.
  */
-export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
+export async function withGeminiRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 1,
+  signal?: AbortSignal
+): Promise<T> {
+  const effectiveSignal = mergeAbortSignals(signal, getJobContext()?.signal)
   let lastErr: unknown
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (effectiveSignal?.aborted) {
+      throw createAbortError(effectiveSignal)
+    }
     try {
       return await fn()
     } catch (err) {
       lastErr = err
+      if (effectiveSignal?.aborted || isAbortError(err) || isGeminiCircuitOpenError(err)) {
+        throw err
+      }
       const msg = unwrapErrorChain(err)
       const nonRetryableLocalNet =
         msg.includes('ECONNREFUSED') ||
@@ -411,7 +544,7 @@ export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 1): 
       if (!transient || attempt === maxRetries) {
         throw err
       }
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
+      await sleepWithSignal(1500 * (attempt + 1), effectiveSignal)
     }
   }
   throw lastErr
@@ -427,23 +560,42 @@ export interface PendingInteractionRecord {
 
 export interface BackgroundInteractionClient {
   interactions: {
-    create: (params: Record<string, unknown>) => Promise<unknown>
-    get: (id: string) => Promise<unknown>
+    create: (params: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>
+    get: (
+      id: string,
+      params?: Record<string, unknown> | null,
+      options?: Record<string, unknown>
+    ) => Promise<unknown>
+    cancel?: (
+      id: string,
+      params?: Record<string, unknown> | null,
+      options?: Record<string, unknown>
+    ) => Promise<unknown>
   }
 }
 
 export interface RunBackgroundInteractionOptions {
-  /** Optional explicit dedupe/resume key; defaults to SHA-256 of the request payload */
+  /** Optional explicit dedupe/resume key (legacy hash cache); defaults to SHA-256 of payload */
   resumeKey?: string
+  /** Stable per-item call label used for JobContext $0 resume (e.g. "image", "drift-retry") */
+  callLabel?: string
   /** Human-readable log label (e.g. "scene:layer_1", "walk:omni:E") */
   label?: string
+  /** Explicit scheduler lane; defaults to inferGeminiLane(createParams) */
+  lane?: GeminiLane
+  /** Queue priority (higher runs sooner) */
+  priority?: number
+  /** AbortSignal merged with getJobContext()?.signal */
+  signal?: AbortSignal
+  /** Custom scheduler instance (defaults to process-wide geminiScheduler) */
+  scheduler?: GeminiScheduler
   /** Initial polling delay in ms (default 2000ms) */
   pollIntervalMs?: number
   /** Maximum total polling wait time in ms (default 600_000ms = 10 min) */
   maxWaitMs?: number
   /** Consecutive transient poll errors tolerated before giving up (default 8) */
   maxPollErrors?: number
-  /** Override cache directory (useful for isolated tests) */
+  /** Override legacy disk cache directory (useful for isolated tests) */
   cacheDir?: string
   /** TTL in ms for persisted pending interaction IDs (default 30 min) */
   ttlMs?: number
@@ -558,162 +710,463 @@ function formatInteractionTerminalError(interaction: unknown, label?: string): s
     errors?: Array<{ message?: string; code?: unknown }>
   }
   const status = anyInt?.status || 'failed'
-  const firstErr = Array.isArray(anyInt?.errors) && anyInt.errors.length > 0 ? anyInt.errors[0] : anyInt?.error
+  const firstErr =
+    Array.isArray(anyInt?.errors) && anyInt.errors.length > 0 ? anyInt.errors[0] : anyInt?.error
   const codePart = firstErr?.code ? `[${String(firstErr.code)}] ` : ''
   const msgPart = firstErr?.message ? String(firstErr.message) : ''
   const detail = codePart || msgPart ? `：${codePart}${msgPart}` : ''
   return `${label ? `[${label}] ` : ''}Gemini 后台任务终止（status=${status}）${detail}`
 }
 
+async function cancelRemoteInteraction(
+  ai: BackgroundInteractionClient,
+  interactionId: string,
+  label?: string
+): Promise<void> {
+  if (!interactionId || typeof ai.interactions.cancel !== 'function') return
+  try {
+    const cancelSignal = AbortSignal.timeout(REMOTE_CANCEL_TIMEOUT_MS)
+    const res = await ai.interactions.cancel(interactionId, null, { signal: cancelSignal })
+    const status = getInteractionStatus(res) || 'cancelled'
+    console.log(
+      `[GeminiAsync] Cancelled remote interaction ${interactionId}${label ? ` (${label})` : ''} (status=${status})`
+    )
+  } catch (cancelErr) {
+    console.warn(
+      `[GeminiAsync] Failed to cancel remote interaction ${interactionId}${label ? ` (${label})` : ''}: ${unwrapErrorChain(cancelErr)}`
+    )
+  }
+}
+
+async function tryResumeExistingInteraction(
+  ai: BackgroundInteractionClient,
+  existingId: string,
+  label: string | undefined,
+  signal: AbortSignal | undefined
+): Promise<
+  | { kind: 'completed'; interaction: unknown }
+  | { kind: 'pending'; interactionId: string }
+  | { kind: 'discard' }
+> {
+  if (signal?.aborted) {
+    throw createAbortError(signal)
+  }
+  try {
+    const resumed = await ai.interactions.get(
+      existingId,
+      null,
+      signal ? { signal } : undefined
+    )
+    const status = getInteractionStatus(resumed)
+    if (signal?.aborted) {
+      if (isPendingStatus(status)) {
+        await cancelRemoteInteraction(ai, existingId, label)
+      }
+      throw createAbortError(signal)
+    }
+    if (status === 'completed' || (!isPendingStatus(status) && !isTerminalFailureStatus(status))) {
+      console.log(
+        `[GeminiAsync] Resumed completed interaction ${existingId}${label ? ` (${label})` : ''} at $0`
+      )
+      return { kind: 'completed', interaction: resumed }
+    }
+    if (isPendingStatus(status)) {
+      console.log(
+        `[GeminiAsync] Resuming in-progress interaction ${existingId}${label ? ` (${label})` : ''}`
+      )
+      return { kind: 'pending', interactionId: existingId }
+    }
+    return { kind: 'discard' }
+  } catch (resumeErr) {
+    if (signal?.aborted || isAbortError(resumeErr)) {
+      await cancelRemoteInteraction(ai, existingId, label)
+      throw createAbortError(signal)
+    }
+    const msg = unwrapErrorChain(resumeErr).toLowerCase()
+    if (
+      msg.includes('404') ||
+      msg.includes('not found') ||
+      msg.includes('400') ||
+      msg.includes('expired')
+    ) {
+      return { kind: 'discard' }
+    }
+    // Transient network glitch while probing — keep ID and let the poll loop retry
+    return { kind: 'pending', interactionId: existingId }
+  }
+}
+
 /**
  * Submit a slow Gemini Interaction in `background: true` mode and poll `interactions.get(id)`
- * until completion, with disk-persisted pending interaction IDs in `.cache/pending_interactions/`
- * so proxy disconnects, page refreshes, or restarts can resume an already-paid job at $0.
+ * until completion:
+ * - Scheduled through `geminiScheduler` (per-lane concurrency + 60s circuit breaker).
+ * - Supports $0 resume via `jobContext.getRecordedInteraction(callLabel)` (and legacy hash disk cache).
+ * - Persists new `interactionId` immediately via `await jobContext.recordInteraction(callLabel, id)`.
+ * - Interrupts polling immediately on AbortSignal and invokes remote `ai.interactions.cancel(id)`.
  */
 export async function runBackgroundInteraction(
   ai: BackgroundInteractionClient,
   createParams: Record<string, unknown>,
   options?: RunBackgroundInteractionOptions
 ): Promise<unknown> {
+  const jobContext = getJobContext()
+  const effectiveSignal = mergeAbortSignals(options?.signal, jobContext?.signal)
+  if (effectiveSignal?.aborted) {
+    throw createAbortError(effectiveSignal)
+  }
+
+  const scheduler = options?.scheduler ?? geminiScheduler
+  const lane = options?.lane ?? inferGeminiLane(createParams)
+  const label = options?.label ?? options?.callLabel
+  const effectiveCallLabel = options?.callLabel ?? options?.label
+  // When running inside a JobContext with an explicit callLabel, jobContext is the
+  // sole resume store and we avoid touching the legacy `.cache/pending_interactions/` dir.
+  const useLegacyDiskCache = !(jobContext && options?.callLabel)
   const cacheDir = options?.cacheDir ?? DEFAULT_PENDING_INTERACTIONS_DIR
   const ttlMs = options?.ttlMs ?? PENDING_INTERACTION_TTL_MS
   const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
   const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
   const resumeKey = options?.resumeKey ?? computeInteractionResumeKey(createParams)
-  const label = options?.label
 
-  let interactionId = ''
-  let interaction: unknown = null
+  let resumedPendingId = ''
 
-  // 1) Try resuming an existing in-flight or already-completed paid interaction from disk
-  const existing = readPendingRecord(cacheDir, resumeKey, ttlMs)
-  if (existing) {
-    try {
-      const resumed = await ai.interactions.get(existing.interactionId)
-      const status = getInteractionStatus(resumed)
-      if (status === 'completed' || (!isPendingStatus(status) && !isTerminalFailureStatus(status))) {
-        console.log(
-          `[GeminiAsync] Resumed completed interaction ${existing.interactionId}${label ? ` (${label})` : ''} at $0`
-        )
+  // 1A) Try $0 resume from JobContext recorded interactionId (highest priority)
+  const recordedId =
+    jobContext && effectiveCallLabel
+      ? jobContext.getRecordedInteraction(effectiveCallLabel)
+      : undefined
+  if (recordedId) {
+    const probe = await tryResumeExistingInteraction(ai, recordedId, label, effectiveSignal)
+    if (probe.kind === 'completed') {
+      if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+      return probe.interaction
+    }
+    if (probe.kind === 'pending') {
+      resumedPendingId = probe.interactionId
+    }
+  }
+
+  // 1B) Fallback to legacy disk cache when not resumed via JobContext
+  if (!resumedPendingId && useLegacyDiskCache) {
+    const existing = readPendingRecord(cacheDir, resumeKey, ttlMs)
+    if (existing) {
+      const probe = await tryResumeExistingInteraction(
+        ai,
+        existing.interactionId,
+        label,
+        effectiveSignal
+      )
+      if (probe.kind === 'completed') {
         deletePendingRecord(cacheDir, resumeKey)
-        return resumed
+        return probe.interaction
       }
-      if (isPendingStatus(status)) {
-        console.log(
-          `[GeminiAsync] Resuming in-progress interaction ${existing.interactionId}${label ? ` (${label})` : ''}`
-        )
-        interactionId = existing.interactionId
-        interaction = resumed
+      if (probe.kind === 'pending') {
+        resumedPendingId = probe.interactionId
       } else {
         deletePendingRecord(cacheDir, resumeKey)
-      }
-    } catch (resumeErr) {
-      const msg = unwrapErrorChain(resumeErr).toLowerCase()
-      if (msg.includes('404') || msg.includes('not found') || msg.includes('400')) {
-        deletePendingRecord(cacheDir, resumeKey)
-      } else {
-        // Transient network error while checking pending ID — keep ID and let poll loop try
-        interactionId = existing.interactionId
       }
     }
   }
 
-  // 2) Submit a new background interaction if we are not resuming one
-  if (!interactionId) {
-    const bgParams: Record<string, unknown> = {
-      ...createParams,
-      background: true,
-      store: true,
-    }
-    try {
-      interaction = await withGeminiRetry(() => ai.interactions.create(bgParams))
-    } catch (submitErr) {
-      if (isBackgroundUnsupportedError(submitErr)) {
-        console.warn(
-          `[GeminiAsync] background=true unsupported for ${String(createParams.model || 'model')}, falling back to foreground`
-        )
-        return withGeminiRetry(() => ai.interactions.create(createParams))
+  return scheduler.enqueue(
+    lane,
+    async ({ signal }) => {
+      const activeSignal = signal ?? effectiveSignal
+      let interactionId = resumedPendingId
+      let cancellableMarked = false
+      const setCancellable = (value: boolean) => {
+        if (cancellableMarked === value) return
+        cancellableMarked = value
+        jobContext?.markItemCancellable(value)
       }
-      throw submitErr
-    }
 
-    const status = getInteractionStatus(interaction)
-    if (status === 'completed') {
-      return interaction
-    }
-    if (isTerminalFailureStatus(status)) {
-      throw new Error(formatInteractionTerminalError(interaction, label))
-    }
-    interactionId = getInteractionId(interaction)
-    if (!interactionId || !isPendingStatus(status)) {
-      // Synchronous or output-ready response without pending status
-      return interaction
-    }
+      try {
+        // 2) Submit a new background interaction if we are not resuming one
+        if (!interactionId) {
+          if (activeSignal?.aborted) {
+            throw createAbortError(activeSignal)
+          }
+          const bgParams: Record<string, unknown> = {
+            ...createParams,
+            background: true,
+            store: true,
+          }
+          let interaction: unknown
+          try {
+            interaction = await withGeminiRetry(
+              () =>
+                ai.interactions.create(
+                  bgParams,
+                  activeSignal ? { signal: activeSignal } : undefined
+                ),
+              1,
+              activeSignal
+            )
+          } catch (submitErr) {
+            if (activeSignal?.aborted || isAbortError(submitErr)) {
+              throw createAbortError(activeSignal)
+            }
+            if (isBackgroundUnsupportedError(submitErr)) {
+              console.warn(
+                `[GeminiAsync] background=true unsupported for ${String(createParams.model || 'model')}, falling back to foreground`
+              )
+              setCancellable(false)
+              const fgInteraction = await withGeminiRetry(
+                () =>
+                  ai.interactions.create(
+                    createParams,
+                    activeSignal ? { signal: activeSignal } : undefined
+                  ),
+                1,
+                activeSignal
+              )
+              if (activeSignal?.aborted) {
+                throw createAbortError(activeSignal)
+              }
+              return fgInteraction
+            }
+            throw submitErr
+          }
 
-    writePendingRecord(cacheDir, {
-      key: resumeKey,
-      interactionId,
-      model: String(createParams.model || ''),
-      label,
-      createdAt: Date.now(),
+          const createdId = getInteractionId(interaction)
+          const status = getInteractionStatus(interaction)
+          if (createdId && jobContext && effectiveCallLabel) {
+            await jobContext.recordInteraction(effectiveCallLabel, createdId)
+          }
+          if (status === 'completed') {
+            if (activeSignal?.aborted) {
+              throw createAbortError(activeSignal)
+            }
+            return interaction
+          }
+          if (isTerminalFailureStatus(status)) {
+            throw new Error(formatInteractionTerminalError(interaction, label))
+          }
+          interactionId = createdId
+          if (!interactionId || !isPendingStatus(status)) {
+            if (activeSignal?.aborted) {
+              throw createAbortError(activeSignal)
+            }
+            return interaction
+          }
+
+          if (typeof ai.interactions.cancel === 'function') {
+            setCancellable(true)
+          }
+
+          if (activeSignal?.aborted) {
+            await cancelRemoteInteraction(ai, interactionId, label)
+            throw createAbortError(activeSignal)
+          }
+
+          if (useLegacyDiskCache) {
+            writePendingRecord(cacheDir, {
+              key: resumeKey,
+              interactionId,
+              model: String(createParams.model || ''),
+              label,
+              createdAt: Date.now(),
+            })
+          }
+        } else if (typeof ai.interactions.cancel === 'function') {
+          setCancellable(true)
+        }
+
+        // 3) Poll until completed / failed / aborted / timeout
+        const startedAt = Date.now()
+        let consecutivePollErrors = 0
+        let pollCount = 0
+
+        while (Date.now() - startedAt < maxWaitMs) {
+          if (activeSignal?.aborted) {
+            await cancelRemoteInteraction(ai, interactionId, label)
+            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+            throw createAbortError(activeSignal)
+          }
+
+          const waitMs =
+            pollCount < 3 ? pollIntervalMs : Math.min(pollIntervalMs * 2, 5000)
+          try {
+            await sleepWithSignal(waitMs, activeSignal)
+          } catch (sleepErr) {
+            if (activeSignal?.aborted || isAbortError(sleepErr)) {
+              await cancelRemoteInteraction(ai, interactionId, label)
+              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+              throw createAbortError(activeSignal)
+            }
+            throw sleepErr
+          }
+          pollCount++
+
+          let current: unknown
+          try {
+            current = await ai.interactions.get(
+              interactionId,
+              null,
+              activeSignal ? { signal: activeSignal } : undefined
+            )
+            consecutivePollErrors = 0
+          } catch (pollErr) {
+            if (activeSignal?.aborted || isAbortError(pollErr)) {
+              await cancelRemoteInteraction(ai, interactionId, label)
+              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+              throw createAbortError(activeSignal)
+            }
+            const msg = unwrapErrorChain(pollErr).toLowerCase()
+            if (
+              msg.includes('401') ||
+              msg.includes('403') ||
+              msg.includes('404') ||
+              msg.includes('not found') ||
+              msg.includes('api_key_invalid')
+            ) {
+              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+              throw pollErr
+            }
+            consecutivePollErrors++
+            if (consecutivePollErrors >= maxPollErrors) {
+              throw pollErr
+            }
+            continue
+          }
+
+          // L-023: Keep terminal status checks outside the interactions.get() try/catch
+          // so terminal failures are never swallowed as transient poll errors.
+          const status = getInteractionStatus(current)
+          if (activeSignal?.aborted) {
+            if (isPendingStatus(status)) {
+              await cancelRemoteInteraction(ai, interactionId, label)
+            }
+            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+            throw createAbortError(activeSignal)
+          }
+          if (status === 'completed') {
+            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+            return current
+          }
+          if (isTerminalFailureStatus(status)) {
+            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+            throw new Error(formatInteractionTerminalError(current, label))
+          }
+          if (!isPendingStatus(status)) {
+            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
+            return current
+          }
+
+          const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+          jobContext?.reportProgress(
+            `${label ? `${label} · ` : ''}等待 Gemini 生成中（${elapsedSec}s）`
+          )
+        }
+
+        throw new Error(
+          `${label ? `[${label}] ` : ''}Gemini 后台任务轮询超时（interaction=${interactionId}，可稍后重试以 $0 续传结果）`
+        )
+      } finally {
+        if (cancellableMarked) {
+          setCancellable(false)
+        }
+      }
+    },
+    {
+      signal: effectiveSignal,
+      priority: options?.priority,
+    }
+  )
+}
+
+export interface CallGeminiOptions {
+  /** Scheduler lane; inferred automatically from params when omitted */
+  lane?: GeminiLane
+  /** Human-readable label and default JobContext callLabel when background=true */
+  label?: string
+  /** Explicit per-item callLabel for JobContext $0 resume; defaults to `label` */
+  callLabel?: string
+  /** Submit as background interaction (with polling, remote cancel, and $0 resume) */
+  background?: boolean
+  /** AbortSignal merged with getJobContext()?.signal */
+  signal?: AbortSignal
+  /** Scheduler queue priority (higher runs sooner) */
+  priority?: number
+  /** Optional injected client (defaults to createGeminiClient(...)) */
+  client?: GoogleGenAI | BackgroundInteractionClient
+  /** Optional API key override when creating client */
+  apiKey?: string
+  /** Optional proxy URL override when creating client */
+  proxyUrl?: string
+  /** Retry attempts for 5XX / connection errors (default 1) */
+  maxRetries?: number
+  connectTimeoutMs?: number
+  timeoutMs?: number
+  /** Optional custom scheduler instance */
+  scheduler?: GeminiScheduler
+  pollIntervalMs?: number
+  maxWaitMs?: number
+  maxPollErrors?: number
+}
+
+/**
+ * Unified Gemini Interactions entry point supporting foreground and background modes,
+ * per-lane scheduling, circuit breaking, AbortSignal propagation, and JobContext $0 resume.
+ */
+export async function callGemini(
+  params: Record<string, unknown>,
+  options?: CallGeminiOptions
+): Promise<unknown> {
+  const lane = options?.lane ?? inferGeminiLane(params)
+  const scheduler = options?.scheduler ?? geminiScheduler
+  const effectiveSignal = mergeAbortSignals(options?.signal, getJobContext()?.signal)
+  const maxRetries = options?.maxRetries ?? 1
+  const ai =
+    options?.client ??
+    createGeminiClient(options?.apiKey, {
+      proxyUrl: options?.proxyUrl,
+      maxRetries,
+      connectTimeoutMs: options?.connectTimeoutMs,
+      timeoutMs: options?.timeoutMs,
+      lane,
+      scheduler,
+      signal: effectiveSignal,
+      priority: options?.priority,
+    })
+
+  if (options?.background) {
+    return runBackgroundInteraction(ai as BackgroundInteractionClient, params, {
+      lane,
+      label: options.label,
+      callLabel: options.callLabel ?? options.label,
+      signal: effectiveSignal,
+      priority: options.priority,
+      scheduler,
+      pollIntervalMs: options.pollIntervalMs,
+      maxWaitMs: options.maxWaitMs,
+      maxPollErrors: options.maxPollErrors,
     })
   }
 
-  // 3) Poll until completed / failed / timeout, tolerating transient socket/proxy hiccups
-  const startedAt = Date.now()
-  let consecutivePollErrors = 0
-  let pollCount = 0
-
-  while (Date.now() - startedAt < maxWaitMs) {
-    const waitMs =
-      pollCount < 3
-        ? pollIntervalMs
-        : Math.min(pollIntervalMs * 2, 5000)
-    await new Promise((r) => setTimeout(r, waitMs))
-    pollCount++
-
-    let current: unknown
-    try {
-      current = await ai.interactions.get(interactionId)
-      consecutivePollErrors = 0
-    } catch (pollErr) {
-      const msg = unwrapErrorChain(pollErr).toLowerCase()
-      if (
-        msg.includes('401') ||
-        msg.includes('403') ||
-        msg.includes('404') ||
-        msg.includes('not found') ||
-        msg.includes('api_key_invalid')
-      ) {
-        deletePendingRecord(cacheDir, resumeKey)
-        throw pollErr
+  return scheduler.enqueue(
+    lane,
+    async ({ signal }) => {
+      getJobContext()?.markItemCancellable(false)
+      const result = await withGeminiRetry(
+        () =>
+          (ai as BackgroundInteractionClient).interactions.create(
+            params,
+            signal ? { signal } : undefined
+          ),
+        maxRetries,
+        signal
+      )
+      if (signal?.aborted) {
+        throw createAbortError(signal)
       }
-      consecutivePollErrors++
-      if (consecutivePollErrors >= maxPollErrors) {
-        throw pollErr
-      }
-      continue
+      return result
+    },
+    {
+      signal: effectiveSignal,
+      priority: options?.priority,
     }
-
-    const status = getInteractionStatus(current)
-    if (status === 'completed') {
-      deletePendingRecord(cacheDir, resumeKey)
-      return current
-    }
-    if (isTerminalFailureStatus(status)) {
-      deletePendingRecord(cacheDir, resumeKey)
-      throw new Error(formatInteractionTerminalError(current, label))
-    }
-    if (!isPendingStatus(status)) {
-      // Non-pending unexpected status with potential output
-      deletePendingRecord(cacheDir, resumeKey)
-      return current
-    }
-  }
-
-  throw new Error(
-    `${label ? `[${label}] ` : ''}Gemini 后台任务轮询超时（interaction=${interactionId}，可稍后重试以 $0 续传结果）`
   )
 }
 

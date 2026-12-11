@@ -20,17 +20,19 @@ import {
   recordAssetFileSnapshot,
   restoreAssetFileSnapshot,
 } from './historyUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  resolveInsideDir,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_UI_DIR = path.join(process.cwd(), 'ui_assets')
 
 export function sanitizeUiAssetId(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `ui_${Date.now().toString(36)}`
+  return sanitizeId(raw, 'ui', 48)
 }
 
 export function clampNineSliceMargins(m?: Partial<NineSliceMargins> | null, fallback?: NineSliceMargins): NineSliceMargins {
@@ -46,22 +48,6 @@ export function clampNineSliceMargins(m?: Partial<NineSliceMargins> | null, fall
     top: clampOne(m?.top, base.top),
     bottom: clampOne(m?.bottom, base.bottom),
   }
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
-}
-
-function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
-  const commaIdx = dataUrlOrB64.indexOf(',')
-  const payload =
-    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
-      ? dataUrlOrB64.slice(commaIdx + 1)
-      : dataUrlOrB64
-  return Buffer.from(payload, 'base64')
 }
 
 export interface CreateUiAssetInput {
@@ -99,11 +85,9 @@ export function createUiStore(
 
   const getAssetDir = (rawId: string) => {
     const safeId = sanitizeUiAssetId(rawId)
-    const dir = path.resolve(rootDir, safeId)
-    const resolvedRoot = path.resolve(rootDir)
-    if (!dir.startsWith(`${resolvedRoot}${path.sep}`)) {
-      throw new Error('非法 UI 目录路径')
-    }
+    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
+      errorMessage: '非法 UI 目录路径',
+    })
     return { safeId, dir }
   }
 
@@ -176,7 +160,7 @@ export function createUiStore(
       ...stripTransientUrls(asset),
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(manifestPath(dir), `${JSON.stringify(updated, null, 2)}\n`)
+    atomicWriteJson(manifestPath(dir), updated)
     return hydrateUrls(updated)
   }
 
@@ -214,7 +198,7 @@ export function createUiStore(
     }
     const { dir } = getAssetDir(safeId)
     const relFile = 'base.png'
-    atomicWriteFile(path.join(dir, relFile), decodeDataUrlOrBase64(input.imageDataUrl))
+    atomicWriteFile(path.join(dir, relFile), decodeDataUrl(input.imageDataUrl))
 
     let svgFile: string | undefined
     if (input.svgText && input.svgText.trim()) {
@@ -270,7 +254,7 @@ export function createUiStore(
     if (!existing) throw new Error('UI 资产不存在')
     const { dir } = getAssetDir(existing.id)
     recordAssetFileSnapshot(dir, existing.file, label)
-    atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, existing.file), decodeDataUrl(imageDataUrl))
     return writeAsset(dir, existing)
   }
 
@@ -301,11 +285,12 @@ export function createUiStore(
 
   const resolveAssetPath = (id: string, relPath: string): string | null => {
     const { dir } = getAssetDir(id)
-    const normalized = relPath.replace(/^\/+/, '')
-    if (!normalized || normalized.includes('..')) return null
-    const full = path.resolve(dir, normalized)
-    if (!full.startsWith(`${dir}${path.sep}`)) return null
-    return fs.existsSync(full) ? full : null
+    try {
+      const full = resolveInsideDir(dir, relPath)
+      return fs.existsSync(full) ? full : null
+    } catch {
+      return null
+    }
   }
 
   const readBaseImageDataUrl = (id: string): string | null => {

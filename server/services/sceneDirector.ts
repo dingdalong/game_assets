@@ -31,13 +31,17 @@ import {
   type SeamlessTileSeamMetrics,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
 import {
   createGeminiClient,
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
   extractTextFromInteraction,
-  GEMINI_BATCH_MAX_CONCURRENCY,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
   runBackgroundInteraction,
@@ -63,13 +67,11 @@ import {
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 import { peelOpaqueOuterBackdropPng } from './uiDirector.js'
 import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
-import { getPerspectivePromptText } from './characterDirector.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
-} from './styleDirector.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
+  getPerspectivePromptText,
+} from './promptBlocks.js'
 
 function buildFreeSceneStyleBlock(
   style: PixelArtStyle,
@@ -490,7 +492,7 @@ export async function planSceneLayerDecomposition(params: {
 }): Promise<{ plan: SceneDecompositionPlan; estimatedCostUsd: number }> {
   const ai = createGeminiClient(undefined, { connectTimeoutMs: 15_000, maxRetries: 1 })
   const rawMaster = parseDataUrl(params.masterSceneDataUrl)
-  const compactMaster = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const compactMaster = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const explicitCount =
     typeof params.layerCount === 'number' && params.layerCount >= 3 && params.layerCount <= 5
       ? Math.round(params.layerCount)
@@ -547,7 +549,7 @@ Return STRICT JSON matching the schema.`
     layers?: Array<Partial<SceneLayerPlanItem>>
   }
   const plan = normalizeSceneDecompositionPlan(parsed, explicitCount)
-  return { plan, estimatedCostUsd: 0.001 }
+  return { plan, estimatedCostUsd: estimateTextCostUsd() }
 }
 
 /**
@@ -593,10 +595,10 @@ export async function generateScenePartSegMap(params: {
   })
   const compactMaster =
     params.precompactedMaster ??
-    (() => {
+    (await (async () => {
       const raw = parseDataUrl(params.masterSceneDataUrl)
       return compactReferencePngBase64(raw.data, raw.mime_type, 768)
-    })()
+    })())
 
   const prompt = buildScenePartSegPrompt({
     plan: params.plan,
@@ -769,7 +771,7 @@ export async function generateMasterScene(params: {
 
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
   }
@@ -827,14 +829,14 @@ export async function generateSeamlessGroundTile(params: {
 
   if (params.masterSceneDataUrl) {
     const raw = parseDataUrl(params.masterSceneDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(
       `Image ${input.length} is the approved MASTER SCENE for this level — match ONLY its ground texture palette, stone/earth material grain, lighting softness, and rendering craft (DO NOT copy trees, walls, horizon, or perspective slant; produce a flat seamless 1:1 top-down ground tile).`
     )
   } else if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
   }
@@ -940,16 +942,16 @@ export async function extractSingleSceneLayer(params: {
   const imageSize = params.imageSize || '1K'
   const compactMaster =
     params.precompactedMaster ??
-    (() => {
+    (await (async () => {
       const rawMaster = parseDataUrl(params.masterSceneDataUrl)
       return compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
-    })()
+    })())
 
   const compactPartSeg =
     params.precompactedPartSeg ??
     (params.partSegDataUrl
-      ? (() => {
-          const rawSeg = parseDataUrl(params.partSegDataUrl)
+      ? await (async () => {
+          const rawSeg = parseDataUrl(params.partSegDataUrl!)
           return compactReferencePngBase64(rawSeg.data, rawSeg.mime_type, 768)
         })()
       : null)
@@ -1125,22 +1127,22 @@ export async function evaluateSceneLayersAudit(params: {
           mime_type: 'image/png',
         })
       } else {
-        const compactMasterQa = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 384)
+        const compactMasterQa = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 384)
         qaInput.push({
           type: 'image',
           data: compactMasterQa.data,
           mime_type: compactMasterQa.mime_type,
         })
       }
-      params.layers.slice(0, 5).forEach((l) => {
+      for (const l of params.layers.slice(0, 5)) {
         const r = parseDataUrl(l.imageDataUrl)
-        const compactLayerQa = compactReferencePngBase64(r.data, r.mime_type, 384)
+        const compactLayerQa = await compactReferencePngBase64(r.data, r.mime_type, 384)
         qaInput.push({
           type: 'image',
           data: compactLayerQa.data,
           mime_type: compactLayerQa.mime_type,
         })
-      })
+      }
       const layerLegend = params.layers
         .slice(0, 5)
         .map((l, idx) => `  - Image ${idx + 2}: id="${l.id}" (${l.label}, role=${l.role || 'midground'}, opaque=${l.isOpaque})`)
@@ -1232,7 +1234,7 @@ Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
           }
         }
       }
-      auditCost = 0.001
+      auditCost = estimateTextCostUsd()
     } catch {
       // Non-fatal vision audit skip; deterministic pixel metrics still apply!
     }
@@ -1376,7 +1378,7 @@ export async function decomposeSceneIntoLayers(params: {
 
   // Pre-compact Master Scene ONCE for Stage 1.5 & all parallel layer extractions
   const rawMaster = parseDataUrl(params.masterSceneDataUrl)
-  const precompactedMaster = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
+  const precompactedMaster = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 768)
 
   // Stage 1.5: Generate (or reuse) pixel-aligned flat solid-color semantic partition map (`part_seg`)
   let partSegPngBuffer: Buffer | null = null
@@ -1384,7 +1386,7 @@ export async function decomposeSceneIntoLayers(params: {
   if (params.existingPartSegDataUrl) {
     const rawSeg = parseDataUrl(params.existingPartSegDataUrl)
     partSegPngBuffer = Buffer.from(rawSeg.data, 'base64')
-    precompactedPartSeg = compactReferencePngBase64(rawSeg.data, rawSeg.mime_type, 768)
+    precompactedPartSeg = await compactReferencePngBase64(rawSeg.data, rawSeg.mime_type, 768)
   } else if (!params.skipPartSeg) {
     try {
       const segStart = Date.now()
@@ -1396,7 +1398,7 @@ export async function decomposeSceneIntoLayers(params: {
       })
       partSegPngBuffer = segRes.pngBuffer
       totalCost += segRes.estimatedCostUsd
-      precompactedPartSeg = compactReferencePngBase64(
+      precompactedPartSeg = await compactReferencePngBase64(
         segRes.pngBuffer.toString('base64'),
         'image/png',
         768
@@ -1412,7 +1414,7 @@ export async function decomposeSceneIntoLayers(params: {
     }
   }
 
-  // Stage 2: Per-layer dedicated Nano Banana 3 extraction (max 3 concurrent + 429/503 circuit breaker)
+  // Stage 2: Per-layer dedicated Nano Banana 3 extraction (process-wide concurrency governed by geminiScheduler)
   const batch = await runGeminiBatch(
     plan.layers,
     async (layerPlan) =>
@@ -1425,8 +1427,7 @@ export async function decomposeSceneIntoLayers(params: {
         imageSize,
         precompactedMaster,
         precompactedPartSeg,
-      }),
-    { maxConcurrency: GEMINI_BATCH_MAX_CONCURRENCY }
+      })
   )
 
   const layers: DecomposedSceneLayerOutput[] = batch.succeeded.map((ok) => {
@@ -1596,7 +1597,7 @@ export async function extractSceneProp(params: {
   const placementMode = params.placementMode || 'centered'
   const removeFromBackdrop = Boolean(params.removeFromBackdrop)
   const raw = parseDataUrl(params.masterSceneDataUrl)
-  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
 
   const inputParts: Array<Record<string, unknown>> = [
     { type: 'image', data: compact.data, mime_type: compact.mime_type },
@@ -1604,7 +1605,7 @@ export async function extractSceneProp(params: {
   const hasMarkup = Boolean(params.markupDataUrl)
   if (hasMarkup && params.markupDataUrl) {
     const rawMarkup = parseDataUrl(params.markupDataUrl)
-    const compactMarkup = compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
+    const compactMarkup = await compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
     inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
   }
 
@@ -1739,13 +1740,13 @@ export async function extractScenePropsBatchSheet(params: {
   }
 
   const raw = parseDataUrl(params.masterSceneDataUrl)
-  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
   const inputParts: Array<Record<string, unknown>> = [
     { type: 'image', data: compact.data, mime_type: compact.mime_type },
   ]
   if (hasMarkup && params.markupDataUrl) {
     const rawMarkup = parseDataUrl(params.markupDataUrl)
-    const compactMarkup = compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
+    const compactMarkup = await compactReferencePngBase64(rawMarkup.data, rawMarkup.mime_type, 768)
     inputParts.push({ type: 'image', data: compactMarkup.data, mime_type: compactMarkup.mime_type })
   }
 
@@ -1882,8 +1883,8 @@ export async function mendSeamlessTileSeam(params: {
 
   const rolledBuf = rollPngHalfOffset(origBuf, axis, false)
   const maskBuf = buildCenterCrossSeamMaskPng(origPng.width, origPng.height, axis, 0.24)
-  const compactRolled = compactReferencePngBase64(rolledBuf.toString('base64'), 'image/png', 1024)
-  const compactMask = compactReferencePngBase64(maskBuf.toString('base64'), 'image/png', 1024)
+  const compactRolled = await compactReferencePngBase64(rolledBuf.toString('base64'), 'image/png', 1024)
+  const compactMask = await compactReferencePngBase64(maskBuf.toString('base64'), 'image/png', 1024)
 
   const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
   const axisDesc =
@@ -2179,14 +2180,14 @@ export async function generateSceneAutoTile(params: {
 
   if (params.masterSceneDataUrl) {
     const raw = parseDataUrl(params.masterSceneDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(
       `Image ${input.length} is the approved MASTER SCENE for this level — match ONLY its ground/cliff material palette, surface grain, and rendering craft.`
     )
   } else if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
   }

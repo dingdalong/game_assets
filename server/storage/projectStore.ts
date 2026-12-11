@@ -40,6 +40,13 @@ import {
   type GeminiVideoResolution,
   type WalkEngineMode,
 } from '../../shared/types.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  sanitizeId as sanitizeFsId,
+} from './fsUtils.js'
 
 const DEFAULT_PROJECTS_DIR = path.join(process.cwd(), 'projects')
 const STUDIO_CONFIG_FILENAME = '_studio_config.json'
@@ -167,13 +174,7 @@ function sanitizeSubfolderSlug(raw: string): string {
 }
 
 export function sanitizeId(raw: string, fallbackPrefix = 'char'): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64)
-  return cleaned || `${fallbackPrefix}_${Date.now().toString(36)}`
+  return sanitizeFsId(raw, fallbackPrefix, 64)
 }
 
 function sanitizeActionSegment(raw: string): string {
@@ -185,28 +186,6 @@ function assertValidDirection(dir: string): Direction8 {
     throw new Error(`非法方向标识：${dir}`)
   }
   return dir as Direction8
-}
-
-function assertInsideDir(rootDir: string, targetPath: string): string {
-  const resolvedRoot = path.resolve(rootDir)
-  const resolvedTarget = path.resolve(targetPath)
-  if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
-    throw new Error('访问路径越界，已拒绝操作。')
-  }
-  return resolvedTarget
-}
-
-function decodeDataUrlOrBase64(input: string): Buffer {
-  const commaIdx = input.indexOf(',')
-  const b64 = commaIdx >= 0 ? input.slice(commaIdx + 1) : input
-  return Buffer.from(b64, 'base64')
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
 }
 
 function emptyAssetIndex(): ProjectAssetIndex {
@@ -344,7 +323,7 @@ export function createProjectStore(
       ...manifest,
       variants: (manifest.variants || []).map(({ imageUrl: _iu, ...rest }) => rest),
     }
-    atomicWriteFile(manifestPathFor(dir), `${JSON.stringify(clean, null, 2)}\n`)
+    atomicWriteJson(manifestPathFor(dir), clean)
     return hydrateManifestVariants(clean)
   }
 
@@ -611,7 +590,7 @@ export function createProjectStore(
       context,
     }
 
-    atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+    atomicWriteJson(path.join(snapDir, 'snapshot.json'), entry)
     manifest.history = [entry, ...manifest.history]
     pruneHistoryBySlot(dir, manifest)
 
@@ -708,7 +687,7 @@ export function createProjectStore(
       },
     }
 
-    atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+    atomicWriteJson(path.join(snapDir, 'snapshot.json'), entry)
     manifest.history = [entry, ...manifest.history]
     pruneHistoryBySlot(dir, manifest)
     return entry
@@ -883,7 +862,7 @@ export function createProjectStore(
       },
     }
 
-    atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+    atomicWriteJson(path.join(snapDir, 'snapshot.json'), entry)
     manifest.history = [entry, ...manifest.history]
     pruneHistoryBySlot(dir, manifest)
     return entry
@@ -1124,7 +1103,7 @@ export function createProjectStore(
 
     if (!metadataOnly) {
       try {
-        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+        atomicWriteJson(path.join(snapDir, 'snapshot.json'), entry)
       } catch {
         // non-fatal
       }
@@ -1343,7 +1322,7 @@ export function createProjectStore(
           previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(snapId)}/preview.png`,
           context: { dirMeta },
         }
-        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(batchEntry, null, 2)}\n`)
+        atomicWriteJson(path.join(snapDir, 'snapshot.json'), batchEntry)
         synthesized.push(batchEntry)
         dirty = true
       }
@@ -1709,7 +1688,7 @@ export function createProjectStore(
           : current.autoCalibrateOnGenerate !== false,
       styleProfiles: mergedProfiles,
     }
-    atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
+    atomicWriteJson(studioConfigPath, next)
     return next
   }
 
@@ -1838,7 +1817,7 @@ export function createProjectStore(
     if (patch.lastQaReport !== undefined) manifest.lastQaReport = patch.lastQaReport
 
     if (patch.previewDataUrl) {
-      atomicWriteFile(path.join(dir, 'preview.png'), decodeDataUrlOrBase64(patch.previewDataUrl))
+      atomicWriteFile(path.join(dir, 'preview.png'), decodeDataUrl(patch.previewDataUrl))
     }
 
     syncActiveMetadataPointersInMemory(dir, manifest)
@@ -1938,11 +1917,11 @@ export function createProjectStore(
       }
     }
 
-    const masterBuf = decodeDataUrlOrBase64(params.imageDataUrl)
+    const masterBuf = decodeDataUrl(params.imageDataUrl)
     atomicWriteFile(masterPath, masterBuf)
     atomicWriteFile(
       path.join(dir, 'preview.png'),
-      params.previewDataUrl ? decodeDataUrlOrBase64(params.previewDataUrl) : masterBuf
+      params.previewDataUrl ? decodeDataUrl(params.previewDataUrl) : masterBuf
     )
     manifest.assets.hasMaster = true
     delete manifest.assets.bakedMaster
@@ -1977,7 +1956,7 @@ export function createProjectStore(
     const { dir } = getProjectDir(id)
     const manifest = readManifestFromDir(dir)
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
-    atomicWriteFile(path.join(dir, 'turnaround.png'), decodeDataUrlOrBase64(sheetDataUrl))
+    atomicWriteFile(path.join(dir, 'turnaround.png'), decodeDataUrl(sheetDataUrl))
     manifest.assets.hasTurnaround = true
     return writeManifestToDir(dir, manifest)
   }
@@ -2039,7 +2018,7 @@ export function createProjectStore(
       }
     }
 
-    const rawBuf = decodeDataUrlOrBase64(params.imageDataUrl)
+    const rawBuf = decodeDataUrl(params.imageDataUrl)
     atomicWriteFile(absPath, rawBuf)
     manifest.assets.anchors[dirCode] = rel
     if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
@@ -2159,11 +2138,11 @@ export function createProjectStore(
       }
     }
 
-    const rawBuf = decodeDataUrlOrBase64(params.stripDataUrl)
+    const rawBuf = decodeDataUrl(params.stripDataUrl)
     atomicWriteFile(stripAbs, rawBuf)
     let savedVideoFile = prevRef?.videoFile
     if (params.videoDataUrl) {
-      atomicWriteFile(videoAbs, decodeDataUrlOrBase64(params.videoDataUrl))
+      atomicWriteFile(videoAbs, decodeDataUrl(params.videoDataUrl))
       savedVideoFile = videoRel
     }
 
@@ -2251,7 +2230,7 @@ export function createProjectStore(
     const { dir } = getProjectDir(id)
     const manifest = readManifestFromDir(dir)
     if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
-    const pngBuf = decodeDataUrlOrBase64(params.imageDataUrl)
+    const pngBuf = decodeDataUrl(params.imageDataUrl)
 
     if (params.kind === 'master') {
       const rel = 'baked/master.png'
@@ -2346,7 +2325,7 @@ export function createProjectStore(
     try {
       const snapDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(snap.id, 'snap')))
       if (fs.existsSync(snapDir)) {
-        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(snap, null, 2)}\n`)
+        atomicWriteJson(path.join(snapDir, 'snapshot.json'), snap)
       }
     } catch {
       // non-fatal
@@ -2381,7 +2360,7 @@ export function createProjectStore(
     }
 
     if (params.imageDataUrl) {
-      atomicWriteFile(absPath, decodeDataUrlOrBase64(params.imageDataUrl))
+      atomicWriteFile(absPath, decodeDataUrl(params.imageDataUrl))
       manifest.assets.overrides[params.actionType][dirCode]![fIdx] = rel
     } else {
       if (fs.existsSync(absPath)) fs.unlinkSync(absPath)
@@ -2426,7 +2405,7 @@ export function createProjectStore(
     )
     const rel = `variants/${varId}.png`
     const absPath = assertInsideDir(dir, path.join(dir, rel))
-    atomicWriteFile(absPath, decodeDataUrlOrBase64(params.imageDataUrl))
+    atomicWriteFile(absPath, decodeDataUrl(params.imageDataUrl))
 
     const entry: CharacterVariantAsset = {
       id: varId,
@@ -3125,7 +3104,7 @@ export function createProjectStore(
       }
       const absTarget = assertInsideDir(outputDir, path.join(outputDir, rel))
       const buf =
-        f.encoding === 'base64' ? decodeDataUrlOrBase64(f.content) : Buffer.from(f.content, 'utf8')
+        f.encoding === 'base64' ? decodeDataUrl(f.content) : Buffer.from(f.content, 'utf8')
       atomicWriteFile(absTarget, buf)
       writtenFiles.push({ relativePath: rel, bytes: buf.length })
     }

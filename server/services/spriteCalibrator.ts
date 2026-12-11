@@ -8,6 +8,7 @@ import {
   type ModelSettings,
   type SpriteCalibrationAnchor,
 } from '../../shared/types.js'
+import { estimateTextCostUsd } from '../config.js'
 import {
   createGeminiClient,
   extractTextFromInteraction,
@@ -500,6 +501,6 @@ CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different vi
     calibrations,
     fallbackDirs,
     model: settings.textModel,
-    estimatedCostUsd: decoded.length > 1 ? 0.002 : 0.001,
+    estimatedCostUsd: estimateTextCostUsd(decoded.length > 1 ? 2 : 1),
   }
 }

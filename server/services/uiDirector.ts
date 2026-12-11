@@ -27,7 +27,12 @@ import {
   type UiAssetReadabilityAudit,
   type UiOutputMode,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
 import {
   createGeminiClient,
   extractAllImagesFromInteraction,
@@ -43,9 +48,7 @@ import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
-} from './styleDirector.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
+} from './promptBlocks.js'
 
 function buildFreeUiStyleBlock(style: PixelArtStyle, isPixel: boolean): string {
   return [
@@ -564,7 +567,7 @@ export async function generateUiAsset(params: {
 
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'ui_frame'))
     imgIdx++
@@ -572,7 +575,7 @@ export async function generateUiAsset(params: {
 
   if (params.suiteRefDataUrl) {
     const raw = parseDataUrl(params.suiteRefDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(
       `Image ${imgIdx} is an existing UI SUITE CO-REFERENCE ("${params.suiteRefName || 'main UI frame'}"). Match its exact metal/wood trim material, corner ornament style, border color palette, and bevel weight so both UI elements form one cohesive commercial RPG interface theme — while strictly obeying the requested ${params.category} shape.`
@@ -730,14 +733,14 @@ export async function auditUiAssetReadability(params: {
 }): Promise<{ audit: UiAssetReadabilityAudit; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
   const raw = parseDataUrl(params.imageDataUrl)
-  const compactUi = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+  const compactUi = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
 
   const input: Array<Record<string, unknown>> = [
     { type: 'image', data: compactUi.data, mime_type: compactUi.mime_type },
   ]
   if (params.styleAnchorDataUrl) {
     const rawAnchor = parseDataUrl(params.styleAnchorDataUrl)
-    const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 256)
+    const compactAnchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 256)
     input.push({ type: 'image', data: compactAnchor.data, mime_type: compactAnchor.mime_type })
   }
 
@@ -790,5 +793,5 @@ Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actio
       ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
       : [],
   }
-  return { audit, estimatedCostUsd: 0.001 }
+  return { audit, estimatedCostUsd: estimateTextCostUsd() }
 }

@@ -238,6 +238,30 @@ function collectRequestHeaders(
   return out
 }
 
+function createAbortError(signal?: AbortSignal | null): Error {
+  const reason = signal?.reason
+  if (reason instanceof Error) {
+    if (reason.name === 'AbortError') return reason
+    const err = new Error(reason.message || 'The operation was aborted')
+    err.name = 'AbortError'
+    ;(err as { cause?: unknown }).cause = reason
+    return err
+  }
+  const msg = typeof reason === 'string' && reason.trim() ? reason : 'The operation was aborted'
+  const abortErr = new Error(msg)
+  abortErr.name = 'AbortError'
+  return abortErr
+}
+
+function destroySocketSafely(socket?: import('node:net').Socket | null): void {
+  if (!socket || socket.destroyed) return
+  try {
+    socket.destroy()
+  } catch {
+    // Ignore errors during forced socket teardown
+  }
+}
+
 function openHttpConnectTunnel(
   proxy: URL,
   targetHost: string,
@@ -246,6 +270,11 @@ function openHttpConnectTunnel(
   signal?: AbortSignal | null
 ): Promise<{ socket: import('node:net').Socket; head: Buffer }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal))
+      return
+    }
+
     const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80)
     const connectHeaders: Record<string, string> = {
       Host: `${targetHost}:${targetPort}`,
@@ -277,13 +306,7 @@ function openHttpConnectTunnel(
 
     const onAbort = () => {
       req.destroy()
-      const abortErr = new Error('The operation was aborted')
-      abortErr.name = 'AbortError'
-      finish(abortErr)
-    }
-    if (signal?.aborted) {
-      onAbort()
-      return
+      finish(createAbortError(signal))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -296,8 +319,12 @@ function openHttpConnectTunnel(
     }, connectTimeoutMs)
 
     req.on('connect', (res, socket, head) => {
+      if (settled) {
+        destroySocketSafely(socket)
+        return
+      }
       if (res.statusCode !== 200) {
-        socket.destroy()
+        destroySocketSafely(socket)
         finish(
           new Error(
             `PROXY_CONNECT_FAILED: 代理 ${maskProxyUrl(proxy.toString())} 拒绝 CONNECT 隧道 (HTTP ${res.statusCode} ${res.statusMessage || ''})`
@@ -333,10 +360,18 @@ function sendNodeRequest(params: {
 }): Promise<Response> {
   const { target, method, headers, bodyBuf, proxy, tunnelSocket, connectTimeoutMs, signal } = params
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      destroySocketSafely(tunnelSocket)
+      reject(createAbortError(signal))
+      return
+    }
+
     const isHttps = target.protocol === 'https:'
     const targetPort = Number(target.port) || (isHttps ? 443 : 80)
 
     let settled = false
+    let abortCleaned = false
+    let activeRes: http.IncomingMessage | null = null
     let connectTimer: NodeJS.Timeout | null = null
     const clearConnectTimer = () => {
       if (connectTimer) {
@@ -345,11 +380,22 @@ function sendNodeRequest(params: {
       }
     }
 
+    const cleanupAbort = () => {
+      if (abortCleaned) return
+      abortCleaned = true
+      signal?.removeEventListener('abort', onAbort)
+      if (activeRes) {
+        activeRes.off('end', cleanupAbort)
+        activeRes.off('close', cleanupAbort)
+        activeRes.off('error', cleanupAbort)
+      }
+    }
+
     const finishError = (err: Error) => {
       if (settled) return
       settled = true
       clearConnectTimer()
-      signal?.removeEventListener('abort', onAbort)
+      cleanupAbort()
       reject(err)
     }
 
@@ -404,10 +450,24 @@ function sendNodeRequest(params: {
     }
 
     function onResponse(res: http.IncomingMessage) {
-      if (settled) return
+      if (settled) {
+        if (res.listenerCount('error') === 0) {
+          res.once('error', () => {})
+        }
+        res.destroy()
+        if (!req.destroyed) req.destroy()
+        destroySocketSafely(tunnelSocket)
+        return
+      }
       settled = true
       clearConnectTimer()
-      signal?.removeEventListener('abort', onAbort)
+      activeRes = res
+
+      // Keep abort listener active until the response stream completes or closes,
+      // so mid-stream cancellations tear down both request and response sockets.
+      res.once('end', cleanupAbort)
+      res.once('close', cleanupAbort)
+      res.once('error', cleanupAbort)
 
       const webHeaders = new Headers()
       for (const [key, val] of Object.entries(res.headers)) {
@@ -419,6 +479,12 @@ function sendNodeRequest(params: {
       }
       const status = res.statusCode || 200
       const noBody = status === 204 || status === 205 || status === 304 || method === 'HEAD'
+      if (noBody) {
+        res.resume()
+        if (res.complete || res.destroyed) {
+          cleanupAbort()
+        }
+      }
       const bodyStream = noBody ? null : (Readable.toWeb(res) as ReadableStream)
       resolve(
         new Response(bodyStream, {
@@ -430,15 +496,25 @@ function sendNodeRequest(params: {
     }
 
     const onAbort = () => {
-      req.destroy()
-      tunnelSocket?.destroy()
-      const abortErr = new Error('The operation was aborted')
-      abortErr.name = 'AbortError'
+      const abortErr = createAbortError(signal)
+      clearConnectTimer()
+      cleanupAbort()
+
+      // Tear down inbound response stream with AbortError first so Readable.toWeb
+      // surfaces an AbortError instead of a generic socket reset, then destroy req/tunnel.
+      if (activeRes) {
+        if (activeRes.listenerCount('error') === 0) {
+          activeRes.once('error', () => {})
+        }
+        if (!activeRes.destroyed) {
+          activeRes.destroy(abortErr)
+        }
+      }
+      if (!req.destroyed) {
+        req.destroy()
+      }
+      destroySocketSafely(tunnelSocket)
       finishError(abortErr)
-    }
-    if (signal?.aborted) {
-      onAbort()
-      return
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -446,7 +522,7 @@ function sendNodeRequest(params: {
     // so long image/video generations up to several minutes never hit a false client timeout!)
     connectTimer = setTimeout(() => {
       req.destroy()
-      tunnelSocket?.destroy()
+      destroySocketSafely(tunnelSocket)
       const via = proxy ? `代理 ${maskProxyUrl(proxy.toString())}` : '直连'
       finishError(
         new Error(
@@ -464,7 +540,7 @@ function sendNodeRequest(params: {
     })
 
     req.on('error', (err) => {
-      tunnelSocket?.destroy()
+      destroySocketSafely(tunnelSocket)
       const code = (err as NodeJS.ErrnoException).code
       const via = proxy ? `代理 ${maskProxyUrl(proxy.toString())}` : '直连'
       const wrapped = new Error(
@@ -503,8 +579,14 @@ export function createProxyAwareFetch(options?: {
     const target = new URL(rawUrl)
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase()
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
+    if (signal?.aborted) {
+      throw createAbortError(signal)
+    }
     const bodyBuf =
       method === 'GET' || method === 'HEAD' ? null : await readBodyBuffer(input, init)
+    if (signal?.aborted) {
+      throw createAbortError(signal)
+    }
     const headers = collectRequestHeaders(input, init, bodyBuf)
 
     if (proxy && target.protocol === 'https:') {
@@ -516,6 +598,10 @@ export function createProxyAwareFetch(options?: {
         connectTimeoutMs,
         signal
       )
+      if (signal?.aborted) {
+        destroySocketSafely(socket)
+        throw createAbortError(signal)
+      }
       if (head && head.length > 0) {
         socket.unshift(head)
       }

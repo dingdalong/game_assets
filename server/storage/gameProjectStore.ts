@@ -31,25 +31,17 @@ import {
   type StylePackStore,
 } from './stylePackStore.js'
 import { createUiStore } from './uiStore.js'
+import {
+  assertInsideDir,
+  atomicWriteJson,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
 const STUDIO_CONFIG_FILENAME = '_studio_config.json'
 
 export function sanitizeGameProjectId(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `game_${Date.now().toString(36)}`
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
+  return sanitizeId(raw, 'game', 48)
 }
 
 export interface CreateGameProjectInput {
@@ -95,10 +87,9 @@ export function createGameProjectStore(
 
   const getGameDir = (rawId: string): { safeId: string; dir: string } => {
     const safeId = sanitizeGameProjectId(rawId)
-    const dir = path.resolve(rootDir, safeId)
-    if (!dir.startsWith(`${rootDir}${path.sep}`)) {
-      throw new Error('非法游戏项目目录路径')
-    }
+    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
+      errorMessage: '非法游戏项目目录路径',
+    })
     return { safeId, dir }
   }
 
@@ -137,7 +128,7 @@ export function createGameProjectStore(
       ...game,
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(manifestPathFor(dir), `${JSON.stringify(next, null, 2)}\n`)
+    atomicWriteJson(manifestPathFor(dir), next)
     return next
   }
 
@@ -386,7 +377,7 @@ export function createGameProjectStore(
           ? Boolean(patch.autoCalibrateOnGenerate)
           : current.autoCalibrateOnGenerate !== false,
     }
-    atomicWriteFile(studioConfigPath, `${JSON.stringify(next, null, 2)}\n`)
+    atomicWriteJson(studioConfigPath, next)
     return next
   }
 

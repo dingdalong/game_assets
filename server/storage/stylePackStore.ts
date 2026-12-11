@@ -31,34 +31,19 @@ import {
   type StyleTechSpecs,
 } from '../../shared/types.js'
 import { recordAssetFileSnapshot } from './historyUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
 const MAX_INHERITANCE_DEPTH = 6
 
 export function sanitizeStylePackId(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `style_${Date.now().toString(36)}`
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
-}
-
-function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
-  const commaIdx = dataUrlOrB64.indexOf(',')
-  const payload =
-    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
-      ? dataUrlOrB64.slice(commaIdx + 1)
-      : dataUrlOrB64
-  return Buffer.from(payload, 'base64')
+  return sanitizeId(raw, 'style', 48)
 }
 
 function stripUndefinedOrNullKeys<T extends Record<string, unknown>>(obj?: T | null): Partial<T> | undefined {
@@ -151,11 +136,9 @@ export function createStylePackStore(
 
   const getPackDir = (id: string) => {
     const safeId = sanitizeStylePackId(id)
-    const dir = path.resolve(rootDir, safeId)
-    const resolvedRoot = path.resolve(rootDir)
-    if (!dir.startsWith(`${resolvedRoot}${path.sep}`)) {
-      throw new Error('非法风格包路径')
-    }
+    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
+      errorMessage: '非法风格包路径',
+    })
     return { safeId, dir }
   }
 
@@ -280,7 +263,7 @@ export function createStylePackStore(
     } else {
       toWrite.overrides = cleanStylePackOverrides(toWrite.overrides) || {}
     }
-    atomicWriteFile(manifestPathFor(dir), `${JSON.stringify(toWrite, null, 2)}\n`)
+    atomicWriteJson(manifestPathFor(dir), toWrite)
     return hydrateOwnUrls(toWrite)
   }
 
@@ -890,7 +873,7 @@ export function createStylePackStore(
     const relFile = `benchmarks/${slot}.png`
     const absPath = path.join(dir, relFile)
     recordAssetFileSnapshot(dir, relFile, '重刷风格试样前自动留档')
-    atomicWriteFile(absPath, decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(absPath, decodeDataUrl(imageDataUrl))
     raw.benchmarks[slot] = {
       slot,
       labelZh: meta.labelZh,
@@ -945,9 +928,7 @@ export function createStylePackStore(
     try {
       const { dir } = getPackDir(id)
       const normalized = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '')
-      const abs = path.resolve(dir, normalized)
-      if (!abs.startsWith(`${dir}${path.sep}`)) return null
-      return abs
+      return assertInsideDir(dir, path.resolve(dir, normalized))
     } catch {
       return null
     }

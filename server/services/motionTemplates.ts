@@ -6,12 +6,15 @@
  * - `openpose`: Official OpenPose COCO-18 colored skeleton on pure black (industry ControlNet / DWPose standard)
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import { PNG } from 'pngjs'
+
+const execFileAsync = promisify(execFile)
 import type {
   ActionType,
   Direction8,
@@ -538,13 +541,13 @@ export function renderPuppetMotionFrame(params: {
 
 /**
  * Ensure a cached 3-second (`72` frames @ `24fps`, `1280x720` 720p HD) motion reference MP4 exists on disk
- * for `(action, direction, perspective, style)`, encoding via bundled `ffmpeg-static`.
+ * for `(action, direction, perspective, style)`, encoding asynchronously via bundled `ffmpeg-static`.
  */
-export function ensureMotionTemplateMp4(
+export async function ensureMotionTemplateMp4(
   action: ActionType,
   direction: Direction8,
   options?: { perspective?: PerspectiveMode; style?: MotionRenderStyle; yawOffsetDeg?: number }
-): { mp4Path: string; cacheKey: string; fromCache: boolean } {
+): Promise<{ mp4Path: string; cacheKey: string; fromCache: boolean }> {
   cleanupStaleTemplateCachesOnce()
   const perspective = options?.perspective || 'topdown_34'
   const style: MotionRenderStyle = options?.style === 'clay_mannequin' ? 'clay_mannequin' : 'openpose'
@@ -556,7 +559,7 @@ export function ensureMotionTemplateMp4(
   const safeAction = action.replace(/[^a-zA-Z0-9_-]/g, '_')
   const cacheKey = `${safeAction}_${direction}_${perspective}_${style}_y${yaw}_${TEMPLATE_VERSION}`
 
-  fs.mkdirSync(TEMPLATE_CACHE_DIR, { recursive: true })
+  await fs.promises.mkdir(TEMPLATE_CACHE_DIR, { recursive: true })
   const outPath = path.join(TEMPLATE_CACHE_DIR, `${cacheKey}.mp4`)
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 2048) {
     return { mp4Path: outPath, cacheKey, fromCache: true }
@@ -569,7 +572,8 @@ export function ensureMotionTemplateMp4(
 
   const totalFrames = 72
   const fps = 24
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-motion-3d-'))
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pixelforge-motion-3d-'))
+  const tmpOut = `${outPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp.mp4`
   try {
     for (let f = 0; f < totalFrames; f++) {
       const png = renderPuppetMotionFrame({
@@ -585,14 +589,13 @@ export function ensureMotionTemplateMp4(
         width: 1280,
         height: 720,
       })
-      fs.writeFileSync(
+      await fs.promises.writeFile(
         path.join(tmpDir, `f_${String(f).padStart(4, '0')}.png`),
         PNG.sync.write(png)
       )
     }
 
-    const tmpOut = `${outPath}.${process.pid}.tmp.mp4`
-    execFileSync(
+    await execFileAsync(
       bin,
       [
         '-y',
@@ -614,11 +617,14 @@ export function ensureMotionTemplateMp4(
         '+faststart',
         tmpOut,
       ],
-      { stdio: 'pipe' }
+      { maxBuffer: 4 * 1024 * 1024 }
     )
-    fs.renameSync(tmpOut, outPath)
+    await fs.promises.rename(tmpOut, outPath)
     return { mp4Path: outPath, cacheKey, fromCache: false }
+  } catch (err) {
+    await fs.promises.unlink(tmpOut).catch(() => {})
+    throw err
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 }

@@ -1,0 +1,400 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import express, { Router, type NextFunction, type Request, type Response } from 'express'
+import type { JobScope } from '../../shared/jobs.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  resolveInsideDir,
+  sanitizeId,
+} from '../storage/fsUtils.js'
+import { loadGameProject } from '../storage/gameProjectStore.js'
+
+const DEFAULT_GAMES_DIR = path.join(process.cwd(), 'games')
+const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
+const UPLOADS_DIR_NAME = '_uploads'
+
+export const DEFAULT_STALE_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000 // 24h
+const MAX_RAW_BODY_BYTES = 100 * 1024 * 1024 // 100MB hard envelope
+
+interface UploadTypeRule {
+  canonicalMime: string
+  defaultExt: string
+  allowedExts: readonly string[]
+  maxBytes: number
+  category: 'image' | 'video' | 'motion'
+}
+
+const MIME_RULES: Record<string, UploadTypeRule> = {
+  'image/png': {
+    canonicalMime: 'image/png',
+    defaultExt: '.png',
+    allowedExts: ['.png'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'image',
+  },
+  'image/jpeg': {
+    canonicalMime: 'image/jpeg',
+    defaultExt: '.jpg',
+    allowedExts: ['.jpg', '.jpeg'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'image',
+  },
+  'image/webp': {
+    canonicalMime: 'image/webp',
+    defaultExt: '.webp',
+    allowedExts: ['.webp'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'image',
+  },
+  'image/gif': {
+    canonicalMime: 'image/gif',
+    defaultExt: '.gif',
+    allowedExts: ['.gif'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'image',
+  },
+  'video/mp4': {
+    canonicalMime: 'video/mp4',
+    defaultExt: '.mp4',
+    allowedExts: ['.mp4'],
+    maxBytes: 100 * 1024 * 1024,
+    category: 'video',
+  },
+  'video/webm': {
+    canonicalMime: 'video/webm',
+    defaultExt: '.webm',
+    allowedExts: ['.webm'],
+    maxBytes: 100 * 1024 * 1024,
+    category: 'video',
+  },
+  'video/quicktime': {
+    canonicalMime: 'video/quicktime',
+    defaultExt: '.mov',
+    allowedExts: ['.mov'],
+    maxBytes: 100 * 1024 * 1024,
+    category: 'video',
+  },
+  'model/gltf-binary': {
+    canonicalMime: 'model/gltf-binary',
+    defaultExt: '.glb',
+    allowedExts: ['.glb'],
+    maxBytes: 50 * 1024 * 1024,
+    category: 'motion',
+  },
+  'model/bvh': {
+    canonicalMime: 'model/bvh',
+    defaultExt: '.bvh',
+    allowedExts: ['.bvh'],
+    maxBytes: 20 * 1024 * 1024,
+    category: 'motion',
+  },
+  'application/x-bvh': {
+    canonicalMime: 'model/bvh',
+    defaultExt: '.bvh',
+    allowedExts: ['.bvh'],
+    maxBytes: 20 * 1024 * 1024,
+    category: 'motion',
+  },
+}
+
+const EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.glb': 'model/gltf-binary',
+  '.bvh': 'model/bvh',
+}
+
+export interface UploadStorageOptions {
+  gamesRootDir?: string
+  stylesRootDir?: string
+  verifyGameExists?: (gameId: string) => boolean
+}
+
+export interface UploadMetadataResponse {
+  uploadId: string
+  scope: JobScope
+  mimeType: string
+  extension: string
+  sizeBytes: number
+  originalName?: string
+  createdAt: string
+}
+
+export interface CleanupUploadsResult {
+  scannedDirs: number
+  removedCount: number
+}
+
+export function getUploadsDirForScope(
+  scope: JobScope,
+  options: UploadStorageOptions = {}
+): string {
+  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
+
+  if (scope.kind === 'styles') {
+    return assertInsideDir(stylesRoot, path.join(stylesRoot, UPLOADS_DIR_NAME), {
+      errorMessage: '非法风格上传目录路径。',
+    })
+  }
+  const safeGameId = sanitizeId(scope.gameId, 'game', 48)
+  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
+    errorMessage: '非法游戏上传目录路径。',
+  })
+  return assertInsideDir(gameDir, path.join(gameDir, UPLOADS_DIR_NAME), {
+    errorMessage: '非法游戏上传目录路径。',
+  })
+}
+
+export function resolveUploadFilePath(
+  scope: JobScope,
+  uploadId: string,
+  options: UploadStorageOptions = {}
+): string {
+  const trimmed = String(uploadId || '').trim()
+  if (!/^[a-z0-9_-]+\.[a-z0-9]{2,5}$/i.test(trimmed)) {
+    throw new Error('非法的 uploadId 格式。')
+  }
+  const dir = getUploadsDirForScope(scope, options)
+  return resolveInsideDir(dir, trimmed, {
+    errorMessage: '上传文件路径越界，已拒绝访问。',
+  })
+}
+
+function resolveUploadType(
+  rawContentType: string | undefined,
+  rawFilename: string | undefined
+): { rule: UploadTypeRule; ext: string; originalName?: string } | { error: string } {
+  const baseMime = String(rawContentType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase()
+  const originalName = rawFilename ? path.basename(String(rawFilename).trim()) : undefined
+  const rawExt = originalName ? path.extname(originalName).toLowerCase() : ''
+
+  // Generic binary/text MIME types must supply a recognized file extension
+  if (!baseMime || baseMime === 'application/octet-stream' || baseMime === 'text/plain') {
+    if (!rawExt || !EXT_TO_MIME[rawExt]) {
+      return {
+        error: '无法识别上传文件类型，请设置正确的 Content-Type 或提供合法扩展名（png/jpg/webp/gif/mp4/webm/mov/glb/bvh）。',
+      }
+    }
+    if (baseMime === 'text/plain' && rawExt !== '.bvh') {
+      return { error: 'text/plain 仅允许上传 .bvh 动作文件。' }
+    }
+    const mappedMime = EXT_TO_MIME[rawExt]
+    const rule = MIME_RULES[mappedMime]
+    return { rule, ext: rawExt, originalName }
+  }
+
+  const rule = MIME_RULES[baseMime]
+  if (!rule) {
+    return {
+      error: `不支持的上传文件类型：${baseMime}（仅支持常见图片、视频与 .glb/.bvh 动作文件）。`,
+    }
+  }
+  if (rawExt && !rule.allowedExts.includes(rawExt)) {
+    return {
+      error: `文件扩展名 ${rawExt} 与 Content-Type（${baseMime}）不匹配。`,
+    }
+  }
+  return {
+    rule,
+    ext: rawExt || rule.defaultExt,
+    originalName,
+  }
+}
+
+function resolveScopeFromUploadRequest(
+  req: Request,
+  options: UploadStorageOptions
+): { scope: JobScope } | { status: number; error: string } {
+  const scopeParam = typeof req.query.scope === 'string' ? req.query.scope.trim() : ''
+  if (scopeParam === 'styles') {
+    return { scope: { kind: 'styles' } }
+  }
+
+  const rawGameId =
+    (typeof req.query.gameId === 'string' && req.query.gameId.trim()) ||
+    (typeof req.header('x-game-id') === 'string' && req.header('x-game-id')!.trim()) ||
+    ''
+
+  if (!rawGameId) {
+    return {
+      status: 400,
+      error: '缺少上传作用域：请提供 ?gameId=<id>（或 X-Game-Id）或 ?scope=styles。',
+    }
+  }
+
+  if (
+    rawGameId.includes('..') ||
+    rawGameId.includes('/') ||
+    rawGameId.includes('\\') ||
+    rawGameId.includes('\0')
+  ) {
+    return { status: 400, error: '非法的游戏项目 ID。' }
+  }
+
+  const safeGameId = sanitizeId(rawGameId, 'game', 48)
+  const exists = options.verifyGameExists
+    ? options.verifyGameExists(safeGameId)
+    : Boolean(loadGameProject(safeGameId))
+  if (!exists) {
+    return {
+      status: 404,
+      error: `游戏项目 "${safeGameId}" 不存在，无法接收上传文件。`,
+    }
+  }
+
+  return { scope: { kind: 'game', gameId: safeGameId } }
+}
+
+function formatMaxSizeLabel(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))}MB`
+}
+
+export function createUploadRouter(options: UploadStorageOptions = {}): Router {
+  const router = Router()
+
+  const rawParser = express.raw({
+    type: () => true,
+    limit: MAX_RAW_BODY_BYTES,
+  })
+
+  router.post(
+    '/api/uploads',
+    rawParser,
+    (req: Request, res: Response) => {
+      const scopeResult = resolveScopeFromUploadRequest(req, options)
+      if ('error' in scopeResult) {
+        res.status(scopeResult.status).json({ error: scopeResult.error })
+        return
+      }
+
+      const rawFilename =
+        (typeof req.query.filename === 'string' ? req.query.filename : undefined) ||
+        req.header('x-upload-filename') ||
+        req.header('x-filename')
+
+      const typeResult = resolveUploadType(req.header('content-type'), rawFilename)
+      if ('error' in typeResult) {
+        res.status(400).json({ error: typeResult.error })
+        return
+      }
+
+      const body = req.body
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: '上传文件内容为空。' })
+        return
+      }
+
+      if (body.length > typeResult.rule.maxBytes) {
+        res.status(413).json({
+          error: `文件体积超限（当前 ${(body.length / (1024 * 1024)).toFixed(1)}MB，该类型上限为 ${formatMaxSizeLabel(typeResult.rule.maxBytes)}）。`,
+        })
+        return
+      }
+
+      try {
+        const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}${typeResult.ext}`
+        const targetPath = resolveUploadFilePath(scopeResult.scope, uploadId, options)
+        atomicWriteFile(targetPath, body)
+
+        const payload: UploadMetadataResponse = {
+          uploadId,
+          scope: scopeResult.scope,
+          mimeType: typeResult.rule.canonicalMime,
+          extension: typeResult.ext,
+          sizeBytes: body.length,
+          ...(typeResult.originalName ? { originalName: typeResult.originalName } : {}),
+          createdAt: new Date().toISOString(),
+        }
+        res.status(201).json(payload)
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  )
+
+  // Handle PayloadTooLargeError from express.raw as structured JSON
+  router.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path !== '/api/uploads') {
+      next(err)
+      return
+    }
+    const status = (err as { status?: number; type?: string } | null)?.status
+    if (status === 413 || (err as { type?: string } | null)?.type === 'entity.too.large') {
+      res.status(413).json({
+        error: `上传文件体积超出单次最大限制（${formatMaxSizeLabel(MAX_RAW_BODY_BYTES)}）。`,
+      })
+      return
+    }
+    next(err)
+  })
+
+  return router
+}
+
+/**
+ * Scan `styles/_uploads` and all `games/<gameId>/_uploads` directories on startup
+ * and remove any unused uploaded files older than `maxAgeMs` (default 24 hours).
+ */
+export function cleanupStaleUploadsOnStartup(
+  options: UploadStorageOptions & { maxAgeMs?: number; nowMs?: number } = {}
+): CleanupUploadsResult {
+  const gamesRoot = path.resolve(options.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const stylesRoot = path.resolve(options.stylesRootDir ?? DEFAULT_STYLES_DIR)
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_STALE_UPLOAD_TTL_MS
+  const nowMs = options.nowMs ?? Date.now()
+
+  const candidateDirs: string[] = [path.join(stylesRoot, UPLOADS_DIR_NAME)]
+  if (fs.existsSync(gamesRoot)) {
+    try {
+      for (const ent of fs.readdirSync(gamesRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue
+        candidateDirs.push(path.join(gamesRoot, ent.name, UPLOADS_DIR_NAME))
+      }
+    } catch (err) {
+      console.error('[Uploads] Failed to enumerate games directory during cleanup:', err)
+    }
+  }
+
+  let scannedDirs = 0
+  let removedCount = 0
+
+  for (const dir of candidateDirs) {
+    if (!fs.existsSync(dir)) continue
+    scannedDirs++
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      if (!ent.isFile()) continue
+      const fullPath = path.join(dir, ent.name)
+      try {
+        const stat = fs.statSync(fullPath)
+        if (nowMs - stat.mtimeMs >= maxAgeMs) {
+          fs.unlinkSync(fullPath)
+          removedCount++
+        }
+      } catch (err) {
+        console.error(`[Uploads] Failed to clean stale upload ${fullPath}:`, err)
+      }
+    }
+  }
+
+  return { scannedDirs, removedCount }
+}

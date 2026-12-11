@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { jobEngine } from '../jobs/jobEngine.js'
 import {
   createGameProject,
   deleteGameProject,
@@ -67,13 +68,21 @@ export function createGameRouter(): Router {
   })
 
   router.delete('/api/games/:id', (req, res) => {
-    const ok = deleteGameProject(req.params.id)
+    const existing = loadGameProject(req.params.id)
+    if (!existing) {
+      res.status(404).json({ error: '游戏项目不存在' })
+      return
+    }
+    // Cancel in-flight jobs and clear in-memory scope state before removing `games/<id>/`
+    // (which physically removes `_jobs/` and `_uploads/` alongside all workshop assets).
+    jobEngine.purgeScope({ kind: 'game', gameId: existing.id })
+    const ok = deleteGameProject(existing.id)
     if (!ok) {
       res.status(404).json({ error: '游戏项目不存在' })
       return
     }
     const ws = getStudioConfig()
-    if (ws.lastOpenedGameId === req.params.id) {
+    if (ws.lastOpenedGameId === existing.id || ws.lastOpenedGameId === req.params.id) {
       const remaining = listGameProjects()
       updateStudioConfig({ lastOpenedGameId: remaining[0]?.id ?? null })
     }

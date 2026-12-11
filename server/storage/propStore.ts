@@ -21,33 +21,19 @@ import {
   recordAssetFileSnapshot,
   restoreAssetFileSnapshot,
 } from './historyUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  resolveInsideDir,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_PROPS_DIR = path.join(process.cwd(), 'props')
 
 export function sanitizePropId(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `prop_${Date.now().toString(36)}`
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
-}
-
-function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
-  const commaIdx = dataUrlOrB64.indexOf(',')
-  const payload =
-    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
-      ? dataUrlOrB64.slice(commaIdx + 1)
-      : dataUrlOrB64
-  return Buffer.from(payload, 'base64')
+  return sanitizeId(raw, 'prop', 48)
 }
 
 export interface CreatePropAssetInput {
@@ -89,11 +75,9 @@ export function createPropStore(
 
   const getPropDir = (rawId: string) => {
     const safeId = sanitizePropId(rawId)
-    const dir = path.resolve(rootDir, safeId)
-    const resolvedRoot = path.resolve(rootDir)
-    if (!dir.startsWith(`${resolvedRoot}${path.sep}`)) {
-      throw new Error('非法道具目录路径')
-    }
+    const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
+      errorMessage: '非法道具目录路径',
+    })
     return { safeId, dir }
   }
 
@@ -196,7 +180,7 @@ export function createPropStore(
       ...stripTransientUrls(asset),
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(manifestPath(dir), `${JSON.stringify(updated, null, 2)}\n`)
+    atomicWriteJson(manifestPath(dir), updated)
     return hydrateUrls(updated)
   }
 
@@ -233,7 +217,7 @@ export function createPropStore(
     }
     const { dir } = getPropDir(safeId)
     const relFile = 'base.png'
-    atomicWriteFile(path.join(dir, relFile), decodeDataUrlOrBase64(input.imageDataUrl))
+    atomicWriteFile(path.join(dir, relFile), decodeDataUrl(input.imageDataUrl))
     const now = new Date().toISOString()
     const raw: PropIconAsset = {
       version: 1,
@@ -296,7 +280,7 @@ export function createPropStore(
     if (!existing) throw new Error('道具资产不存在')
     const { dir } = getPropDir(existing.id)
     recordAssetFileSnapshot(dir, existing.file, label)
-    atomicWriteFile(path.join(dir, existing.file), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, existing.file), decodeDataUrl(imageDataUrl))
     return writeAsset(dir, existing)
   }
 
@@ -312,7 +296,7 @@ export function createPropStore(
     if (!target) throw new Error('道具变体不存在')
     const { dir } = getPropDir(existing.id)
     recordAssetFileSnapshot(dir, target.file, label)
-    atomicWriteFile(path.join(dir, target.file), decodeDataUrlOrBase64(imageDataUrl))
+    atomicWriteFile(path.join(dir, target.file), decodeDataUrl(imageDataUrl))
     return writeAsset(dir, existing)
   }
 
@@ -343,7 +327,7 @@ export function createPropStore(
     const { dir } = getPropDir(existing.id)
     const varId = sanitizePropId(`var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`)
     const relFile = `variants/${varId}.png`
-    atomicWriteFile(path.join(dir, relFile), decodeDataUrlOrBase64(params.imageDataUrl))
+    atomicWriteFile(path.join(dir, relFile), decodeDataUrl(params.imageDataUrl))
     const variant: PropIconVariant = {
       id: varId,
       label: params.label.trim() || '交互状态变体',
@@ -381,11 +365,12 @@ export function createPropStore(
 
   const resolveAssetPath = (id: string, relPath: string): string | null => {
     const { dir } = getPropDir(id)
-    const normalized = relPath.replace(/^\/+/, '')
-    if (!normalized || normalized.includes('..')) return null
-    const full = path.resolve(dir, normalized)
-    if (!full.startsWith(`${dir}${path.sep}`)) return null
-    return fs.existsSync(full) ? full : null
+    try {
+      const full = resolveInsideDir(dir, relPath)
+      return fs.existsSync(full) ? full : null
+    } catch {
+      return null
+    }
   }
 
   const readBaseImageDataUrl = (id: string): string | null => {

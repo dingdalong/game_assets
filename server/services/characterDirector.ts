@@ -11,7 +11,16 @@ import {
   type QAFrameReport,
   type StylePack,
 } from '../../shared/types.js'
-import { buildStyleGrammarPromptBlock } from './styleDirector.js'
+import { estimateTextCostUsd } from '../config.js'
+import {
+  buildMasterEntryAuditChecklist,
+  buildMasterEntryRulesPromptBlock,
+  buildStyleGrammarPromptBlock,
+  getPerspectivePromptText,
+  getStylePromptText,
+  MASTER_ENTRY_RULES,
+  type MasterEntryRule,
+} from './promptBlocks.js'
 import {
   createGeminiClient,
   extractTextFromInteraction,
@@ -21,94 +30,13 @@ import {
 } from './geminiClient.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 
-/**
- * Single Source of Truth for front-facing master character pipeline readiness rules.
- * Reused BOTH inside `generateMasterConcept` prompts (upfront prevention) AND inside
- * `auditMasterConceptEntry` VLM evaluation (downstream gate) so generation & QA never drift.
- */
-export interface MasterEntryRule {
-  id: string
-  category: MasterEntryAuditIssue['category']
-  ruleEn: string
-  whyEn: string
-}
-
-export const MASTER_ENTRY_RULES: readonly MasterEntryRule[] = [
-  {
-    id: 'straight_front_pose',
-    category: 'pose_symmetry',
-    ruleEn:
-      'Character faces dead-straight 0-degree South with level shoulders and symmetrically planted forward feet (ZERO 3/4 torso twist).',
-    whyEn:
-      'An angled 3/4 South master collapses into SE/SW during 8-direction turnaround generation.',
-  },
-  {
-    id: 'full_body_margins',
-    category: 'framing',
-    ruleEn:
-      'Complete full body from head crown/hat tip to boots AND full weapon tips sit cleanly inside the 1:1 canvas with comfortable padding (~10–14% margin on all 4 edges, zero clipping).',
-    whyEn:
-      'Clipped feet, hats, or weapon tips break cross-direction height locking and 16:9 video framing.',
-  },
-  {
-    id: 'clean_transparent_silhouette',
-    category: 'transparency',
-    ruleEn:
-      'Crisp outer silhouette on 100% pure native transparent RGBA background with ZERO floor shadow, ZERO solid backdrop remnant, ZERO white fringe halo, and ZERO translucent mist/glow aura.',
-    whyEn:
-      'Baked drop shadows or foggy outer auras turn into dirty solid blocks during chroma/pixel post-processing and video extraction.',
-  },
-  {
-    id: 'clear_limb_prop_separation',
-    category: 'occlusion',
-    ruleEn:
-      'Arms stay slightly separated from the torso; held weapons/shields are clearly defined in their anatomical hand without merging into cloaks or cutting off behind clothing.',
-    whyEn:
-      'Tangled arms or obscured held items cause chirality flips and missing props in side/back views and walk cycles.',
-  },
-  {
-    id: 'crisp_target_craft',
-    category: 'art_quality',
-    ruleEn:
-      'Clean readable face/eyes, well-formed hands/anatomy, consistent shading craft matching the chosen style, and ZERO text labels, watermarks, or multiple characters.',
-    whyEn:
-      'Upstream anatomical errors or muddy faces get amplified across all 8 directions and 32–64 animation frames.',
-  },
-] as const
-
-export function buildMasterEntryRulesPromptBlock(): string {
-  return [
-    'UPSTREAM PIPELINE READINESS RULES (SHARED WITH ENTRY AUDIT GATE):',
-    ...MASTER_ENTRY_RULES.map((r) => `- ${r.ruleEn}`),
-  ].join('\n')
-}
-
-export function buildMasterEntryAuditChecklist(): string {
-  return MASTER_ENTRY_RULES.map((r) => `  - [${r.id}] ${r.ruleEn} (Why: ${r.whyEn})`).join('\n')
-}
-
-const STYLE_LABELS: Record<CharacterConfig['style'], string> = {
-  snes_16bit: '16-bit SNES/Chrono Trigger crisp pixel art with vibrant shading and dark colored outlines',
-  gba_modern: 'modern indie GBA-era pixel art (like Celeste / Eastward / Sea of Stars) with rich hue-shifted shading',
-  hd_2d: 'Octopath Traveler HD-2D retro sprite pixel art with clear silhouette and detailed pixel texture',
-  dark_fantasy: 'dark fantasy grim pixel art (like Blasphemous / Hyper Light Drifter) with moody contrast',
-  cyberpunk_neon: 'cyberpunk sci-fi pixel art with sharp neon accent pixels and sleek silhouettes',
-  chibi_cute: 'cute 2.5-head chibi JRPG pixel art (like Stardew Valley / MapleStory classic) with readable charm',
-  gameboy_retro: 'authentic 8-bit/16-bit retro handheld pixel art with tight limited color palette and bold forms',
-  anime_cel:
-    'crisp 2D hand-drawn Japanese anime cel-shaded game character art (like Hades / Hollow Knight / Granblue Fantasy) with clean uniform dark ink outlines, vibrant 2-tone cel shading, expressive eyes, and unmistakable silhouette clarity',
-  hand_painted:
-    'rich stylized hand-painted 2D fantasy game character illustration (like Torchlight / Don\'t Starve / Vanillaware) with expressive painterly brushwork, volumetric soft shading, tactile armor/fabric textures, and clean crisp outer silhouette',
-  chibi_vector:
-    'polished 2.5-head cute chibi 2D vector game character art (modern mobile action RPG style) with smooth bold curved outlines, clean glossy highlights, vibrant cohesive colors, and charming readable silhouette',
-  ink_wuxia:
-    'elegant Chinese wuxia ink-wash and cel-shaded 2D game character art with fluid calligraphic brush linework, flowing silk robes, refined mineral pigment tones, and crisp readable outer contour',
-}
-
-const PERSPECTIVE_LABELS: Record<CharacterConfig['perspective'], string> = {
-  topdown_34: 'top-down 3/4 RPG game camera angle (~35-degree downward tilt, classic action-RPG perspective)',
-  isometric: 'true 2:1 isometric tactical RPG camera perspective (~30-degree dimetric view)',
-  rpg_classic: 'classic JRPG top-down overworld sprite angle (slight overhead view, clear head and feet)',
+export {
+  buildMasterEntryAuditChecklist,
+  buildMasterEntryRulesPromptBlock,
+  getPerspectivePromptText,
+  getStylePromptText,
+  MASTER_ENTRY_RULES,
+  type MasterEntryRule,
 }
 
 const CHARACTER_BIBLE_SCHEMA = {
@@ -220,7 +148,7 @@ export async function buildCharacterBible(
           ? `\n- Character-Specific Local Color Identity (60-30-10): """${config.palettePreference.trim()}""" (use this distinct palette for this specific character while obeying the global shadow temperature & contrast discipline above!).`
           : '\n- Character-Specific Local Color Identity: Design a distinctive, memorable 60-30-10 color palette unique to THIS character while obeying the global shadow temperature & contrast discipline above.'
       }`
-    : `- Art Style Theme: ${STYLE_LABELS[config.style]}\n- Camera Perspective: ${PERSPECTIVE_LABELS[config.perspective]}`
+    : `- Art Style Theme: ${getStylePromptText(config.style)}\n- Camera Perspective: ${getPerspectivePromptText(config.perspective)}`
 
   const directive = `You are a ${artRole}.
 Convert the user's request into a strict, locked Character Bible JSON so an image generation model can reproduce the EXACT same character across all 8 compass angles and walk animation frames without drift.
@@ -244,7 +172,7 @@ Rules:
   const input: Array<Record<string, unknown>> = []
   if (masterImageDataUrl) {
     const rawMaster = parseDataUrl(masterImageDataUrl)
-    const compact = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+    const compact = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
     input.push({
       type: 'image',
       data: compact.data,
@@ -259,7 +187,7 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     })
   } else if (config.referenceImageDataUrl) {
     const rawRef = parseDataUrl(config.referenceImageDataUrl)
-    const compact = compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
+    const compact = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 512)
     input.push({
       type: 'image',
       data: compact.data,
@@ -395,7 +323,7 @@ export async function syncBibleFromMasterImage(
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
   const rawMaster = parseDataUrl(masterImageDataUrl)
-  const compact = compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
+  const compact = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const editNote = editInstruction
     ? `\nThe user just edited this sprite with instruction: "${editInstruction}". Make sure the updated details reflect the new image accurately.`
     : ''
@@ -597,7 +525,7 @@ export async function syncBibleFromBackImage(
 ): Promise<CharacterBible> {
   const ai = createGeminiClient()
   const rawBack = parseDataUrl(backImageDataUrl)
-  const compact = compactReferencePngBase64(rawBack.data, rawBack.mime_type, 512)
+  const compact = await compactReferencePngBase64(rawBack.data, rawBack.mime_type, 512)
   const editNote = editInstruction
     ? `\nThe user just edited this back view with instruction: "${editInstruction}". Make sure backDesign strictly reflects this edited image.`
     : ''
@@ -677,7 +605,7 @@ export async function evaluateSpriteSheetQA(
   const rawImg = parseDataUrl(sheetDataUrl)
   // Cap QA sheet input to <=1024px so high-res HD 2D sheets (up to 4096x4096 at 512px x 8x8)
   // never inflate vision input tokens or risk request timeouts.
-  const parsedImg = compactReferencePngBase64(rawImg.data, rawImg.mime_type, 1024)
+  const parsedImg = await compactReferencePngBase64(rawImg.data, rawImg.mime_type, 1024)
 
   const interaction = await ai.interactions.create({
     model: settings.textModel,
@@ -880,7 +808,7 @@ export async function auditMasterConceptEntry(params: {
     }
   }
 
-  const compactPreview = compactReferencePngBase64(
+  const compactPreview = await compactReferencePngBase64(
     darkSlatePreviewPng.toString('base64'),
     'image/png',
     512
@@ -965,14 +893,6 @@ Return strict JSON in concise Chinese.`,
       pixelStats: stats,
       auditedAt: new Date().toISOString(),
     },
-    estimatedCostUsd: 0.001,
+    estimatedCostUsd: estimateTextCostUsd(),
   }
-}
-
-export function getStylePromptText(style: CharacterConfig['style']): string {
-  return STYLE_LABELS[style]
-}
-
-export function getPerspectivePromptText(perspective: CharacterConfig['perspective']): string {
-  return PERSPECTIVE_LABELS[perspective]
 }

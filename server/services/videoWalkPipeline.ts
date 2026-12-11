@@ -1,9 +1,12 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import { PNG } from 'pngjs'
+
+const execFileAsync = promisify(execFile)
 import {
   DIRECTION_ANGLES_EN,
   isCombatVfxAction,
@@ -27,7 +30,7 @@ import {
 } from '../../shared/types.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { estimateVideoCostUsd } from '../config.js'
-import { getStylePromptText } from './characterDirector.js'
+import { getStylePromptText } from './promptBlocks.js'
 import {
   createGeminiClient,
   extractVideoFromInteraction,
@@ -709,10 +712,10 @@ export function computeAdaptiveVideoSquareCrop(
  *   square crop up to full `width x width` (letterbox-padded with exact corner chroma color) so
  *   spears, swords, and slash arcs are NEVER clipped!
  */
-export function decodeVideoToSquareFrames(
+export async function decodeVideoToSquareFrames(
   mp4Buffer: Buffer,
   options?: { fps?: number; outSize?: number; chromaHex?: string; preferWide?: boolean }
-): PNG[] {
+): Promise<PNG[]> {
   const fps = options?.fps ?? 24
   const baseOutSize = options?.outSize ?? 384
   const chromaHex = options?.chromaHex || '#00FF00'
@@ -721,21 +724,22 @@ export function decodeVideoToSquareFrames(
     throw new Error('ffmpeg-static 二进制不存在，请运行 npm install ffmpeg-static。')
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-omni-'))
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pixelforge-omni-'))
   try {
     const inPath = path.join(tmpDir, 'input.mp4')
-    fs.writeFileSync(inPath, mp4Buffer)
+    await fs.promises.writeFile(inPath, mp4Buffer)
 
     // Pass 1 (ultra-fast probe at 8fps): detect whether weapons/VFX exceed the center 1:1 square
     const probePattern = path.join(tmpDir, 'probe_%04d.png')
-    execFileSync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', 'fps=8', probePattern], {
-      stdio: 'pipe',
+    await execFileAsync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', 'fps=8', probePattern], {
+      maxBuffer: 4 * 1024 * 1024,
     })
-    const probeFiles = fs
-      .readdirSync(tmpDir)
+    const probeFiles = (await fs.promises.readdir(tmpDir))
       .filter((f) => f.startsWith('probe_') && f.endsWith('.png'))
       .sort()
-    const probePngs = probeFiles.map((f) => PNG.sync.read(fs.readFileSync(path.join(tmpDir, f))))
+    const probePngs = await Promise.all(
+      probeFiles.map(async (f) => PNG.sync.read(await fs.promises.readFile(path.join(tmpDir, f))))
+    )
     const adaptive = computeAdaptiveVideoSquareCrop(probePngs, chromaHex)
 
     const isExpanded = adaptive.squareSide > adaptive.videoHeight
@@ -755,18 +759,19 @@ export function decodeVideoToSquareFrames(
       filter = `fps=${fps},crop=ih:ih:(iw-ih)/2:0,scale=${targetOutSize}:${targetOutSize}:flags=area`
     }
 
-    execFileSync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', filter, outPattern], {
-      stdio: 'pipe',
+    await execFileAsync(bin, ['-y', '-v', 'error', '-i', inPath, '-vf', filter, outPattern], {
+      maxBuffer: 4 * 1024 * 1024,
     })
 
-    const files = fs
-      .readdirSync(tmpDir)
+    const files = (await fs.promises.readdir(tmpDir))
       .filter((f) => f.startsWith('frame_') && f.endsWith('.png'))
       .sort()
 
-    return files.map((f) => PNG.sync.read(fs.readFileSync(path.join(tmpDir, f))))
+    return await Promise.all(
+      files.map(async (f) => PNG.sync.read(await fs.promises.readFile(path.join(tmpDir, f))))
+    )
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -1670,7 +1675,7 @@ export async function generateOmniWalkStrip(params: {
 
   if (useMotionTemplate && motionEntry) {
     try {
-      const { mp4Path, cacheKey } = ensureMotionTemplateMp4(actionType, direction, {
+      const { mp4Path, cacheKey } = await ensureMotionTemplateMp4(actionType, direction, {
         perspective,
         style: motionRenderStyle,
       })
@@ -1720,7 +1725,7 @@ export async function generateOmniWalkStrip(params: {
   }
 
   let mp4Buffer = Buffer.from(video.data, 'base64')
-  let decodedFrames = decodeVideoToSquareFrames(mp4Buffer, {
+  let decodedFrames = await decodeVideoToSquareFrames(mp4Buffer, {
     fps: 24,
     outSize: cellSize,
     chromaHex,
@@ -1765,7 +1770,7 @@ export async function generateOmniWalkStrip(params: {
         })
         if (retryVideo) {
           const retryBuf = Buffer.from(retryVideo.data, 'base64')
-          const retryFrames = decodeVideoToSquareFrames(retryBuf, {
+          const retryFrames = await decodeVideoToSquareFrames(retryBuf, {
             fps: 24,
             outSize: cellSize,
             chromaHex,

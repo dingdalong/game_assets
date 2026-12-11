@@ -26,6 +26,14 @@ import {
   recordAssetFileSnapshot,
   restoreAssetFileSnapshot,
 } from './historyUtils.js'
+import {
+  assertInsideDir,
+  atomicWriteFile,
+  atomicWriteJson,
+  decodeDataUrl,
+  resolveInsideDir,
+  sanitizeId,
+} from './fsUtils.js'
 
 const DEFAULT_MODULAR_DIR = path.join(process.cwd(), 'modular')
 const VALID_SLOTS = new Set<string>(MODULAR_PART_SLOTS)
@@ -34,29 +42,7 @@ export function sanitizeModularId(
   raw: string,
   prefix: 'body' | 'part' | 'composite'
 ): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-  return cleaned || `${prefix}_${Date.now().toString(36)}`
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, data)
-  fs.renameSync(tmpPath, filePath)
-}
-
-function decodeDataUrlOrBase64(dataUrlOrB64: string): Buffer {
-  const commaIdx = dataUrlOrB64.indexOf(',')
-  const payload =
-    dataUrlOrB64.startsWith('data:') && commaIdx >= 0
-      ? dataUrlOrB64.slice(commaIdx + 1)
-      : dataUrlOrB64
-  return Buffer.from(payload, 'base64')
+  return sanitizeId(raw, prefix, 48)
 }
 
 export interface CreateBaseBodyInput {
@@ -144,11 +130,9 @@ export function createModularStore(
     const prefix =
       kind === 'bodies' ? 'body' : kind === 'parts' ? 'part' : 'composite'
     const safeId = sanitizeModularId(rawId, prefix)
-    const dir = path.resolve(base, safeId)
-    const resolvedBase = path.resolve(base)
-    if (!dir.startsWith(`${resolvedBase}${path.sep}`)) {
-      throw new Error('非法模块化资产路径')
-    }
+    const dir = assertInsideDir(base, path.join(base, safeId), {
+      errorMessage: '非法模块化资产路径',
+    })
     return { safeId, dir }
   }
 
@@ -321,8 +305,8 @@ export function createModularStore(
       createdAt: now,
       updatedAt: now,
     }
-    atomicWriteFile(path.join(dir, imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify(raw, null, 2))
+    atomicWriteFile(path.join(dir, imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'body.json'), raw)
     return hydrateBodyUrl(raw)
   }
 
@@ -347,7 +331,7 @@ export function createModularStore(
       sourceSummary: patch.sourceSummary !== undefined ? patch.sourceSummary : clean.sourceSummary,
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify(updated, null, 2))
+    atomicWriteJson(path.join(dir, 'body.json'), updated)
     return hydrateBodyUrl(updated)
   }
 
@@ -430,8 +414,8 @@ export function createModularStore(
       createdAt: now,
       updatedAt: now,
     }
-    atomicWriteFile(path.join(dir, imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify(raw, null, 2))
+    atomicWriteFile(path.join(dir, imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'part.json'), raw)
     return hydratePartUrl(raw)
   }
 
@@ -452,7 +436,7 @@ export function createModularStore(
       sourceSummary: patch.sourceSummary !== undefined ? patch.sourceSummary : clean.sourceSummary,
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify(updated, null, 2))
+    atomicWriteJson(path.join(dir, 'part.json'), updated)
     return hydratePartUrl(updated)
   }
 
@@ -486,8 +470,8 @@ export function createModularStore(
     recordAssetFileSnapshot(dir, existing.imageFile, label)
     const { imageUrl: _ignored, ...clean } = existing
     const updated: ModularBaseBody = { ...clean, updatedAt: new Date().toISOString() }
-    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify(updated, null, 2))
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'body.json'), updated)
     return hydrateBodyUrl(updated)
   }
 
@@ -498,8 +482,8 @@ export function createModularStore(
     recordAssetFileSnapshot(dir, existing.imageFile, label)
     const { imageUrl: _ignored, ...clean } = existing
     const updated: ModularEquipmentPart = { ...clean, updatedAt: new Date().toISOString() }
-    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify(updated, null, 2))
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'part.json'), updated)
     return hydratePartUrl(updated)
   }
 
@@ -560,8 +544,8 @@ export function createModularStore(
       createdAt: now,
       updatedAt: now,
     }
-    atomicWriteFile(path.join(dir, imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(raw, null, 2)}\n`)
+    atomicWriteFile(path.join(dir, imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'composite.json'), raw)
     return hydrateCompositeUrl(raw)
   }
 
@@ -581,7 +565,7 @@ export function createModularStore(
         patch.linkedProjectId !== undefined ? patch.linkedProjectId : clean.linkedProjectId,
       updatedAt: new Date().toISOString(),
     }
-    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(updated, null, 2)}\n`)
+    atomicWriteJson(path.join(dir, 'composite.json'), updated)
     return hydrateCompositeUrl(updated)
   }
 
@@ -596,8 +580,8 @@ export function createModularStore(
     recordAssetFileSnapshot(dir, existing.imageFile, label)
     const { imageUrl: _ignored, ...clean } = existing
     const updated: ModularCompositeRecord = { ...clean, updatedAt: new Date().toISOString() }
-    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrlOrBase64(imageDataUrl))
-    atomicWriteFile(path.join(dir, 'composite.json'), `${JSON.stringify(updated, null, 2)}\n`)
+    atomicWriteFile(path.join(dir, clean.imageFile), decodeDataUrl(imageDataUrl))
+    atomicWriteJson(path.join(dir, 'composite.json'), updated)
     return hydrateCompositeUrl(updated)
   }
 
@@ -646,22 +630,19 @@ export function createModularStore(
       const existing = loadBaseBody(id)
       if (existing) {
         const { imageUrl: _ignored, ...clean } = existing
-        atomicWriteFile(path.join(dir, 'body.json'), JSON.stringify({ ...clean, updatedAt: now }, null, 2))
+        atomicWriteJson(path.join(dir, 'body.json'), { ...clean, updatedAt: now })
       }
     } else if (kind === 'parts') {
       const existing = loadEquipmentPart(id)
       if (existing) {
         const { imageUrl: _ignored, ...clean } = existing
-        atomicWriteFile(path.join(dir, 'part.json'), JSON.stringify({ ...clean, updatedAt: now }, null, 2))
+        atomicWriteJson(path.join(dir, 'part.json'), { ...clean, updatedAt: now })
       }
     } else {
       const existing = loadComposite(id)
       if (existing) {
         const { imageUrl: _ignored, ...clean } = existing
-        atomicWriteFile(
-          path.join(dir, 'composite.json'),
-          `${JSON.stringify({ ...clean, updatedAt: now }, null, 2)}\n`
-        )
+        atomicWriteJson(path.join(dir, 'composite.json'), { ...clean, updatedAt: now })
       }
     }
     return true
@@ -675,11 +656,7 @@ export function createModularStore(
     if (kind !== 'bodies' && kind !== 'parts' && kind !== 'composites') return null
     try {
       const { dir } = getItemDir(kind, id)
-      const cleaned = relPath.replace(/^\/+/, '')
-      if (!cleaned || cleaned.includes('..') || cleaned.includes('\\')) return null
-      const target = path.resolve(dir, cleaned)
-      if (!target.startsWith(`${dir}${path.sep}`)) return null
-      return target
+      return resolveInsideDir(dir, relPath)
     } catch {
       return null
     }

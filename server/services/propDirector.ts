@@ -30,7 +30,12 @@ import {
   type SkillIconFraming,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateImageCostUsd, getNb3ThinkingLevel } from '../config.js'
+import {
+  estimateImageCostUsd,
+  estimateTextCostUsd,
+  getNb3ThinkingLevel,
+  IMAGE_MODEL,
+} from '../config.js'
 import {
   createGeminiClient,
   extractImageFromInteraction,
@@ -43,14 +48,12 @@ import {
 } from './geminiClient.js'
 import { compactReferencePngBase64, stitchHorizontalPngsToDataUrl } from './templateRenderer.js'
 import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
-import { getPerspectivePromptText } from './characterDirector.js'
 import {
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
-} from './styleDirector.js'
+  getPerspectivePromptText,
+} from './promptBlocks.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
-
-const IMAGE_MODEL = 'gemini-nano-banana-3' as const
 
 function buildFreePropStyleBlock(
   style: PixelArtStyle,
@@ -362,7 +365,7 @@ export async function generatePropIconAsset(params: {
 
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'prop_item'))
     imgIdx++
@@ -370,7 +373,7 @@ export async function generatePropIconAsset(params: {
 
   if (params.seriesRefDataUrl) {
     const raw = parseDataUrl(params.seriesRefDataUrl)
-    const compact = compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(
       `Image ${imgIdx} is a COHESIVE SERIES STYLE CO-REFERENCE (${params.seriesRefName || 'existing icon in the same game set'}). Match ONLY its line weight, specular sheen, visual density, and framing margin so both assets belong to the same commercial game icon pack — NEVER copy its object silhouette or subject.`
@@ -469,7 +472,7 @@ export async function generatePropStateVariant(params: {
       : 'transparent'
 
   const raw = parseDataUrl(params.baseImageDataUrl)
-  const compact = compactReferencePngBase64(raw.data, raw.mime_type, 768)
+  const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 768)
   const prompt = buildPropStateVariantPrompt({
     category: params.category,
     framing: params.framing,
@@ -565,8 +568,8 @@ export async function auditPropIconReadability(params: {
 }): Promise<{ audit: PropIconReadabilityAudit; estimatedCostUsd: number }> {
   const ai = createGeminiClient()
   const raw = parseDataUrl(params.imageDataUrl)
-  const compactMain = compactReferencePngBase64(raw.data, raw.mime_type, 256)
-  const compactSmall = compactReferencePngBase64(raw.data, raw.mime_type, 64)
+  const compactMain = await compactReferencePngBase64(raw.data, raw.mime_type, 256)
+  const compactSmall = await compactReferencePngBase64(raw.data, raw.mime_type, 64)
 
   const input: Array<Record<string, unknown>> = [
     { type: 'image', data: compactMain.data, mime_type: compactMain.mime_type },
@@ -574,7 +577,7 @@ export async function auditPropIconReadability(params: {
   ]
   if (params.styleAnchorDataUrl) {
     const rawAnchor = parseDataUrl(params.styleAnchorDataUrl)
-    const compactAnchor = compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 256)
+    const compactAnchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 256)
     input.push({ type: 'image', data: compactAnchor.data, mime_type: compactAnchor.mime_type })
   }
 
@@ -627,5 +630,5 @@ Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actio
       ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
       : [],
   }
-  return { audit, estimatedCostUsd: 0.001 }
+  return { audit, estimatedCostUsd: estimateTextCostUsd() }
 }

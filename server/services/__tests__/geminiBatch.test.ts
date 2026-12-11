@@ -1,11 +1,23 @@
 import fs from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { setDefaultBaseUrls } from '@google/genai'
 import { PNG } from 'pngjs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  createGeminiScheduler,
+  GEMINI_LANE_CONCURRENCY,
+} from '../../jobs/geminiScheduler.js'
+import { isAbortError, runWithJobContext } from '../../jobs/jobContext.js'
+import {
+  buildSdkRetryOptions,
+  callGemini,
   computeInteractionResumeKey,
-  GEMINI_BATCH_MAX_CONCURRENCY,
+  createGeminiClient,
+  formatGeminiError,
+  isGeminiCircuitOpenError,
   isGeminiQuotaOrCapacityError,
   runBackgroundInteraction,
   runGeminiBatch,
@@ -15,6 +27,183 @@ import {
   compactReferencePngBase64,
   encodePngBufferToLosslessWebp,
 } from '../templateRenderer.js'
+
+describe('buildSdkRetryOptions', () => {
+  it('configures attempt-count-backoff with retry_codes=[5XX] and excludes 429', () => {
+    const opts = buildSdkRetryOptions(1)
+    expect(opts).toEqual({
+      retries: {
+        strategy: 'attempt-count-backoff',
+        maxRetries: 1,
+        retryConnectionErrors: true,
+      },
+      retry_codes: ['5XX'],
+    })
+    expect(opts.retry_codes).not.toContain('429')
+  })
+
+  it('uses strategy=none when maxRetries is 0 (e.g. connection tests)', () => {
+    expect(buildSdkRetryOptions(0)).toEqual({
+      retries: { strategy: 'none' },
+      retry_codes: ['5XX'],
+    })
+  })
+
+  it('mounts geminiScheduler and JobContext AbortSignal onto createGeminiClient.interactions.create', async () => {
+    const scheduler = createGeminiScheduler()
+    scheduler.tripCircuit('image', 'HTTP 429 test')
+
+    const ai = createGeminiClient('test-api-key-only', {
+      proxyUrl: 'direct',
+      scheduler,
+    })
+
+    // Image call is immediately skipped by the tripped image lane before touching network
+    await expect(
+      ai.interactions.create({
+        model: 'gemini-nano-banana-3',
+        input: 'blocked-by-circuit',
+      } as never)
+    ).rejects.toSatisfy(isGeminiCircuitOpenError)
+
+    // Pre-aborted JobContext signal aborts text lane immediately before touching network
+    const ctrl = new AbortController()
+    ctrl.abort('stop now')
+    await expect(
+      runWithJobContext(
+        {
+          jobId: 'job-client-abort',
+          scope: { kind: 'styles' },
+          signal: ctrl.signal,
+        },
+        () =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            input: 'aborted-before-send',
+          } as never)
+      )
+    ).rejects.toSatisfy(isAbortError)
+  })
+
+  it('recognizes @google/genai APIUserAbortError / RequestAbortedError and nested causes as abort errors', () => {
+    const sdkAbort = new Error('Request aborted by client: AbortError')
+    sdkAbort.name = 'APIUserAbortError'
+    const reqAbort = new Error('Request aborted')
+    reqAbort.name = 'RequestAbortedError'
+    const wrapped = new Error('outer failure', { cause: sdkAbort })
+    const codeAbort = Object.assign(new Error('aborted'), { code: 'ABORT_ERR' })
+
+    expect(isAbortError(sdkAbort)).toBe(true)
+    expect(isAbortError(reqAbort)).toBe(true)
+    expect(isAbortError(wrapped)).toBe(true)
+    expect(isAbortError(codeAbort)).toBe(true)
+    expect(formatGeminiError(sdkAbort)).toBe('任务已取消')
+    expect(formatGeminiError(reqAbort)).toBe('任务已取消')
+    expect(formatGeminiError(wrapped)).toBe('任务已取消')
+  })
+
+  it('aborts createGeminiClient before response headers arrive even after Request.clone() GC, and keeps cancel() isolated from aborted JobContext', async () => {
+    let resolveReqReceived!: () => void
+    let resolveServerClosed!: () => void
+    const reqReceived = new Promise<void>((resolve) => {
+      resolveReqReceived = resolve
+    })
+    const serverClosed = new Promise<void>((resolve) => {
+      resolveServerClosed = resolve
+    })
+    const cancelPaths: string[] = []
+    const timers: NodeJS.Timeout[] = []
+
+    const server = http.createServer((req, res) => {
+      if (req.url?.includes(':cancel') || req.url?.includes('/cancel')) {
+        cancelPaths.push(req.url)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ id: 'int_live_cancel', status: 'cancelled' }))
+        return
+      }
+      resolveReqReceived()
+      // Intentionally withhold response headers until aborted
+      const t = setTimeout(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ id: 'int_too_late', status: 'completed' }))
+        }
+      }, 15_000)
+      timers.push(t)
+      req.once('close', () => {
+        clearTimeout(t)
+        resolveServerClosed()
+      })
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    const { port } = server.address() as AddressInfo
+    const baseUrl = `http://127.0.0.1:${port}`
+
+    setDefaultBaseUrls({ geminiUrl: baseUrl })
+    try {
+      const scheduler = createGeminiScheduler()
+      const ai = createGeminiClient('test-api-key', {
+        proxyUrl: 'direct',
+        maxRetries: 0,
+        scheduler,
+      })
+
+      const ac = new AbortController()
+      const pending = ai.interactions.create(
+        { model: 'gemini-4-hydrogen', input: 'hang-before-headers' } as never,
+        { signal: ac.signal }
+      )
+
+      await reqReceived
+      // Provoke GC across ticks to ensure Node 26 Undici Request.clone() WeakRef cannot drop abort
+      for (let i = 0; i < 4; i++) {
+        const churn = Array.from({ length: 10_000 }, (_, idx) => `gc-churn-${i}-${idx}`)
+        expect(churn.length).toBe(10_000)
+        ;(globalThis as { gc?: () => void }).gc?.()
+        await new Promise((r) => setTimeout(r, 20))
+      }
+
+      const abortStart = Date.now()
+      ac.abort('cancel before headers')
+
+      let caught: unknown
+      try {
+        await pending
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeDefined()
+      expect(isAbortError(caught)).toBe(true)
+      expect(formatGeminiError(caught)).toBe('任务已取消')
+      await serverClosed
+      expect(Date.now() - abortStart).toBeLessThan(1500)
+
+      // Calling interactions.cancel() inside an already-aborted JobContext must still succeed
+      const cancelled = await runWithJobContext(
+        {
+          jobId: 'job-already-aborted',
+          scope: { kind: 'styles' },
+          signal: ac.signal,
+        },
+        () => ai.interactions.cancel('int_live_cancel')
+      )
+      expect((cancelled as { status?: string }).status).toBe('cancelled')
+      expect(cancelPaths.length).toBe(1)
+    } finally {
+      setDefaultBaseUrls({ geminiUrl: undefined })
+      for (const t of timers) clearTimeout(t)
+      server.closeAllConnections?.()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+})
 
 describe('isGeminiQuotaOrCapacityError', () => {
   it('detects 429, RESOURCE_EXHAUSTED, 503, and UNAVAILABLE errors', () => {
@@ -30,40 +219,37 @@ describe('isGeminiQuotaOrCapacityError', () => {
   })
 })
 
-describe('runGeminiBatch', () => {
-  it('enforces strict max concurrency of 3 even when a higher limit is requested', async () => {
+describe('runGeminiBatch with GeminiScheduler', () => {
+  it('enforces image lane concurrency of 3 via scheduler and preserves original result order', async () => {
+    const scheduler = createGeminiScheduler()
     let active = 0
     let peak = 0
     const items = [0, 1, 2, 3, 4, 5, 6]
 
-    const res = await runGeminiBatch(
-      items,
-      async (n) => {
+    const res = await runGeminiBatch(items, (n) =>
+      scheduler.enqueue('image', async () => {
         active++
         if (active > peak) peak = active
         await new Promise((r) => setTimeout(r, 15 + (6 - n) * 4))
         active--
         return n * 10
-      },
-      { maxConcurrency: 8 }
+      })
     )
 
-    expect(peak).toBeLessThanOrEqual(GEMINI_BATCH_MAX_CONCURRENCY)
-    expect(peak).toBe(3)
+    expect(peak).toBe(GEMINI_LANE_CONCURRENCY.image)
     expect(res.abortedByQuota).toBe(false)
     expect(res.failed).toHaveLength(0)
     expect(res.skipped).toHaveLength(0)
-    // Results stay sorted by original index despite reverse completion times
     expect(res.succeeded.map((s) => s.value)).toEqual([0, 10, 20, 30, 40, 50, 60])
   })
 
-  it('trips circuit breaker immediately on 429 while preserving in-flight succeeded items', async () => {
+  it('trips scheduler circuit breaker on 429, preserves in-flight succeeded items, and classifies queued items as skipped', async () => {
+    const scheduler = createGeminiScheduler({ concurrency: { image: 3 } })
     const started: number[] = []
     const items = [0, 1, 2, 3, 4, 5]
 
-    const res = await runGeminiBatch(
-      items,
-      async (n) => {
+    const res = await runGeminiBatch(items, (n) =>
+      scheduler.enqueue('image', async () => {
         started.push(n)
         if (n === 0) {
           await new Promise((r) => setTimeout(r, 5))
@@ -71,13 +257,11 @@ describe('runGeminiBatch', () => {
         }
         await new Promise((r) => setTimeout(r, 25))
         return `ok_${n}`
-      },
-      { maxConcurrency: 3 }
+      })
     )
 
     expect(res.abortedByQuota).toBe(true)
     expect(res.abortReason).toContain('限流')
-    // Only the initial 3 in-flight items were ever started; queued items 3, 4, 5 were never dispatched
     expect(started.sort((a, b) => a - b)).toEqual([0, 1, 2])
     expect(res.succeeded.map((s) => s.item)).toEqual([1, 2])
     expect(res.failed.map((f) => f.item)).toEqual([0])
@@ -86,13 +270,12 @@ describe('runGeminiBatch', () => {
   })
 
   it('does not abort remaining items on non-quota single-item errors', async () => {
-    const res = await runGeminiBatch(
-      ['a', 'b', 'c', 'd'],
-      async (ch) => {
+    const scheduler = createGeminiScheduler({ concurrency: { text: 2 } })
+    const res = await runGeminiBatch(['a', 'b', 'c', 'd'], (ch) =>
+      scheduler.enqueue('text', async () => {
         if (ch === 'b') throw new Error('400 malformed output')
         return ch.toUpperCase()
-      },
-      { maxConcurrency: 2 }
+      })
     )
 
     expect(res.abortedByQuota).toBe(false)
@@ -113,9 +296,10 @@ describe('runGeminiBatch', () => {
   })
 })
 
-describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction', () => {
+describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP compaction', () => {
   it('submits background=true interaction, polls past transient errors, and clears disk cache on completion', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-poll-'))
+    const scheduler = createGeminiScheduler()
     try {
       let createCalls = 0
       let getCalls = 0
@@ -140,21 +324,361 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
       const out = (await runBackgroundInteraction(
         mockClient,
         { model: 'gemini-nano-banana-3', input: 'hello' },
-        { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, label: 'test-poll' }
+        { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, label: 'test-poll', scheduler }
       )) as { id: string; status: string; output_text: string }
 
       expect(createCalls).toBe(1)
       expect(getCalls).toBe(3)
       expect(out.output_text).toBe('DONE_101')
-      // Cache file should be deleted upon completion
       expect(fs.readdirSync(tmpDir)).toHaveLength(0)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
-  it('resumes an already-completed persisted interaction from disk at $0 without calling create() again', async () => {
+  it('calls interactions.cancel(id) immediately when aborted during polling and updates cancellable flag', async () => {
+    const scheduler = createGeminiScheduler()
+    const controller = new AbortController()
+    const cancellableHistory: boolean[] = []
+    const recorded = new Map<string, string>()
+
+    const cancelMock = vi.fn(
+      async (
+        id: string,
+        _params?: Record<string, unknown> | null,
+        opts?: Record<string, unknown>
+      ) => {
+        // Cancel request MUST NOT receive the already-aborted job signal
+        const sig = opts?.signal as AbortSignal | undefined
+        expect(sig?.aborted).not.toBe(true)
+        return { id, status: 'cancelled' }
+      }
+    )
+
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_cancel_me', status: 'in_progress' }),
+        get: async (id) => ({ id, status: 'in_progress' }),
+        cancel: cancelMock,
+      },
+    }
+
+    const startedAt = Date.now()
+    const runPromise = runWithJobContext(
+      {
+        jobId: 'job-cancel-bg',
+        scope: { kind: 'game', gameId: 'rpg-1' },
+        itemKey: 'dir-E',
+        signal: controller.signal,
+        recordInteraction: async (label, id) => {
+          recorded.set(label, id)
+        },
+        getRecordedInteraction: (label) => recorded.get(label),
+        markItemCancellable: (flag) => cancellableHistory.push(flag),
+      },
+      () =>
+        runBackgroundInteraction(
+          mockClient,
+          { model: 'gemini-nano-banana-3', input: 'cancel-test' },
+          {
+            callLabel: 'image',
+            pollIntervalMs: 5000, // Long poll interval proves sleep is interrupted immediately
+            maxWaitMs: 30_000,
+            scheduler,
+          }
+        )
+    )
+
+    // Abort while sleeping before poll #1
+    await new Promise((r) => setTimeout(r, 30))
+    controller.abort('user clicked cancel')
+
+    await expect(runPromise).rejects.toSatisfy(isAbortError)
+    expect(Date.now() - startedAt).toBeLessThan(1500)
+    expect(recorded.get('image')).toBe('int_cancel_me')
+    expect(cancelMock).toHaveBeenCalledTimes(1)
+    expect(cancelMock.mock.calls[0][0]).toBe('int_cancel_me')
+    expect(cancellableHistory).toEqual([true, false])
+  })
+
+  it('also calls interactions.cancel(id) when aborted mid-flight during interactions.get()', async () => {
+    const scheduler = createGeminiScheduler()
+    const controller = new AbortController()
+    const cancelMock = vi.fn(async (id: string) => ({ id, status: 'cancelled' }))
+
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_cancel_in_get', status: 'in_progress' }),
+        get: async (_id, _params, opts) => {
+          const sig = opts?.signal as AbortSignal | undefined
+          return new Promise((_resolve, reject) => {
+            sig?.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('aborted during get')
+                err.name = 'AbortError'
+                reject(err)
+              },
+              { once: true }
+            )
+            // Abort right as get() is in-flight
+            setTimeout(() => controller.abort(), 15)
+          })
+        },
+        cancel: cancelMock,
+      },
+    }
+
+    await expect(
+      runBackgroundInteraction(
+        mockClient,
+        { model: 'gemini-omni-1.2-flash', input: 'video-cancel' },
+        {
+          signal: controller.signal,
+          pollIntervalMs: 50,
+          scheduler,
+          cacheDir: os.tmpdir(),
+        }
+      )
+    ).rejects.toSatisfy(isAbortError)
+
+    expect(cancelMock).toHaveBeenCalledTimes(1)
+    expect(cancelMock.mock.calls[0][0]).toBe('int_cancel_in_get')
+  })
+
+  it('rejects with AbortError instead of returning stale output if aborted right as create() resolves completed', async () => {
+    const scheduler = createGeminiScheduler()
+    const controller = new AbortController()
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          controller.abort('cancelled right as response completed')
+          return { id: 'int_raced_done', status: 'completed', output_text: 'STALE' }
+        },
+        get: async () => {
+          throw new Error('should not poll')
+        },
+      },
+    }
+
+    await expect(
+      runBackgroundInteraction(
+        mockClient,
+        { model: 'gemini-nano-banana-3', input: 'race-completed' },
+        { signal: controller.signal, scheduler, cacheDir: os.tmpdir() }
+      )
+    ).rejects.toSatisfy(isAbortError)
+  })
+
+  it('resumes at $0 via jobContext.getRecordedInteraction(callLabel) when completed or in_progress, and resubmits + persists when stale', async () => {
+    const scheduler = createGeminiScheduler()
+    const controller = new AbortController()
+
+    // Case A: already completed -> $0 resume, create() never called, 0 scheduler calls consumed
+    {
+      const recorded = new Map<string, string>([['image', 'int_already_done']])
+      let createCalls = 0
+      let getCalls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => {
+            createCalls++
+            return { id: 'unexpected', status: 'completed' }
+          },
+          get: async (id) => {
+            getCalls++
+            expect(id).toBe('int_already_done')
+            return { id, status: 'completed', output_text: 'FREE_RESUME_OK' }
+          },
+        },
+      }
+
+      const out = (await runWithJobContext(
+        {
+          jobId: 'job-resume-a',
+          scope: { kind: 'game', gameId: 'rpg-1' },
+          signal: controller.signal,
+          getRecordedInteraction: (label) => recorded.get(label),
+          recordInteraction: (label, id) => {
+            recorded.set(label, id)
+          },
+        },
+        () =>
+          runBackgroundInteraction(
+            mockClient,
+            { model: 'gemini-nano-banana-3', input: 'same-item' },
+            { callLabel: 'image', scheduler }
+          )
+      )) as { output_text: string }
+
+      expect(out.output_text).toBe('FREE_RESUME_OK')
+      expect(createCalls).toBe(0)
+      expect(getCalls).toBe(1)
+      expect(scheduler.getLaneStats().image.calls).toBe(0)
+    }
+
+    // Case B: still in_progress -> continues polling without calling create()
+    {
+      const recorded = new Map<string, string>([['image', 'int_in_flight']])
+      let createCalls = 0
+      let getCalls = 0
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => {
+            createCalls++
+            return { id: 'unexpected', status: 'in_progress' }
+          },
+          get: async (id) => {
+            getCalls++
+            expect(id).toBe('int_in_flight')
+            if (getCalls === 1) return { id, status: 'in_progress' }
+            return { id, status: 'completed', output_text: 'RESUMED_IN_PROGRESS' }
+          },
+        },
+      }
+
+      const out = (await runWithJobContext(
+        {
+          jobId: 'job-resume-b',
+          scope: { kind: 'game', gameId: 'rpg-1' },
+          signal: controller.signal,
+          getRecordedInteraction: (label) => recorded.get(label),
+          recordInteraction: (label, id) => {
+            recorded.set(label, id)
+          },
+        },
+        () =>
+          runBackgroundInteraction(
+            mockClient,
+            { model: 'gemini-nano-banana-3', input: 'in-flight' },
+            { callLabel: 'image', pollIntervalMs: 50, scheduler }
+          )
+      )) as { output_text: string }
+
+      expect(out.output_text).toBe('RESUMED_IN_PROGRESS')
+      expect(createCalls).toBe(0)
+      expect(getCalls).toBe(2)
+    }
+
+    // Case C: recorded ID expired/404 -> resubmits and awaits recordInteraction BEFORE polling
+    {
+      const recorded = new Map<string, string>([['image', 'int_expired_404']])
+      const events: string[] = []
+      const mockClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => {
+            events.push('create')
+            return { id: 'int_fresh_2', status: 'in_progress' }
+          },
+          get: async (id) => {
+            events.push(`get:${id}`)
+            if (id === 'int_expired_404') {
+              throw new Error('HTTP 404 Not Found')
+            }
+            return { id, status: 'completed', output_text: 'FRESH_RESULT' }
+          },
+        },
+      }
+
+      const out = (await runWithJobContext(
+        {
+          jobId: 'job-resume-c',
+          scope: { kind: 'game', gameId: 'rpg-1' },
+          signal: controller.signal,
+          getRecordedInteraction: (label) => recorded.get(label),
+          recordInteraction: async (label, id) => {
+            await new Promise((r) => setTimeout(r, 10))
+            recorded.set(label, id)
+            events.push(`recorded:${label}=${id}`)
+          },
+        },
+        () =>
+          runBackgroundInteraction(
+            mockClient,
+            { model: 'gemini-nano-banana-3', input: 'expired' },
+            { callLabel: 'image', pollIntervalMs: 50, scheduler }
+          )
+      )) as { output_text: string }
+
+      expect(out.output_text).toBe('FRESH_RESULT')
+      expect(recorded.get('image')).toBe('int_fresh_2')
+      expect(events).toEqual([
+        'get:int_expired_404',
+        'create',
+        'recorded:image=int_fresh_2',
+        'get:int_fresh_2',
+      ])
+    }
+  })
+
+  it('supports callGemini unified entry in both foreground and background modes', async () => {
+    const scheduler = createGeminiScheduler()
+    const controller = new AbortController()
+    const recorded = new Map<string, string>()
+    const cancellableFlags: boolean[] = []
+
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async (params) => {
+          if (params.background) {
+            return { id: 'int_call_bg', status: 'in_progress' }
+          }
+          return { id: 'int_call_fg', status: 'completed', output_text: 'FG_OK' }
+        },
+        get: async (id) => ({ id, status: 'completed', output_text: 'BG_OK' }),
+        cancel: async (id) => ({ id, status: 'cancelled' }),
+      },
+    }
+
+    const fgOut = (await runWithJobContext(
+      {
+        jobId: 'job-call-gemini',
+        scope: { kind: 'styles' },
+        signal: controller.signal,
+        markItemCancellable: (flag) => cancellableFlags.push(flag),
+      },
+      () =>
+        callGemini(
+          { model: 'gemini-4-hydrogen', input: 'plan' },
+          { client: mockClient, scheduler, label: 'plan', background: false }
+        )
+    )) as { output_text: string }
+
+    expect(fgOut.output_text).toBe('FG_OK')
+    expect(scheduler.getLaneStats().text.calls).toBe(1)
+    expect(cancellableFlags).toEqual([false])
+
+    const bgOut = (await runWithJobContext(
+      {
+        jobId: 'job-call-gemini-bg',
+        scope: { kind: 'styles' },
+        signal: controller.signal,
+        recordInteraction: (label, id) => {
+          recorded.set(label, id)
+        },
+        getRecordedInteraction: (label) => recorded.get(label),
+      },
+      () =>
+        callGemini(
+          { model: 'gemini-nano-banana-3', input: 'draw' },
+          {
+            client: mockClient,
+            scheduler,
+            label: 'hero-image',
+            background: true,
+            pollIntervalMs: 50,
+          }
+        )
+    )) as { output_text: string }
+
+    expect(bgOut.output_text).toBe('BG_OK')
+    expect(recorded.get('hero-image')).toBe('int_call_bg')
+    expect(scheduler.getLaneStats().image.calls).toBe(1)
+  })
+
+  it('resumes an already-completed persisted interaction from legacy disk cache at $0 without calling create() again', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-resume-'))
+    const scheduler = createGeminiScheduler()
     try {
       const payload = { model: 'gemini-nano-banana-3', input: 'resumable-scene-layer-1' }
       const resumeKey = computeInteractionResumeKey(payload)
@@ -187,6 +711,7 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
       const out = (await runBackgroundInteraction(mockClient, payload, {
         cacheDir: tmpDir,
         pollIntervalMs: 50,
+        scheduler,
       })) as { output_text: string }
 
       expect(createCalls).toBe(0)
@@ -200,6 +725,7 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
 
   it('falls back cleanly to synchronous create when background=true is explicitly unsupported', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fallback-'))
+    const scheduler = createGeminiScheduler()
     try {
       let calls = 0
       const mockClient: BackgroundInteractionClient = {
@@ -220,7 +746,7 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
       const out = (await runBackgroundInteraction(
         mockClient,
         { model: 'test-model', input: 'sync' },
-        { cacheDir: tmpDir, pollIntervalMs: 50 }
+        { cacheDir: tmpDir, pollIntervalMs: 50, scheduler }
       )) as { output_text: string }
 
       expect(calls).toBe(2)
@@ -230,7 +756,7 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
     }
   })
 
-  it('losslessly compacts reference PNGs to smaller RGBA WebP via bundled ffmpeg-static', () => {
+  it('losslessly compacts reference PNGs to smaller RGBA WebP via bundled ffmpeg-static', async () => {
     const w = 192
     const h = 192
     const png = new PNG({ width: w, height: h })
@@ -252,20 +778,21 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
       }
     }
     const pngBuf = PNG.sync.write(png)
-    const webpBuf = encodePngBufferToLosslessWebp(pngBuf)
+    const webpBuf = await encodePngBufferToLosslessWebp(pngBuf)
     expect(webpBuf).not.toBeNull()
     expect(webpBuf!.subarray(0, 4).toString('ascii')).toBe('RIFF')
     expect(webpBuf!.subarray(8, 12).toString('ascii')).toBe('WEBP')
     expect(webpBuf!.readUInt32LE(4)).toBe(webpBuf!.length - 8)
     expect(webpBuf!.length).toBeLessThan(pngBuf.length)
 
-    const compact = compactReferencePngBase64(pngBuf.toString('base64'), 'image/png', 192)
+    const compact = await compactReferencePngBase64(pngBuf.toString('base64'), 'image/png', 192)
     expect(compact.mime_type).toBe('image/webp')
     expect(Buffer.from(compact.data, 'base64').length).toBeLessThan(pngBuf.length)
   })
 
   it('aborts immediately on poll #1 when a background interaction transitions to failed with errors[]', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fail-'))
+    const scheduler = createGeminiScheduler()
     try {
       let pollCalls = 0
       const mockClient: BackgroundInteractionClient = {
@@ -286,7 +813,7 @@ describe('Step 2: runBackgroundInteraction & lossless WebP reference compaction'
         runBackgroundInteraction(
           mockClient,
           { model: 'gemini-nano-banana-3', input: 'fail-test' },
-          { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000 }
+          { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, scheduler }
         )
       ).rejects.toThrow(/\[INVALID_ARGUMENT\] Scale exceeds 4x limit/)
 
