@@ -35,6 +35,7 @@ const FORBIDDEN_EXPORT_ROOTS = [
   '/var/log',
   '/var/root',
   '/private/var/db',
+  '/private/var/log',
   '/private/var/root',
   '/boot',
   '/root',
@@ -55,8 +56,55 @@ export function sanitizeSubfolderSlug(raw: string, fallback = 'pixel_asset'): st
   return cleaned || fallback
 }
 
-export function validateSyncTargetDir(rawDir: string): string {
-  const trimmed = String(rawDir || '').trim()
+function assertNotForbiddenExportRoot(
+  candidatePath: string,
+  caseInsensitive: boolean
+): void {
+  const normalized = path.resolve(candidatePath)
+  const cmpTarget = caseInsensitive ? normalized.toLowerCase() : normalized
+  for (const forbidden of FORBIDDEN_EXPORT_ROOTS) {
+    const cmpForbidden = caseInsensitive ? forbidden.toLowerCase() : forbidden
+    if (
+      cmpTarget === cmpForbidden ||
+      (forbidden !== '/' && cmpTarget.startsWith(`${cmpForbidden}${path.sep}`))
+    ) {
+      throw new Error(`安全拦截：不允许向系统目录（${forbidden}）写入导出文件。`)
+    }
+  }
+  if (/^[a-zA-Z]:\\(Windows|Program Files|Program Files \(x86\))(\\|$)/i.test(normalized)) {
+    throw new Error('安全拦截：不允许向系统目录写入导出文件。')
+  }
+}
+
+function resolveNearestExistingRealpath(resolvedTarget: string): string {
+  const trailingSegments: string[] = []
+  let cursor = resolvedTarget
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor)
+    if (parent === cursor) break
+    trailingSegments.unshift(path.basename(cursor))
+    cursor = parent
+  }
+  if (!fs.existsSync(cursor)) {
+    return resolvedTarget
+  }
+  try {
+    const realBase = fs.realpathSync(cursor)
+    return trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase
+  } catch {
+    return resolvedTarget
+  }
+}
+
+export function validateSyncTargetDir(
+  rawDir: string,
+  options?: { platform?: NodeJS.Platform }
+): string {
+  const raw = String(rawDir || '')
+  if (raw.includes('\0')) {
+    throw new Error('同步导出目录包含非法空字符。')
+  }
+  const trimmed = raw.trim()
   if (!trimmed) {
     throw new Error('请先设置本地游戏工程导出目录（绝对路径）。')
   }
@@ -65,17 +113,14 @@ export function validateSyncTargetDir(rawDir: string): string {
       '同步导出目录必须是绝对路径（例如 /Users/你的用户名/my_game/assets/sprites）。'
     )
   }
+  const platform = options?.platform ?? process.platform
+  const caseInsensitive = platform === 'darwin' || platform === 'win32'
   const resolved = path.resolve(trimmed)
-  for (const forbidden of FORBIDDEN_EXPORT_ROOTS) {
-    if (
-      resolved === forbidden ||
-      (forbidden !== '/' && resolved.startsWith(`${forbidden}${path.sep}`))
-    ) {
-      throw new Error(`安全拦截：不允许向系统目录（${forbidden}）写入导出文件。`)
-    }
-  }
-  if (/^[a-zA-Z]:\\(Windows|Program Files|Program Files \(x86\))(\\|$)/i.test(resolved)) {
-    throw new Error('安全拦截：不允许向系统目录写入导出文件。')
+  assertNotForbiddenExportRoot(resolved, caseInsensitive)
+
+  const realResolved = resolveNearestExistingRealpath(resolved)
+  if (realResolved !== resolved) {
+    assertNotForbiddenExportRoot(realResolved, caseInsensitive)
   }
   return resolved
 }

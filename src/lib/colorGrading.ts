@@ -286,12 +286,3 @@ export function buildCssFilterFromGrade(cfg: ColorGradeConfig): string {
   if (Math.abs(hueRot) >= 1) parts.push(`hue-rotate(${hueRot}deg)`)
   return parts.join(' ')
 }
-
-export function buildSceneRecessionCssFilter(cfg: ColorGradeConfig): string {
-  if (cfg.sceneRecession <= 0) return 'none'
-  const rec = clamp01(cfg.sceneRecession / 100)
-  const sat = (1 - rec * 0.28).toFixed(3)
-  const con = (1 - rec * 0.14).toFixed(3)
-  const bri = (1 - rec * 0.06).toFixed(3)
-  return `saturate(${sat}) contrast(${con}) brightness(${bri})`
-}

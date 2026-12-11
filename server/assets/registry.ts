@@ -116,6 +116,8 @@ export interface RawManifestSlotEntry {
 export interface ResolvedActiveImageInfo {
   name: string
   categoryLabel: string
+  /** Optional workshop sub-kind (e.g. modular `'body' | 'part' | 'composite'`) for aligned lock paths */
+  subKind?: string
   versionId: string
   absPath: string
   mimeType: string
@@ -1106,7 +1108,7 @@ registerAssetKind({
       for (const asset of store.listAllAssets()) {
         const resolved = store.resolveActiveImageFile(asset.subKind, asset.id)
         if (!resolved || !fs.existsSync(resolved.absPath)) continue
-        const versionCount = store.countModularSnapshots(asset.subKind, asset.id)
+        const versionCount = store.getVersionStore(asset.id)?.list(MODULAR_IMAGE_SLOT).length ?? 0
         const categoryLabel =
           asset.subKind === 'body'
             ? '标准素体'
@@ -1114,7 +1116,7 @@ registerAssetKind({
               ? getModularPartSlotMeta(asset.slot)?.label || '装备件'
               : asset.mode === 'swap_slot'
                 ? '局部换装定妆'
-                : '融合定妆留档'
+                : '融合定妆'
         const step =
           asset.subKind === 'body' ? 'bodies' : asset.subKind === 'part' ? 'parts' : 'compose'
         out.push({
@@ -1150,10 +1152,11 @@ registerAssetKind({
           ? '标准素体'
           : asset.subKind === 'part'
             ? getModularPartSlotMeta(asset.slot)?.label || '装备件'
-            : '融合定妆留档'
+            : '融合定妆'
       return {
         name: asset.name,
         categoryLabel,
+        subKind: asset.subKind,
         versionId: resolved.entry.id,
         absPath: resolved.absPath,
         mimeType: resolved.mimeType,

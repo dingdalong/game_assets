@@ -28,11 +28,13 @@ import {
   type SyncExportFilePayload,
   type SyncExportResult,
 } from '@shared/types'
+import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
 import { Button } from '@/components/ui/button'
+import { formatErrorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
@@ -50,7 +52,6 @@ import { PropVersionsTab } from './inspector/PropVersionsTab'
 import {
   buildUnifiedIconEntries,
   dataUrlToBlob,
-  formatPropError,
   PROP_CATEGORY_ORDER,
   type ScenePropSourceEntry,
 } from './propHelpers'
@@ -307,7 +308,7 @@ export function PropWorkshop() {
           { replace: true }
         )
       } catch (err) {
-        const msg = formatPropError(err)
+        const msg = formatErrorMessage(err)
         setCreatingNewError(msg)
         toast.error('新建道具失败', { description: msg })
       }
@@ -350,8 +351,14 @@ export function PropWorkshop() {
   const persistPropSnapshot = useCallback(
     async (snapshot: PropIconAsset) => {
       if (!gameId || !snapshot.id) return
-      setSaveStatus('saving')
+      const previous = inFlightSaveRef.current
       const promise = (async () => {
+        if (previous) {
+          await previous.catch(() => {})
+        }
+        if (draftRef.current?.id === snapshot.id) {
+          setSaveStatus('saving')
+        }
         try {
           const updated = await trpcClient.prop.update.mutate(
             buildPropUpdatePayload(gameId, snapshot)
@@ -366,14 +373,18 @@ export function PropWorkshop() {
           void queryClient.invalidateQueries({
             queryKey: trpc.prop.list.queryKey({ gameId }),
           })
-          if (draftRef.current?.id === updated.id && !isDirtyRef.current) {
-            draftRef.current = updated
-            setDraftProp(updated)
+          if (draftRef.current?.id === updated.id) {
+            if (!isDirtyRef.current) {
+              draftRef.current = updated
+              setDraftProp(updated)
+            }
+            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
           }
-          setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
         } catch (err) {
-          setSaveStatus('error')
-          toast.error('保存道具草稿失败', { description: formatPropError(err) })
+          if (draftRef.current?.id === snapshot.id) {
+            setSaveStatus('error')
+          }
+          toast.error('保存道具草稿失败', { description: formatErrorMessage(err) })
         }
       })()
       inFlightSaveRef.current = promise
@@ -396,13 +407,20 @@ export function PropWorkshop() {
     }
   }, [clearSaveTimer, persistPropSnapshot])
 
-  // Hydrate draft whenever serverView changes (only replacing if clean or switching props)
+  // Hydrate draft whenever serverView changes (flush outgoing prop before resetting dirty flag)
   useEffect(() => {
     if (!serverView) {
       if (!resolvedPropId) {
+        if (isDirtyRef.current && draftRef.current?.id) {
+          const outgoing = draftRef.current
+          clearSaveTimer()
+          isDirtyRef.current = false
+          void persistPropSnapshot(outgoing)
+        } else {
+          isDirtyRef.current = false
+        }
         draftRef.current = null
         setDraftProp(null)
-        isDirtyRef.current = false
         setSaveStatus('idle')
         setActiveVariantId(null)
       }
@@ -412,7 +430,13 @@ export function PropWorkshop() {
     const switchedProp = draftRef.current?.id !== serverView.id
     if (switchedProp) {
       clearSaveTimer()
-      isDirtyRef.current = false
+      if (isDirtyRef.current && draftRef.current?.id) {
+        const outgoing = draftRef.current
+        isDirtyRef.current = false
+        void persistPropSnapshot(outgoing)
+      } else {
+        isDirtyRef.current = false
+      }
       draftRef.current = serverView
       setDraftProp(serverView)
       setSaveStatus('idle')
@@ -447,13 +471,14 @@ export function PropWorkshop() {
       draftRef.current = merged
       setDraftProp(merged)
     }
-  }, [serverView, resolvedPropId, clearSaveTimer])
+  }, [serverView, resolvedPropId, clearSaveTimer, persistPropSnapshot])
 
   // Flush dirty edits on unmount and browser `pagehide`
   useEffect(() => {
     const flushOnPageHide = () => {
       if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
       const payload = buildPropUpdatePayload(gameId, draftRef.current)
+      clearSaveTimer()
       isDirtyRef.current = false
       try {
         void fetch('/api/trpc/prop.update', {
@@ -738,7 +763,7 @@ export function PropWorkshop() {
         `/g/${encodeURIComponent(gameId)}/prop/${encodeURIComponent(created.id)}/create`
       )
     } catch (err) {
-      toast.error('新建道具失败', { description: formatPropError(err) })
+      toast.error('新建道具失败', { description: formatErrorMessage(err) })
     }
   }, [gameId, categoryFilter, propSummaries.length, flushPendingDraft, invalidatePropCaches, navigate])
 
@@ -756,7 +781,7 @@ export function PropWorkshop() {
         await invalidatePropCaches(activeProp.id)
         toast.success(`已重命名为「${nextName}」`)
       } catch (err) {
-        toast.error('重命名失败', { description: formatPropError(err) })
+        toast.error('重命名失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeProp.id, clearSaveTimer, invalidatePropCaches]
@@ -783,7 +808,7 @@ export function PropWorkshop() {
           }
         }
       } catch (err) {
-        toast.error('无法删除道具', { description: formatPropError(err) })
+        toast.error('无法删除道具', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -807,7 +832,7 @@ export function PropWorkshop() {
         await invalidatePropCaches(propId)
         toast.success(`已保存标准比例 ${ratio.toFixed(2)}H`)
       } catch (err) {
-        toast.error('保存世界高度比失败', { description: formatPropError(err) })
+        toast.error('保存世界高度比失败', { description: formatErrorMessage(err) })
       } finally {
         setSavingRatio(false)
       }
@@ -847,7 +872,7 @@ export function PropWorkshop() {
         })
         toast.success('参考图已上传，生成主图时将自动引用')
       } catch (err) {
-        toast.error('上传参考图失败', { description: formatPropError(err) })
+        toast.error('上传参考图失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingReference(false)
       }
@@ -881,7 +906,7 @@ export function PropWorkshop() {
           toast.success('已上传并保存为主图新版本')
         }
       } catch (err) {
-        toast.error('上传图片失败', { description: formatPropError(err) })
+        toast.error('上传图片失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingAsset(false)
       }
@@ -904,7 +929,7 @@ export function PropWorkshop() {
         await invalidatePropCaches(activeProp.id)
         toast.info('已删除状态变体')
       } catch (err) {
-        toast.error('删除变体失败', { description: formatPropError(err) })
+        toast.error('删除变体失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeProp.id, activeVariantId, invalidatePropCaches]
@@ -923,7 +948,7 @@ export function PropWorkshop() {
         await invalidatePropCaches(activeProp.id)
         toast.success(`已切换生效版本「${entry.label}」`)
       } catch (err) {
-        toast.error('切换版本失败', { description: formatPropError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeProp.id, flushPendingDraft, invalidatePropCaches]
@@ -941,7 +966,7 @@ export function PropWorkshop() {
         })
         await invalidatePropCaches(activeProp.id)
       } catch (err) {
-        toast.error('星标保护操作失败', { description: formatPropError(err) })
+        toast.error('星标保护操作失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeProp.id, invalidatePropCaches]
@@ -958,7 +983,7 @@ export function PropWorkshop() {
         })
         await invalidatePropCaches(activeProp.id)
       } catch (err) {
-        toast.error('删除版本失败', { description: formatPropError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeProp.id, invalidatePropCaches]
@@ -972,13 +997,19 @@ export function PropWorkshop() {
     ): Promise<SyncExportResult | null> => {
       if (!gameId || !activeProp.id) return null
       await flushPendingDraft()
-      const res = await trpcClient.prop.syncExport.mutate({
+      const res = await syncExportFiles({
         gameId,
-        id: activeProp.id,
         targetDir: config.targetDir,
-        createSubfolder: config.createSubfolder,
-        subfolderSlug,
         files,
+        sendBatch: (batch) =>
+          trpcClient.prop.syncExport.mutate({
+            gameId,
+            id: activeProp.id,
+            targetDir: config.targetDir,
+            createSubfolder: config.createSubfolder,
+            subfolderSlug,
+            files: batch,
+          }),
       })
       await invalidatePropCaches(activeProp.id)
       toast.success(`已同步 ${res.writtenFiles.length} 个文件到本地引擎目录`, {
@@ -998,13 +1029,19 @@ export function PropWorkshop() {
       if (!gameId) return null
       await flushPendingDraft()
       const propIds = propSummaries.map((p) => p.id)
-      const res = await trpcClient.prop.syncExport.mutate({
+      const res = await syncExportFiles({
         gameId,
-        propIds: propIds.length > 0 ? propIds : undefined,
         targetDir: config.targetDir,
-        createSubfolder: config.createSubfolder,
-        subfolderSlug,
         files,
+        sendBatch: (batch) =>
+          trpcClient.prop.syncExport.mutate({
+            gameId,
+            propIds: propIds.length > 0 ? propIds : undefined,
+            targetDir: config.targetDir,
+            createSubfolder: config.createSubfolder,
+            subfolderSlug,
+            files: batch,
+          }),
       })
       await invalidatePropCaches(activeProp.id || null)
       toast.success(`已批量同步 ${res.writtenFiles.length} 个图集文件到本地引擎目录`, {
@@ -1046,7 +1083,7 @@ export function PropWorkshop() {
       })
       setActiveVariantId(null)
     } catch (err) {
-      toast.error('启动生成道具任务失败', { description: formatPropError(err) })
+      toast.error('启动生成道具任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -1078,7 +1115,7 @@ export function PropWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动局部遮罩修改任务失败', { description: formatPropError(err) })
+        toast.error('启动局部遮罩修改任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1101,7 +1138,7 @@ export function PropWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动生成变体任务失败', { description: formatPropError(err) })
+        toast.error('启动生成变体任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1121,7 +1158,7 @@ export function PropWorkshop() {
         variantId: activeVariantId ?? undefined,
       })
     } catch (err) {
-      toast.error('启动 AI 可读性体检任务失败', { description: formatPropError(err) })
+      toast.error('启动 AI 可读性体检任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }

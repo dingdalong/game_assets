@@ -283,12 +283,7 @@ export function AuditStep({
         <AuditBanner
           report={adaptedAuditReport}
           title="整包跨资产风格体检"
-          emptyText="尚未执行跨资产画风巡检，点击右上角按钮启动后台巡检任务。"
-          onReaudit={onStartAudit}
-          reauditBusy={isStartingAudit || auditJob?.state === 'running'}
-          reauditCostUsd={0.002}
-          reauditDisabled={counts.total === 0}
-          reauditDisabledReason={counts.total === 0 ? '当前项目暂无资产可巡检' : undefined}
+          emptyText="尚未执行跨资产画风巡检，点击上方「启动跨资产画风巡检」发起后台巡检。"
           demoMode={demoMode}
           extraActions={
             bundleAudit && recommendedPresetLabel ? (
@@ -331,7 +326,7 @@ export function AuditStep({
             <p className="mt-0.5 text-xs text-slate-400">
               {isPixelUpscaleRoute
                 ? '当前风格为像素路线：锁定本地 2× / 4× 最近邻整数倍无损放大（$0），防止 AI 糊化硬边缘。'
-                : '支持 Nano Banana 3 原生 2K / 4K / 8K 后台超分（严守 L-024：8K 需源图长边 ≥ 1200px），每次超分自动留档新版本可一键撤回。'}
+                : '支持 Nano Banana 3 原生 2K / 4K / 8K 后台超分（严守 L-024：8K 需源图长边 ≥ 1200px），每次超分自动保存新版本，可一键撤回。'}
             </p>
           </div>
 
@@ -370,7 +365,7 @@ export function AuditStep({
         ) : (
           <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2 @[880px]:grid-cols-3 @[1180px]:grid-cols-4">
             {visibleItems.map((item) => {
-              const lockPath = buildBundleUpscaleLockPath(item.ref)
+              const lockPath = buildBundleUpscaleLockPath(item.ref, item.subKind)
               const hasRunningUpscaleJob =
                 upscalingKeys.has(item.key) ||
                 activeJobs.some(

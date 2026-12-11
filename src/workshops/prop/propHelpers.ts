@@ -233,11 +233,6 @@ export function formatPropSlotLabel(
   return slot
 }
 
-export function formatPropError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err || '操作失败')
-}
-
 export function slugifyPropSegment(raw: string, fallback = 'prop'): string {
   const cleaned = raw
     .trim()

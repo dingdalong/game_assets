@@ -21,11 +21,6 @@ import {
   type UiButtonState,
 } from '@/lib/uiExport'
 
-export function formatUiError(err: unknown): string {
-  if (err instanceof Error) return err.message
-  return String(err)
-}
-
 export function slugifyUiSegment(raw: string, fallback = 'ui_asset'): string {
   const cleaned = raw
     .trim()

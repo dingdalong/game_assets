@@ -32,12 +32,12 @@ import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { estimateVideoCostUsd } from '../config.js'
 import { getStylePromptText } from './promptBlocks.js'
 import {
+  callGemini,
   createGeminiClient,
   extractVideoFromInteraction,
   isGeminiCircuitOpenError,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
-  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
@@ -1733,8 +1733,7 @@ export async function generateOmniActionStrip(params: {
     inputParts.push({ type: 'text', text: prompt })
 
     const callLabel = options?.callLabel ?? 'video'
-    return runBackgroundInteraction(
-      ai as never,
+    return callGemini(
       {
         model: settings.videoModel,
         input: toUserInput(inputParts),
@@ -1745,7 +1744,12 @@ export async function generateOmniActionStrip(params: {
           duration: `${clampedDuration}s`,
         },
       },
-      { label: `video:${actionType}:${direction}:${callLabel}`, callLabel }
+      {
+        client: ai as never,
+        label: `video:${actionType}:${direction}:${callLabel}`,
+        callLabel,
+        background: true,
+      }
     )
   }
 

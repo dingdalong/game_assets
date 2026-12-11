@@ -290,6 +290,22 @@ function normalizeChoreographyMap(raw: unknown): CharacterChoreographyMap {
   return out
 }
 
+export function assertSafeCharId(rawId: string): string {
+  const trimmed = String(rawId || '').trim()
+  if (
+    !trimmed ||
+    trimmed.startsWith('.') ||
+    trimmed.startsWith('_') ||
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0')
+  ) {
+    throw new Error('非法角色 ID，已拒绝操作。')
+  }
+  return trimmed
+}
+
 export function createCharacterStore(
   charactersRootDir: string,
   options: CharacterStoreOptions = {}
@@ -302,7 +318,8 @@ export function createCharacterStore(
   }
 
   const getCharDir = (rawId: string): { safeId: string; dir: string } => {
-    const safeId = sanitizeId(rawId, 'char', 64)
+    const safeRaw = assertSafeCharId(rawId)
+    const safeId = sanitizeId(safeRaw, 'char', 64)
     const dir = assertInsideDir(rootDir, path.join(rootDir, safeId), {
       errorMessage: '非法角色目录路径，已拒绝操作。',
     })

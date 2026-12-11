@@ -37,6 +37,7 @@ import {
 import { estimateImageCostUsd, IMAGE_MODEL, resolveModelSettings } from '../../config.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import {
+  formatGeminiError,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
   runGeminiBatch,
@@ -1008,7 +1009,8 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
 
       // Bug #1 Hard Requirement: BEFORE modifying or writing any new layers during re-decomposition,
       // preserve the entire existing layer stack as an atomic `layers` batch version!
-      if (scene.layers.length > 0) {
+      // Only archive when starting from stage:plan so retries of later stages don't create duplicate batches.
+      if (stageSet.has('stage:plan') && scene.layers.length > 0) {
         ctx.sceneStore.archiveCurrentLayersAsBatch(scene.id, {
           label: `重拆前旧图层归档（${scene.layers.length} 层）`,
           jobId: helpers.job.id,
@@ -1059,7 +1061,7 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               if (isFatal) {
                 throw err
               }
-              console.warn('[sceneJobs] Stage 1 plan fallback used:', err)
+              console.warn('[sceneJobs] Stage 1 plan fallback used:', formatGeminiError(err))
               const fallback = buildFallbackScenePlan(
                 typeof input.layerCount === 'number' ? input.layerCount : 4
               )
@@ -1115,7 +1117,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             ) {
               throw segErr
             }
-            console.warn('[sceneJobs] Stage 2 part_seg skipped (non-fatal):', segErr)
+            console.warn(
+              '[sceneJobs] Stage 2 part_seg skipped (non-fatal):',
+              formatGeminiError(segErr)
+            )
             itemCtx.setProgress('阶段 2/6 部件分割：分区图跳过，直接进入逐层提取')
             return null
           }
@@ -1295,7 +1300,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
                 return
               }
             } catch (gateErr) {
-              console.warn('[sceneJobs] Stage 4 semantic gate skipped (non-fatal):', gateErr)
+              console.warn(
+                '[sceneJobs] Stage 4 semantic gate skipped (non-fatal):',
+                formatGeminiError(gateErr)
+              )
             }
           }
           itemCtx.setProgress('阶段 4/6 语义门控完成（无需额外裁剪）')
@@ -1336,7 +1344,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
                 : ''
             itemCtx.setProgress(`阶段 5/6 光学对位完成${note}`)
           } catch (anchorErr) {
-            console.warn('[sceneJobs] Stage 5 optical anchoring skipped (non-fatal):', anchorErr)
+            console.warn(
+              '[sceneJobs] Stage 5 optical anchoring skipped (non-fatal):',
+              formatGeminiError(anchorErr)
+            )
             itemCtx.setProgress('阶段 5/6 光学对位：已跳过')
           }
         })
@@ -1602,7 +1613,10 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               }
             }
           } catch (anchorErr) {
-            console.warn('[sceneJobs] resplit optical anchoring skipped:', anchorErr)
+            console.warn(
+              '[sceneJobs] resplit optical anchoring skipped:',
+              formatGeminiError(anchorErr)
+            )
           }
         }
 

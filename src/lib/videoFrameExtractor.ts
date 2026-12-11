@@ -538,15 +538,6 @@ export async function extractFramesDetailedFromVideoSource(
   })
 }
 
-export async function extractFramesFromVideoSource(
-  videoSrc: string,
-  frameCount: number,
-  options?: VideoExtractOptions
-): Promise<PixelBuffer[]> {
-  const res = await extractFramesDetailedFromVideoSource(videoSrc, frameCount, options)
-  return res.frames
-}
-
 /**
  * Decode a dense horizontal filmstrip (`count` evenly spaced candidate frames, default 28)
  * directly from a cached MP4/WebM video in the browser ($0 cost), score every frame's silhouette

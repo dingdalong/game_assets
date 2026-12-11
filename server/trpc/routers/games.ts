@@ -17,11 +17,8 @@ import type {
   StylePack,
   UiHudThemeBinding,
 } from '../../../shared/types.js'
+import { isPlainObject } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
-
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val)
-}
 
 function assertSafePathId(
   rawId: string,

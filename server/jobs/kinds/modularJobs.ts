@@ -302,54 +302,83 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
         }
       }
 
-      let body: ModularBaseBody
-      if (input.bodyId) {
-        const existing = ctx.modularStore.loadBaseBody(input.bodyId)
-        if (!existing) {
-          throw new Error(`素体 "${input.bodyId}" 不存在。`)
-        }
-        body = ctx.modularStore.updateBaseBody(existing.id, {
-          ...(input.name?.trim() ? { name: input.name.trim() } : {}),
-          ...(input.bodyType ? { bodyType: input.bodyType } : {}),
-          ...(input.scaleClass ? { scaleClass: input.scaleClass } : {}),
-          ...(input.heightScale !== undefined ? { heightScale: input.heightScale } : {}),
-          ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
-          ...(input.skinTone !== undefined ? { skinTone: input.skinTone.trim() || undefined } : {}),
-          ...(input.hairStyle !== undefined
-            ? { hairStyle: input.hairStyle.trim() || undefined }
-            : {}),
-        })
-      } else {
-        const resolvedType = input.bodyType || 'female_standard'
-        const meta = getModularBodyTypeMeta(resolvedType)
-        body = ctx.modularStore.createBaseBody({
-          name: input.name?.trim() || `${ctx.stylePack.name} · ${meta.label}`,
-          stylePackId: ctx.stylePack.id,
-          bodyType: resolvedType,
-          scaleClass: input.scaleClass,
-          heightScale: input.heightScale,
-          prompt: input.prompt ?? '',
-          skinTone: input.skinTone,
-          hairStyle: input.hairStyle,
-          sourceSummary: `按风格「${ctx.stylePack.name}」生成标准素体`,
-        })
+      const existing = input.bodyId ? ctx.modularStore.loadBaseBody(input.bodyId) : null
+      if (input.bodyId && !existing) {
+        throw new Error(`素体 "${input.bodyId}" 不存在。`)
+      }
+
+      const resolvedType = input.bodyType || existing?.bodyType || 'female_standard'
+      const meta = getModularBodyTypeMeta(resolvedType)
+      const resolvedName =
+        input.name?.trim() || existing?.name || `${ctx.stylePack.name} · ${meta.label}`
+      const resolvedPrompt = input.prompt !== undefined ? input.prompt : existing?.prompt ?? ''
+      const resolvedSkinTone =
+        input.skinTone !== undefined ? input.skinTone.trim() || undefined : existing?.skinTone
+      const resolvedHairStyle =
+        input.hairStyle !== undefined ? input.hairStyle.trim() || undefined : existing?.hairStyle
+
+      const basePrepared: BodyPrepared = {
+        bodyId: existing?.id ?? '',
+        name: resolvedName,
+        bodyType: resolvedType,
+        prompt: resolvedPrompt,
+        skinTone: resolvedSkinTone,
+        hairStyle: resolvedHairStyle,
+        referenceUploadId: input.referenceUploadId ?? null,
+        imageSize: input.imageSize,
+        models: input.models,
       }
 
       return {
-        title: `生成标准素体：${body.name}`,
-        target: { workshop: 'modular', assetId: body.id, step: 'bodies' },
-        input: {
-          bodyId: body.id,
-          name: body.name,
-          bodyType: body.bodyType,
-          prompt: body.prompt,
-          skinTone: body.skinTone,
-          hairStyle: body.hairStyle,
-          referenceUploadId: input.referenceUploadId ?? null,
-          imageSize: input.imageSize,
-          models: input.models,
+        title: `生成标准素体：${resolvedName}`,
+        target: existing
+          ? { workshop: 'modular', assetId: existing.id, step: 'bodies' }
+          : { workshop: 'modular', step: 'bodies' },
+        locks: existing ? [`modular:body:${existing.id}`] : [],
+        input: basePrepared,
+        items: [{ key: 'body', label: `生成素体「${resolvedName}」` }],
+        commit: () => {
+          const body: ModularBaseBody = existing
+            ? ctx.modularStore.updateBaseBody(existing.id, {
+                ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+                ...(input.bodyType ? { bodyType: input.bodyType } : {}),
+                ...(input.scaleClass ? { scaleClass: input.scaleClass } : {}),
+                ...(input.heightScale !== undefined ? { heightScale: input.heightScale } : {}),
+                ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+                ...(input.skinTone !== undefined
+                  ? { skinTone: input.skinTone.trim() || undefined }
+                  : {}),
+                ...(input.hairStyle !== undefined
+                  ? { hairStyle: input.hairStyle.trim() || undefined }
+                  : {}),
+              })
+            : ctx.modularStore.createBaseBody({
+                name: resolvedName,
+                stylePackId: ctx.stylePack.id,
+                bodyType: resolvedType,
+                scaleClass: input.scaleClass,
+                heightScale: input.heightScale,
+                prompt: resolvedPrompt,
+                skinTone: resolvedSkinTone,
+                hairStyle: resolvedHairStyle,
+                sourceSummary: `按风格「${ctx.stylePack.name}」生成标准素体`,
+              })
+
+          return {
+            title: `生成标准素体：${body.name}`,
+            target: { workshop: 'modular', assetId: body.id, step: 'bodies' },
+            locks: [`modular:body:${body.id}`],
+            input: {
+              ...basePrepared,
+              bodyId: body.id,
+              name: body.name,
+              bodyType: body.bodyType,
+              prompt: body.prompt,
+              skinTone: body.skinTone,
+              hairStyle: body.hairStyle,
+            },
+          }
         },
-        items: [{ key: 'body', label: `生成素体「${body.name}」` }],
       }
     },
     run: async (input, helpers) => {
@@ -441,54 +470,79 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
         }
       }
 
-      let part: ModularEquipmentPart
-      if (input.partId) {
-        const existing = ctx.modularStore.loadEquipmentPart(input.partId)
-        if (!existing) {
-          throw new Error(`装备件 "${input.partId}" 不存在。`)
-        }
-        const effectivePrompt = (input.prompt ?? existing.prompt).trim()
-        if (!effectivePrompt) {
-          throw new Error('请输入装备或服饰的外观描述。')
-        }
-        part = ctx.modularStore.updateEquipmentPart(existing.id, {
-          ...(input.name?.trim() ? { name: input.name.trim() } : {}),
-          ...(input.slot ? { slot: input.slot } : {}),
-          prompt: effectivePrompt,
-          ...(input.paletteNote !== undefined
-            ? { paletteNote: input.paletteNote.trim() || undefined }
-            : {}),
-        })
-      } else {
-        const trimmedPrompt = (input.prompt || '').trim()
-        if (!trimmedPrompt) {
-          throw new Error('请输入装备或服饰的外观描述。')
-        }
-        const slot = input.slot || 'outfit'
-        part = ctx.modularStore.createEquipmentPart({
-          name: input.name?.trim() || trimmedPrompt.slice(0, 18),
-          slot,
-          stylePackId: ctx.stylePack.id,
-          prompt: trimmedPrompt,
-          paletteNote: input.paletteNote,
-          sourceSummary: `按风格「${ctx.stylePack.name}」原创生成`,
-        })
+      const existing = input.partId ? ctx.modularStore.loadEquipmentPart(input.partId) : null
+      if (input.partId && !existing) {
+        throw new Error(`装备件 "${input.partId}" 不存在。`)
+      }
+
+      const effectivePrompt = (input.prompt ?? existing?.prompt ?? '').trim()
+      if (!effectivePrompt) {
+        throw new Error('请输入装备或服饰的外观描述。')
+      }
+      const resolvedSlot: ModularPartSlot = input.slot || existing?.slot || 'outfit'
+      const resolvedName = input.name?.trim() || existing?.name || effectivePrompt.slice(0, 18)
+      const resolvedPaletteNote =
+        input.paletteNote !== undefined
+          ? input.paletteNote.trim() || undefined
+          : existing?.paletteNote
+
+      const basePrepared: PartPrepared = {
+        partId: existing?.id ?? '',
+        name: resolvedName,
+        slot: resolvedSlot,
+        prompt: effectivePrompt,
+        paletteNote: resolvedPaletteNote,
+        referenceUploadId: input.referenceUploadId ?? null,
+        imageSize: input.imageSize,
+        models: input.models,
       }
 
       return {
-        title: `生成装备件：${part.name}`,
-        target: { workshop: 'modular', assetId: part.id, step: 'parts', slot: part.slot },
-        input: {
-          partId: part.id,
-          name: part.name,
-          slot: part.slot,
-          prompt: part.prompt,
-          paletteNote: part.paletteNote,
-          referenceUploadId: input.referenceUploadId ?? null,
-          imageSize: input.imageSize,
-          models: input.models,
+        title: `生成装备件：${resolvedName}`,
+        target: existing
+          ? { workshop: 'modular', assetId: existing.id, step: 'parts', slot: resolvedSlot }
+          : { workshop: 'modular', step: 'parts', slot: resolvedSlot },
+        locks: existing ? [`modular:part:${existing.id}`] : [],
+        input: basePrepared,
+        items: [
+          {
+            key: 'part',
+            label: `生成${getModularPartSlotMeta(resolvedSlot).shortLabel}「${resolvedName}」`,
+          },
+        ],
+        commit: () => {
+          const part: ModularEquipmentPart = existing
+            ? ctx.modularStore.updateEquipmentPart(existing.id, {
+                ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+                ...(input.slot ? { slot: input.slot } : {}),
+                prompt: effectivePrompt,
+                ...(input.paletteNote !== undefined
+                  ? { paletteNote: input.paletteNote.trim() || undefined }
+                  : {}),
+              })
+            : ctx.modularStore.createEquipmentPart({
+                name: resolvedName,
+                slot: resolvedSlot,
+                stylePackId: ctx.stylePack.id,
+                prompt: effectivePrompt,
+                paletteNote: resolvedPaletteNote,
+                sourceSummary: `按风格「${ctx.stylePack.name}」原创生成`,
+              })
+
+          return {
+            title: `生成装备件：${part.name}`,
+            target: { workshop: 'modular', assetId: part.id, step: 'parts', slot: part.slot },
+            locks: [`modular:part:${part.id}`],
+            input: {
+              ...basePrepared,
+              partId: part.id,
+              name: part.name,
+              slot: part.slot,
+              prompt: part.prompt,
+              paletteNote: part.paletteNote,
+            },
+          }
         },
-        items: [{ key: 'part', label: `生成${getModularPartSlotMeta(part.slot).shortLabel}「${part.name}」` }],
       }
     },
     run: async (input, helpers) => {

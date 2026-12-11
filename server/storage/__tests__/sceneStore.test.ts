@@ -726,7 +726,6 @@ describe('sceneStore', () => {
     expect(sanitizeSceneId('  ../My Forest!! ')).toBe('my_forest')
     expect(sceneStore.getView('../escape')).toBeNull()
     expect(sceneStore.deleteScene('../escape')).toBe(false)
-    expect(sceneStore.resolveSceneAssetPath(scene.id, '../../etc/passwd')).toBeNull()
     expect(() => sceneStore.resolveAssetFile('../escape', masterVer.id, 'image.png')).toThrow(
       /非法场景目录路径/
     )

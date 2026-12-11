@@ -11,8 +11,8 @@ import type {
 
 /**
  * Single Source of Truth for front-facing master character pipeline readiness rules.
- * Reused BOTH inside `generateMasterConcept` prompts (upfront prevention) AND inside
- * `auditMasterConceptEntry` VLM evaluation (downstream gate) so generation & QA never drift.
+ * Reused BOTH inside `generateMaster` prompts (upfront prevention) AND inside
+ * `auditMasterEntry` VLM evaluation (downstream gate) so generation & QA never drift.
  */
 export interface MasterEntryRule {
   id: string

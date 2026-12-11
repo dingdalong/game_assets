@@ -16,7 +16,7 @@ import {
   applySafeSemanticGateToSceneLayers,
   compositeSceneLayersPng,
 } from '../sceneLayerMetrics.js'
-import { auditMasterConceptEntry } from '../characterDirector.js'
+import { auditMasterEntry } from '../characterDirector.js'
 import { peelOpaqueOuterBackdropPng } from '../uiDirector.js'
 
 function paintCanvas(
@@ -88,7 +88,7 @@ describe('Step 6 Mutation Self-Tests: Server Quality & Cutout Gates (0 FP / 100%
     const cleanMaster = paintCanvas(96, 96, (x, y) =>
       x >= 26 && x < 70 && y >= 14 && y < 82 ? [170, 120, 90, 255] : [0, 0, 0, 0]
     )
-    const entry = await auditMasterConceptEntry({
+    const entry = await auditMasterEntry({
       masterImageDataUrl: `data:image/png;base64,${cleanMaster.toString('base64')}`,
       skipVisionAudit: true,
     })
@@ -195,7 +195,7 @@ describe('Step 6 Mutation Self-Tests: Server Quality & Cutout Gates (0 FP / 100%
     const clipped = paintCanvas(96, 96, (x, y) =>
       x >= 26 && x < 70 && y >= 14 && y < 96 ? [170, 120, 90, 255] : [0, 0, 0, 0]
     )
-    const resClip = await auditMasterConceptEntry({
+    const resClip = await auditMasterEntry({
       masterImageDataUrl: `data:image/png;base64,${clipped.toString('base64')}`,
       skipVisionAudit: true,
     })
@@ -207,7 +207,7 @@ describe('Step 6 Mutation Self-Tests: Server Quality & Cutout Gates (0 FP / 100%
       if (x >= 16 && x < 80 && y >= 12 && y < 84) return [190, 220, 255, 80] // >15% foggy halo!
       return [0, 0, 0, 0]
     })
-    const resFog = await auditMasterConceptEntry({
+    const resFog = await auditMasterEntry({
       masterImageDataUrl: `data:image/png;base64,${foggy.toString('base64')}`,
       skipVisionAudit: true,
     })

@@ -13,7 +13,7 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { useCharacterRuntime } from '@/hooks/useCharacterRuntime'
+import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
 import { NineSliceBox } from './NineSliceBox'
 import type { HudHotbarIconItem } from './NineSliceStretchCanvas'
 

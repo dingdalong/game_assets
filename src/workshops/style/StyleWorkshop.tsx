@@ -46,6 +46,7 @@ import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
+import { formatErrorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useStyleJobs } from './hooks/useStyleJobs'
 import { StyleBindingTab } from './inspector/StyleBindingTab'
@@ -73,11 +74,6 @@ const STYLES_SCOPE = { kind: 'styles' } as const
 
 type RouteFilter = 'all' | StyleArtRoute
 type SaveStatus = 'idle' | 'dirty' | 'saving' | 'error'
-
-function formatMutationError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err || '操作失败')
-}
 
 export interface StyleWorkshopProps {
   /** Explicitly force read-only demo guidance mode (e.g. when mounted under `/demo/style`) */
@@ -172,7 +168,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         toast.success(`已新建风格包「${created.name}」`)
         navigate(`/styles/${encodeURIComponent(created.id)}/configure`, { replace: true })
       } catch (err) {
-        const msg = formatMutationError(err)
+        const msg = formatErrorMessage(err)
         setCreatingNewError(msg)
         toast.error('新建风格包失败', { description: msg })
       }
@@ -258,7 +254,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           return updated
         } catch (err) {
           setSaveStatus('error')
-          toast.error('保存风格包失败', { description: formatMutationError(err) })
+          toast.error('保存风格包失败', { description: formatErrorMessage(err) })
           return null
         } finally {
           inFlightSaveRef.current = null
@@ -454,7 +450,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       toast.success(`已新建风格包「${created.name}」`)
       navigate(buildStepHref(created.id, 'configure'))
     } catch (err) {
-      toast.error('新建风格包失败', { description: formatMutationError(err) })
+      toast.error('新建风格包失败', { description: formatErrorMessage(err) })
     } finally {
       setMutatingAction(false)
     }
@@ -479,7 +475,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       })
       navigate(buildStepHref(derived.id, 'configure'))
     } catch (err) {
-      toast.error('派生子风格失败', { description: formatMutationError(err) })
+      toast.error('派生子风格失败', { description: formatErrorMessage(err) })
     } finally {
       setMutatingAction(false)
     }
@@ -497,7 +493,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       })
       navigate(buildStepHref(cloned.id, 'configure'))
     } catch (err) {
-      toast.error('独立复制失败', { description: formatMutationError(err) })
+      toast.error('独立复制失败', { description: formatErrorMessage(err) })
     } finally {
       setMutatingAction(false)
     }
@@ -518,7 +514,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         description: '完整参数与继承标杆图已固化为独立风格。',
       })
     } catch (err) {
-      toast.error('脱离继承失败', { description: formatMutationError(err) })
+      toast.error('脱离继承失败', { description: formatErrorMessage(err) })
     } finally {
       setMutatingAction(false)
     }
@@ -544,7 +540,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           }
         }
       } catch (err) {
-        toast.error('删除风格包失败', { description: formatMutationError(err) })
+        toast.error('删除风格包失败', { description: formatErrorMessage(err) })
         throw err
       } finally {
         setMutatingAction(false)
@@ -572,7 +568,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         syncServerViewToCaches(updated)
         toast.success('已恢复继承父风格参数')
       } catch (err) {
-        toast.error('恢复继承失败', { description: formatMutationError(err) })
+        toast.error('恢复继承失败', { description: formatErrorMessage(err) })
       } finally {
         setMutatingAction(false)
       }
@@ -598,7 +594,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       toast.success(nextLocked ? '已锁定为正式风格基准' : '已解锁回到草稿状态')
     } catch (err) {
       toast.error(nextLocked ? '锁定风格包失败' : '解锁风格包失败', {
-        description: formatMutationError(err),
+        description: formatErrorMessage(err),
       })
     } finally {
       setMutatingAction(false)
@@ -625,7 +621,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         syncServerViewToCaches(res.view)
         toast.success(`已上传参考图「${res.reference.label}」`)
       } catch (err) {
-        toast.error('上传参考图失败', { description: formatMutationError(err) })
+        toast.error('上传参考图失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingRef(false)
       }
@@ -662,7 +658,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         syncServerViewToCaches(updated)
         toast.info('已移除参考图')
       } catch (err) {
-        toast.error('移除参考图失败', { description: formatMutationError(err) })
+        toast.error('移除参考图失败', { description: formatErrorMessage(err) })
       } finally {
         setMutatingAction(false)
       }
@@ -694,7 +690,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           description: '可在底部任务托盘实时查看进度或取消。',
         })
       } catch (err) {
-        toast.error('启动风格反推失败', { description: formatMutationError(err) })
+        toast.error('启动风格反推失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, flushDraftNow]
@@ -711,7 +707,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         })
         toast.info('已提交 AI 风格精修任务')
       } catch (err) {
-        toast.error('启动风格精修失败', { description: formatMutationError(err) })
+        toast.error('启动风格精修失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, flushDraftNow]
@@ -743,7 +739,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
             : '已提交风格试样与防抄体检任务'
         )
       } catch (err) {
-        toast.error('启动试样生成失败', { description: formatMutationError(err) })
+        toast.error('启动试样生成失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, flushDraftNow, serverView?.references]
@@ -762,7 +758,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         syncServerViewToCaches(updated)
         toast.success(`已切换生效版本：${entry.label}`)
       } catch (err) {
-        toast.error('切换版本失败', { description: formatMutationError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, syncServerViewToCaches]
@@ -779,7 +775,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         })
         syncServerViewToCaches(updated)
       } catch (err) {
-        toast.error('更新星标失败', { description: formatMutationError(err) })
+        toast.error('更新星标失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, syncServerViewToCaches]
@@ -796,7 +792,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         syncServerViewToCaches(updated)
         toast.info('已删除历史版本')
       } catch (err) {
-        toast.error('删除版本失败', { description: formatMutationError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, syncServerViewToCaches]
@@ -1023,7 +1019,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       <div className="flex flex-1 items-center justify-center p-6">
         <EmptyState
           title="未找到该风格包"
-          description={formatMutationError(styleGetQuery.error)}
+          description={formatErrorMessage(styleGetQuery.error)}
           actionLabel="返回风格实验室"
           onAction={() => navigate('/styles', { replace: true })}
         />

@@ -1,11 +1,7 @@
-import {
-  clampProcessConfigToCapabilities,
-  normalizeStyleCapabilities,
-  stylePackToLegacyCharacterStyle,
-  type CharacterBible,
-  type CharacterConfig,
-  type PixelProcessConfig,
-  type StylePack,
+import type {
+  CharacterBible,
+  CharacterConfig,
+  PixelProcessConfig,
 } from '@shared/types'
 import { DEMO_PRESETS } from '@/lib/demoSprites'
 
@@ -59,48 +55,6 @@ export function createEmptyBible(name = ''): CharacterBible {
     isAsymmetrical: false,
     recommendedChromaHex: '#00FF00',
     negativeConstraints: 'floor shadow, blurry anti-aliasing, gradient bg, text labels',
-  }
-}
-
-export function buildCharacterDefaultsForStylePack(pack: StylePack | null): {
-  config: CharacterConfig
-  processConfig: PixelProcessConfig
-} {
-  if (!pack) {
-    return {
-      config: { ...DEFAULT_CHARACTER_CONFIG },
-      processConfig: { ...DEFAULT_CHARACTER_PROCESS_CONFIG },
-    }
-  }
-  const caps = normalizeStyleCapabilities(
-    pack.fusion.artRoute,
-    pack.capabilities,
-    pack.techSpecs.defaultSpriteSize
-  )
-  const isPixel = pack.fusion.artRoute === 'pixel'
-  const targetSize = pack.techSpecs.defaultSpriteSize
-  const baseProcess: PixelProcessConfig = {
-    ...DEFAULT_CHARACTER_PROCESS_CONFIG,
-    outputMode: isPixel ? 'pixel' : 'hd_smooth',
-    quantizeToGrid: isPixel,
-    lockGlobalPalette: isPixel,
-    targetSize,
-    footMarginPx: isPixel ? 2 : targetSize >= 256 ? 4 : 2,
-    maxColors: isPixel ? Math.min(48, caps.maxPaletteColorsCap) : caps.maxPaletteColorsCap,
-    addOutline: false,
-  }
-  return {
-    config: {
-      ...DEFAULT_CHARACTER_CONFIG,
-      style: stylePackToLegacyCharacterStyle(pack),
-      perspective: pack.techSpecs.perspective,
-      spriteSize: targetSize,
-      sourceRenderMode: pack.techSpecs.sourceRenderMode,
-      stylePackId: pack.id,
-      walkFrameCount: 8,
-      walkEngine: 'video_omni',
-    },
-    processConfig: clampProcessConfigToCapabilities(baseProcess, caps, targetSize),
   }
 }
 

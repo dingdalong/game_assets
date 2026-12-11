@@ -258,3 +258,10 @@ export function formatDurationMs(
   if (minutes > 0) return `${minutes}m ${seconds}s`
   return `${(roundedMs / 1000).toFixed(1)}s`
 }
+
+export function formatErrorMessage(err: unknown, fallback = '操作失败'): string {
+  if (err instanceof Error && err.message) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  const text = err == null ? '' : String(err)
+  return text || fallback
+}

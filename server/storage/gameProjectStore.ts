@@ -416,13 +416,9 @@ export type GameProjectStore = ReturnType<typeof createGameProjectStore>
 
 export const defaultGameProjectStore = createGameProjectStore(DEFAULT_GAMES_DIR, defaultStyleStore)
 
-export const listGameProjects = defaultGameProjectStore.listGameProjects
 export const loadGameProject = defaultGameProjectStore.loadGameProject
-export const createGameProject = defaultGameProjectStore.createGameProject
 export const updateGameProject = defaultGameProjectStore.updateGameProject
-export const deleteGameProject = defaultGameProjectStore.deleteGameProject
 export const getGameScopedStores = defaultGameProjectStore.getScopedStores
 export const findGamesReferencingStylePack = defaultGameProjectStore.findGamesReferencingStylePack
-export const toGameProjectSummary = defaultGameProjectStore.toSummary
 export const getStudioConfig = defaultGameProjectStore.getStudioConfig
 export const updateStudioConfig = defaultGameProjectStore.updateStudioConfig

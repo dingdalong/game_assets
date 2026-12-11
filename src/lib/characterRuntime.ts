@@ -1,8 +1,9 @@
 /**
  * Unified Playable Character Animation Runtime (Single Source of Truth).
- * Shared across `角色工坊` (`AnimationStudioStage`), `场景工坊` (`SceneWorkshopStage`),
- * and future `UI 工坊` HUD previews so every workshop renders identical 8-direction
- * walk/idle/attack animations, foot-baseline shadows, mirroring, and static 8-dir fallback.
+ * Shared across `角色工坊` (`CharacterWorkshop`), `场景工坊` (`SceneWorkshop`),
+ * `道具与图标工坊` (`PropWorkshop`), `UI 工坊` (`UiWorkshop`), and `整包总控台` (`BundleWorkshop`)
+ * so every workshop renders identical 8-direction walk/idle/attack animations, foot-baseline
+ * shadows, mirroring, and static 8-dir fallback.
  */
 
 import {
@@ -32,7 +33,7 @@ import {
   type PixelBuffer,
 } from '@shared/pixelCore'
 import {
-  buildProcessed8DirWalk,
+  buildProcessed8DirAction,
   pixelBufferToCanvas,
 } from './pixelEngine'
 import { resolveAnimatedDirections, type PreviewActionState } from './previewState'
@@ -244,7 +245,7 @@ export function buildPlayableCharacterRuntime(params: {
         }
       }
     } else if (hasFrames) {
-      framesByDir = buildProcessed8DirWalk({
+      framesByDir = buildProcessed8DirAction({
         rawFramesByDir: rawMap || {},
         directionMode: config.directionMode,
         frameCount: config.walkFrameCount,
@@ -290,7 +291,7 @@ export function buildPlayableCharacterRuntime(params: {
 }
 
 // WeakMap cache of immutable frame bottom-foot Y (`getOpaqueBBox(b)?.maxY ?? null`) so mounting
-// AnimationStudioStage or PlayableCharacterCanvas never rescans 192 frames (16M+ pixels!) on tab switch.
+// CharacterWorkshop or PlayableCharacterCanvas never rescans 192 frames (16M+ pixels!) on tab switch.
 const frameOpaqueMaxYCache = new WeakMap<PixelBuffer, number | null>()
 
 function getCachedOpaqueMaxY(buf: PixelBuffer): number | null {

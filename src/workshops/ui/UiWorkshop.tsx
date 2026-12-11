@@ -32,11 +32,13 @@ import {
   type UiHudThemeBinding,
 } from '@shared/types'
 import { usePrefsStore } from '@/app/prefsStore'
+import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
 import { Button } from '@/components/ui/button'
+import { formatErrorMessage } from '@/lib/format'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
@@ -53,7 +55,6 @@ import { ExportStep } from './steps/ExportStep'
 import { PreviewStep } from './steps/PreviewStep'
 import {
   buildUiKitExportFiles,
-  formatUiError,
   resolveUiAssetProgress,
   slugifyUiSegment,
 } from './uiHelpers'
@@ -312,7 +313,7 @@ export function UiWorkshop() {
           { replace: true }
         )
       } catch (err) {
-        const msg = formatUiError(err)
+        const msg = formatErrorMessage(err)
         setCreatingNewError(msg)
         toast.error('新建 UI 组件失败', { description: msg })
       }
@@ -355,8 +356,14 @@ export function UiWorkshop() {
   const persistDraftSnapshot = useCallback(
     async (snapshot: UiDraftSnapshot) => {
       if (!gameId || !snapshot.id) return
-      setSaveStatus('saving')
+      const previous = inFlightSaveRef.current
       const promise = (async () => {
+        if (previous) {
+          await previous.catch(() => {})
+        }
+        if (draftRef.current?.id === snapshot.id) {
+          setSaveStatus('saving')
+        }
         try {
           const updated = await trpcClient.ui.update.mutate(
             buildUiUpdatePayload(gameId, snapshot)
@@ -371,14 +378,18 @@ export function UiWorkshop() {
           void queryClient.invalidateQueries({
             queryKey: trpc.ui.list.queryKey({ gameId }),
           })
-          if (draftRef.current?.id === updated.id && !isDirtyRef.current) {
-            draftRef.current = updated
-            setDraftAsset(updated)
+          if (draftRef.current?.id === updated.id) {
+            if (!isDirtyRef.current) {
+              draftRef.current = updated
+              setDraftAsset(updated)
+            }
+            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
           }
-          setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
         } catch (err) {
-          setSaveStatus('error')
-          toast.error('保存 UI 草稿失败', { description: formatUiError(err) })
+          if (draftRef.current?.id === snapshot.id) {
+            setSaveStatus('error')
+          }
+          toast.error('保存 UI 草稿失败', { description: formatErrorMessage(err) })
         }
       })()
       inFlightSaveRef.current = promise
@@ -401,13 +412,20 @@ export function UiWorkshop() {
     }
   }, [clearSaveTimer, persistDraftSnapshot])
 
-  // Hydrate draft when switching assets or receiving refreshed server data
+  // Hydrate draft when switching assets or receiving refreshed server data (flush outgoing asset first)
   useEffect(() => {
     if (!serverView) {
       if (!resolvedAssetId) {
+        if (isDirtyRef.current && draftRef.current?.id) {
+          const outgoing = draftRef.current
+          clearSaveTimer()
+          isDirtyRef.current = false
+          void persistDraftSnapshot(outgoing)
+        } else {
+          isDirtyRef.current = false
+        }
         draftRef.current = null
         setDraftAsset(null)
-        isDirtyRef.current = false
         setSaveStatus('idle')
       }
       return
@@ -415,7 +433,13 @@ export function UiWorkshop() {
     const switched = draftRef.current?.id !== serverView.id
     if (switched) {
       clearSaveTimer()
-      isDirtyRef.current = false
+      if (isDirtyRef.current && draftRef.current?.id) {
+        const outgoing = draftRef.current
+        isDirtyRef.current = false
+        void persistDraftSnapshot(outgoing)
+      } else {
+        isDirtyRef.current = false
+      }
       draftRef.current = serverView
       setDraftAsset(serverView)
       setSaveStatus('idle')
@@ -471,21 +495,35 @@ export function UiWorkshop() {
       draftRef.current = merged
       setDraftAsset(merged)
     }
-  }, [serverView, resolvedAssetId, clearSaveTimer])
+  }, [serverView, resolvedAssetId, clearSaveTimer, persistDraftSnapshot])
 
-  // Flush dirty draft on unmount & pagehide
+  // Flush dirty draft on `pagehide` (keepalive) and SPA unmount
   useEffect(() => {
-    const flushSyncOnHide = () => {
+    const flushOnPageHide = () => {
       if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
-      const snap = draftRef.current
-      isDirtyRef.current = false
-      void trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap)).catch(() => {})
-    }
-    window.addEventListener('pagehide', flushSyncOnHide)
-    return () => {
-      window.removeEventListener('pagehide', flushSyncOnHide)
+      const payload = buildUiUpdatePayload(gameId, draftRef.current)
       clearSaveTimer()
-      flushSyncOnHide()
+      isDirtyRef.current = false
+      try {
+        void fetch('/api/trpc/ui.update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          keepalive: true,
+        })
+      } catch {
+        // Best-effort flush during page unload
+      }
+    }
+    window.addEventListener('pagehide', flushOnPageHide)
+    return () => {
+      window.removeEventListener('pagehide', flushOnPageHide)
+      clearSaveTimer()
+      if (isDirtyRef.current && draftRef.current?.id && gameId) {
+        const snap = draftRef.current
+        isDirtyRef.current = false
+        void trpcClient.ui.update.mutate(buildUiUpdatePayload(gameId, snap)).catch(() => {})
+      }
     }
   }, [clearSaveTimer, gameId])
 
@@ -724,7 +762,7 @@ export function UiWorkshop() {
           `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(created.id)}/create`
         )
       } catch (err) {
-        toast.error('新建 UI 组件失败', { description: formatUiError(err) })
+        toast.error('新建 UI 组件失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, categoryFilter, uiSummaries.length, flushPendingDraft, invalidateUiCaches, navigate]
@@ -743,7 +781,7 @@ export function UiWorkshop() {
         await invalidateUiCaches(activeAsset.id)
         toast.success(`已重命名为「${nextName}」`)
       } catch (err) {
-        toast.error('重命名失败', { description: formatUiError(err) })
+        toast.error('重命名失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeAsset.id, handlePatchDraft, invalidateUiCaches]
@@ -770,7 +808,7 @@ export function UiWorkshop() {
           }
         }
       } catch (err) {
-        toast.error('无法删除 UI 组件', { description: formatUiError(err) })
+        toast.error('无法删除 UI 组件', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -803,7 +841,7 @@ export function UiWorkshop() {
         await invalidateUiCaches(activeAsset.id)
         toast.success('已上传并保存 UI 参考图')
       } catch (err) {
-        toast.error('上传参考图失败', { description: formatUiError(err) })
+        toast.error('上传参考图失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingRef(false)
       }
@@ -836,7 +874,7 @@ export function UiWorkshop() {
         await invalidateUiCaches(activeAsset.id)
         toast.success('已上传本地 UI 图并存为新版本')
       } catch (err) {
-        toast.error('上传 UI 图像失败', { description: formatUiError(err) })
+        toast.error('上传 UI 图像失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingAsset(false)
       }
@@ -871,7 +909,7 @@ export function UiWorkshop() {
         imageSize,
       })
     } catch (err) {
-      toast.error('启动 UI 生成任务失败', { description: formatUiError(err) })
+      toast.error('启动 UI 生成任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -896,7 +934,7 @@ export function UiWorkshop() {
         baseVersionId: serverView?.activeVersionId ?? undefined,
       })
     } catch (err) {
-      toast.error('启动 UI 可读性体检失败', { description: formatUiError(err) })
+      toast.error('启动 UI 可读性体检失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -915,7 +953,7 @@ export function UiWorkshop() {
         await invalidateUiCaches(activeAsset.id)
         toast.success(`已切换生效版本「${entry.label}」`)
       } catch (err) {
-        toast.error('切换版本失败', { description: formatUiError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeAsset.id, flushPendingDraft, invalidateUiCaches]
@@ -933,7 +971,7 @@ export function UiWorkshop() {
         })
         await invalidateUiCaches(activeAsset.id)
       } catch (err) {
-        toast.error('星标保护失败', { description: formatUiError(err) })
+        toast.error('星标保护失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeAsset.id, invalidateUiCaches]
@@ -950,7 +988,7 @@ export function UiWorkshop() {
         })
         await invalidateUiCaches(activeAsset.id)
       } catch (err) {
-        toast.error('删除版本失败', { description: formatUiError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeAsset.id, invalidateUiCaches]
@@ -967,7 +1005,7 @@ export function UiWorkshop() {
           })
         })
         .catch((err) => {
-          toast.error('保存 HUD 套件绑定失败', { description: formatUiError(err) })
+          toast.error('保存 HUD 套件绑定失败', { description: formatErrorMessage(err) })
         })
     },
     [gameId, queryClient]
@@ -989,13 +1027,19 @@ export function UiWorkshop() {
         includeCssVariables: true,
       })
       const slug = `ui_${slugifyUiSegment(asset.name || asset.id, asset.id)}`
-      const res = await trpcClient.ui.syncExport.mutate({
+      const res = await syncExportFiles({
         gameId,
-        id: asset.id,
         targetDir: config.targetDir,
-        createSubfolder: config.createSubfolder,
-        subfolderSlug: slug,
         files,
+        sendBatch: (batch) =>
+          trpcClient.ui.syncExport.mutate({
+            gameId,
+            id: asset.id,
+            targetDir: config.targetDir,
+            createSubfolder: config.createSubfolder,
+            subfolderSlug: slug,
+            files: batch,
+          }),
       })
       await invalidateUiCaches(asset.id)
       toast.success(`已同步 ${res.writtenFiles.length} 个 UI 文件至工程目录`, {
@@ -1024,13 +1068,19 @@ export function UiWorkshop() {
         includeUnityMeta: opts.includeUnityMeta,
         includeCssVariables: opts.includeCssVariables,
       })
-      const res = await trpcClient.ui.syncExport.mutate({
+      const res = await syncExportFiles({
         gameId,
-        assetIds: opts.assets.map((a) => a.id),
         targetDir: opts.config.targetDir,
-        createSubfolder: opts.config.createSubfolder,
-        subfolderSlug: 'ui_theme_pack',
         files,
+        sendBatch: (batch) =>
+          trpcClient.ui.syncExport.mutate({
+            gameId,
+            assetIds: opts.assets.map((a) => a.id),
+            targetDir: opts.config.targetDir,
+            createSubfolder: opts.config.createSubfolder,
+            subfolderSlug: 'ui_theme_pack',
+            files: batch,
+          }),
       })
       await invalidateUiCaches(resolvedAssetId)
       toast.success(`已同步整套 UI Kit（${res.writtenFiles.length} 个文件）到本地工程`, {

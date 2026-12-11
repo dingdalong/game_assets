@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { GoogleGenAI, type GoogleGenAIRequestOptions, type RetryConfig } from '@google/genai'
 import type { GeminiLane } from '../../shared/jobs.js'
-import { getApiKey, getNetworkProxyStatus } from '../config.js'
+import {
+  getApiKey,
+  getNetworkProxyStatus,
+  maskProxyUrl,
+  redactSensitiveText,
+} from '../config.js'
 import {
   GeminiCircuitOpenError,
   geminiScheduler,
@@ -107,7 +112,7 @@ export function createGeminiClient(
   const apiKey = (overrideKey ?? getApiKey()).trim()
   if (!apiKey) {
     throw new Error(
-      '尚未配置 GEMINI_API_KEY。请在右上角「设置」中填入从 Google AI Studio 获取的 API Key（支持使用 Google AI Ultra 月度赠送额度）。'
+      '尚未配置 GEMINI_API_KEY。请在左下角「设置」中填入从 Google AI Studio 获取的 API Key（支持使用 Google AI Ultra 月度赠送额度）。'
     )
   }
   const network = getNetworkProxyStatus(options?.proxyUrl)
@@ -349,7 +354,7 @@ export function extractVideoFromInteraction(
   return found
 }
 
-export function formatGeminiError(err: unknown, overrideProxyUrl?: string): string {
+function formatRawGeminiError(err: unknown, overrideProxyUrl?: string): string {
   if (isGeminiCircuitOpenError(err)) {
     return err.message
   }
@@ -384,11 +389,15 @@ export function formatGeminiError(err: unknown, overrideProxyUrl?: string): stri
     try {
       egress = getNetworkProxyStatus(overrideProxyUrl).label
     } catch {
-      egress = overrideProxyUrl || '未知'
+      egress = overrideProxyUrl ? maskProxyUrl(overrideProxyUrl) : '未知'
     }
     return `无法连接 Gemini API（当前出口：${egress}；请检查网络或代理设置后重试）。详细信息：${msg}`
   }
   return msg
+}
+
+export function formatGeminiError(err: unknown, overrideProxyUrl?: string): string {
+  return redactSensitiveText(formatRawGeminiError(err, overrideProxyUrl))
 }
 
 export interface GeminiBatchSucceededItem<T, R> {
@@ -576,6 +585,8 @@ export interface RunBackgroundInteractionOptions {
   maxWaitMs?: number
   /** Consecutive transient poll errors tolerated before giving up (default 8) */
   maxPollErrors?: number
+  /** Inner withGeminiRetry attempts on submit (default 0; SDK retries already handle 5XX). */
+  maxRetries?: number
 }
 
 function getInteractionStatus(interaction: unknown): string {
@@ -640,7 +651,7 @@ async function cancelRemoteInteraction(
     )
   } catch (cancelErr) {
     console.warn(
-      `[GeminiAsync] Failed to cancel remote interaction ${interactionId}${label ? ` (${label})` : ''}: ${unwrapErrorChain(cancelErr)}`
+      `[GeminiAsync] Failed to cancel remote interaction ${interactionId}${label ? ` (${label})` : ''}: ${formatGeminiError(cancelErr)}`
     )
   }
 }
@@ -729,6 +740,7 @@ export async function runBackgroundInteraction(
   const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
   const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
+  const submitRetries = Math.max(0, Math.floor(options?.maxRetries ?? 0))
 
   let resumedPendingId = ''
 
@@ -778,7 +790,7 @@ export async function runBackgroundInteraction(
                   bgParams,
                   activeSignal ? { signal: activeSignal } : undefined
                 ),
-              1,
+              submitRetries,
               activeSignal
             )
           } catch (submitErr) {
@@ -796,7 +808,7 @@ export async function runBackgroundInteraction(
                     createParams,
                     activeSignal ? { signal: activeSignal } : undefined
                   ),
-                1,
+                submitRetries,
                 activeSignal
               )
               if (activeSignal?.aborted) {
@@ -1002,6 +1014,7 @@ export async function callGemini(
       pollIntervalMs: options.pollIntervalMs,
       maxWaitMs: options.maxWaitMs,
       maxPollErrors: options.maxPollErrors,
+      maxRetries: 0,
     })
   }
 
@@ -1009,13 +1022,14 @@ export async function callGemini(
     lane,
     async ({ signal }) => {
       getJobContext()?.markItemCancellable(false)
+      const innerRetries = options?.client ? maxRetries : 0
       const result = await withGeminiRetry(
         () =>
           (ai as BackgroundInteractionClient).interactions.create(
             params,
             signal ? { signal } : undefined
           ),
-        maxRetries,
+        innerRetries,
         signal
       )
       if (signal?.aborted) {

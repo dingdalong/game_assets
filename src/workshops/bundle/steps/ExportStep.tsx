@@ -249,7 +249,7 @@ export function ExportStep({
                 },
                 {
                   key: 'includeModularRig',
-                  title: `2D 模块化换装素体、散件、融合留档与挂点骨架（${counts.modularBodies} 体模 · ${counts.modularParts} 装备 · ${counts.modularComposites} 融合）`,
+                  title: `2D 模块化换装素体、散件、融合定妆与挂点骨架（${counts.modularBodies} 体模 · ${counts.modularParts} 装备 · ${counts.modularComposites} 融合）`,
                   sub: 'modular/bodies/ + parts/ + composites/ + paper_doll_rig.tscn + paper_doll_spine_rig.json',
                 },
                 {

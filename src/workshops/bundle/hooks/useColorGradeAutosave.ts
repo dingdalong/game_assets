@@ -18,6 +18,80 @@ export interface UseColorGradeAutosaveResult {
   flushNow: () => Promise<void>
 }
 
+export interface ColorGradeFlushRefs {
+  dirtyRef: { current: boolean }
+  inFlightRef: { current: Promise<void> | null }
+  latestGameIdRef: { current: string | null }
+  disabledRef: { current: boolean }
+}
+
+/**
+ * Serialized color-grade persistence helper shared by `useColorGradeAutosave`:
+ * - Chains saves strictly onto `inFlightRef` so concurrent edits never land out of order.
+ * - Guards `dirtyRef` and `setSaveStatus` with `targetGameId === latestGameIdRef.current` so
+ *   a failed/late save for a previous game never pollutes the newly active game's status.
+ */
+export async function flushColorGradeSerialized(params: {
+  targetGameId: string | null
+  snapshot: ColorGradeConfig
+  refs: ColorGradeFlushRefs
+  onPersist: (gameId: string, next: ColorGradeConfig) => Promise<void>
+  setSaveStatus: (status: GradeSaveStatus) => void
+  ignoreDisabled?: boolean
+}): Promise<void> {
+  const { targetGameId, snapshot, refs, onPersist, setSaveStatus, ignoreDisabled } = params
+  if (!refs.dirtyRef.current || !targetGameId) return
+  if (!ignoreDisabled && refs.disabledRef.current) return
+  refs.dirtyRef.current = false
+
+  const previous = refs.inFlightRef.current
+  const run = (async () => {
+    if (previous) {
+      await previous.catch(() => {})
+    }
+    if (targetGameId === refs.latestGameIdRef.current) {
+      setSaveStatus('saving')
+    }
+    try {
+      await onPersist(targetGameId, snapshot)
+      if (targetGameId === refs.latestGameIdRef.current && !refs.dirtyRef.current) {
+        setSaveStatus('idle')
+      }
+    } catch {
+      if (targetGameId === refs.latestGameIdRef.current) {
+        refs.dirtyRef.current = true
+        setSaveStatus('error')
+      }
+    }
+  })()
+
+  refs.inFlightRef.current = run
+  try {
+    await run
+  } finally {
+    if (refs.inFlightRef.current === run) {
+      refs.inFlightRef.current = null
+    }
+  }
+}
+
+export function sendColorGradeKeepalive(
+  targetGameId: string,
+  snapshot: ColorGradeConfig,
+  fetchFn: typeof fetch = fetch
+): void {
+  try {
+    void fetchFn('/api/trpc/bundle.updateColorGrade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameId: targetGameId, colorGrade: snapshot }),
+      keepalive: true,
+    })
+  } catch {
+    // Best-effort flush during page unload
+  }
+}
+
 /**
  * Manages live local `ColorGradeConfig` edits with debounced persistence
  * (`trpc.bundle.updateColorGrade`) plus guaranteed flush on unmount, game switch, or `pagehide`.
@@ -38,6 +112,7 @@ export function useColorGradeAutosave({
 
   const timerRef = useRef<number | null>(null)
   const dirtyRef = useRef(false)
+  const inFlightRef = useRef<Promise<void> | null>(null)
   const latestDraftRef = useRef<ColorGradeConfig>(colorGrade)
   const latestGameIdRef = useRef<string | null>(gameId)
   const onPersistRef = useRef(onPersist)
@@ -52,27 +127,30 @@ export function useColorGradeAutosave({
     }
   }
 
-  const flushForGame = useCallback(async (targetGameId: string | null, snapshot: ColorGradeConfig) => {
-    clearTimer()
-    if (!dirtyRef.current || !targetGameId || disabledRef.current) return
-    dirtyRef.current = false
-    setSaveStatus('saving')
-    try {
-      await onPersistRef.current(targetGameId, snapshot)
-      if (!dirtyRef.current) {
-        setSaveStatus('idle')
-      }
-    } catch {
-      dirtyRef.current = true
-      setSaveStatus('error')
-    }
-  }, [])
+  const flushForGame = useCallback(
+    async (
+      targetGameId: string | null,
+      snapshot: ColorGradeConfig,
+      options?: { ignoreDisabled?: boolean }
+    ) => {
+      clearTimer()
+      await flushColorGradeSerialized({
+        targetGameId,
+        snapshot,
+        refs: { dirtyRef, inFlightRef, latestGameIdRef, disabledRef },
+        onPersist: (gid, next) => onPersistRef.current(gid, next),
+        setSaveStatus,
+        ignoreDisabled: options?.ignoreDisabled,
+      })
+    },
+    []
+  )
 
   // Flush previous game's dirty draft when switching games, then hydrate
   useEffect(() => {
     const prevGameId = latestGameIdRef.current
     if (prevGameId && prevGameId !== gameId && dirtyRef.current) {
-      void flushForGame(prevGameId, latestDraftRef.current)
+      void flushForGame(prevGameId, latestDraftRef.current, { ignoreDisabled: true })
     }
     latestGameIdRef.current = gameId
     clearTimer()
@@ -95,21 +173,22 @@ export function useColorGradeAutosave({
     setColorGrade(next)
   }, [serverColorGrade])
 
-  // Flush on unmount and pagehide so rapid navigation never drops LUT changes
+  // Flush on pagehide via keepalive fetch, and on SPA unmount via serialized flush
   useEffect(() => {
     const handlePageHide = () => {
-      if (dirtyRef.current && latestGameIdRef.current && !disabledRef.current) {
-        dirtyRef.current = false
-        clearTimer()
-        void onPersistRef.current(latestGameIdRef.current, latestDraftRef.current).catch(() => {})
-      }
+      const targetGameId = latestGameIdRef.current
+      if (!dirtyRef.current || !targetGameId || disabledRef.current) return
+      const snapshot = latestDraftRef.current
+      dirtyRef.current = false
+      clearTimer()
+      sendColorGradeKeepalive(targetGameId, snapshot)
     }
     window.addEventListener('pagehide', handlePageHide)
     return () => {
       window.removeEventListener('pagehide', handlePageHide)
-      handlePageHide()
+      void flushForGame(latestGameIdRef.current, latestDraftRef.current)
     }
-  }, [])
+  }, [flushForGame])
 
   const updateColorGrade = useCallback(
     (next: ColorGradeConfig) => {

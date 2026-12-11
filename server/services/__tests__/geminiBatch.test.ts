@@ -755,4 +755,42 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     // Must stop after the very first failed poll (never catch its own terminal error and loop!)
     expect(pollCalls).toBe(1)
   })
+
+  it('defaults runBackgroundInteraction submit maxRetries to 0 so 503 does not multiply with SDK retries', async () => {
+    const scheduler = createGeminiScheduler()
+    let createCalls = 0
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          createCalls++
+          throw new Error('HTTP 503 Service Unavailable')
+        },
+        get: async () => {
+          throw new Error('should not poll')
+        },
+      },
+    }
+
+    await expect(
+      runBackgroundInteraction(
+        mockClient,
+        { model: 'gemini-nano-banana-3', input: 'no-stack-503' },
+        { pollIntervalMs: 50, scheduler }
+      )
+    ).rejects.toThrow(/503/)
+
+    // Default maxRetries=0: submits exactly once (no inner 2x retry multiplying SDK's 5XX retry)
+    expect(createCalls).toBe(1)
+
+    // Calling via callGemini(background: true, maxRetries: 0) also executes exactly once
+    scheduler.resetCircuit()
+    createCalls = 0
+    await expect(
+      callGemini(
+        { model: 'gemini-nano-banana-3', input: 'no-stack-503-bg' },
+        { client: mockClient, scheduler, background: true, maxRetries: 0, pollIntervalMs: 50 }
+      )
+    ).rejects.toThrow(/503/)
+    expect(createCalls).toBe(1)
+  })
 })

@@ -11,13 +11,11 @@ import {
   type CharacterView,
 } from '../../../shared/character.js'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
-import { StepNotReadyError } from '../../../shared/pipelines.js'
 import {
   clampProcessConfigToCapabilities,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
   normalizeStyleCapabilities,
-  type ActionType,
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
@@ -25,13 +23,10 @@ import {
   type Direction8,
   type FrameOffset,
   type PixelProcessConfig,
-  type SpriteCalibrationAnchor,
-  type SyncExportFilePayload,
   type SyncExportResult,
 } from '../../../shared/types.js'
 import {
   jobEngine,
-  JobLockConflictError,
   type JobEngine,
   type JobKindDefinition,
 } from '../../jobs/jobEngine.js'
@@ -40,10 +35,10 @@ import {
   lockCharacterConfigToStylePack,
   type CharacterJobKinds,
 } from '../../jobs/kinds/characterJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { extractActionStripFromVideoBuffer } from '../../services/videoActionPipeline.js'
-import type { UpdateRulerPatch } from '../../storage/characterStore.js'
+import { assertSafeCharId, type UpdateRulerPatch } from '../../storage/characterStore.js'
 import { sanitizeId } from '../../storage/fsUtils.js'
 import {
   findGamesReferencingStylePack,
@@ -52,6 +47,13 @@ import {
   updateGameProject,
 } from '../../storage/gameProjectStore.js'
 import { loadStylePack } from '../../storage/stylePackStore.js'
+import {
+  consumeUploadedBuffer,
+  isPlainObject,
+  mapRouterError as mapCharacterError,
+  resolveSyncExportFiles,
+  syncExportFileSchema,
+} from '../routerHelpers.js'
 import { gameProcedure, router, type GameTrpcContext } from '../trpc.js'
 
 const direction8Schema = z.enum(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
@@ -70,10 +72,6 @@ const modelSettingsOverrideSchema = z
     batchImageSize: z.enum(['1K', '2K', '4K']).optional(),
   })
   .optional()
-
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val)
-}
 
 const partialCharacterConfigSchema = z.custom<Partial<CharacterConfig>>(
   (v) => isPlainObject(v),
@@ -129,10 +127,36 @@ const frameOffsetSchema = z.object({
   dy: z.number().finite(),
 })
 
-const syncExportFileSchema = z.object({
-  relativePath: z.string().trim().min(1).max(256),
-  encoding: z.enum(['base64', 'utf8']),
-  content: z.string(),
+const VALID_DIRECTIONS_8 = new Set<string>(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
+
+const actionDirectionOffsetsSchema = z
+  .record(z.string(), z.array(frameOffsetSchema).max(64).nullable())
+  .refine(
+    (rec) => Object.keys(rec).every((k) => VALID_DIRECTIONS_8.has(k)),
+    'actionOffsets 包含非法的方向标识'
+  )
+
+const characterConfigPatchFieldsSchema = {
+  name: z.string().trim().min(1).max(120).optional(),
+  tags: z.array(z.string().max(48)).max(24).optional(),
+  config: partialCharacterConfigSchema.optional(),
+  processConfig: partialProcessConfigSchema.optional(),
+  chromaHex: chromaHexSchema.optional(),
+  pinnedActions: z.array(actionTypeSchema).max(32).optional(),
+  actionFps: z.record(z.string(), z.number().min(1).max(60)).optional(),
+}
+
+const flushDraftBodySchema = z.object({
+  gameId: z.string().trim().min(1).max(64).optional(),
+  ...characterConfigPatchFieldsSchema,
+  bible: characterBibleSchema.nullable().optional(),
+  calibrations: z
+    .custom<Partial<CharacterCalibrationMap>>(
+      (v) => isPlainObject(v),
+      'calibrations 必须是合法对象'
+    )
+    .optional(),
+  actionOffsets: z.record(z.string(), actionDirectionOffsetsSchema).optional(),
 })
 
 const singleSlotSchema = z.string().refine((s): s is CharacterSingleSlot => {
@@ -145,74 +169,6 @@ const singleSlotSchema = z.string().refine((s): s is CharacterSingleSlot => {
         parsed.kind === 'variant')
   )
 }, '非法的单槽位标识')
-
-function mapCharacterError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
-  }
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在') || message.includes('未找到')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('非法') ||
-    message.includes('越界') ||
-    message.includes('不能为空') ||
-    message.includes('不能删除') ||
-    message.includes('请先') ||
-    message.includes('缺少') ||
-    message.includes('至少') ||
-    message.includes('安全拦截')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
-}
-
-function consumeUploadedBuffer(
-  scope: JobScope,
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): Buffer {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `上传文件 "${uploadId}" 不存在或已过期，请重新上传。`,
-    })
-  }
-  const buf = fs.readFileSync(filePath)
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  return buf
-}
 
 function alignViewToGameStyle(view: CharacterView, ctx: GameTrpcContext): CharacterView {
   return {
@@ -491,13 +447,7 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
       .input(
         z.object({
           id: characterIdSchema,
-          name: z.string().trim().min(1).max(120).optional(),
-          tags: z.array(z.string().max(48)).max(24).optional(),
-          config: partialCharacterConfigSchema.optional(),
-          processConfig: partialProcessConfigSchema.optional(),
-          chromaHex: chromaHexSchema.optional(),
-          pinnedActions: z.array(actionTypeSchema).max(32).optional(),
-          actionFps: z.record(z.string(), z.number().min(1).max(60)).optional(),
+          ...characterConfigPatchFieldsSchema,
         })
       )
       .mutation(({ ctx, input }): CharacterView => {
@@ -926,11 +876,13 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
       )
       .mutation(({ ctx, input }): SyncExportResult => {
         try {
+          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+          const resolvedFiles = resolveSyncExportFiles(scope, input.files, uploadOptions)
           return ctx.stores.characters.syncExport(input.id, {
             targetDir: input.targetDir,
             createSubfolder: input.createSubfolder,
             subfolderSlug: input.subfolderSlug,
-            files: input.files as SyncExportFilePayload[],
+            files: resolvedFiles,
           })
         } catch (err) {
           mapCharacterError(err)
@@ -1075,16 +1027,19 @@ export function createCharacterDraftFlushRouter(): Router {
 
   expressRouter.post('/api/characters/:id/flush-draft', (req: Request, res: Response) => {
     try {
-      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-        gameId?: string
-        name?: string
-        tags?: string[]
-        config?: Partial<CharacterConfig>
-        processConfig?: Partial<PixelProcessConfig>
-        chromaHex?: ChromaKeyColor
-        pinnedActions?: ActionType[]
-        actionFps?: Record<ActionType, number>
+      const charId = assertSafeCharId(String(req.params.id || ''))
+      const parsedBody = flushDraftBodySchema.safeParse(
+        req.body && typeof req.body === 'object' ? req.body : {}
+      )
+      if (!parsedBody.success) {
+        const msg = parsedBody.error.issues
+          .slice(0, 3)
+          .map((i) => `${i.path.length ? `${i.path.join('.')}: ` : ''}${i.message}`)
+          .join('；')
+        res.status(400).json({ error: msg ? `草稿参数校验失败：${msg}` : '草稿参数校验失败。' })
+        return
       }
+      const body = parsedBody.data
       const rawGameId =
         (typeof req.query.gameId === 'string' && req.query.gameId.trim()) ||
         (typeof req.header('x-game-id') === 'string' && req.header('x-game-id')!.trim()) ||
@@ -1092,6 +1047,8 @@ export function createCharacterDraftFlushRouter(): Router {
         ''
       if (
         !rawGameId ||
+        rawGameId.startsWith('.') ||
+        rawGameId.startsWith('_') ||
         rawGameId.includes('..') ||
         rawGameId.includes('/') ||
         rawGameId.includes('\\') ||
@@ -1117,35 +1074,80 @@ export function createCharacterDraftFlushRouter(): Router {
         stylePack.techSpecs.defaultSpriteSize
       )
       const stores = getGameScopedStores(game.id)
-      const charId = String(req.params.id || '').trim()
       const existing = stores.characters.get(charId)
       if (!existing) {
         res.status(404).json({ error: `角色 "${charId}" 不存在。` })
         return
       }
 
-      const lockedConfig = body.config
-        ? lockCharacterConfigToStylePack({ ...existing.config, ...body.config }, stylePack)
-        : undefined
+      let latestId = existing.id
+      let latestUpdatedAt = existing.updatedAt
 
-      const updated = stores.characters.updateConfig(
-        charId,
-        {
-          ...(body.name !== undefined ? { name: body.name } : {}),
-          ...(body.tags !== undefined ? { tags: body.tags } : {}),
-          ...(lockedConfig !== undefined ? { config: lockedConfig } : {}),
-          ...(body.processConfig !== undefined ? { processConfig: body.processConfig } : {}),
-          ...(body.chromaHex !== undefined ? { chromaHex: body.chromaHex } : {}),
-          ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
-          ...(body.actionFps !== undefined ? { actionFps: body.actionFps } : {}),
-        },
-        {
-          capabilities,
-          defaultSpriteSize: stylePack.techSpecs.defaultSpriteSize,
+      const hasConfigPatch =
+        body.name !== undefined ||
+        body.tags !== undefined ||
+        body.config !== undefined ||
+        body.processConfig !== undefined ||
+        body.chromaHex !== undefined ||
+        body.pinnedActions !== undefined ||
+        body.actionFps !== undefined
+
+      if (hasConfigPatch) {
+        const lockedConfig = body.config
+          ? lockCharacterConfigToStylePack({ ...existing.config, ...body.config }, stylePack)
+          : undefined
+        const updated = stores.characters.updateConfig(
+          charId,
+          {
+            ...(body.name !== undefined ? { name: body.name } : {}),
+            ...(body.tags !== undefined ? { tags: body.tags } : {}),
+            ...(lockedConfig !== undefined ? { config: lockedConfig } : {}),
+            ...(body.processConfig !== undefined ? { processConfig: body.processConfig } : {}),
+            ...(body.chromaHex !== undefined ? { chromaHex: body.chromaHex } : {}),
+            ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
+            ...(body.actionFps !== undefined ? { actionFps: body.actionFps } : {}),
+          },
+          {
+            capabilities,
+            defaultSpriteSize: stylePack.techSpecs.defaultSpriteSize,
+          }
+        )
+        latestId = updated.id
+        latestUpdatedAt = updated.updatedAt
+      }
+
+      if (body.bible !== undefined) {
+        const updated = stores.characters.updateBible(charId, body.bible, {
+          chromaHex: body.chromaHex,
+        })
+        latestId = updated.id
+        latestUpdatedAt = updated.updatedAt
+      }
+
+      if (body.calibrations !== undefined) {
+        const updated = stores.characters.updateRuler(charId, {
+          scope: 'batch',
+          calibrations: body.calibrations,
+        })
+        latestId = updated.id
+        latestUpdatedAt = updated.updatedAt
+      }
+
+      if (body.actionOffsets !== undefined) {
+        for (const [actionType, dirMap] of Object.entries(body.actionOffsets)) {
+          for (const [dir, offsets] of Object.entries(dirMap)) {
+            const updated = stores.characters.updateOffsets(charId, {
+              actionType,
+              direction: dir as Direction8,
+              offsets: offsets as FrameOffset[] | null,
+            })
+            latestId = updated.id
+            latestUpdatedAt = updated.updatedAt
+          }
         }
-      )
+      }
 
-      res.json({ ok: true, id: updated.id, updatedAt: updated.updatedAt })
+      res.json({ ok: true, id: latestId, updatedAt: latestUpdatedAt })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }

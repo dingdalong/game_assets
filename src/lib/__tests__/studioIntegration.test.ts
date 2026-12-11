@@ -27,13 +27,13 @@ import {
 } from '../relight2d'
 import { PNG } from 'pngjs'
 import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
-import { buildProcessed8DirWalk } from '../pixelEngine'
+import { buildProcessed8DirAction } from '../pixelEngine'
 import { generateDemoPack } from '../demoSprites'
 import {
   compactReferencePngBase64,
   measureLowerHalfDiffRatio,
   renderSingleWalkPoseGuideBase64,
-  renderTurnaroundGuideBase64,
+  renderAnchorGuideBase64,
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from '../../../server/services/templateRenderer'
@@ -80,7 +80,7 @@ import {
   inferHandPropsFromBible,
   loadSharedMannequinMesh,
   renderSkinnedMannequinFrame,
-  renderTurnaroundMannequinProxyPng,
+  renderAnchorMannequinProxyPng,
 } from '../../../server/services/mannequinRasterizer'
 import { listMotionLibrary } from '../../../server/services/motionLibrary'
 import { createCharacterStore } from '../../../server/storage/characterStore'
@@ -185,7 +185,7 @@ describe('engine exporters & server template renderer', () => {
 
   it('renders valid PNG pose blueprints for 4:1 turnaround and 3:2 6-frame gait guides', () => {
     const turnaroundPng = PNG.sync.read(
-      Buffer.from(renderTurnaroundGuideBase64(['SE', 'E', 'NE', 'N']), 'base64')
+      Buffer.from(renderAnchorGuideBase64(['SE', 'E', 'NE', 'N']), 'base64')
     )
     expect(turnaroundPng.width).toBe(1024)
     expect(turnaroundPng.height).toBe(256)
@@ -642,7 +642,7 @@ describe('engine exporters & server template renderer', () => {
       NE: [tile, tile, tile, tile],
       N: [tile, tile, tile, tile],
     }
-    const full8Fallback = buildProcessed8DirWalk({
+    const full8Fallback = buildProcessed8DirAction({
       rawFramesByDir: only5Raw,
       directionMode: 'full_8',
       frameCount: 4,
@@ -675,7 +675,7 @@ describe('engine exporters & server template renderer', () => {
       fillRect(b, 6 + idx * 2, 8, 8, 18, idx >= 4 ? '#DD4444' : '#2266CC')
       return b
     })
-    const sub4 = buildProcessed8DirWalk({
+    const sub4 = buildProcessed8DirAction({
       rawFramesByDir: { S: eightDistinct, SE: eightDistinct, E: eightDistinct, NE: eightDistinct, N: eightDistinct },
       directionMode: 'mirror_5',
       frameCount: 4,
@@ -1277,7 +1277,7 @@ Frame Time: 0.1
 
     // 7. Universal anatomical-chirality turnaround guide (AMBER=Right, SLATE=Left) & 3D projection prompt
     const measureSideX = (dir: Direction8) => {
-      const png = PNG.sync.read(Buffer.from(renderTurnaroundGuideBase64([dir]), 'base64'))
+      const png = PNG.sync.read(Buffer.from(renderAnchorGuideBase64([dir]), 'base64'))
       let amberSumX = 0
       let amberCnt = 0
       let slateSumX = 0
@@ -1362,13 +1362,13 @@ Frame Time: 0.1
       })
     ).toEqual({ rightProp: 'polearm', leftProp: 'shield' })
 
-    const proxyS = renderTurnaroundMannequinProxyPng({
+    const proxyS = renderAnchorMannequinProxyPng({
       direction: 'S',
       size: 256,
       rightProp: 'polearm',
       leftProp: 'none',
     })
-    const proxyN = renderTurnaroundMannequinProxyPng({
+    const proxyN = renderAnchorMannequinProxyPng({
       direction: 'N',
       size: 256,
       rightProp: 'polearm',
@@ -1775,7 +1775,7 @@ Frame Time: 0.1
     expect(out.isStaticFallback).toBe(true)
     expect(out.frameIndex).toBe(0)
 
-    // 5. buildProcessed8DirWalk fills every ungenerated direction with its static 8-dir anchor (zero blank frames)
+    // 5. buildProcessed8DirAction fills every ungenerated direction with its static 8-dir anchor (zero blank frames)
     const dirColors: Record<Direction8, string> = {
       S: '#FF3333',
       SW: '#FF8833',
@@ -1815,7 +1815,7 @@ Frame Time: 0.1
     }
 
     // full_8 with ONLY E generated: E uses raw walk frames, W keeps static W anchor (not mirrored E), all 8 non-blank!
-    const full8Partial = buildProcessed8DirWalk({
+    const full8Partial = buildProcessed8DirAction({
       rawFramesByDir: { E: rawEastFrames },
       directionMode: 'full_8',
       frameCount: 4,
@@ -1831,7 +1831,7 @@ Frame Time: 0.1
     expect(full8Partial.framesByDir.E[0]).not.toBe(staticAnchors.E)
 
     // mirror_5 with ONLY E generated: E and W animate (W mirrors E), other 6 keep their static anchors!
-    const mirror5Partial = buildProcessed8DirWalk({
+    const mirror5Partial = buildProcessed8DirAction({
       rawFramesByDir: { E: rawEastFrames },
       directionMode: 'mirror_5',
       frameCount: 4,
@@ -1846,7 +1846,7 @@ Frame Time: 0.1
     expect(mirror5Partial.framesByDir.S[0]).toBe(staticAnchors.S)
 
     // Empty action (0 generated directions): all 8 directions cleanly display static 8-dir anchors
-    const emptyAction = buildProcessed8DirWalk({
+    const emptyAction = buildProcessed8DirAction({
       rawFramesByDir: {},
       directionMode: 'full_8',
       frameCount: 4,
@@ -2883,23 +2883,28 @@ Frame Time: 0.1
       expect(renamedComp.name).toBe('翡翠游侠·定稿')
       expect(renamedComp.linkedProjectId).toBe('proj_ranger')
 
-      modStore.replaceCompositeImage(savedComp.id, v2Png, '超分前留档')
-      expect(modStore.countModularSnapshots('composites', savedComp.id)).toBe(2)
+      modStore.replaceCompositeImage(savedComp.id, v2Png, '超分前版本')
+      const compVStore = modStore.getVersionStore(savedComp.id, 'composite')!
+      const compVersions = compVStore.list('image')
+      expect(compVersions).toHaveLength(2)
       expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v2Png)
-      expect(modStore.restoreModularSnapshot('composites', savedComp.id)).toBe(true)
+      const activeCompVerId = compVStore.active('image')?.id
+      const prevCompVer = compVersions.find((e) => e.id !== activeCompVerId)
+      expect(prevCompVer).toBeDefined()
+      modStore.activateVersion(savedComp.id, prevCompVer!.id, 'composite')
       expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v1Png)
       expect(modStore.deleteComposite(savedComp.id)).toBe(true)
       expect(modStore.listComposites()).toHaveLength(0)
 
-      // 3. Scene store snapshots + scene prop rename/replace/rollback
+      // 3. Scene store versions + scene prop rename/replace/rollback
       const scStore = createSceneStore(path.join(tmpRoot, 'scenes'))
       const sc = scStore.createScene({ name: '遗迹测试', stylePackId: 'style_a' })
       scStore.saveSceneMaster(sc.id, v1Png)
       scStore.saveSceneMaster(sc.id, v2Png)
-      expect(scStore.countSceneSnapshots(sc.id, 'master.png')).toBe(2)
-      const scRestored = scStore.restoreSceneSnapshot(sc.id, 'master.png')
+      expect(scStore.countSlotVersions(sc.id, 'master')).toBe(2)
+      const scRestored = scStore.restorePreviousSlotVersion(sc.id, 'master')
       expect(scRestored).not.toBeNull()
-      expect(scStore.readSceneAssetDataUrl(sc.id, 'master.png')).toBe(v1Png)
+      expect(scStore.readActiveFileDataUrl(sc.id, 'master')).toBe(v1Png)
 
       const withProp = scStore.saveSceneProp(sc.id, {
         name: '旧石柱',
@@ -2910,7 +2915,7 @@ Frame Time: 0.1
       const renamedSc = scStore.renameSceneProp(sc.id, propId, '青苔石柱')
       expect(renamedSc.props[0].name).toBe('青苔石柱')
       scStore.replaceScenePropImage(sc.id, propId, v2Png)
-      expect(scStore.countSceneSnapshots(sc.id, renamedSc.props[0].file)).toBe(2)
+      expect(scStore.countSlotVersions(sc.id, `object:${propId}`)).toBe(2)
 
       // 4. Character store: lastQaReport + bundle audit sheet PNG
       const cStore = createCharacterStore(path.join(tmpRoot, 'characters'), { gameId: 'test_game' })

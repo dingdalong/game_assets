@@ -1,0 +1,169 @@
+import { describe, expect, it, vi } from 'vitest'
+import { QueryClient } from '@tanstack/react-query'
+import type { JobRecord, JobScope } from '@shared/jobs'
+import { createEmptyCostSummary } from '../jobStreamReducer'
+import { trpc } from '../trpc'
+import { handleJobStreamEvent } from '../useJobStream'
+
+const GAME_SCOPE: JobScope = { kind: 'game', gameId: 'game_sse_1' }
+
+function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
+  return {
+    id: 'job_1',
+    kind: 'character.master',
+    scope: GAME_SCOPE,
+    title: '生成定妆图',
+    input: {},
+    locks: ['character:hero_1/master'],
+    state: 'running',
+    items: [
+      {
+        key: 'master',
+        label: '定妆图',
+        state: 'running',
+        costUsd: 0,
+        interactions: {},
+        cancellable: true,
+      },
+    ],
+    costUsd: 0,
+    retryable: true,
+    createdAt: '2026-12-11T10:00:00.000Z',
+    updatedAt: '2026-12-11T10:00:00.000Z',
+    ...overrides,
+  }
+}
+
+describe('useJobStream · handleJobStreamEvent', () => {
+  it('cancels slower in-flight initial HTTP jobs.list & costSummary before writing SSE snapshot', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const listQueryKey = trpc.jobs.list.queryKey({ scope: GAME_SCOPE })
+    const costQueryKey = trpc.jobs.costSummary.queryKey({ scope: GAME_SCOPE })
+
+    const staleJob = makeJob({ id: 'job_stale', state: 'running', updatedAt: '2026-12-11T09:59:00.000Z' })
+    const freshJob = makeJob({ id: 'job_fresh', state: 'succeeded', costUsd: 0.04, updatedAt: '2026-12-11T10:01:00.000Z' })
+    const freshCost = {
+      ...createEmptyCostSummary(GAME_SCOPE),
+      totalCostUsd: 0.04,
+      totalJobs: 1,
+    }
+
+    let resolveSlowList!: (val: JobRecord[]) => void
+    const slowListPromise = new Promise<JobRecord[]>((r) => {
+      resolveSlowList = r
+    })
+
+    const cancelSpy = vi.spyOn(queryClient, 'cancelQueries')
+
+    // Start slow initial HTTP fetch before SSE arrives
+    const pendingFetch = queryClient
+      .fetchQuery({
+        queryKey: listQueryKey,
+        queryFn: () => slowListPromise,
+      })
+      .catch(() => {})
+
+    // SSE snapshot arrives FIRST and writes fresher state
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'snapshot',
+        scope: GAME_SCOPE,
+        jobs: [freshJob],
+        costSummary: freshCost,
+        timestamp: '2026-12-11T10:01:00.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+
+    expect(cancelSpy).toHaveBeenCalledWith({ queryKey: listQueryKey })
+    expect(cancelSpy).toHaveBeenCalledWith({ queryKey: costQueryKey })
+
+    // Now the stale HTTP response arrives late — it MUST NOT overwrite the SSE snapshot!
+    resolveSlowList([staleJob])
+    await pendingFetch
+
+    expect(queryClient.getQueryData<JobRecord[]>(listQueryKey)).toEqual([freshJob])
+    expect(queryClient.getQueryData(costQueryKey)).toEqual(freshCost)
+  })
+
+  it('invalidates bundle.manifest on workshop job finish without emitting dead workshop keys', () => {
+    const queryClient = new QueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const listQueryKey = trpc.jobs.list.queryKey({ scope: GAME_SCOPE })
+    const costQueryKey = trpc.jobs.costSummary.queryKey({ scope: GAME_SCOPE })
+
+    const sceneJob = makeJob({
+      id: 'job_scene_done',
+      kind: 'scene.master',
+      state: 'succeeded',
+      target: { workshop: 'scene', assetId: 'sc_1' },
+      finishedAt: '2026-12-11T10:05:00.000Z',
+      updatedAt: '2026-12-11T10:05:00.000Z',
+    })
+
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.finished',
+        scope: GAME_SCOPE,
+        job: sceneJob,
+        timestamp: '2026-12-11T10:05:00.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey)
+    expect(invalidatedKeys).toContainEqual(trpc.bundle.manifest.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(trpc.scene.list.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(trpc.scene.get.queryKey())
+    // Dead query key ['workshop', gameId, workshop] must never be emitted
+    expect(
+      invalidatedKeys.some((k) => Array.isArray(k) && k[0] === 'workshop')
+    ).toBe(false)
+  })
+
+  it('invalidates modular.list and modular.get alongside other workshops when bundle.upscale finishes', () => {
+    const queryClient = new QueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const listQueryKey = trpc.jobs.list.queryKey({ scope: GAME_SCOPE })
+    const costQueryKey = trpc.jobs.costSummary.queryKey({ scope: GAME_SCOPE })
+
+    const upscaleJob = makeJob({
+      id: 'job_upscale_done',
+      kind: 'bundle.upscale',
+      state: 'succeeded',
+      target: { workshop: 'bundle', assetId: 'body_1' },
+      finishedAt: '2026-12-11T10:08:00.000Z',
+      updatedAt: '2026-12-11T10:08:00.000Z',
+    })
+
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.finished',
+        scope: GAME_SCOPE,
+        job: upscaleJob,
+        timestamp: '2026-12-11T10:08:00.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey)
+    expect(invalidatedKeys).toContainEqual(trpc.bundle.manifest.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(trpc.modular.overview.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(trpc.modular.list.queryKey({ gameId: 'game_sse_1' }))
+    expect(invalidatedKeys).toContainEqual(trpc.modular.get.queryKey())
+  })
+})

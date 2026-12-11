@@ -1,9 +1,7 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
-import { StepNotReadyError } from '../../../shared/pipelines.js'
 import type { ModularProgress } from '../../../shared/pipelines.js'
 import type {
   CharacterScaleClass,
@@ -18,12 +16,11 @@ import {
 } from '../../assets/registry.js'
 import {
   jobEngine,
-  JobLockConflictError,
   type JobEngine,
   type JobKindDefinition,
 } from '../../jobs/jobEngine.js'
 import { modularJobKinds, type ModularJobKinds } from '../../jobs/kinds/modularJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import { decodeDataUrl } from '../../storage/fsUtils.js'
 import { updateGameProject } from '../../storage/gameProjectStore.js'
 import type {
@@ -33,6 +30,11 @@ import type {
   ModularCompositeView,
   ModularEquipmentPartView,
 } from '../../storage/modularStore.js'
+import {
+  consumeUploadedFile as consumeUploadedBuffer,
+  isPlainObject,
+  mapRouterError as mapModularError,
+} from '../routerHelpers.js'
 import { gameProcedure, router } from '../trpc.js'
 
 const modularSubKindSchema = z.enum(['body', 'part', 'composite'])
@@ -70,83 +72,10 @@ const extractSlotSpecSchema = z.object({
   partId: optionalAssetIdSchema,
 })
 
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val)
-}
-
 const paperDollRigSchema = z.custom<PaperDollRigConfig>(
   (v) => isPlainObject(v),
   'paperDollRig 必须是合法的纸娃娃配置对象'
 )
-
-function mapModularError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
-  }
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在') || message.includes('未找到')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('非法') ||
-    message.includes('越界') ||
-    message.includes('不能为空') ||
-    message.includes('不能删除') ||
-    message.includes('请先') ||
-    message.includes('缺少') ||
-    message.includes('至少') ||
-    message.includes('安全拦截')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
-}
-
-function consumeUploadedBuffer(
-  scope: JobScope,
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): { buffer: Buffer; filename: string } {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `上传文件 "${uploadId}" 不存在或已过期，请重新上传。`,
-    })
-  }
-  const buffer = fs.readFileSync(filePath)
-  const ext = path.extname(filePath).toLowerCase() || '.png'
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  return { buffer, filename: `image${ext}` }
-}
 
 function formatLineageProtectionError(
   kindLabel: string,

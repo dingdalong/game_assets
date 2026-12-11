@@ -46,15 +46,23 @@ export function normalizeProxyInput(raw: string): string {
  * Mask credentials in a proxy URL before logging or returning to UI.
  */
 export function maskProxyUrl(proxyUrl: string): string {
+  const scrubCredentials = (raw: string): string =>
+    raw
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1***:***@')
+      .replace(/(^|[\s"'])[^/\s:@]+:[^/\s@]+@/g, '$1***:***@')
+
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(proxyUrl.trim())) {
+    return scrubCredentials(proxyUrl)
+  }
   try {
     const parsed = new URL(proxyUrl)
     if (parsed.username || parsed.password) {
       parsed.username = '***'
       parsed.password = '***'
     }
-    return parsed.toString().replace(/\/$/, '')
+    return scrubCredentials(parsed.toString().replace(/\/$/, ''))
   } catch {
-    return proxyUrl
+    return scrubCredentials(proxyUrl)
   }
 }
 

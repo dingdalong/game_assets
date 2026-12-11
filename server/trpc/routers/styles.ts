@@ -1,9 +1,7 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
-import { assertStepReady, StepNotReadyError, STYLE_STEPS } from '../../../shared/pipelines.js'
+import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import type {
   StudioWorkspaceConfig,
   StyleBenchmarkQA,
@@ -16,7 +14,6 @@ import type {
 } from '../../../shared/types.js'
 import {
   jobEngine,
-  JobLockConflictError,
   type JobEngine,
   type JobKindDefinition,
 } from '../../jobs/jobEngine.js'
@@ -28,7 +25,7 @@ import {
   styleRefineInputSchema,
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import { sanitizeId } from '../../storage/fsUtils.js'
 import { defaultGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
@@ -39,13 +36,14 @@ import {
   type StylePackView,
   type StyleReferenceView,
 } from '../../storage/stylePackStore.js'
+import {
+  consumeUploadedFile,
+  isPlainObject,
+  mapRouterError as mapStyleError,
+} from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
 
 const STYLES_SCOPE: JobScope = { kind: 'styles' }
-
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val)
-}
 
 function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
   const trimmed = rawId.trim()
@@ -76,85 +74,11 @@ function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
   return sanitizeId(trimmed, 'style', 48)
 }
 
-function mapStyleError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
-  }
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在') || message.includes('未找到')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('非法') ||
-    message.includes('越界') ||
-    message.includes('不能为空') ||
-    message.includes('不能删除') ||
-    message.includes('无法删除') ||
-    message.includes('不能切换') ||
-    message.includes('不能修改') ||
-    message.includes('不能超过') ||
-    message.includes('必须') ||
-    message.includes('请先') ||
-    message.includes('缺少') ||
-    message.includes('至少')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
-}
-
-function inferImageMimeFromExt(ext: string): string {
-  const lower = ext.toLowerCase()
-  if (lower === '.jpg' || lower === '.jpeg') return 'image/jpeg'
-  if (lower === '.webp') return 'image/webp'
-  if (lower === '.gif') return 'image/gif'
-  return 'image/png'
-}
-
 function consumeUploadedStyleBuffer(
   uploadId: string,
   uploadOptions?: UploadStorageOptions
 ): { buffer: Buffer; extension: string; mimeType: string } {
-  const filePath = resolveUploadFilePath(STYLES_SCOPE, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `上传文件 "${uploadId}" 不存在或已过期，请重新上传。`,
-    })
-  }
-  const buffer = fs.readFileSync(filePath)
-  const extension = path.extname(filePath).toLowerCase() || '.png'
-  const mimeType = inferImageMimeFromExt(extension)
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  return { buffer, extension, mimeType }
+  return consumeUploadedFile(STYLES_SCOPE, uploadId, uploadOptions)
 }
 
 const styleIdInputSchema = z.string().trim().min(1, '缺少风格包 ID。').max(128)

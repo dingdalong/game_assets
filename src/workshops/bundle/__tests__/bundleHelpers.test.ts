@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_COLOR_GRADE_CONFIG, type BundleManifestEntry } from '@shared/types'
-import { resolveBundleUploadContentType } from '@/lib/bundleExport'
+import { resolveSyncUploadContentType } from '@/app/syncExportClient'
 import {
   buildBundleAssetDeepLink,
   buildBundleAssetKey,
@@ -92,6 +92,15 @@ describe('bundleHelpers', () => {
       expect(buildBundleUpscaleLockPath({ kind: 'character', id: 'hero_1', slot: 'master' })).toBe(
         'character:hero_1/master'
       )
+      expect(
+        buildBundleUpscaleLockPath({ kind: 'modular', id: 'body_1', slot: 'image' }, 'body')
+      ).toBe('modular:body:body_1/image')
+      expect(
+        buildBundleUpscaleLockPath({ kind: 'scene', id: 'sc_1', slot: 'object:pillar' })
+      ).toBe('scene:sc_1/objects/pillar')
+      expect(
+        buildBundleUpscaleLockPath({ kind: 'prop', id: 'sword_1', slot: 'variant:gold' })
+      ).toBe('prop:sword_1/variants/gold')
       expect(buildBundleUpscaleLockPath({ kind: 'prop', id: 'sword_1' })).toBe('prop:sword_1')
     })
 
@@ -229,28 +238,31 @@ describe('bundleHelpers', () => {
       expect(mappedVar.isPixelStyle).toBe(true)
     })
 
-    it('resolves exact MIME content types for large bundle syncExport uploads', () => {
-      expect(resolveBundleUploadContentType('ui/svg/panel.svg', 'utf8')).toBe('image/svg+xml')
-      expect(resolveBundleUploadContentType('game_bundle_manifest.json', 'utf8')).toBe(
+    it('resolves exact MIME content types for large syncExport uploads', () => {
+      expect(resolveSyncUploadContentType('ui/svg/panel.svg', 'utf8')).toBe('image/svg+xml')
+      expect(resolveSyncUploadContentType('game_bundle_manifest.json', 'utf8')).toBe(
         'application/json'
       )
-      expect(resolveBundleUploadContentType('grading/game_lut17.cube', 'utf8')).toBe(
+      expect(resolveSyncUploadContentType('grading/game_lut17.cube', 'utf8')).toBe(
         'text/plain;charset=utf-8'
       )
-      expect(resolveBundleUploadContentType('grading/godot_color_grade.gdshader', 'utf8')).toBe(
+      expect(resolveSyncUploadContentType('grading/godot_color_grade.gdshader', 'utf8')).toBe(
         'text/plain;charset=utf-8'
       )
-      expect(resolveBundleUploadContentType('shaders/PixelForgeRelight2D.shader', 'utf8')).toBe(
+      expect(resolveSyncUploadContentType('shaders/PixelForgeRelight2D.shader', 'utf8')).toBe(
         'text/plain;charset=utf-8'
       )
-      expect(resolveBundleUploadContentType('scenes/ruins/parallax_stage.tscn', 'utf8')).toBe(
+      expect(resolveSyncUploadContentType('scenes/ruins/parallax_stage.tscn', 'utf8')).toBe(
         'text/plain;charset=utf-8'
       )
-      expect(resolveBundleUploadContentType('ui/godot/panel.tres', 'utf8')).toBe(
+      expect(resolveSyncUploadContentType('ui/godot/panel.tres', 'utf8')).toBe(
         'text/plain;charset=utf-8'
       )
-      expect(resolveBundleUploadContentType('characters/hero/master.png', 'base64')).toBe(
+      expect(resolveSyncUploadContentType('characters/hero/master.png', 'base64')).toBe(
         'image/png'
+      )
+      expect(resolveSyncUploadContentType('characters/hero/walk_S.gif', 'base64')).toBe(
+        'image/gif'
       )
     })
   })

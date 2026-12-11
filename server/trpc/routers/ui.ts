@@ -1,14 +1,7 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
-import { StepNotReadyError } from '../../../shared/pipelines.js'
-import type {
-  SyncExportFilePayload,
-  SyncExportResult,
-  UiHudThemeBinding,
-} from '../../../shared/types.js'
+import type { SyncExportResult, UiHudThemeBinding } from '../../../shared/types.js'
 import {
   findDownstreamLineage,
   type AssetScopeContext,
@@ -16,12 +9,11 @@ import {
 } from '../../assets/registry.js'
 import {
   jobEngine,
-  JobLockConflictError,
   type JobEngine,
   type JobKindDefinition,
 } from '../../jobs/jobEngine.js'
 import { uiJobKinds, type UiJobKinds } from '../../jobs/kinds/uiJobs.js'
-import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
+import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import {
   estimateNineSliceMarginsFromPng,
   peelOpaqueOuterBackdropPng,
@@ -33,6 +25,12 @@ import type {
   UiAssetView,
   UiHudLayoutParams,
 } from '../../storage/uiStore.js'
+import {
+  consumeUploadedFile as consumeUploadedBuffer,
+  mapRouterError as mapUiError,
+  resolveSyncExportFiles,
+  syncExportFileSchema,
+} from '../routerHelpers.js'
 import { gameProcedure, router } from '../trpc.js'
 
 const uiIdSchema = z.string().trim().min(1, '缺少 UI 资产 ID。').max(64)
@@ -91,86 +89,6 @@ const modelSettingsOverrideSchema = z
     batchImageSize: imageSizeSchema.optional(),
   })
   .optional()
-
-const syncExportFileSchema = z.object({
-  relativePath: z.string().trim().min(1).max(256),
-  encoding: z.enum(['base64', 'utf8']),
-  content: z.string(),
-})
-
-function mapUiError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
-  }
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在') || message.includes('未找到') || message.includes('缺失')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('非法') ||
-    message.includes('越界') ||
-    message.includes('不能为空') ||
-    message.includes('不能删除') ||
-    message.includes('不支持') ||
-    message.includes('未开放') ||
-    message.includes('请先') ||
-    message.includes('缺少') ||
-    message.includes('至少') ||
-    message.includes('请输入') ||
-    message.includes('安全拦截')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
-}
-
-function consumeUploadedBuffer(
-  scope: JobScope,
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): { buffer: Buffer; ext: string; isSvg: boolean } {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `上传文件 "${uploadId}" 不存在或已过期，请重新上传。`,
-    })
-  }
-  const buffer = fs.readFileSync(filePath)
-  const ext = path.extname(filePath).toLowerCase() || '.png'
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  const headText = buffer.subarray(0, 512).toString('utf8').trimStart()
-  const isSvg = ext === '.svg' || headText.startsWith('<svg') || headText.includes('<svg')
-  return { buffer, ext, isSvg }
-}
 
 function formatLineageProtectionError(downstream: DownstreamLineageMatch[]): string {
   const names = downstream
@@ -318,8 +236,8 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
               svgText = peelSvgEmbeddedBackdropPngs(uploaded.buffer.toString('utf8'))
             } else {
               pngBuffer = uploaded.buffer
-              filename = `image${uploaded.ext}`
-              if (uploaded.ext === '.png') {
+              filename = `image${uploaded.extension}`
+              if (uploaded.extension === '.png') {
                 suggestedSliceMargins = estimateNineSliceMarginsFromPng(pngBuffer, input.category)
               }
             }
@@ -472,7 +390,7 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
           if (input.target === 'reference') {
             const savedRef = ctx.stores.ui.saveReferenceVersion(existing.id, {
               buffer: uploaded.buffer,
-              filename: `reference${uploaded.ext}`,
+              filename: `reference${uploaded.extension}`,
               label: input.label || '上传 UI 参考图',
             })
             return { asset: savedRef.view, versionId: savedRef.version.id }
@@ -489,20 +407,20 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
           }
 
           let finalBuf = uploaded.buffer
-          if (input.peelBackdrop && uploaded.ext === '.png') {
+          if (input.peelBackdrop && uploaded.extension === '.png') {
             finalBuf = Buffer.from(
               peelOpaqueOuterBackdropPng(uploaded.buffer.toString('base64')),
               'base64'
             )
           }
           const suggestedSliceMargins =
-            uploaded.ext === '.png'
+            uploaded.extension === '.png'
               ? estimateNineSliceMarginsFromPng(finalBuf, existing.category)
               : undefined
 
           const saved = ctx.stores.ui.saveBaseVersion(existing.id, {
             pngBuffer: finalBuf,
-            filename: `image${uploaded.ext}`,
+            filename: `image${uploaded.extension}`,
             outputMode: 'png_rgba',
             suggestedSliceMargins,
             applySuggestedMargins: input.applySuggestedMargins ?? false,
@@ -598,11 +516,13 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
       )
       .mutation(({ ctx, input }): SyncExportResult => {
         try {
+          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+          const resolvedFiles = resolveSyncExportFiles(scope, input.files, uploadOptions)
           return ctx.stores.ui.syncExport(input.id ?? null, {
             targetDir: input.targetDir,
             createSubfolder: input.createSubfolder,
             subfolderSlug: input.subfolderSlug,
-            files: input.files as SyncExportFilePayload[],
+            files: resolvedFiles,
             assetIds: input.assetIds,
           })
         } catch (err) {

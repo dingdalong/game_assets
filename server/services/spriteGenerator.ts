@@ -8,7 +8,7 @@ import {
   type ChromaKeyColor,
   type Direction8,
   type GeminiImageSize,
-  type MasterConceptResult,
+  type MasterResult,
   type ModelSettings,
   type SourceRenderMode,
   type StylePack,
@@ -27,27 +27,26 @@ import {
   getStylePromptText,
 } from './promptBlocks.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractImageFromInteraction,
   isGeminiCircuitOpenError,
   isGeminiQuotaOrCapacityError,
   parseDataUrl,
-  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
 import {
   compactReferencePngBase64,
   measureLowerHalfDiffRatio,
+  renderAnchorGuideBase64,
   renderSingleWalkPoseGuideBase64,
-  renderTurnaroundGuideBase64,
   renderWalkGaitGuideBase64,
   stitchHorizontalPngsToDataUrl,
 } from './templateRenderer.js'
 import {
   inferHandPropsFromBible,
+  renderAnchorMannequinProxyBase64,
   renderMocapStripGuidePng,
-  renderTurnaroundMannequinProxyBase64,
 } from './mannequinRasterizer.js'
 import { getMotionEntry } from './motionLibrary.js'
 import { sliceAlphaConnectedComponentsPng } from './sceneLayerMetrics.js'
@@ -115,13 +114,12 @@ export interface StylePackGenerationContext {
   anchorDataUrl?: string | null
 }
 
-export async function generateMasterConcept(
+export async function generateMaster(
   config: CharacterConfig,
   bible: CharacterBible,
   settings: ModelSettings,
   styleContext?: StylePackGenerationContext | null
-): Promise<MasterConceptResult> {
-  const ai = createGeminiClient()
+): Promise<MasterResult> {
   const chromaHex = bible.recommendedChromaHex
   const activeStylePack = styleContext?.pack || null
   const styleDesc = getStylePromptText(config.style)
@@ -132,7 +130,7 @@ export async function generateMasterConcept(
   const mediumNoun = getMediumNoun(renderMode)
 
   const handProps = inferHandPropsFromBible(bible)
-  const front3dPoseBase64 = renderTurnaroundMannequinProxyBase64({
+  const front3dPoseBase64 = renderAnchorMannequinProxyBase64({
     direction: 'S',
     perspective: effectivePerspective,
     size: 384,
@@ -203,15 +201,14 @@ ${buildMasterEntryRulesPromptBlock()}
     text: imageRoleNotes.length > 0 ? `${imageRoleNotes.join('\n')}\n\n${prompt}` : prompt,
   })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(input),
       generation_config: { thinking_level: getNb3ThinkingLevel('character_master') },
       response_format: transparentImageResponseFormat(settings.imageSize, '1:1'),
     },
-    { label: 'character:master', callLabel: 'master-image' }
+    { label: 'character:master', callLabel: 'master-image', background: true }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -239,7 +236,6 @@ export async function editMasterConcept(params: {
   markupDataUrl?: string | null
   skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const {
     previousInteractionId,
     currentMasterDataUrl,
@@ -294,8 +290,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
   let interaction: unknown
   if (previousInteractionId && !hasMask && !hasMarkup) {
     try {
-      interaction = await runBackgroundInteraction(
-        ai as never,
+      interaction = await callGemini(
         {
           model: IMAGE_MODEL,
           previous_interaction_id: previousInteractionId,
@@ -303,7 +298,7 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
           generation_config: { thinking_level: editThinking },
           response_format: format,
         },
-        { label: 'character:edit-master', callLabel: 'edit-master' }
+        { label: 'character:edit-master', callLabel: 'edit-master', background: true }
       )
     } catch (err) {
       // Never duplicate API calls on 429/quota, open circuit, or cancellation;
@@ -321,27 +316,29 @@ Keep the exact same pose (facing straight forward South), camera perspective, ar
       if (!canFallbackStateless) {
         throw err
       }
-      interaction = await runBackgroundInteraction(
-        ai as never,
+      interaction = await callGemini(
         {
           model: IMAGE_MODEL,
           input: await buildImageInput(),
           generation_config: { thinking_level: editThinking },
           response_format: format,
         },
-        { label: 'character:edit-master-fallback', callLabel: 'edit-master-fallback' }
+        {
+          label: 'character:edit-master-fallback',
+          callLabel: 'edit-master-fallback',
+          background: true,
+        }
       )
     }
   } else {
-    interaction = await runBackgroundInteraction(
-      ai as never,
+    interaction = await callGemini(
       {
         model: IMAGE_MODEL,
         input: await buildImageInput(),
         generation_config: { thinking_level: editThinking },
         response_format: format,
       },
-      { label: 'character:edit-master', callLabel: 'edit-master' }
+      { label: 'character:edit-master', callLabel: 'edit-master', background: true }
     )
   }
 
@@ -443,7 +440,6 @@ export async function generateCharacterExpressionVariant(params: {
   untouchedMeanDiff: number
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const raw = parseDataUrl(params.masterDataUrl)
   const origBuf = Buffer.from(raw.data, 'base64')
   const { maskPngBuffer, cutY } = buildUpperHeadLockMaskPng(origBuf, params.headRatio ?? 0.44)
@@ -460,8 +456,7 @@ export async function generateCharacterExpressionVariant(params: {
   })
 
   const imageSize = params.settings.imageSize || '1K'
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -473,7 +468,11 @@ export async function generateCharacterExpressionVariant(params: {
       generation_config: { thinking_level: getNb3ThinkingLevel('expression_variant') },
       response_format: transparentImageResponseFormat(imageSize, '1:1'),
     },
-    { label: `character:expression:${params.expressionLabel}`, callLabel: 'variant-expression' }
+    {
+      label: `character:expression:${params.expressionLabel}`,
+      callLabel: 'variant-expression',
+      background: true,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -524,7 +523,6 @@ export async function generateCharacterPaletteSwap(params: {
   imageDataUrl: string
   estimatedCostUsd: number
 }> {
-  const ai = createGeminiClient()
   const raw = parseDataUrl(params.masterDataUrl)
   const compactMaster =
     raw.data.length > 4_000_000
@@ -537,8 +535,7 @@ export async function generateCharacterPaletteSwap(params: {
   })
 
   const imageSize = params.settings.imageSize || '1K'
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -549,7 +546,11 @@ export async function generateCharacterPaletteSwap(params: {
       generation_config: { thinking_level: getNb3ThinkingLevel('palette_swap') },
       response_format: transparentImageResponseFormat(imageSize, '1:1'),
     },
-    { label: `character:palette-swap:${params.paletteLabel}`, callLabel: 'variant-palette-swap' }
+    {
+      label: `character:palette-swap:${params.paletteLabel}`,
+      callLabel: 'variant-palette-swap',
+      background: true,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -647,7 +648,7 @@ export function buildBackAndMultiViewGuidance(
  * single pauldrons, hair sweeps/ponytails, scars, prosthetics, asymmetrical capes).
  * Maps the character's OWN anatomical right/left sides (verified on front-view Image 1) to exact
  * 2D screen side AND camera depth layer at any of the 8 compass angles, matching the AMBER (right)
- * vs DARK SLATE (left) color-coded mannequin in `renderTurnaroundGuideBase64`.
+ * vs DARK SLATE (left) color-coded mannequin in `renderAnchorGuideBase64`.
  */
 export function buildAnatomicalSideProjectionRule(
   direction: Direction8,
@@ -722,7 +723,6 @@ export async function generateSingleDirectionAnchor(params: {
   settings: ModelSettings
   stylePack?: StylePack | null
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const { masterDataUrl, backAnchorDataUrl, direction, config, bible, settings, stylePack } = params
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
@@ -736,14 +736,14 @@ export async function generateSingleDirectionAnchor(params: {
       : null
 
   const handProps = inferHandPropsFromBible(bible)
-  const proxy3dBase64 = renderTurnaroundMannequinProxyBase64({
+  const proxy3dBase64 = renderAnchorMannequinProxyBase64({
     direction,
     perspective: config.perspective,
     size: 384,
     rightProp: handProps.rightProp,
     leftProp: handProps.leftProp,
   })
-  const dirGuideBase64 = proxy3dBase64 || renderTurnaroundGuideBase64([direction])
+  const dirGuideBase64 = proxy3dBase64 || renderAnchorGuideBase64([direction])
   const used3dProxy = Boolean(proxy3dBase64)
   const renderMode: SourceRenderMode = config.sourceRenderMode || 'native_pixel'
   const singleNoun = getMediumNoun(renderMode)
@@ -794,15 +794,14 @@ CRITICAL CONSISTENCY:
   inputParts.push({ type: 'text', text: prompt })
 
   const anchorSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
       generation_config: { thinking_level: getNb3ThinkingLevel('turnaround_anchor') },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
-    { label: `character:anchor:${direction}`, callLabel: 'anchor-image' }
+    { label: `character:anchor:${direction}`, callLabel: 'anchor-image', background: true }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -836,7 +835,6 @@ export async function editSingleDirectionAnchor(params: {
   markupDataUrl?: string | null
   skipLocalizedPatch?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const {
     currentAnchorDataUrl,
     masterDataUrl,
@@ -906,8 +904,7 @@ ANATOMICAL CONSISTENCY:
 
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
@@ -916,7 +913,7 @@ ANATOMICAL CONSISTENCY:
       },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
-    { label: `character:anchor-edit:${direction}`, callLabel: 'edit-anchor' }
+    { label: `character:anchor-edit:${direction}`, callLabel: 'edit-anchor', background: true }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -970,7 +967,6 @@ async function generateContrastiveActionKeyframe(params: {
   settings: ModelSettings
   extraEmphasis?: boolean
 }): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const {
     anchorDataUrl,
     stepADataUrl,
@@ -1106,8 +1102,7 @@ STRICT RULES:
 
   inputParts.push({ type: 'text', text: prompt })
 
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
@@ -1118,6 +1113,7 @@ STRICT RULES:
       label: `character:action-kf:${direction}:${phase}`,
       callLabel:
         phase === 'step_a' ? 'kf-step-a' : extraEmphasis ? 'kf-step-b-retry' : 'kf-step-b',
+      background: true,
     }
   )
 
@@ -1223,9 +1219,7 @@ SPRITE SHEET LAYOUT RULES:
 FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
 - Verify that 100% of the 3D guide mannequin has been replaced by the finished character from Image 2: ZERO green/purple/blue/red guide limbs, ZERO grey clay body parts, ZERO studio backdrop rectangles, and ZERO frame numbers remain anywhere in the final transparent RGBA PNG!`
 
-  const ai = createGeminiClient()
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -1237,7 +1231,11 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
       generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(stripImageSize, aspectRatio),
     },
-    { label: `character:nb3-mocap:${actionType}:${direction}`, callLabel: 'nb3-mocap-strip' }
+    {
+      label: `character:nb3-mocap:${actionType}:${direction}`,
+      callLabel: 'nb3-mocap-strip',
+      background: true,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -1457,7 +1455,6 @@ export async function generateActionStrip(params: {
   }
 
   // 6-frame walk cycle: single 3:2 grid
-  const ai = createGeminiClient()
   const rawMaster = parseDataUrl(masterDataUrl)
   const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const rawAnchor = parseDataUrl(anchorDataUrl)
@@ -1498,8 +1495,7 @@ STRICT SPRITE SHEET RULES:
 6. ZERO grid lines, ZERO borders, ZERO text/numbers, ZERO floor shadows.`
 
   const stripSize: GeminiImageSize = settings.batchImageSize ?? settings.imageSize
-  const interaction = await runBackgroundInteraction(
-    ai as never,
+  const interaction = await callGemini(
     {
       model: IMAGE_MODEL,
       input: toUserInput([
@@ -1511,7 +1507,7 @@ STRICT SPRITE SHEET RULES:
       generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
       response_format: transparentImageResponseFormat(stripSize, aspectRatio),
     },
-    { label: `character:action-strip:${direction}`, callLabel: 'action-strip-6f' }
+    { label: `character:action-strip:${direction}`, callLabel: 'action-strip-6f', background: true }
   )
 
   const img = extractImageFromInteraction(interaction)

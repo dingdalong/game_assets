@@ -34,6 +34,7 @@ import {
   type FullGameBundleSelection,
 } from '@/lib/bundleExport'
 import { getColorGradePresetConfig } from '@/lib/colorGrading'
+import { formatErrorMessage } from '@/lib/format'
 import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs } from '@/shell/InspectorTabs'
@@ -53,7 +54,6 @@ import {
   buildBundleAssetDeepLink,
   computeBundleProgress,
   evaluateUpscaleTargetState,
-  formatBundleError,
   formatResolutionTier,
   mapManifestEntryToBundleAssetItem,
   slugifyBundleName,
@@ -302,24 +302,73 @@ export function BundleWorkshop() {
   const paperDollDirtyRef = useRef(false)
   const latestPaperDollRef = useRef<PaperDollRigConfig | null>(null)
   const latestGameIdRef = useRef<string | null>(gameId)
+  const prevPaperDollGameIdRef = useRef<string | null>(gameId)
   latestGameIdRef.current = gameId
 
   useEffect(() => {
-    setPaperDollRigDraft(manifestQuery.data?.paperDollRig ?? null)
+    const prevGameId = prevPaperDollGameIdRef.current
+    if (
+      prevGameId &&
+      prevGameId !== gameId &&
+      paperDollDirtyRef.current &&
+      latestPaperDollRef.current
+    ) {
+      if (paperDollTimerRef.current !== null) {
+        window.clearTimeout(paperDollTimerRef.current)
+        paperDollTimerRef.current = null
+      }
+      const outgoingRig = latestPaperDollRef.current
+      paperDollDirtyRef.current = false
+      void trpcClient.bundle.updatePaperDollRig
+        .mutate({ gameId: prevGameId, paperDollRig: outgoingRig })
+        .catch(() => {})
+    }
+    prevPaperDollGameIdRef.current = gameId
+    const nextRig = manifestQuery.data?.paperDollRig ?? null
+    setPaperDollRigDraft(nextRig)
+    latestPaperDollRef.current = nextRig
     paperDollDirtyRef.current = false
+    // Only reset on gameId switch; manifest updates are synced below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId])
 
   useEffect(() => {
     if (paperDollDirtyRef.current) return
     if (manifestQuery.data?.paperDollRig) {
       setPaperDollRigDraft(manifestQuery.data.paperDollRig)
+      latestPaperDollRef.current = manifestQuery.data.paperDollRig
     }
   }, [manifestQuery.data?.paperDollRig])
 
   useEffect(() => {
-    return () => {
+    const flushPaperDollOnPageHide = () => {
+      if (!paperDollDirtyRef.current || !latestPaperDollRef.current || !latestGameIdRef.current) {
+        return
+      }
       if (paperDollTimerRef.current !== null) {
         window.clearTimeout(paperDollTimerRef.current)
+        paperDollTimerRef.current = null
+      }
+      const targetId = latestGameIdRef.current
+      const rig = latestPaperDollRef.current
+      paperDollDirtyRef.current = false
+      try {
+        void fetch('/api/trpc/bundle.updatePaperDollRig', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gameId: targetId, paperDollRig: rig }),
+          keepalive: true,
+        })
+      } catch {
+        // Best-effort flush during page unload
+      }
+    }
+    window.addEventListener('pagehide', flushPaperDollOnPageHide)
+    return () => {
+      window.removeEventListener('pagehide', flushPaperDollOnPageHide)
+      if (paperDollTimerRef.current !== null) {
+        window.clearTimeout(paperDollTimerRef.current)
+        paperDollTimerRef.current = null
       }
       if (paperDollDirtyRef.current && latestPaperDollRef.current && latestGameIdRef.current) {
         paperDollDirtyRef.current = false
@@ -529,7 +578,7 @@ export function BundleWorkshop() {
         await invalidateAfterMutation(item.workshop)
         toast.success('资产已重命名', { description: `${item.name} → ${trimmed}` })
       } catch (err) {
-        toast.error('重命名失败', { description: formatBundleError(err) })
+        toast.error('重命名失败', { description: formatErrorMessage(err) })
       } finally {
         setManagingKey(null)
       }
@@ -555,7 +604,7 @@ export function BundleWorkshop() {
           description: `当前生效：v${res.activeVersionNumber} · ${res.activeVersionLabel}（共 ${res.versionCount} 版）`,
         })
       } catch (err) {
-        toast.error('恢复上一版失败', { description: formatBundleError(err) })
+        toast.error('恢复上一版失败', { description: formatErrorMessage(err) })
       } finally {
         setManagingKey(null)
       }
@@ -602,7 +651,7 @@ export function BundleWorkshop() {
         await invalidateAfterMutation(item.workshop)
         toast.success('资产已删除', { description: res.message })
       } catch (err) {
-        toast.error('删除资产失败', { description: formatBundleError(err) })
+        toast.error('删除资产失败', { description: formatErrorMessage(err) })
       } finally {
         setManagingKey(null)
       }
@@ -618,7 +667,7 @@ export function BundleWorkshop() {
       await invalidateAfterMutation('character')
       toast.success('空壳角色草稿已清理', { description: res.message })
     } catch (err) {
-      toast.error('清理空壳草稿失败', { description: formatBundleError(err) })
+      toast.error('清理空壳草稿失败', { description: formatErrorMessage(err) })
     } finally {
       setCleaningOrphans(false)
     }
@@ -649,7 +698,7 @@ export function BundleWorkshop() {
           description: `目标档位：${targetResolution}，可在底部任务托盘查看进度或取消`,
         })
       } catch (err) {
-        toast.error(`启动「${item.name}」超分失败`, { description: formatBundleError(err) })
+        toast.error(`启动「${item.name}」超分失败`, { description: formatErrorMessage(err) })
       }
     },
     [gameId, demoMode]
@@ -664,7 +713,7 @@ export function BundleWorkshop() {
         description: '服务端正在拼合全品类样本并评估画风统一性…',
       })
     } catch (err) {
-      toast.error('启动跨资产体检失败', { description: formatBundleError(err) })
+      toast.error('启动跨资产体检失败', { description: formatErrorMessage(err) })
     } finally {
       setStartingAudit(false)
     }
@@ -753,7 +802,7 @@ export function BundleWorkshop() {
         description: `共打包 ${files.length} 个文件`,
       })
     } catch (err) {
-      toast.error('打包整包 ZIP 失败', { description: formatBundleError(err) })
+      toast.error('打包整包 ZIP 失败', { description: formatErrorMessage(err) })
     } finally {
       setExportBusy(false)
       setExportProgress('')
@@ -784,7 +833,7 @@ export function BundleWorkshop() {
         })
         return result
       } catch (err) {
-        toast.error('同步整包到本地目录失败', { description: formatBundleError(err) })
+        toast.error('同步整包到本地目录失败', { description: formatErrorMessage(err) })
         throw err
       } finally {
         setExportBusy(false)

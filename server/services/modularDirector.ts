@@ -20,15 +20,12 @@ import {
   getModularBodyTypeMeta,
   getModularPartSlotMeta,
   stylePackToLegacyCharacterStyle,
-  type CharacterBible,
   type CharacterConfig,
-  type ChromaKeyColor,
   type GeminiImageSize,
   type ModelSettings,
   type ModularBaseBody,
   type ModularBodyType,
   type ModularComposeMode,
-  type ModularComposeResult,
   type ModularEquipmentPart,
   type ModularFusionAudit,
   type ModularPartSlot,
@@ -43,13 +40,7 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
-import { isAbortError } from '../jobs/jobContext.js'
-import {
-  buildCharacterBible,
-  pickSafestChromaKeyFromPng,
-  safeParseJsonObject,
-  syncBibleFromMasterImage,
-} from './characterDirector.js'
+import { safeParseJsonObject } from './characterDirector.js'
 import {
   callGemini,
   extractImageFromInteraction,
@@ -59,7 +50,7 @@ import {
   toUserInput,
 } from './geminiClient.js'
 import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
-import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
+import { renderAnchorMannequinProxyBase64 } from './mannequinRasterizer.js'
 import {
   buildMasterEntryRulesPromptBlock,
   buildStyleGrammarPromptBlock,
@@ -214,7 +205,7 @@ CLEAN RECONSTRUCTION RULES:
 
 /**
  * Pure prompt builder for Secondary AI Fusion Composition (`素体 + 装备件 → 无缝穿戴定妆` or `局部换件`).
- * Shares upstream master readiness rules (`buildMasterEntryRulesPromptBlock`) with `generateMasterConcept`.
+ * Shares upstream master readiness rules (`buildMasterEntryRulesPromptBlock`) with `generateMaster`.
  */
 export function buildModularComposePrompt(params: {
   mode: ModularComposeMode
@@ -337,7 +328,7 @@ export async function generateBaseBody(params: {
     )
   }
 
-  const proxyB64 = renderTurnaroundMannequinProxyBase64({
+  const proxyB64 = renderAnchorMannequinProxyBase64({
     direction: 'S',
     perspective,
     size: 384,
@@ -937,96 +928,5 @@ export async function composeModularImage(
     baseImageUrlForPrompt,
     effectiveMode,
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
-  }
-}
-
-export interface ComposeCharacterMasterHooks {
-  buildCharacterBible?: typeof buildCharacterBible
-  syncBibleFromMasterImage?: typeof syncBibleFromMasterImage
-  pickSafestChromaKeyFromPng?: typeof pickSafestChromaKeyFromPng
-  auditModularComposition?: typeof auditModularComposition
-}
-
-/**
- * Secondary AI Fusion Composition:
- * Composes a Base Body + 1..4 Modular Equipment Parts into a seamless transparent master portrait,
- * reuses Character Master core functions (`buildCharacterBible` + `syncBibleFromMasterImage` +
- * `pickSafestChromaKeyFromPng`) to lock a ground-truth CharacterBible & chroma key ready for
- * Character Workshop Step 2 (8-dir anchors) & Step 3 (actions), and runs non-fatal fusion QA.
- */
-export async function composeModularCharacter(
-  params: ComposeModularImageParams & {
-    hooks?: ComposeCharacterMasterHooks
-  }
-): Promise<ModularComposeResult> {
-  const buildBibleFn = params.hooks?.buildCharacterBible ?? buildCharacterBible
-  const syncBibleFn = params.hooks?.syncBibleFromMasterImage ?? syncBibleFromMasterImage
-  const pickChromaFn = params.hooks?.pickSafestChromaKeyFromPng ?? pickSafestChromaKeyFromPng
-  const auditFn = params.hooks?.auditModularComposition ?? auditModularComposition
-
-  const rendered = await composeModularImage(params)
-  let totalCost = rendered.estimatedCostUsd
-
-  let bible: CharacterBible = await buildBibleFn(
-    rendered.syntheticConfig,
-    params.settings,
-    null,
-    params.stylePack
-  )
-  totalCost += estimateTextCostUsd()
-
-  try {
-    bible = await syncBibleFn(bible, rendered.imageDataUrl, params.settings)
-    totalCost += estimateTextCostUsd()
-  } catch (err) {
-    if (isAbortError(err) || params.signal?.aborted) throw err
-    try {
-      const pngBuf = Buffer.from(parseDataUrl(rendered.imageDataUrl).data, 'base64')
-      const picked = pickChromaFn(pngBuf, bible.recommendedChromaHex).chromaHex
-      bible = { ...bible, recommendedChromaHex: picked }
-    } catch {
-      // Keep initial bible chroma
-    }
-  }
-
-  let chromaHex: ChromaKeyColor = bible.recommendedChromaHex || '#00FF00'
-  if (!bible.recommendedChromaHex) {
-    try {
-      const pngBuf = Buffer.from(parseDataUrl(rendered.imageDataUrl).data, 'base64')
-      chromaHex = pickChromaFn(pngBuf, '#00FF00').chromaHex
-    } catch {
-      chromaHex = '#00FF00'
-    }
-  }
-
-  let audit: ModularFusionAudit | null = null
-  try {
-    const qa = await auditFn({
-      baseImageDataUrl: rendered.baseImageUrlForPrompt,
-      composedImageDataUrl: rendered.imageDataUrl,
-      parts: rendered.indexedParts.map((p) => ({
-        slot: p.slot,
-        name: p.name,
-        imageDataUrl: p.dataUrl,
-      })),
-      mode: rendered.effectiveMode,
-      settings: params.settings,
-      signal: params.signal,
-    })
-    audit = qa.audit
-    totalCost += qa.costUsd
-  } catch (err) {
-    if (isAbortError(err) || params.signal?.aborted) throw err
-    // Non-fatal QA skip
-  }
-
-  return {
-    imageDataUrl: rendered.imageDataUrl,
-    interactionId: rendered.interactionId,
-    bible,
-    chromaHex,
-    recipe: rendered.recipe,
-    audit,
-    estimatedCostUsd: Number(totalCost.toFixed(4)),
   }
 }

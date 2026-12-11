@@ -1,5 +1,6 @@
 import PQueue from 'p-queue'
 import type { GeminiLane, GeminiLaneStats } from '../../shared/jobs.js'
+import { redactSensitiveText } from '../config.js'
 import {
   bindJobContext,
   createAbortError,
@@ -188,11 +189,12 @@ export class GeminiScheduler {
     if (until > state.circuitOpenUntilMs) {
       state.circuitOpenUntilMs = until
     }
-    if (reason) {
-      state.circuitReason = reason
+    const safeReason = reason ? redactSensitiveText(reason) : undefined
+    if (safeReason) {
+      state.circuitReason = safeReason
     }
     console.warn(
-      `[GeminiScheduler] 通道 ${lane} 触发熔断 ${Math.round(openMs / 1000)}s${reason ? ` — ${reason}` : ''}`
+      `[GeminiScheduler] 通道 ${lane} 触发熔断 ${Math.round(openMs / 1000)}s${safeReason ? ` — ${safeReason}` : ''}`
     )
   }
 

@@ -9,7 +9,7 @@ import {
   renderSceneDiffHeatmapSheetPng,
 } from '../sceneLayerMetrics.js'
 import {
-  auditMasterConceptEntry,
+  auditMasterEntry,
   buildMasterEntryAuditChecklist,
   buildMasterEntryRulesPromptBlock,
   inspectMasterEntryPixels,
@@ -401,7 +401,7 @@ describe('Step 1: 5x diff heatmap, optical anchoring & master entry gate', () =>
     expect(cleanStats.touchesCanvasEdge).toBe(false)
     expect(cleanStats.semiHaloRatio).toBe(0)
 
-    const cleanAudit = await auditMasterConceptEntry({
+    const cleanAudit = await auditMasterEntry({
       masterImageDataUrl: `data:image/png;base64,${cleanPng.toString('base64')}`,
       skipVisionAudit: true,
     })
@@ -417,7 +417,7 @@ describe('Step 1: 5x diff heatmap, optical anchoring & master entry gate', () =>
       y1: 64,
       rgba: [180, 120, 90, 255],
     })
-    const clippedAudit = await auditMasterConceptEntry({
+    const clippedAudit = await auditMasterEntry({
       masterImageDataUrl: `data:image/png;base64,${clippedPng.toString('base64')}`,
       skipVisionAudit: true,
     })

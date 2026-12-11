@@ -28,7 +28,7 @@ import {
   processSpriteBatch,
   type PixelBuffer,
 } from '@shared/pixelCore'
-import { buildProcessed8DirWalk } from '@/lib/pixelEngine'
+import { buildProcessed8DirAction } from '@/lib/pixelEngine'
 import {
   resolveAnimatedDirections,
   type PlayableActionPool,
@@ -119,7 +119,7 @@ function padAnchorFootAligned(candidate: PixelBuffer, targetSize: number): Pixel
  * Strictly upholds performance lessons:
  * - L-020: Uses `resolveImmediateProcessConfig` so discrete switches (targetSize, outputMode,
  *   checkboxes, character switches) take effect on frame 1 while continuous sliders stay smooth.
- * - L-026: Relies on `buildProcessed8DirWalk`'s 4-slot exact-input deduplication cache (StrictMode safe).
+ * - L-026: Relies on `buildProcessed8DirAction`'s 4-slot exact-input deduplication cache (StrictMode safe).
  * - L-027: Passes `skipMasterSheet: true` so giant 8xN export sheets are ONLY composed on export click.
  */
 export function useProcessedCharacter(
@@ -399,9 +399,16 @@ export function useProcessedCharacter(
           return first.length
         }
       }
+      const bakedMap = bakedActions[action]
+      if (bakedMap) {
+        const firstBaked = Object.values(bakedMap).find((entry) => entry && entry.frames.length > 0)
+        if (firstBaked && firstBaked.frames.length !== config.walkFrameCount) {
+          return firstBaked.frames.length
+        }
+      }
       return config.walkFrameCount
     },
-    [rawActionFrames, config.walkFrameCount]
+    [rawActionFrames, bakedActions, config.walkFrameCount]
   )
 
   const computeActionDirBakedHash = useCallback(
@@ -506,7 +513,7 @@ export function useProcessedCharacter(
         return buildStaticActionFallback(paletteFallback, fc, actProcessConfig.targetSize)
       }
 
-      const computed = buildProcessed8DirWalk({
+      const computed = buildProcessed8DirAction({
         rawFramesByDir: actRawMap,
         directionMode: config.directionMode,
         frameCount: fc,

@@ -15,7 +15,7 @@ import { getModelSettings } from '../server/config.js'
 import { buildCharacterBible, syncBibleFromBackImage } from '../server/services/characterDirector.js'
 import {
   generateActionStrip,
-  generateMasterConcept,
+  generateMaster,
   generateSingleDirectionAnchor,
   planAnchorWaves,
 } from '../server/services/spriteGenerator.js'
@@ -89,7 +89,6 @@ interface DemoManifest {
   masterInteractionId: string
   files: {
     master: string
-    turnaround: string
     anchors: Partial<Record<Direction8, string>>
     walkStrips: Partial<
       Record<Direction8, { file: string; cols: number; rows: number; frameCount: number }>
@@ -166,7 +165,7 @@ async function main() {
     console.log(`[${spec.id}] Bible ready: "${bible.name}", chroma=${bible.recommendedChromaHex}, palette=${bible.colorPalette.length} colors`)
 
     console.log(`[${spec.id}] Step 1B: Generating South Master via ${settings.imageModel} (${settings.imageSize})...`)
-    const master = await generateMasterConcept(spec.config, bible, settings)
+    const master = await generateMaster(spec.config, bible, settings)
     saveDataUrlPng(master.imageDataUrl, path.join(outDir, 'master.png'))
     saveDataUrlPng(master.imageDataUrl, path.join(outDir, 'anchor_S.png'))
     totalCost += master.estimatedCostUsd
@@ -185,18 +184,17 @@ async function main() {
       masterInteractionId: master.interactionId,
       files: {
         master: 'master.png',
-        turnaround: 'turnaround.png',
         anchors: { S: 'anchor_S.png' },
         walkStrips: {},
       },
       totalEstimatedCostUsd: Number(totalCost.toFixed(4)),
     }
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8')
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
     console.log(`[${spec.id}] Saved master.png ($${master.estimatedCostUsd.toFixed(4)})`)
   }
 
   // --- STEP 2: Multi-direction Anchors (Wave 1: N -> Wave 2: rest) ---
-  if (step === 'anchors' || step === 'turnaround' || step === 'all') {
+  if (step === 'anchors' || step === 'all') {
     if (!manifest) throw new Error('Manifest missing; run master first.')
     const masterDataUrl = readPngAsDataUrl(path.join(outDir, manifest.files.master))
     const plan = planAnchorWaves({ directionMode: manifest.config.directionMode })
@@ -271,13 +269,13 @@ async function main() {
     manifest.files.anchors[onlyDir] = fname
     totalCost += res.estimatedCostUsd
     manifest.totalEstimatedCostUsd = Number(totalCost.toFixed(4))
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8')
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf-8')
     console.log(`[${spec.id}] Saved clean ${fname} ($${res.estimatedCostUsd.toFixed(4)})`)
   }
 
   // --- STEP 3: Per-direction Walk Strips ---
   if (step === 'walks' || step === 'all') {
-    if (!manifest) throw new Error('Manifest missing; run master & turnaround first.')
+    if (!manifest) throw new Error('Manifest missing; run master & anchors first.')
     // Build target config with updated frame-count from spec; only commit to manifest once generation succeeds
     const walkConfig: CharacterConfig = {
       ...manifest.config,

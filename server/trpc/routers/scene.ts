@@ -2,14 +2,12 @@ import fs from 'node:fs'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { JobRecord, JobScope } from '../../../shared/jobs.js'
-import { StepNotReadyError } from '../../../shared/pipelines.js'
 import type {
   RelightMoodId,
   SceneAspectRatio,
   SceneAutoTileMode,
   SceneLayerRole,
   SceneReadabilityAudit,
-  SyncExportFilePayload,
   SyncExportResult,
 } from '../../../shared/types.js'
 import {
@@ -20,7 +18,6 @@ import {
 import { getModelSettings } from '../../config.js'
 import {
   jobEngine,
-  JobLockConflictError,
   type JobEngine,
   type JobKindDefinition,
 } from '../../jobs/jobEngine.js'
@@ -47,6 +44,12 @@ import {
   type SceneSummary,
   type SceneView,
 } from '../../storage/sceneStore.js'
+import {
+  consumeUploadedBuffer,
+  mapRouterError as mapSceneError,
+  resolveSyncExportFiles,
+  syncExportFileSchema,
+} from '../routerHelpers.js'
 import { gameProcedure, router, type GameTrpcContext } from '../trpc.js'
 
 const sceneIdSchema = z.string().trim().min(1, '缺少场景 ID。').max(64)
@@ -102,82 +105,6 @@ const sceneLayerUpdateSchema = z.object({
   inpaintHint: z.string().max(300).optional(),
   semanticColorHex: z.string().max(16).optional(),
 })
-
-const syncExportFileSchema = z.object({
-  relativePath: z.string().trim().min(1).max(256),
-  encoding: z.enum(['base64', 'utf8']),
-  content: z.string(),
-})
-
-function mapSceneError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof StepNotReadyError) {
-    throw new TRPCError({
-      code: 'PRECONDITION_FAILED',
-      message: err.message,
-      cause: err,
-    })
-  }
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在') || message.includes('未找到') || message.includes('缺失')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('非法') ||
-    message.includes('越界') ||
-    message.includes('不能为空') ||
-    message.includes('不能删除') ||
-    message.includes('请先') ||
-    message.includes('缺少') ||
-    message.includes('至少') ||
-    message.includes('请输入') ||
-    message.includes('未开放') ||
-    message.includes('安全拦截')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
-}
-
-function consumeUploadedBuffer(
-  scope: JobScope,
-  uploadId: string,
-  uploadOptions?: UploadStorageOptions
-): Buffer {
-  const filePath = resolveUploadFilePath(scope, uploadId, uploadOptions)
-  if (!fs.existsSync(filePath)) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message: `上传文件 "${uploadId}" 不存在或已过期，请重新上传。`,
-    })
-  }
-  const buffer = fs.readFileSync(filePath)
-  try {
-    fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup race
-  }
-  return buffer
-}
 
 function formatLineageProtectionError(downstream: DownstreamLineageMatch[]): string {
   const names = downstream
@@ -920,11 +847,13 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
       )
       .mutation(({ ctx, input }): SyncExportResult => {
         try {
+          const scope: JobScope = { kind: 'game', gameId: ctx.gameId }
+          const resolvedFiles = resolveSyncExportFiles(scope, input.files, uploadOptions)
           return ctx.stores.scenes.syncExport(input.id, {
             targetDir: input.targetDir,
             createSubfolder: input.createSubfolder,
             subfolderSlug: input.subfolderSlug,
-            files: input.files as SyncExportFilePayload[],
+            files: resolvedFiles,
           })
         } catch (err) {
           mapSceneError(err)

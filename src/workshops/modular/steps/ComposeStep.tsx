@@ -443,7 +443,7 @@ export function ComposeStep({
               <div className="flex items-center gap-1.5">
                 <BookMarked className="size-4 text-violet-300" aria-hidden="true" />
                 <h3 className="text-xs font-semibold text-white">
-                  融合定妆留档画廊（{composites.length}）
+                  融合定妆画廊（{composites.length}）
                 </h3>
               </div>
               <span className="text-[10px] text-slate-400">
@@ -562,7 +562,7 @@ export function ComposeStep({
                             <button
                               type="button"
                               aria-label={`删除融合定妆 ${comp.name}`}
-                              title="删除留档"
+                              title="删除融合定妆"
                               onClick={() => setConfirmDeleteId(comp.id)}
                               className="cursor-pointer rounded p-0.5 text-slate-500 hover:text-rose-300"
                             >

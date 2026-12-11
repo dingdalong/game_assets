@@ -5,7 +5,10 @@ import { useTRPC } from '@/app/trpc'
 import type { PlayableCharacterRuntime } from '@/lib/characterRuntime'
 import { DEFAULT_CHARACTER_CONFIG, DEFAULT_CHARACTER_PROCESS_CONFIG } from '../constants'
 import { useProcessedCharacter } from './useProcessedCharacter'
-import { useCharacterVersionBuffers } from './useVersionFrames'
+import {
+  computeCharacterExpectedBakedHashes,
+  useCharacterVersionBuffers,
+} from './useVersionFrames'
 
 export interface UseCharacterRuntimeResult {
   runtime: PlayableCharacterRuntime
@@ -16,8 +19,8 @@ export interface UseCharacterRuntimeResult {
 }
 
 /**
- * Shared React Query hook compiling a character from the new Character Workshop storage into
- * a live `PlayableCharacterRuntime` for legacy / unmigrated Scene, Prop, UI, and Bundle workshops.
+ * Shared React Query hook compiling a character from the Character Workshop storage into
+ * a live `PlayableCharacterRuntime` shared across Scene, Prop, UI, and Bundle workshops.
  * Reuses `useCharacterVersionBuffers` + `useProcessedCharacter` so baked caches, short `gcTime`,
  * `WeakMap` canvas caching, and L-026/L-027 optimizations apply automatically.
  */
@@ -56,10 +59,30 @@ export function useCharacterRuntime(
     return extras
   }, [view])
 
+  const motionCatalog = motionsQuery.data ?? []
+  const calibrations = view?.calibrations ?? { anchors: {}, actions: {} }
+  const actionOffsets = view?.actionOffsets ?? {}
+
+  const expectedHashes = useMemo(
+    () =>
+      computeCharacterExpectedBakedHashes({
+        view,
+        config,
+        processConfig,
+        calibrations,
+        actionOffsets,
+        stylePack,
+        motionCatalog,
+      }),
+    [view, config, processConfig, calibrations, actionOffsets, stylePack, motionCatalog]
+  )
+
   const buffers = useCharacterVersionBuffers({
     view,
     activeAction: 'walk',
     extraEnabledActions,
+    expectedMasterBakedHash: expectedHashes.expectedMasterBakedHash,
+    getExpectedActionDirBakedHash: expectedHashes.getExpectedActionDirBakedHash,
   })
 
   const processed = useProcessedCharacter({
@@ -67,12 +90,12 @@ export function useCharacterRuntime(
     characterName: view?.name ?? '主角',
     config,
     processConfig,
-    calibrations: view?.calibrations ?? { anchors: {}, actions: {} },
-    actionOffsets: view?.actionOffsets ?? {},
+    calibrations,
+    actionOffsets,
     actionFps: view?.actionFps ?? { walk: 10, idle: 6, attack: 12 },
     activeAction: 'walk',
     stylePack,
-    motionCatalog: motionsQuery.data ?? [],
+    motionCatalog,
     rawMasterBuf: buffers.rawMasterBuf,
     rawAnchors: buffers.rawAnchors,
     rawActionFrames: buffers.rawActionFrames,
@@ -85,7 +108,8 @@ export function useCharacterRuntime(
     buffers.rawMasterBuf ||
       buffers.bakedMaster ||
       Object.keys(buffers.rawAnchors).length > 0 ||
-      Object.keys(buffers.rawActionFrames.walk ?? {}).length > 0
+      Object.keys(buffers.rawActionFrames.walk ?? {}).length > 0 ||
+      Object.keys(buffers.bakedActions.walk ?? {}).length > 0
   )
 
   return {

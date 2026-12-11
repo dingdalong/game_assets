@@ -7,13 +7,13 @@ import {
 } from '@shared/pipelines'
 import {
   estimateUpscaleUnitUsd,
-  type AssetKind,
   type AssetRef,
   type AssetUpscaleTargetSize,
   type BundleManifestEntry,
   type ColorGradeConfig,
   type CrossAssetStyleAudit,
 } from '@shared/types'
+import { formatUsd } from '@/lib/format'
 
 export type BundleWorkshopCategory = 'character' | 'modular' | 'scene' | 'prop' | 'ui'
 export type BundleWorkshopFilter = 'all' | BundleWorkshopCategory
@@ -139,8 +139,40 @@ export function buildBundleAssetKey(ref: Pick<AssetRef, 'kind' | 'id' | 'slot'>)
   return ref.slot ? `${ref.kind}:${ref.id}:${ref.slot}` : `${ref.kind}:${ref.id}`
 }
 
-export function buildBundleUpscaleLockPath(ref: Pick<AssetRef, 'kind' | 'id' | 'slot'>): string {
-  return ref.slot ? `${ref.kind}:${ref.id}/${ref.slot}` : `${ref.kind}:${ref.id}`
+export function buildBundleUpscaleLockPath(
+  ref: Pick<AssetRef, 'kind' | 'id' | 'slot'>,
+  subKind?: string
+): string {
+  const slot = ref.slot?.trim() || ''
+  if (ref.kind === 'modular') {
+    const prefix = subKind ? `modular:${subKind}:${ref.id}` : `modular:${ref.id}`
+    return slot ? `${prefix}/${slot}` : prefix
+  }
+  if (ref.kind === 'scene') {
+    if (slot.startsWith('object:')) {
+      return `scene:${ref.id}/objects/${slot.slice('object:'.length)}`
+    }
+    if (slot.startsWith('layer:')) {
+      return `scene:${ref.id}/layers/${slot.slice('layer:'.length)}`
+    }
+    return slot ? `scene:${ref.id}/${slot}` : `scene:${ref.id}`
+  }
+  if (ref.kind === 'prop') {
+    if (slot.startsWith('variant:')) {
+      return `prop:${ref.id}/variants/${slot.slice('variant:'.length)}`
+    }
+    return slot ? `prop:${ref.id}/${slot}` : `prop:${ref.id}`
+  }
+  if (ref.kind === 'character') {
+    if (slot.startsWith('anchor:')) {
+      return `character:${ref.id}/anchors/${slot.slice('anchor:'.length)}`
+    }
+    if (slot.startsWith('variant:')) {
+      return `character:${ref.id}/variants/${slot.slice('variant:'.length)}`
+    }
+    return slot ? `character:${ref.id}/${slot}` : `character:${ref.id}`
+  }
+  return slot ? `${ref.kind}:${ref.id}/${slot}` : `${ref.kind}:${ref.id}`
 }
 
 export function formatResolutionBadge(width: number, height: number): string {
@@ -195,6 +227,8 @@ export function evaluateUpscaleTargetState(
   const already4K = maxDim >= 3600
   const already8K = maxDim >= 6000
 
+  const formattedCost = formatUsd(estimatedCostUsd)
+
   if (target === '2K') {
     const disabled = busy || demoMode || !canUpscale || already2K
     return {
@@ -208,8 +242,8 @@ export function evaluateUpscaleTargetState(
           ? '当前分辨率已达到 2K 或以上'
           : !canUpscale
             ? '该资产当前槽位暂不支持超分'
-            : `Nano Banana 3 原生 2K 超分 (~$${estimatedCostUsd.toFixed(2)})`,
-      shortLabel: already2K ? '2K+' : `2K $${estimatedCostUsd.toFixed(2)}`,
+            : `Nano Banana 3 原生 2K 超分 (~${formattedCost})`,
+      shortLabel: already2K ? '2K+' : `2K ${formattedCost}`,
       estimatedCostUsd,
     }
   }
@@ -227,8 +261,8 @@ export function evaluateUpscaleTargetState(
           ? '当前分辨率已达到 4K 或以上'
           : !canUpscale
             ? '该资产当前槽位暂不支持超分'
-            : `Nano Banana 3 原生 4K 超分 (~$${estimatedCostUsd.toFixed(2)})`,
-      shortLabel: already4K ? '4K+' : `4K $${estimatedCostUsd.toFixed(2)}`,
+            : `Nano Banana 3 原生 4K 超分 (~${formattedCost})`,
+      shortLabel: already4K ? '4K+' : `4K ${formattedCost}`,
       estimatedCostUsd,
     }
   }
@@ -249,22 +283,14 @@ export function evaluateUpscaleTargetState(
           ? '当前分辨率已达到 8K'
           : !canUpscale
             ? '该资产当前槽位暂不支持超分'
-            : `Nano Banana 3 原生 8K 印刷级超分 (~$${estimatedCostUsd.toFixed(2)})`,
+            : `Nano Banana 3 原生 8K 印刷级超分 (~${formattedCost})`,
     shortLabel: already8K
       ? '已 8K'
       : blockedByL024
         ? '8K 需≥2K'
-        : `8K $${estimatedCostUsd.toFixed(2)}`,
+        : `8K ${formattedCost}`,
     estimatedCostUsd,
   }
-}
-
-export function mapAssetKindToWorkshop(kind: AssetKind | string): BundleWorkshopCategory {
-  if (kind === 'character') return 'character'
-  if (kind === 'modular') return 'modular'
-  if (kind === 'scene') return 'scene'
-  if (kind === 'prop') return 'prop'
-  return 'ui'
 }
 
 export function buildBundleAssetDeepLink(
@@ -358,9 +384,4 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   a.click()
   a.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-export function formatBundleError(err: unknown): string {
-  if (err instanceof Error) return err.message
-  return String(err)
 }

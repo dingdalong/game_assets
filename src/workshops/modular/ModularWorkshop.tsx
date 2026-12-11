@@ -34,6 +34,7 @@ import { uploadFile } from '@/app/uploadFile'
 import type { CanvasOverlayExport } from '@/components/CanvasMarkupMaskOverlay'
 import { EmptyState } from '@/components/EmptyState'
 import { VersionPanel, type VersionPanelEntry } from '@/components/VersionPanel'
+import { formatErrorMessage } from '@/lib/format'
 import type { IconRarityFrame } from '@/lib/iconExport'
 import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
 import type { AppShellContext } from '@/shell/AppShell'
@@ -62,11 +63,6 @@ import type {
 async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   const resp = await fetch(dataUrl)
   return resp.blob()
-}
-
-function formatError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err || '操作失败')
 }
 
 function stripEmptyEquipped(
@@ -306,7 +302,7 @@ export function ModularWorkshop() {
           queryKey: trpc.modular.overview.queryKey({ gameId }),
         })
       } catch (err) {
-        toast.error('保存纸娃娃配置失败', { description: formatError(err) })
+        toast.error('保存纸娃娃配置失败', { description: formatErrorMessage(err) })
       } finally {
         setSavingPaperDoll(false)
       }
@@ -466,7 +462,7 @@ export function ModularWorkshop() {
         setComposeForm((prev) => ({ ...prev, baseBodyId: created.id }))
         toast.success(`已将风格标杆入库为素体「${created.name}」`)
       } catch (err) {
-        toast.error('复用风格标杆失败', { description: formatError(err) })
+        toast.error('复用风格标杆失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -506,7 +502,7 @@ export function ModularWorkshop() {
             : `已上传自绘素体「${res.asset.name}」`
         )
       } catch (err) {
-        toast.error('上传素体失败', { description: formatError(err) })
+        toast.error('上传素体失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingBody(false)
       }
@@ -546,7 +542,7 @@ export function ModularWorkshop() {
             : `已上传自绘装备件「${res.asset.name}」`
         )
       } catch (err) {
-        toast.error('上传装备图失败', { description: formatError(err) })
+        toast.error('上传装备图失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingPart(false)
       }
@@ -573,7 +569,7 @@ export function ModularWorkshop() {
         })
         toast.success('已上传拆件来源角色图')
       } catch (err) {
-        toast.error('上传来源图失败', { description: formatError(err) })
+        toast.error('上传来源图失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingExtractSource(false)
       }
@@ -589,7 +585,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.success(`素体已重命名为「${name}」`)
       } catch (err) {
-        toast.error('重命名素体失败', { description: formatError(err) })
+        toast.error('重命名素体失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -605,7 +601,7 @@ export function ModularWorkshop() {
         await trpcClient.modular.updateBody.mutate({ gameId, id, ...patch })
         await invalidateOverview()
       } catch (err) {
-        toast.error('更新素体配置失败', { description: formatError(err) })
+        toast.error('更新素体配置失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -619,7 +615,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.info('已删除标准素体')
       } catch (err) {
-        toast.error('无法删除素体', { description: formatError(err) })
+        toast.error('无法删除素体', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -634,7 +630,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.success(`装备件已重命名为「${name}」`)
       } catch (err) {
-        toast.error('重命名装备件失败', { description: formatError(err) })
+        toast.error('重命名装备件失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -648,7 +644,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.info('已删除装备部件')
       } catch (err) {
-        toast.error('无法删除装备件', { description: formatError(err) })
+        toast.error('无法删除装备件', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -663,7 +659,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.success(`融合定妆已重命名为「${name}」`)
       } catch (err) {
-        toast.error('重命名融合定妆失败', { description: formatError(err) })
+        toast.error('重命名融合定妆失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -677,7 +673,7 @@ export function ModularWorkshop() {
         await invalidateOverview()
         toast.info('已删除融合定妆记录')
       } catch (err) {
-        toast.error('无法删除融合定妆', { description: formatError(err) })
+        toast.error('无法删除融合定妆', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -693,7 +689,7 @@ export function ModularWorkshop() {
         await trpcClient.modular.activateVersion.mutate({ gameId, id, versionId, subKind })
         await invalidateOverview()
       } catch (err) {
-        toast.error('切换版本失败', { description: formatError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -711,7 +707,7 @@ export function ModularWorkshop() {
         await trpcClient.modular.starVersion.mutate({ gameId, id, versionId, starred, subKind })
         await invalidateOverview()
       } catch (err) {
-        toast.error('星标保护操作失败', { description: formatError(err) })
+        toast.error('星标保护操作失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -724,7 +720,7 @@ export function ModularWorkshop() {
         await trpcClient.modular.deleteVersion.mutate({ gameId, id, versionId, subKind })
         await invalidateOverview()
       } catch (err) {
-        toast.error('删除版本失败', { description: formatError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, invalidateOverview]
@@ -750,7 +746,7 @@ export function ModularWorkshop() {
       })
       setBodyForm((prev) => ({ ...prev, name: '' }))
     } catch (err) {
-      toast.error('启动生成素体任务失败', { description: formatError(err) })
+      toast.error('启动生成素体任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -770,7 +766,7 @@ export function ModularWorkshop() {
       })
       setPartForm((prev) => ({ ...prev, name: '' }))
     } catch (err) {
-      toast.error('启动生成装备任务失败', { description: formatError(err) })
+      toast.error('启动生成装备任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -797,7 +793,7 @@ export function ModularWorkshop() {
         imageSize,
       })
     } catch (err) {
-      toast.error('启动提取装备任务失败', { description: formatError(err) })
+      toast.error('启动提取装备任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -810,7 +806,7 @@ export function ModularWorkshop() {
         await jobsState.retryJob(jobId)
         toast.info('已重新提交失败的装备提取槽位')
       } catch (err) {
-        toast.error('重试失败槽位出错', { description: formatError(err) })
+        toast.error('重试失败槽位出错', { description: formatErrorMessage(err) })
       } finally {
         setRetryingExtract(false)
       }
@@ -860,7 +856,7 @@ export function ModularWorkshop() {
       })
       setComposeStageView('fusion')
     } catch (err) {
-      toast.error('启动融合定妆任务失败', { description: formatError(err) })
+      toast.error('启动融合定妆任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }

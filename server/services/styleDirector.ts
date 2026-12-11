@@ -24,7 +24,6 @@ import {
   type PerspectiveMode,
   type SpriteSize,
   type StyleArtRoute,
-  type StyleBenchmarkMode,
   type StyleBenchmarkQA,
   type StyleBenchmarkSlot,
   type StyleBible,
@@ -44,18 +43,16 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
-import { isAbortError } from '../jobs/jobContext.js'
 import {
   callGemini,
   createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
-  runGeminiBatch,
   toDataUrl,
   toUserInput,
 } from './geminiClient.js'
-import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
+import { renderAnchorMannequinProxyBase64 } from './mannequinRasterizer.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
   buildStyleGrammarPromptBlock,
@@ -532,7 +529,7 @@ export async function generateSingleBenchmarkImage(params: {
   const isCharacter = category === 'character'
   const isSceneTile = category === 'scene_tile'
   const poseProxyB64 = isCharacter
-    ? renderTurnaroundMannequinProxyBase64({
+    ? renderAnchorMannequinProxyBase64({
         direction: 'S',
         perspective: pack.techSpecs.perspective,
         size: 384,
@@ -721,156 +718,5 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
         : [],
     },
     estimatedCostUsd: estimateTextCostUsd(),
-  }
-}
-
-/**
- * 2-Wave Style Benchmark Runner:
- * - Wave 1: Mint `neutral_char` (clean neutral style anchor — uses pure StyleBible + optional 1-time source ref)
- * - Wave 2: Generate `contrast_char` (and optionally `scene_tile`, `prop_item`, `ui_frame`) in parallel,
- *           referencing ONLY our freshly minted `neutral_char` as Style-Only Anchor (zero source bleed!).
- * - Wave 3: Run lightweight Gemini 4 Vision anti-bleed + consistency audit (<$0.001, non-fatal).
- */
-export async function generateStyleBenchmarkBoard(params: {
-  pack: StylePack
-  mode: StyleBenchmarkMode
-  customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
-  sourceRefDataUrl?: string | null
-  existingNeutralAnchorDataUrl?: string | null
-  imageSize?: GeminiImageSize
-  settings: ModelSettings
-  signal?: AbortSignal
-}): Promise<{
-  images: { slot: StyleBenchmarkSlot; labelZh: string; prompt: string; imageDataUrl: string }[]
-  failedSlots: {
-    slot: StyleBenchmarkSlot
-    labelZh: string
-    message: string
-    isQuotaError?: boolean
-  }[]
-  skippedSlots: StyleBenchmarkSlot[]
-  abortedByQuota: boolean
-  quotaWarning?: string
-  audit: StyleBenchmarkQA | null
-  estimatedCostUsd: number
-}> {
-  const {
-    pack,
-    mode,
-    customPrompts = {},
-    sourceRefDataUrl = null,
-    existingNeutralAnchorDataUrl = null,
-    imageSize = '1K',
-    settings,
-    signal,
-  } = params
-
-  const slots: StyleBenchmarkSlot[] =
-    mode === 'full_4_panel'
-      ? ['neutral_char', 'scene_tile', 'prop_item', 'ui_frame']
-      : ['neutral_char', 'contrast_char']
-
-  const resolveSlotMeta = (slot: StyleBenchmarkSlot) => ({
-    slot,
-    labelZh: DEFAULT_BENCHMARK_PROMPTS[slot].labelZh,
-    prompt: customPrompts[slot]?.trim() || DEFAULT_BENCHMARK_PROMPTS[slot].prompt,
-  })
-
-  let totalCost = 0
-  const results: { slot: StyleBenchmarkSlot; labelZh: string; prompt: string; imageDataUrl: string }[] = []
-
-  // Wave 1: Mint neutral character anchor (or reuse existing neutral anchor when expanding to 4-panel slices)
-  const neutralMeta = resolveSlotMeta('neutral_char')
-  let neutralAnchorUrl = existingNeutralAnchorDataUrl || null
-  if (!neutralAnchorUrl) {
-    const neutralRes = await generateSingleBenchmarkImage({
-      pack,
-      slot: 'neutral_char',
-      subjectPrompt: neutralMeta.prompt,
-      imageSize,
-      sourceRefDataUrl,
-      signal,
-      callLabel: 'benchmark-neutral_char',
-    })
-    totalCost += neutralRes.costUsd
-    neutralAnchorUrl = neutralRes.imageDataUrl
-    results.push({ ...neutralMeta, imageDataUrl: neutralRes.imageDataUrl })
-  }
-
-  // Wave 2: Generate remaining benchmark slots via capped 3-way batch with 429/503 fail-fast preservation
-  const wave2Slots = slots.filter((s) => s !== 'neutral_char')
-  const batch = await runGeminiBatch(
-    wave2Slots,
-    async (slot) => {
-      const meta = resolveSlotMeta(slot)
-      const res = await generateSingleBenchmarkImage({
-        pack,
-        slot,
-        subjectPrompt: meta.prompt,
-        imageSize,
-        styleAnchorDataUrl: neutralAnchorUrl,
-        signal,
-        callLabel: `benchmark-${slot}`,
-      })
-      return { ...meta, imageDataUrl: res.imageDataUrl, costUsd: res.costUsd }
-    }
-  )
-
-  for (const ok of batch.succeeded) {
-    totalCost += ok.value.costUsd
-    results.push({
-      slot: ok.value.slot,
-      labelZh: ok.value.labelZh,
-      prompt: ok.value.prompt,
-      imageDataUrl: ok.value.imageDataUrl,
-    })
-  }
-
-  const failedSlots = batch.failed.map((f) => ({
-    slot: f.item,
-    labelZh: DEFAULT_BENCHMARK_PROMPTS[f.item].labelZh,
-    message: f.message,
-    isQuotaError: f.isQuotaError,
-  }))
-  const skippedSlots = batch.skipped.map((s) => s.item)
-
-  if (results.length === 0 && failedSlots.length > 0) {
-    throw new Error(failedSlots[0].message)
-  }
-
-  // Wave 3: Non-fatal Gemini 4 Vision style & anti-bleed audit (skip if aborted by quota)
-  let audit: StyleBenchmarkQA | null = null
-  const auditSamples = existingNeutralAnchorDataUrl
-    ? [{ slot: 'neutral_char' as StyleBenchmarkSlot, labelZh: neutralMeta.labelZh, imageDataUrl: existingNeutralAnchorDataUrl }, ...results]
-    : results
-  if (!batch.abortedByQuota && auditSamples.length >= 2) {
-    try {
-      const auditRes = await auditStyleBenchmarks({
-        pack,
-        samples: auditSamples.map((r) => ({
-          slot: r.slot,
-          labelZh: r.labelZh,
-          imageDataUrl: r.imageDataUrl,
-        })),
-        settings,
-        signal,
-        callLabel: 'style-audit',
-      })
-      audit = auditRes.audit
-      totalCost += auditRes.estimatedCostUsd
-    } catch (err) {
-      if (isAbortError(err) || signal?.aborted) throw err
-      console.warn('[styleDirector] auditStyleBenchmarks skipped (non-fatal):', err)
-    }
-  }
-
-  return {
-    images: results,
-    failedSlots,
-    skippedSlots,
-    abortedByQuota: batch.abortedByQuota,
-    quotaWarning: batch.abortedByQuota ? batch.abortReason : undefined,
-    audit,
-    estimatedCostUsd: Number(totalCost.toFixed(4)),
   }
 }

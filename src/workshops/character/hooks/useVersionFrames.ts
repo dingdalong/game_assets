@@ -1,6 +1,21 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { CANONICAL_5, DIRECTIONS_8, type ActionType, type Direction8 } from '@shared/types'
+import {
+  CANONICAL_5,
+  computeBakedProcessHash,
+  computeCanonicalBodyPx,
+  DIRECTIONS_8,
+  resolveActionCanvasScale,
+  resolveWorldMetrics,
+  type ActionType,
+  type CharacterCalibrationMap,
+  type CharacterConfig,
+  type Direction8,
+  type FrameOffset,
+  type MotionClipMeta,
+  type PixelProcessConfig,
+  type StylePack,
+} from '@shared/types'
 import type { CharacterView } from '@shared/character'
 import type { PixelBuffer } from '@shared/pixelCore'
 import { loadAndSliceUrlToBuffers, loadUrlToPixelBuffer } from '@/lib/pixelEngine'
@@ -14,6 +29,108 @@ export interface VersionFrameSource {
   cols?: number
   rows?: number
   frameCount?: number
+}
+
+/**
+ * Pure helper deciding whether a baked PNG cache can satisfy an asset without downloading
+ * its multi-megabyte raw source image/strip.
+ */
+export function shouldUseBakedAsset(params: {
+  bakedUrl?: string | null
+  bakedProcessHash?: string | null
+  expectedHash?: string | null
+  preferRaw?: boolean
+  bakedLoadFailed?: boolean
+}): boolean {
+  if (params.preferRaw || params.bakedLoadFailed) return false
+  if (!params.bakedUrl || !params.bakedProcessHash) return false
+  // Explicit `null` means baked cache is ineligible (e.g. pending un-flushed local frame override)
+  if (params.expectedHash === null) return false
+  if (params.expectedHash !== undefined && params.bakedProcessHash !== params.expectedHash) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Compute expected baked process hashes for master and per-action direction strips before
+ * mounting frame queries so valid baked hits skip downloading raw multi-MB PNGs.
+ */
+export function computeCharacterExpectedBakedHashes(params: {
+  view: CharacterView | null
+  config: CharacterConfig
+  processConfig: PixelProcessConfig
+  calibrations: CharacterCalibrationMap
+  actionOffsets: Record<string, Partial<Record<Direction8, FrameOffset[]>>>
+  pendingFrameOverrides?: Record<string, unknown>
+  stylePack: StylePack | null
+  motionCatalog: readonly MotionClipMeta[]
+}): {
+  expectedMasterBakedHash: string
+  getExpectedActionDirBakedHash: (action: ActionType, dir: Direction8) => string | null
+} {
+  const {
+    view,
+    config,
+    processConfig,
+    calibrations,
+    actionOffsets,
+    pendingFrameOverrides = {},
+    stylePack,
+    motionCatalog,
+  } = params
+
+  const worldMetrics = resolveWorldMetrics(stylePack, processConfig.outputMode !== 'hd_smooth')
+  const heightScale =
+    typeof config.heightScale === 'number' && Number.isFinite(config.heightScale)
+      ? Math.max(0.35, Math.min(2.0, config.heightScale))
+      : 1.0
+  const canonicalBodyPx = computeCanonicalBodyPx(processConfig.targetSize, worldMetrics, heightScale)
+  const masterCal = calibrations.master || calibrations.anchors?.S || null
+
+  const expectedMasterBakedHash = computeBakedProcessHash({
+    processConfig,
+    canonicalBodyPx,
+    targetSize: processConfig.targetSize,
+    calibration: masterCal,
+  })
+
+  const pendingKeys = Object.keys(pendingFrameOverrides)
+
+  const getExpectedActionDirBakedHash = (action: ActionType, dir: Direction8): string | null => {
+    const prefix = `${action}:${dir}:`
+    if (pendingKeys.some((k) => k.startsWith(prefix))) {
+      return null
+    }
+    const framing =
+      action === 'walk' || action === 'idle'
+        ? 'standard'
+        : action === 'attack'
+          ? 'wide_attack'
+          : motionCatalog.find((m) => m.id === action)?.framingProfile
+    const targetSize = Math.round(
+      processConfig.targetSize * resolveActionCanvasScale(action, config.actionCanvasScales, framing)
+    )
+    const rawOverrideUrls = view?.actions?.[action]?.[dir]?.overrideUrls
+    const ovKeys = rawOverrideUrls
+      ? Object.entries(rawOverrideUrls)
+          .filter(([, url]) => Boolean(url))
+          .map(([idx]) => Number(idx))
+          .filter((n) => Number.isInteger(n) && n >= 0)
+      : []
+
+    return computeBakedProcessHash({
+      processConfig,
+      canonicalBodyPx,
+      targetSize,
+      calibration: calibrations.actions?.[action]?.[dir] ?? null,
+      offsets: actionOffsets[action]?.[dir],
+      overrideKeys: ovKeys,
+      matchAnchorColorDir: Boolean(processConfig.matchAnchorColorDirs?.[dir]),
+    })
+  }
+
+  return { expectedMasterBakedHash, getExpectedActionDirBakedHash }
 }
 
 /**
@@ -77,7 +194,10 @@ export interface HydratedCharacterBuffers {
  * Lazy, memory-bounded frame loader for a server-backed `CharacterView`:
  * - Only mounts frame queries for master, active anchors, `activeAction`, and any explicitly
  *   requested secondary actions (clicking a tab, pressing `J` in playtest, or exporting).
- * - Uses immutable version URLs (`versionId`) as query keys with `gcTime: 10_000` & `structuralSharing: false`.
+ * - Skips downloading raw multi-MB master/strip PNGs whenever a valid baked PNG matches the
+ *   current process hash (falling back to raw on hash mismatch, `preferRaw`, or load error).
+ * - Resets `requestedActions` when switching `view?.id` so newly opened characters never
+ *   eagerly pre-fetch heavy secondary strips from the previous character (L-026).
  */
 export function useCharacterVersionBuffers(params: {
   view: CharacterView | null
@@ -86,8 +206,12 @@ export function useCharacterVersionBuffers(params: {
   skipNetwork?: boolean
   /** Optional additional actions to hydrate (e.g. playtest step mounts walk + idle on demand) */
   extraEnabledActions?: readonly ActionType[]
-  /** When true, always decode raw strips instead of only baked PNGs (e.g. user modified post-process or opened calibrator) */
+  /** When true, always decode raw strips instead of only baked PNGs (e.g. user opened Step ④ Refine) */
   preferRaw?: boolean
+  /** Expected master baked hash; when matched and `!preferRaw`, skips downloading raw master PNG */
+  expectedMasterBakedHash?: string | null
+  /** Expected per-action direction baked hash resolver; returns `null` to force raw fallback */
+  getExpectedActionDirBakedHash?: (action: ActionType, dir: Direction8) => string | null
 }): HydratedCharacterBuffers {
   const {
     view,
@@ -95,43 +219,76 @@ export function useCharacterVersionBuffers(params: {
     skipNetwork = false,
     extraEnabledActions = [],
     preferRaw = false,
+    expectedMasterBakedHash,
+    getExpectedActionDirBakedHash,
   } = params
 
-  const [requestedActions, setRequestedActions] = useState<Set<ActionType>>(() => new Set())
+  const viewId = view?.id ?? null
+  const [requestedState, setRequestedState] = useState<{
+    viewId: string | null
+    actions: Set<ActionType>
+  }>(() => ({ viewId, actions: new Set() }))
 
-  const requestAction = useCallback((action: ActionType) => {
-    setRequestedActions((prev) => {
-      if (prev.has(action)) return prev
-      const next = new Set(prev)
-      next.add(action)
-      return next
-    })
-  }, [])
+  useEffect(() => {
+    setRequestedState((prev) =>
+      prev.viewId === viewId && prev.actions.size === 0
+        ? prev
+        : { viewId, actions: new Set() }
+    )
+  }, [viewId])
+
+  const requestAction = useCallback(
+    (action: ActionType) => {
+      setRequestedState((prev) => {
+        const base = prev.viewId === viewId ? prev.actions : new Set<ActionType>()
+        if (prev.viewId === viewId && base.has(action)) return prev
+        const next = new Set(base)
+        next.add(action)
+        return { viewId, actions: next }
+      })
+    },
+    [viewId]
+  )
+
+  const activeRequestedActions =
+    requestedState.viewId === viewId ? requestedState.actions : null
 
   const enabledActions = useMemo(() => {
     const set = new Set<ActionType>([activeAction])
     for (const a of extraEnabledActions) set.add(a)
-    for (const a of requestedActions) set.add(a)
+    if (activeRequestedActions) {
+      for (const a of activeRequestedActions) set.add(a)
+    }
     return Array.from(set)
-  }, [activeAction, extraEnabledActions, requestedActions])
+  }, [activeAction, extraEnabledActions, activeRequestedActions])
 
-  // 1. Master portrait raw buffer
-  const masterQuery = useVersionFrames(
-    view?.master && !skipNetwork
-      ? { url: view.master.imageUrl, kind: 'single' }
-      : null,
-    view?.master?.versionId,
-    !skipNetwork && Boolean(view?.master)
-  )
+  // 1. Master portrait — fast-path baked PNG skips raw download unless mismatched/preferRaw/errored
+  const canUseBakedMaster =
+    !skipNetwork &&
+    shouldUseBakedAsset({
+      bakedUrl: view?.master?.bakedUrl,
+      bakedProcessHash: view?.master?.bakedProcessHash,
+      expectedHash: expectedMasterBakedHash,
+      preferRaw,
+    })
 
   const masterBakedQuery = useVersionFrames(
-    view?.master?.bakedUrl && view.master.bakedProcessHash && !preferRaw && !skipNetwork
+    canUseBakedMaster && view?.master?.bakedUrl
       ? { url: view.master.bakedUrl, kind: 'single' }
       : null,
-    view?.master?.bakedProcessHash
+    canUseBakedMaster && view?.master?.bakedProcessHash
       ? `${view.master.versionId}:baked:${view.master.bakedProcessHash}`
       : null,
-    !skipNetwork && !preferRaw && Boolean(view?.master?.bakedUrl && view?.master?.bakedProcessHash)
+    canUseBakedMaster
+  )
+
+  const needRawMaster =
+    !skipNetwork && Boolean(view?.master) && (!canUseBakedMaster || masterBakedQuery.isError)
+
+  const masterQuery = useVersionFrames(
+    needRawMaster && view?.master ? { url: view.master.imageUrl, kind: 'single' } : null,
+    view?.master?.versionId,
+    needRawMaster
   )
 
   // 2. Canonical anchor raw buffers (5 or 8 depending on directionMode)
@@ -165,10 +322,11 @@ export function useCharacterVersionBuffers(params: {
     })),
   })
 
-  // 3. Enabled action direction strip queries (ONLY activeAction + explicitly requested actions!)
-  const actionStripEntries = useMemo(() => {
-    if (!view || skipNetwork) return []
+  // 3. Enabled action direction strips — baked fast-path skips raw strip download when hash matches
+  const bakedActionStripEntries = useMemo(() => {
+    if (!view || skipNetwork || preferRaw) return []
     const list: Array<{
+      key: string
       action: ActionType
       dir: Direction8
       versionId: string
@@ -176,8 +334,7 @@ export function useCharacterVersionBuffers(params: {
       cols: number
       rows: number
       frameCount: number
-      isBaked: boolean
-      bakedHash?: string
+      bakedHash: string
     }> = []
     for (const act of enabledActions) {
       const dirMap = view.actions[act]
@@ -185,9 +342,19 @@ export function useCharacterVersionBuffers(params: {
       for (const dir of DIRECTIONS_8) {
         const strip = dirMap[dir]
         if (!strip) continue
-        // Always load raw strip when preferRaw or no baked URL; otherwise also load baked for fast path
-        if (strip.bakedUrl && strip.bakedProcessHash && !preferRaw) {
+        const expectedHash = getExpectedActionDirBakedHash?.(act, dir)
+        if (
+          shouldUseBakedAsset({
+            bakedUrl: strip.bakedUrl,
+            bakedProcessHash: strip.bakedProcessHash,
+            expectedHash,
+            preferRaw,
+          }) &&
+          strip.bakedUrl &&
+          strip.bakedProcessHash
+        ) {
           list.push({
+            key: `${act}:${dir}`,
             action: act,
             dir,
             versionId: `${strip.versionId}:baked:${strip.bakedProcessHash}`,
@@ -195,27 +362,16 @@ export function useCharacterVersionBuffers(params: {
             cols: strip.frameCount,
             rows: 1,
             frameCount: strip.frameCount,
-            isBaked: true,
             bakedHash: strip.bakedProcessHash,
           })
         }
-        list.push({
-          action: act,
-          dir,
-          versionId: strip.versionId,
-          url: strip.stripUrl,
-          cols: strip.cols,
-          rows: strip.rows,
-          frameCount: strip.frameCount,
-          isBaked: false,
-        })
       }
     }
     return list
-  }, [view, skipNetwork, enabledActions, preferRaw])
+  }, [view, skipNetwork, preferRaw, enabledActions, getExpectedActionDirBakedHash])
 
-  const actionStripQueries = useQueries({
-    queries: actionStripEntries.map((entry) => ({
+  const bakedActionStripQueries = useQueries({
+    queries: bakedActionStripEntries.map((entry) => ({
       queryKey: ['character-frames', entry.versionId, entry.url],
       staleTime: Infinity,
       gcTime: VERSION_FRAME_GC_TIME_MS,
@@ -233,7 +389,69 @@ export function useCharacterVersionBuffers(params: {
     })),
   })
 
-  // 4. Manual per-frame override PNGs for enabled actions
+  const activeBakedKeys = useMemo(() => {
+    const ok = new Set<string>()
+    bakedActionStripEntries.forEach((entry, idx) => {
+      if (!bakedActionStripQueries[idx]?.isError) {
+        ok.add(entry.key)
+      }
+    })
+    return ok
+  }, [bakedActionStripEntries, bakedActionStripQueries])
+
+  const rawActionStripEntries = useMemo(() => {
+    if (!view || skipNetwork) return []
+    const list: Array<{
+      action: ActionType
+      dir: Direction8
+      versionId: string
+      url: string
+      cols: number
+      rows: number
+      frameCount: number
+    }> = []
+    for (const act of enabledActions) {
+      const dirMap = view.actions[act]
+      if (!dirMap) continue
+      for (const dir of DIRECTIONS_8) {
+        const strip = dirMap[dir]
+        if (!strip) continue
+        // Skip downloading raw multi-MB strip when a valid baked fast-path query covers it
+        if (activeBakedKeys.has(`${act}:${dir}`)) continue
+        list.push({
+          action: act,
+          dir,
+          versionId: strip.versionId,
+          url: strip.stripUrl,
+          cols: strip.cols,
+          rows: strip.rows,
+          frameCount: strip.frameCount,
+        })
+      }
+    }
+    return list
+  }, [view, skipNetwork, enabledActions, activeBakedKeys])
+
+  const rawActionStripQueries = useQueries({
+    queries: rawActionStripEntries.map((entry) => ({
+      queryKey: ['character-frames', entry.versionId, entry.url],
+      staleTime: Infinity,
+      gcTime: VERSION_FRAME_GC_TIME_MS,
+      structuralSharing: false as const,
+      retry: 1,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const tiles = await loadAndSliceUrlToBuffers(
+          entry.url,
+          Math.max(1, entry.cols),
+          Math.max(1, entry.rows),
+          signal
+        )
+        return tiles.slice(0, entry.frameCount)
+      },
+    })),
+  })
+
+  // 4. Manual per-frame override PNGs for enabled actions (skip when baked already includes them)
   const overrideEntries = useMemo(() => {
     if (!view || skipNetwork) return []
     const list: Array<{
@@ -249,6 +467,7 @@ export function useCharacterVersionBuffers(params: {
       for (const dir of DIRECTIONS_8) {
         const strip = dirMap[dir]
         if (!strip?.overrideUrls) continue
+        if (activeBakedKeys.has(`${act}:${dir}`)) continue
         for (const [idxStr, url] of Object.entries(strip.overrideUrls)) {
           const frameIdx = Number(idxStr)
           if (!Number.isInteger(frameIdx) || frameIdx < 0 || !url) continue
@@ -263,7 +482,7 @@ export function useCharacterVersionBuffers(params: {
       }
     }
     return list
-  }, [view, skipNetwork, enabledActions])
+  }, [view, skipNetwork, enabledActions, activeBakedKeys])
 
   const overrideQueries = useQueries({
     queries: overrideEntries.map((entry) => ({
@@ -295,24 +514,29 @@ export function useCharacterVersionBuffers(params: {
     return out
   }, [anchorEntries, anchorQueries])
 
-  const { rawActionFrames, bakedActions } = useMemo(() => {
-    const raw: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {}
+  const bakedActions = useMemo(() => {
     const baked: Partial<
       Record<ActionType, Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>>>
     > = {}
-    actionStripEntries.forEach((entry, idx) => {
-      const frames = actionStripQueries[idx]?.data
+    bakedActionStripEntries.forEach((entry, idx) => {
+      const frames = bakedActionStripQueries[idx]?.data
       if (!frames || frames.length === 0) return
-      if (entry.isBaked && entry.bakedHash) {
-        if (!baked[entry.action]) baked[entry.action] = {}
-        baked[entry.action]![entry.dir] = { hash: entry.bakedHash, frames }
-      } else {
-        if (!raw[entry.action]) raw[entry.action] = {}
-        raw[entry.action]![entry.dir] = frames
-      }
+      if (!baked[entry.action]) baked[entry.action] = {}
+      baked[entry.action]![entry.dir] = { hash: entry.bakedHash, frames }
     })
-    return { rawActionFrames: raw, bakedActions: baked }
-  }, [actionStripEntries, actionStripQueries])
+    return baked
+  }, [bakedActionStripEntries, bakedActionStripQueries])
+
+  const rawActionFrames = useMemo(() => {
+    const raw: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {}
+    rawActionStripEntries.forEach((entry, idx) => {
+      const frames = rawActionStripQueries[idx]?.data
+      if (!frames || frames.length === 0) return
+      if (!raw[entry.action]) raw[entry.action] = {}
+      raw[entry.action]![entry.dir] = frames
+    })
+    return raw
+  }, [rawActionStripEntries, rawActionStripQueries])
 
   const actionManualOverrides = useMemo(() => {
     const out: Partial<
@@ -341,6 +565,17 @@ export function useCharacterVersionBuffers(params: {
       for (const dir of DIRECTIONS_8) {
         const strip = dirMap[dir]
         if (!strip || result[act]![dir]?.length) continue
+        const expectedHash = getExpectedActionDirBakedHash?.(act, dir)
+        const bakedEntry = bakedActions[act]?.[dir]
+        if (
+          !preferRaw &&
+          bakedEntry &&
+          bakedEntry.frames.length > 0 &&
+          expectedHash !== null &&
+          (expectedHash === undefined || bakedEntry.hash === expectedHash)
+        ) {
+          continue
+        }
         tasks.push(
           loadAndSliceUrlToBuffers(strip.stripUrl, strip.cols, strip.rows)
             .then((tiles) => {
@@ -352,12 +587,14 @@ export function useCharacterVersionBuffers(params: {
     }
     await Promise.all(tasks)
     return result
-  }, [view, skipNetwork, rawActionFrames])
+  }, [view, skipNetwork, rawActionFrames, bakedActions, getExpectedActionDirBakedHash, preferRaw])
 
   const isLoadingPrimary =
     masterQuery.isLoading ||
+    masterBakedQuery.isLoading ||
     anchorQueries.some((q) => q.isLoading) ||
-    actionStripQueries.some((q) => q.isLoading)
+    bakedActionStripQueries.some((q) => q.isLoading) ||
+    rawActionStripQueries.some((q) => q.isLoading)
 
   return {
     rawMasterBuf,

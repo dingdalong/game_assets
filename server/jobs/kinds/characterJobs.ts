@@ -60,7 +60,7 @@ import {
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
 import {
-  auditMasterConceptEntry,
+  auditMasterEntry,
   buildCharacterBible,
   evaluateSpriteSheetQA,
   pickSafestChromaKeyFromPng,
@@ -76,7 +76,7 @@ import {
   generateActionStrip,
   generateCharacterExpressionVariant,
   generateCharacterPaletteSwap,
-  generateMasterConcept,
+  generateMaster,
   generateSingleDirectionAnchor,
   planAnchorWaves,
   type StylePackGenerationContext,
@@ -126,9 +126,9 @@ export interface CharacterJobServices {
   buildCharacterBible: typeof buildCharacterBible
   syncBibleFromMasterImage: typeof syncBibleFromMasterImage
   syncBibleFromBackImage: typeof syncBibleFromBackImage
-  auditMasterConceptEntry: typeof auditMasterConceptEntry
+  auditMasterEntry: typeof auditMasterEntry
   evaluateSpriteSheetQA: typeof evaluateSpriteSheetQA
-  generateMasterConcept: typeof generateMasterConcept
+  generateMaster: typeof generateMaster
   editMasterConcept: typeof editMasterConcept
   generateSingleDirectionAnchor: typeof generateSingleDirectionAnchor
   editSingleDirectionAnchor: typeof editSingleDirectionAnchor
@@ -149,9 +149,9 @@ const DEFAULT_SERVICES: CharacterJobServices = {
   buildCharacterBible,
   syncBibleFromMasterImage,
   syncBibleFromBackImage,
-  auditMasterConceptEntry,
+  auditMasterEntry,
   evaluateSpriteSheetQA,
-  generateMasterConcept,
+  generateMaster,
   editMasterConcept,
   generateSingleDirectionAnchor,
   editSingleDirectionAnchor,
@@ -508,7 +508,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
 
         itemCtx.setProgress('正在生成正面定妆图…')
         const prevInteractionId = itemCtx.getRecordedInteraction('master-image')
-        const master = await svc.generateMasterConcept(
+        const master = await svc.generateMaster(
           lockedConfig,
           initialBible,
           settings,
@@ -748,7 +748,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           throw new Error('未找到定妆图文件，无法体检。')
         }
         const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
-        const result = await svc.auditMasterConceptEntry({
+        const result = await svc.auditMasterEntry({
           masterImageDataUrl: masterImg.dataUrl,
           bible: record.bible,
           settings,

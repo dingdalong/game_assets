@@ -188,14 +188,6 @@ export function loadImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
-export async function sliceDataUrlToBuffers(
-  dataUrl: string,
-  cols: number,
-  rows: number
-): Promise<PixelBuffer[]> {
-  return loadAndSliceUrlToBuffers(dataUrl, cols, rows)
-}
-
 /** Center-horizontally and bottom-align a smaller static anchor onto an expanded (e.g. 1.5x attack) square canvas */
 function padAnchorFootAligned(src: PixelBuffer, targetSize: number): PixelBuffer {
   if (src.width === targetSize && src.height === targetSize) return src
@@ -219,7 +211,7 @@ function padAnchorFootAligned(src: PixelBuffer, targetSize: number): PixelBuffer
   return out
 }
 
-interface WalkBuildCacheEntry {
+interface ActionBuildCacheEntry {
   rawFramesByDir: Partial<Record<Direction8, PixelBuffer[]>>
   directionMode: DirectionMode
   frameCount: number
@@ -242,7 +234,7 @@ interface WalkBuildCacheEntry {
 
 // 4-slot exact-input memo cache (prevents React <StrictMode> dev double-invocations of `useMemo`
 // from recomputing 64-frame chroma + Lanczos3 batches twice back-to-back on every load/slider edit!).
-const walkBuildCache: WalkBuildCacheEntry[] = []
+const actionBuildCache: ActionBuildCacheEntry[] = []
 
 function shallowEqualProcessConfig(a: PixelProcessConfig, b: PixelProcessConfig): boolean {
   if (a === b) return true
@@ -276,11 +268,11 @@ function shallowEqualProcessConfig(a: PixelProcessConfig, b: PixelProcessConfig)
 }
 
 /**
- * Given raw per-direction walk strips (or already-sliced raw frame buffers),
+ * Given raw per-direction action strips (or already-sliced raw frame buffers),
  * run the full true-pixel pipeline across ALL 8 directions with shared height & palette lock,
  * apply 5+Mirror symmetry if enabled, and apply user per-frame manual pixel offsets.
  */
-export function buildProcessed8DirWalk(params: {
+export function buildProcessed8DirAction(params: {
   rawFramesByDir: Partial<Record<Direction8, PixelBuffer[]>>
   directionMode: DirectionMode
   frameCount: number
@@ -319,8 +311,8 @@ export function buildProcessed8DirWalk(params: {
     manualOverrides,
   } = params
 
-  for (let i = walkBuildCache.length - 1; i >= 0; i--) {
-    const c = walkBuildCache[i]
+  for (let i = actionBuildCache.length - 1; i >= 0; i--) {
+    const c = actionBuildCache[i]
     if (
       c.rawFramesByDir === rawFramesByDir &&
       c.directionMode === directionMode &&
@@ -444,7 +436,7 @@ export function buildProcessed8DirWalk(params: {
     : composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
 
   const result = { framesByDir, masterSheet, palette, scaleClamped }
-  walkBuildCache.push({
+  actionBuildCache.push({
     rawFramesByDir,
     directionMode,
     frameCount,
@@ -459,8 +451,8 @@ export function buildProcessed8DirWalk(params: {
     manualOverrides,
     result,
   })
-  if (walkBuildCache.length > 4) {
-    walkBuildCache.shift()
+  if (actionBuildCache.length > 4) {
+    actionBuildCache.shift()
   }
   return result
 }

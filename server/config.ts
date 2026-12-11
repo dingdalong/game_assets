@@ -19,9 +19,38 @@ import {
 import { getStudioConfig } from './storage/gameProjectStore.js'
 import {
   invalidateMacOsProxyCache,
+  maskProxyUrl,
   normalizeProxyInput,
   resolveEffectiveProxy,
 } from './services/proxyFetch.js'
+
+export { maskProxyUrl }
+
+const API_KEY_VALUE_RE =
+  /(?<![0-9A-Za-z_-])(AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{11,}[0-9A-Za-z_-])(?![0-9A-Za-z_-])/g
+const BEARER_VALUE_RE = /\bBearer\s+[0-9A-Za-z._-]{12,}(?![0-9A-Za-z._-])/gi
+const PROXY_CRED_URL_RE = /((?:https?|socks5?):\/\/)[^/\s:@]+:[^/\s@]+@/gi
+
+/**
+ * Scrub API keys, bearer tokens, and HTTP(S) proxy credentials from any log,
+ * formatted error message, job record, SSE event, or tRPC error payload.
+ */
+export function redactSensitiveText(text: string): string {
+  let out = String(text ?? '')
+    .replace(API_KEY_VALUE_RE, '••••REDACTED')
+    .replace(BEARER_VALUE_RE, 'Bearer ••••REDACTED')
+    .replace(PROXY_CRED_URL_RE, '$1***:***@')
+  if (runtimeApiKey && runtimeApiKey.length >= 8 && out.includes(runtimeApiKey)) {
+    out = out.split(runtimeApiKey).join('••••REDACTED')
+  }
+  if (runtimeConfiguredProxyUrl && runtimeConfiguredProxyUrl.includes('@')) {
+    const masked = maskProxyUrl(runtimeConfiguredProxyUrl)
+    if (masked !== runtimeConfiguredProxyUrl && out.includes(runtimeConfiguredProxyUrl)) {
+      out = out.split(runtimeConfiguredProxyUrl).join(masked)
+    }
+  }
+  return out
+}
 
 const ROOT_DIR = process.cwd()
 const ENV_PATH = path.join(ROOT_DIR, '.env')
@@ -83,10 +112,6 @@ function upsertLocalEnvVar(keyName: string, value: string): void {
     lines.push(`${keyName}=${value}`)
   }
   fs.writeFileSync(ENV_LOCAL_PATH, lines.join('\n') + (lines.length ? '\n' : ''), 'utf-8')
-}
-
-export function getConfiguredProxyUrl(): string {
-  return runtimeConfiguredProxyUrl
 }
 
 export function getNetworkProxyStatus(overrideProxyUrl?: string): NetworkProxyStatus {

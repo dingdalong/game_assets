@@ -707,7 +707,7 @@ export function VersionPanel<T extends VersionPanelEntry = VersionPanelEntry>({
 
 /**
  * Lightweight popover for quick version switching on direction rows, anchor tiles,
- * or compact stage headers. Powered by shadcn Popover (replaces legacy VersionPickerPopover).
+ * or compact stage headers. Powered by shadcn Popover.
  */
 export function VersionQuickPopover<T extends VersionPanelEntry = VersionPanelEntry>({
   entries,

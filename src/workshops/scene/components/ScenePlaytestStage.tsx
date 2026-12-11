@@ -19,7 +19,7 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { useCharacterRuntime } from '@/hooks/useCharacterRuntime'
+import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
 import {
   buildPlayableCharacterRuntime,
   type PlayableCharacterRuntime,

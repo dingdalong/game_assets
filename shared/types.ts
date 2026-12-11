@@ -71,13 +71,6 @@ export type PixelArtStyle =
   | 'chibi_vector'
   | 'ink_wuxia'
 
-export const HD_2D_ART_STYLES: readonly PixelArtStyle[] = [
-  'anime_cel',
-  'hand_painted',
-  'chibi_vector',
-  'ink_wuxia',
-] as const
-
 export const PIXEL_ART_STYLES: readonly PixelArtStyle[] = [
   'snes_16bit',
   'gba_modern',
@@ -107,12 +100,6 @@ export type WalkEngineMode = 'video_omni' | 'nb3_mocap_strip' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel' | 'hd_2d_art'
 export type MotionRenderStyle = 'clay_mannequin' | 'openpose'
 export type VerticalAlignMode = 'auto' | 'lock_feet' | 'preserve_arc'
-
-export const SOURCE_RENDER_LABELS_ZH: Record<SourceRenderMode, string> = {
-  native_pixel: '原生像素直出',
-  hd_cel: '高清平涂转像素',
-  hd_2d_art: '高清非像素 2D',
-}
 
 export const MOTION_RENDER_STYLE_LABELS_ZH: Record<MotionRenderStyle, string> = {
   clay_mannequin: '3D 素模灰人',
@@ -148,11 +135,6 @@ export type ActionFramingProfile = 'standard' | 'airborne' | 'wide_attack'
 export type IdleMotionPreset = 'micro_calm' | 'gentle_breeze'
 /** Combat / special action VFX generation mode */
 export type ActionVfxMode = 'unified_baked_vfx' | 'pure_no_vfx'
-
-export const ACTION_VFX_MODE_LABELS_ZH: Record<ActionVfxMode, string> = {
-  unified_baked_vfx: '统一烘焙特效',
-  pure_no_vfx: '纯本体无特效',
-}
 
 /** Per-action choreography & VFX lock configuration for combat/special actions */
 export interface ActionChoreographySpec {
@@ -235,19 +217,6 @@ export function normalizePinnedActions(
   }
   return out
 }
-
-export const BUILTIN_ACTION_TYPES: readonly BuiltinActionType[] = [
-  'idle',
-  'walk',
-  'run',
-  'attack',
-  'cast',
-  'roll',
-  'hit',
-  'death',
-] as const
-
-export const ACTION_TYPES: readonly CoreStudioAction[] = DEFAULT_STUDIO_ACTIONS
 
 export const ACTION_LABELS_ZH: Record<string, string> = {
   idle: '待机 (Idle)',
@@ -644,13 +613,6 @@ export interface FrameOffset {
   dy: number
 }
 
-export interface CostMetrics {
-  imageCalls: number
-  textCalls: number
-  videoCalls: number
-  estimatedUsd: number
-}
-
 export type ProxySource = 'manual' | 'env' | 'macos_system' | 'direct'
 
 export interface NetworkProxyStatus {
@@ -673,33 +635,10 @@ export interface StudioStatusResponse {
   network?: NetworkProxyStatus
 }
 
-export interface MasterConceptResult {
+export interface MasterResult {
   interactionId: string
   imageDataUrl: string
   bible: CharacterBible
-  chromaHex: ChromaKeyColor
-  estimatedCostUsd: number
-}
-
-export interface TurnaroundResult {
-  interactionId: string
-  sheetDataUrl: string
-  /** Number of columns in the returned turnaround strip */
-  columns: number
-  /** Which directions are laid out left-to-right in sheetDataUrl */
-  sheetDirections: Direction8[]
-  /** Full-resolution 1:1 PNG data URLs for each freshly generated direction (preserves 1K/2K/4K without strip downscaling) */
-  anchorsByDir?: Partial<Record<Direction8, string>>
-  /** Subset of directions freshly generated in this call (excludes reused S / existing anchors) */
-  generatedDirections?: Direction8[]
-  /** Directions that failed during batch execution (preserved alongside succeeded directions) */
-  failedDirections?: { direction: Direction8; message: string; isQuotaError?: boolean }[]
-  /** Queued directions skipped early after a 429/503 quota circuit-breaker trip */
-  skippedDirections?: Direction8[]
-  abortedByQuota?: boolean
-  quotaWarning?: string
-  /** Updated CharacterBible when pure back view (N) was generated and vision-locked */
-  bible?: CharacterBible
   chromaHex: ChromaKeyColor
   estimatedCostUsd: number
 }
@@ -1998,22 +1937,6 @@ export interface StyleExtractResult {
   estimatedCostUsd: number
 }
 
-export interface StyleBenchmarkResult {
-  pack: StylePack
-  generatedSlots: StyleBenchmarkSlot[]
-  failedSlots?: {
-    slot: StyleBenchmarkSlot
-    labelZh: string
-    message: string
-    isQuotaError?: boolean
-  }[]
-  skippedSlots?: StyleBenchmarkSlot[]
-  abortedByQuota?: boolean
-  quotaWarning?: string
-  audit: StyleBenchmarkQA | null
-  estimatedCostUsd: number
-}
-
 export interface SyncExportFilePayload {
   relativePath: string
   encoding: 'base64' | 'utf8'
@@ -2212,13 +2135,6 @@ export interface ModularFusionAudit {
   missingParts: string[]
   summary: string
   suggestions: string[]
-}
-
-export interface AssetHistorySnapshot {
-  id: string
-  targetFile: string
-  label: string
-  createdAt: string
 }
 
 export interface ModularCompositeRecord {
@@ -2435,18 +2351,6 @@ export interface SceneReadabilityAudit {
   autoActions?: SceneAuditAutoAction[]
   /** Deterministic pixel-level overlap & alpha metrics computed locally via pngjs ($0) */
   pixelMetrics?: SceneLayerPixelMetrics | null
-}
-
-export interface SceneDecomposeResult {
-  scene: SceneProject
-  layerCount: number
-  plannedLayerCount: number
-  audit: SceneReadabilityAudit | null
-  estimatedCostUsd: number
-  failedLayers?: { layerId: string; label: string; message: string; isQuotaError?: boolean }[]
-  skippedLayers?: { layerId: string; label: string }[]
-  abortedByQuota?: boolean
-  quotaWarning?: string
 }
 
 export type RelightMoodId = 'off' | 'golden' | 'candle' | 'moon'

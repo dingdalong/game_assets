@@ -56,9 +56,11 @@ import {
 } from '@shared/pipelines'
 import { composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { usePrefsStore } from '@/app/prefsStore'
+import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { uploadFile } from '@/app/uploadFile'
 import { REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
+import { formatErrorMessage } from '@/lib/format'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
 import {
   buildSyncExportFiles,
@@ -90,7 +92,10 @@ import { useBakeWriteBack } from './hooks/useBakeWriteBack'
 import { useCharacterJobs } from './hooks/useCharacterJobs'
 import { useDraftAutosave } from './hooks/useDraftAutosave'
 import { useProcessedCharacter } from './hooks/useProcessedCharacter'
-import { useCharacterVersionBuffers } from './hooks/useVersionFrames'
+import {
+  computeCharacterExpectedBakedHashes,
+  useCharacterVersionBuffers,
+} from './hooks/useVersionFrames'
 import { ActionParamsTab } from './inspector/ActionParamsTab'
 import { AnchorsParamsTab } from './inspector/AnchorsParamsTab'
 import { CharacterExportTab } from './inspector/CharacterExportTab'
@@ -127,11 +132,6 @@ function viewToDraftSnapshot(view: CharacterView): CharacterDraftSnapshot {
     calibrations: view.calibrations,
     actionOffsets: view.actionOffsets,
   }
-}
-
-function formatMutationError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err || '操作失败')
 }
 
 export interface CharacterWorkshopProps {
@@ -261,7 +261,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           { replace: true }
         )
       } catch (err) {
-        const msg = formatMutationError(err)
+        const msg = formatErrorMessage(err)
         setCreatingNewError(msg)
         toast.error('创建角色失败', { description: msg })
       }
@@ -382,48 +382,6 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   // ---------------- Version Frame Buffers & Pixel Derivation (L-020 / L-026 / L-027) ----------------
 
-  const extraPlaytestActions = useMemo<ActionType[]>(() => {
-    if (routeStepRaw === 'playtest') return ['walk', 'idle']
-    return []
-  }, [routeStepRaw])
-
-  const serverBuffers = useCharacterVersionBuffers({
-    view: isDemo ? null : activeView,
-    activeAction,
-    skipNetwork: isDemo,
-    extraEnabledActions: extraPlaytestActions,
-  })
-
-  const demoManualOverrides = useMemo(() => {
-    if (!isDemo) return {}
-    const out: Partial<Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>> = {}
-    const edits = demoEditsByPreset[demoPresetId]
-    if (!edits?.frameOverrides) return out
-    for (const [key, buf] of Object.entries(edits.frameOverrides)) {
-      const [act, dir, idxStr] = key.split(':')
-      const idx = Number(idxStr)
-      if (!act || !dir || !Number.isInteger(idx)) continue
-      if (!out[act]) out[act] = {}
-      const d = dir as Direction8
-      if (!out[act]![d]) out[act]![d] = {}
-      out[act]![d]![idx] = buf
-    }
-    return out
-  }, [isDemo, demoEditsByPreset, demoPresetId])
-
-  const rawMasterBuf = isDemo
-    ? (demoFallbackBundle?.rawMasterBuf ?? null)
-    : serverBuffers.rawMasterBuf
-  const rawAnchors = isDemo
-    ? (demoFallbackBundle?.rawAnchors ?? EMPTY_ANCHORS)
-    : serverBuffers.rawAnchors
-  const rawActionFrames = isDemo
-    ? (demoFallbackBundle?.rawActionFrames ?? EMPTY_ACTION_FRAMES)
-    : serverBuffers.rawActionFrames
-  const actionManualOverrides = isDemo
-    ? demoManualOverrides
-    : serverBuffers.actionManualOverrides
-
   // Synchronously fall back to activeView's fields before useEffect hydrates editorStore so Frame 1
   // NEVER computes at stale default 64px before jumping to 96px/256px (L-020)!
   const storeSynced = Boolean(activeView && storeCharId === activeView.id)
@@ -484,6 +442,76 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     currentStep === 'refine' ||
     currentStep === 'playtest' ||
     isExportTabActive
+
+  const extraPlaytestActions = useMemo<ActionType[]>(() => {
+    if (routeStepRaw === 'playtest') return ['walk', 'idle']
+    return []
+  }, [routeStepRaw])
+
+  const expectedBakedHashes = useMemo(
+    () =>
+      computeCharacterExpectedBakedHashes({
+        view: isDemo ? null : activeView,
+        config: effectiveConfig,
+        processConfig: effectiveProcessConfig,
+        calibrations: effectiveCalibrations,
+        actionOffsets: effectiveActionOffsets,
+        pendingFrameOverrides: isDemo ? undefined : pendingFrameOverrides,
+        stylePack: boundStylePack,
+        motionCatalog,
+      }),
+    [
+      isDemo,
+      activeView,
+      effectiveConfig,
+      effectiveProcessConfig,
+      effectiveCalibrations,
+      effectiveActionOffsets,
+      pendingFrameOverrides,
+      boundStylePack,
+      motionCatalog,
+    ]
+  )
+
+  const serverBuffers = useCharacterVersionBuffers({
+    view: isDemo ? null : activeView,
+    activeAction,
+    skipNetwork: isDemo,
+    extraEnabledActions: extraPlaytestActions,
+    preferRaw: currentStep === 'refine',
+    expectedMasterBakedHash: expectedBakedHashes.expectedMasterBakedHash,
+    getExpectedActionDirBakedHash: expectedBakedHashes.getExpectedActionDirBakedHash,
+  })
+
+  const demoManualOverrides = useMemo(() => {
+    if (!isDemo) return {}
+    const out: Partial<Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>> = {}
+    const edits = demoEditsByPreset[demoPresetId]
+    if (!edits?.frameOverrides) return out
+    for (const [key, buf] of Object.entries(edits.frameOverrides)) {
+      const [act, dir, idxStr] = key.split(':')
+      const idx = Number(idxStr)
+      if (!act || !dir || !Number.isInteger(idx)) continue
+      if (!out[act]) out[act] = {}
+      const d = dir as Direction8
+      if (!out[act]![d]) out[act]![d] = {}
+      out[act]![d]![idx] = buf
+    }
+    return out
+  }, [isDemo, demoEditsByPreset, demoPresetId])
+
+  const rawMasterBuf = isDemo
+    ? (demoFallbackBundle?.rawMasterBuf ?? null)
+    : serverBuffers.rawMasterBuf
+  const rawAnchors = isDemo
+    ? (demoFallbackBundle?.rawAnchors ?? EMPTY_ANCHORS)
+    : serverBuffers.rawAnchors
+  const rawActionFrames = isDemo
+    ? (demoFallbackBundle?.rawActionFrames ?? EMPTY_ACTION_FRAMES)
+    : serverBuffers.rawActionFrames
+  const actionManualOverrides = isDemo
+    ? demoManualOverrides
+    : serverBuffers.actionManualOverrides
 
   const processed = useProcessedCharacter({
     view: activeView,
@@ -644,7 +672,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(created.id)}/master`
       )
     } catch (err) {
-      toast.error('新建角色失败', { description: formatMutationError(err) })
+      toast.error('新建角色失败', { description: formatErrorMessage(err) })
     }
   }, [isDemo, gameId, flushNow, queryClient, navigate])
 
@@ -669,7 +697,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           }
         }
       } catch (err) {
-        toast.error('删除角色失败', { description: formatMutationError(err) })
+        toast.error('删除角色失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, charListQuery.data, queryClient, navigate]
@@ -704,7 +732,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         })
         refreshCharacterView(updated)
       } catch (err) {
-        toast.error('切换版本失败', { description: formatMutationError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, refreshCharacterView]
@@ -722,7 +750,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         })
         refreshCharacterView(updated)
       } catch (err) {
-        toast.error('收藏版本失败', { description: formatMutationError(err) })
+        toast.error('收藏版本失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, refreshCharacterView]
@@ -739,7 +767,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         })
         refreshCharacterView(updated)
       } catch (err) {
-        toast.error('删除版本失败', { description: formatMutationError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, refreshCharacterView]
@@ -757,7 +785,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         models: { imageSize: masterImageSize },
       })
     } catch (err) {
-      toast.error('生成定妆图失败', { description: formatMutationError(err) })
+      toast.error('生成定妆图失败', { description: formatErrorMessage(err) })
     }
   }, [isDemo, gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize])
 
@@ -772,7 +800,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         referenceUploadId,
       })
     } catch (err) {
-      toast.error('生成角色设定失败', { description: formatMutationError(err) })
+      toast.error('生成角色设定失败', { description: formatErrorMessage(err) })
     }
   }, [isDemo, gameId, routeAssetId, flushNow, activeView?.master, referenceUploadId])
 
@@ -810,7 +838,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { imageSize: masterImageSize },
         })
       } catch (err) {
-        toast.error('定妆局部修改失败', { description: formatMutationError(err) })
+        toast.error('定妆局部修改失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, masterImageSize]
@@ -836,7 +864,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         characterId: routeAssetId,
       })
     } catch (err) {
-      toast.error('发起定妆体检失败', { description: formatMutationError(err) })
+      toast.error('发起定妆体检失败', { description: formatErrorMessage(err) })
     }
   }, [isDemo, rawMasterBuf, patchDemoEdits, demoPresetId, gameId, routeAssetId, flushNow])
 
@@ -854,7 +882,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { imageSize: masterImageSize },
         })
       } catch (err) {
-        toast.error('生成角色差分失败', { description: formatMutationError(err) })
+        toast.error('生成角色差分失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, masterImageSize]
@@ -871,7 +899,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         })
         refreshCharacterView(updated)
       } catch (err) {
-        toast.error('删除差分失败', { description: formatMutationError(err) })
+        toast.error('删除差分失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, refreshCharacterView]
@@ -895,7 +923,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(forked.id)}/master`
         )
       } catch (err) {
-        toast.error('派生角色失败', { description: formatMutationError(err) })
+        toast.error('派生角色失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, queryClient, navigate]
@@ -914,7 +942,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { batchImageSize },
         })
       } catch (err) {
-        toast.error('生成 8 向锚点失败', { description: formatMutationError(err) })
+        toast.error('生成 8 向锚点失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
@@ -933,7 +961,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { batchImageSize },
         })
       } catch (err) {
-        toast.error(`重生成 ${dir} 锚点失败`, { description: formatMutationError(err) })
+        toast.error(`重生成 ${dir} 锚点失败`, { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
@@ -979,7 +1007,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { batchImageSize },
         })
       } catch (err) {
-        toast.error(`修改 ${dir} 锚点失败`, { description: formatMutationError(err) })
+        toast.error(`修改 ${dir} 锚点失败`, { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
@@ -999,7 +1027,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           models: { batchImageSize },
         })
       } catch (err) {
-        toast.error('生成动作序列失败', { description: formatMutationError(err) })
+        toast.error('生成动作序列失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, activeAction, flushNow, batchImageSize]
@@ -1024,7 +1052,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         })
         refreshCharacterView(updated)
       } catch (err) {
-        toast.error('更新动作编排失败', { description: formatMutationError(err) })
+        toast.error('更新动作编排失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, activeAction, refreshCharacterView]
@@ -1048,7 +1076,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
             })
             refreshCharacterView(updated)
           } catch (err) {
-            toast.error('绑定动作失败', { description: formatMutationError(err) })
+            toast.error('绑定动作失败', { description: formatErrorMessage(err) })
           }
         }
       }
@@ -1083,7 +1111,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           })
           refreshCharacterView(updated)
         } catch (err) {
-          toast.error('移除动作失败', { description: formatMutationError(err) })
+          toast.error('移除动作失败', { description: formatErrorMessage(err) })
         }
       }
     },
@@ -1174,7 +1202,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         refreshCharacterView(res.view)
         toast.success(`已导入 ${dir} 方向 ${chosen.length} 帧序列`, { id: toastId })
       } catch (err) {
-        toast.error('导入本地视频失败', { id: toastId, description: formatMutationError(err) })
+        toast.error('导入本地视频失败', { id: toastId, description: formatErrorMessage(err) })
       } finally {
         URL.revokeObjectURL(objectUrl)
       }
@@ -1213,7 +1241,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         refreshCharacterView(res.view)
         toast.success(`已应用 ${dir} 裁剪结果（${frameCount} 帧）`, { id: toastId })
       } catch (err) {
-        toast.error('保存视频裁剪失败', { id: toastId, description: formatMutationError(err) })
+        toast.error('保存视频裁剪失败', { id: toastId, description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, activeAction, refreshCharacterView]
@@ -1248,7 +1276,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           overrideManual: true,
         })
       } catch (err) {
-        toast.error('触发 AI 视觉定标失败', { description: formatMutationError(err) })
+        toast.error('触发 AI 视觉定标失败', { description: formatErrorMessage(err) })
       }
     },
     [isDemo, gameId, routeAssetId, activeAction, flushNow]
@@ -1275,7 +1303,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         actionType: activeAction,
       })
     } catch (err) {
-      toast.error('触发 AI 动作质检失败', { description: formatMutationError(err) })
+      toast.error('触发 AI 动作质检失败', { description: formatErrorMessage(err) })
     }
   }, [isDemo, gameId, routeAssetId, activeAction, flushNow])
 
@@ -1368,13 +1396,19 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         extraActions,
         preset: syncCfg.preset,
       })
-      const result = await trpcClient.character.syncExport.mutate({
+      const result = await syncExportFiles({
         gameId,
-        id: routeAssetId,
         targetDir: syncCfg.targetDir,
-        createSubfolder: syncCfg.createSubfolder,
-        subfolderSlug: built.slug,
         files: built.files,
+        sendBatch: (batch) =>
+          trpcClient.character.syncExport.mutate({
+            gameId,
+            id: routeAssetId,
+            targetDir: syncCfg.targetDir,
+            createSubfolder: syncCfg.createSubfolder,
+            subfolderSlug: built.slug,
+            files: batch,
+          }),
       })
       setLastSyncResult(result)
       return result
@@ -1477,7 +1511,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         <div className="flex flex-1 items-center justify-center p-6">
           <EmptyState
             title="未找到该角色"
-            description={formatMutationError(charGetQuery.error)}
+            description={formatErrorMessage(charGetQuery.error)}
             actionLabel="返回角色列表"
             onAction={() =>
               navigate(`/g/${encodeURIComponent(gameId)}/character`, { replace: true })
@@ -1906,27 +1940,36 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
             />
           }
           exportContent={
-            <CharacterExportTab
-              characterName={draftName || activeView?.name || 'character'}
-              bible={draftBible}
-              activeAction={activeAction}
-              isActiveLooping={isActiveLooping}
-              framesByDir={processed.processedActiveAction.framesByDir}
-              palette={processed.processedActiveAction.palette}
-              frameCount={draftConfig.walkFrameCount}
-              frameSize={processed.activeActionFrameSize}
-              fps={activeFps}
-              isHdSmooth={isHdSmooth}
-              demoMode={isDemo}
-              onResolveExtraExportActions={handleResolveExtraExportActions}
-              onSyncExportToDisk={handleSyncExportToDisk}
-              lastSyncResult={lastSyncResult}
-            />
+            activeView?.master || processed.processedMaster ? (
+              <CharacterExportTab
+                characterName={draftName || activeView?.name || 'character'}
+                bible={draftBible}
+                activeAction={activeAction}
+                isActiveLooping={isActiveLooping}
+                framesByDir={processed.processedActiveAction.framesByDir}
+                palette={processed.processedActiveAction.palette}
+                frameCount={draftConfig.walkFrameCount}
+                frameSize={processed.activeActionFrameSize}
+                fps={activeFps}
+                isHdSmooth={isHdSmooth}
+                demoMode={isDemo}
+                onResolveExtraExportActions={handleResolveExtraExportActions}
+                onSyncExportToDisk={handleSyncExportToDisk}
+                lastSyncResult={lastSyncResult}
+              />
+            ) : undefined
           }
           tabsMeta={{
             versions: {
               badge: allVersionEntries.length > 0 ? allVersionEntries.length : undefined,
             },
+            export:
+              activeView?.master || processed.processedMaster
+                ? undefined
+                : {
+                    disabled: true,
+                    disabledReason: '请先在第 ① 步生成正面定妆图后再导出',
+                  },
           }}
           footer={inspectorFooter}
         />

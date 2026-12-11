@@ -2,7 +2,7 @@ import { initTRPC, TRPCError } from '@trpc/server'
 import type { CreateExpressContextOptions } from '@trpc/server/adapters/express'
 import type { Request, Response } from 'express'
 import { ZodError, z } from 'zod'
-import { getApiKey } from '../config.js'
+import { redactSensitiveText } from '../config.js'
 import { formatGeminiError } from '../services/geminiClient.js'
 import type { StylePackGenerationContext } from '../services/spriteGenerator.js'
 import { sanitizeId } from '../storage/fsUtils.js'
@@ -41,23 +41,10 @@ export function createTrpcContext(opts?: CreateExpressContextOptions): TrpcConte
   }
 }
 
-const SENSITIVE_KEY_RE = /(api[-_]?key|secret|token|password|authorization|cookie)/i
-const API_KEY_VALUE_RE = /\b(AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{12,})\b/g
-const BEARER_VALUE_RE = /\bBearer\s+[0-9A-Za-z._-]{12,}\b/gi
+const SENSITIVE_KEY_RE =
+  /(api[-_]?key|proxy[-_]?url|secret|token|password|authorization|cookie)/i
 
-/**
- * Scrub accidental API keys or bearer tokens from any log or formatted error message.
- */
-export function redactSensitiveText(text: string): string {
-  let out = text
-    .replace(API_KEY_VALUE_RE, '••••REDACTED')
-    .replace(BEARER_VALUE_RE, 'Bearer ••••REDACTED')
-  const activeKey = getApiKey()
-  if (activeKey && activeKey.length >= 8 && out.includes(activeKey)) {
-    out = out.split(activeKey).join('••••REDACTED')
-  }
-  return out
-}
+export { redactSensitiveText }
 
 function summarizeInputForLog(input: unknown, depth = 0): unknown {
   if (input === null || input === undefined) return input
@@ -118,11 +105,22 @@ const t = initTRPC.context<TrpcContext>().create({
         })()
       : null
 
+    const { stack: rawStack, ...restData } = shape.data as Record<string, unknown> & {
+      stack?: unknown
+    }
+    const safeStack =
+      process.env.NODE_ENV === 'production'
+        ? undefined
+        : typeof rawStack === 'string'
+          ? redactSensitiveText(rawStack)
+          : undefined
+
     return {
       ...shape,
       message: formattedMessage,
       data: {
-        ...shape.data,
+        ...restData,
+        ...(safeStack !== undefined ? { stack: safeStack } : {}),
         zodError: flattenedZodError,
       },
     }

@@ -65,7 +65,7 @@ export function CharacterVersionsTab({
       onActivate={(entry) => onActivateVersion(entry.id)}
       onToggleStar={(entry, nextStarred) => onToggleStar(entry.id, nextStarred)}
       onDelete={(entry) => onDeleteVersion(entry.id)}
-      emptyText="生成定妆、8 向锚点或动作后，每个槽位版本与批次都会自动留档在此。"
+      emptyText="生成定妆、8 向锚点或动作后，每个槽位版本与批次都会自动保存于此。"
     />
   )
 }

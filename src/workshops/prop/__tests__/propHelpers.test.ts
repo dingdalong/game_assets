@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getFirstAccessibleStep, nextStep, PROP_STEPS, resolveSteps } from '@shared/pipelines'
 import type { ModularEquipmentPart, PropIconAsset } from '@shared/types'
+import { formatErrorMessage } from '@/lib/format'
 import { computeIconAtlasLayout, getRetinaPhysicalCssSize } from '@/lib/iconExport'
 import {
   buildGodot4AtlasIconTres,
@@ -8,7 +9,6 @@ import {
   buildGodot4VfxSpriteFramesTres,
   buildUnifiedIconEntries,
   clampDevicePixelRatio,
-  formatPropError,
   formatPropSlotLabel,
   resolveRetinaSlotBitmapSize,
   slugifyPropSegment,
@@ -179,7 +179,8 @@ describe('propHelpers · Slot labels & Godot 4 .tres builders', () => {
   it('sanitizes slugs and formats errors cleanly', () => {
     expect(slugifyPropSegment('  My Sword! #1 ')).toBe('my_sword_1')
     expect(slugifyPropSegment('!!!', 'fallback')).toBe('fallback')
-    expect(formatPropError(new Error('网络错误'))).toBe('网络错误')
+    expect(formatErrorMessage(new Error('网络错误'))).toBe('网络错误')
+    expect(formatErrorMessage('')).toBe('操作失败')
   })
 
   it('clamps VFX SpriteFrames rows/frameCount and handles multi-row grids', () => {

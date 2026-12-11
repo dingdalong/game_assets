@@ -225,8 +225,41 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
   const svc: BundleJobServices = { ...DEFAULT_SERVICES, ...(deps.services || {}) }
 
   // --------------------------------------------------------------------------
-  // 1. bundle.upscale (`<kind>:<id>/<slot>`)
+  // 1. bundle.upscale (lock aligned with workshop hierarchy)
   // --------------------------------------------------------------------------
+  function buildUpscaleLockPath(ref: AssetRef & { slot?: string }, subKind?: string): string {
+    const slot = ref.slot?.trim() || ''
+    if (ref.kind === 'modular') {
+      const prefix = subKind ? `modular:${subKind}:${ref.id}` : `modular:${ref.id}`
+      return slot ? `${prefix}/${slot}` : prefix
+    }
+    if (ref.kind === 'scene') {
+      if (slot.startsWith('object:')) {
+        return `scene:${ref.id}/objects/${slot.slice('object:'.length)}`
+      }
+      if (slot.startsWith('layer:')) {
+        return `scene:${ref.id}/layers/${slot.slice('layer:'.length)}`
+      }
+      return slot ? `scene:${ref.id}/${slot}` : `scene:${ref.id}`
+    }
+    if (ref.kind === 'prop') {
+      if (slot.startsWith('variant:')) {
+        return `prop:${ref.id}/variants/${slot.slice('variant:'.length)}`
+      }
+      return slot ? `prop:${ref.id}/${slot}` : `prop:${ref.id}`
+    }
+    if (ref.kind === 'character') {
+      if (slot.startsWith('anchor:')) {
+        return `character:${ref.id}/anchors/${slot.slice('anchor:'.length)}`
+      }
+      if (slot.startsWith('variant:')) {
+        return `character:${ref.id}/variants/${slot.slice('variant:'.length)}`
+      }
+      return slot ? `character:${ref.id}/${slot}` : `character:${ref.id}`
+    }
+    return slot ? `${ref.kind}:${ref.id}/${slot}` : `${ref.kind}:${ref.id}`
+  }
+
   const upscaleInputSchema = z.object({
     ref: assetRefSchema,
     targetResolution: upscaleTargetSchema,
@@ -236,6 +269,8 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
 
   type UpscalePrepared = {
     ref: AssetRef & { slot: string }
+    subKind?: string
+    lockPath: string
     name: string
     targetResolution: AssetUpscaleTargetSize
     sourceVersionId: string
@@ -247,11 +282,7 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
     kind: 'bundle.upscale',
     step: 'audit',
     input: upscaleInputSchema,
-    locks: (input) => [
-      input.ref.slot
-        ? `${input.ref.kind}:${input.ref.id}/${input.ref.slot}`
-        : `${input.ref.kind}:${input.ref.id}`,
-    ],
+    locks: (input) => [input.lockPath || buildUpscaleLockPath(input.ref, input.subKind)],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
@@ -284,8 +315,12 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
             ? '像素 2× 无损放大'
             : `${targetResolution} 超分`
 
+      const lockPath = buildUpscaleLockPath(source.ref, source.subKind)
+
       const prepared: UpscalePrepared = {
         ref: source.ref,
+        ...(source.subKind ? { subKind: source.subKind } : {}),
+        lockPath,
         name: source.name,
         targetResolution,
         sourceVersionId: source.versionId,
@@ -303,7 +338,7 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
           href: `/g/${encodeURIComponent(gameId)}/bundle/audit`,
         },
         input: prepared,
-        locks: [`${source.ref.kind}:${source.ref.id}/${source.ref.slot}`],
+        locks: [lockPath],
         items: [
           {
             key: 'upscale',
@@ -405,19 +440,19 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
 
-      let pinnedSheetVersionId: string | null = input.pinnedSheetVersionId ?? null
-      if (input.sheetUploadId) {
-        const uploadedBuf = consumeUploadBuffer(scope, input.sheetUploadId, uploadOptions)
-        const savedUpload = saveBundleUploadedSheet(ctx.assetScope, uploadedBuf, {
-          label: '整包体检上传拼图',
-        })
-        pinnedSheetVersionId = savedUpload.versionId
+      const sheetUploadId = input.sheetUploadId ?? null
+      if (sheetUploadId) {
+        const filePath = resolveUploadFilePath(scope, sheetUploadId, uploadOptions)
+        if (!fs.existsSync(filePath)) {
+          throw new Error(`未找到上传拼图文件 "${sheetUploadId}"，请重新上传。`)
+        }
       }
 
+      const initialPinnedSheetVersionId: string | null = input.pinnedSheetVersionId ?? null
       const manifest = listManifest(ctx.assetScope)
       const selected = selectBalancedAuditSamples(manifest.items, input.sampleRefs)
 
-      if (!pinnedSheetVersionId && selected.length === 0) {
+      if (!sheetUploadId && !initialPinnedSheetVersionId && selected.length === 0) {
         throw new Error('当前游戏项目暂无可巡检的本地资产，请先在任意工坊生成资产。')
       }
 
@@ -432,7 +467,7 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
       }))
 
       const prepared: AuditPrepared = {
-        pinnedSheetVersionId,
+        pinnedSheetVersionId: initialPinnedSheetVersionId,
         samples,
         models: input.models,
       }
@@ -449,12 +484,27 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
         items: [
           {
             key: 'audit',
-            label: pinnedSheetVersionId
-              ? '跨品类风格体检（自定义拼图）'
-              : `跨品类风格体检（${samples.length} 项资产）`,
+            label:
+              sheetUploadId || initialPinnedSheetVersionId
+                ? '跨品类风格体检（自定义拼图）'
+                : `跨品类风格体检（${samples.length} 项资产）`,
             cancellable: false,
           },
         ],
+        commit: sheetUploadId
+          ? () => {
+              const uploadedBuf = consumeUploadBuffer(scope, sheetUploadId, uploadOptions)
+              const savedUpload = saveBundleUploadedSheet(ctx.assetScope, uploadedBuf, {
+                label: '整包体检上传拼图',
+              })
+              return {
+                input: {
+                  ...prepared,
+                  pinnedSheetVersionId: savedUpload.versionId,
+                },
+              }
+            }
+          : undefined,
       }
     },
     run: async (input, helpers) => {

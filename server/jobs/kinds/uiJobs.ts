@@ -244,55 +244,32 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
         suiteRefName = refAsset.name
       }
 
-      // Create draft UI record up front when no uiId was provided so locks & deep links are pinned
-      let target = existing
-      if (!target) {
-        target = ctx.uiStore.create({
-          name,
-          category,
-          outputMode,
-          aspectRatio,
-          prompt,
-          paletteNote,
-          stylePackId: ctx.stylePack.id,
-          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
-          suiteRefAssetId,
-        })
-      } else {
-        target = ctx.uiStore.update(target.id, {
-          name,
-          category,
-          outputMode,
-          aspectRatio,
-          prompt,
-          paletteNote,
-          suiteRefAssetId,
-        })
+      if (input.referenceUploadId) {
+        const refPath = resolveUploadFilePath(scope, input.referenceUploadId, uploadOptions)
+        if (!fs.existsSync(refPath)) {
+          throw new Error(`上传文件 "${input.referenceUploadId}" 不存在或已过期，请重新上传。`)
+        }
       }
 
-      assertStepReady(UI_STEPS, target.progress, 'create')
+      const previewProgress = existing?.progress ?? {
+        hasAssets: false,
+        hasImage: false,
+        hasSlice: false,
+        hasExported: false,
+      }
+      assertStepReady(UI_STEPS, previewProgress, 'create')
 
-      // Pin uploaded reference into immutable version store so retries never depend on temp uploads
-      let referenceVersionId: string | null =
+      const initialReferenceVersionId: string | null =
         input.referenceVersionId !== undefined
           ? input.referenceVersionId
-          : target.activeReferenceVersionId
-      if (input.referenceUploadId) {
-        const uploaded = consumeUploadIntoBuffer(scope, input.referenceUploadId, uploadOptions)
-        const savedRef = ctx.uiStore.saveReferenceVersion(target.id, {
-          buffer: uploaded.buffer,
-          filename: uploaded.filename,
-          label: '生成参考图',
-        })
-        referenceVersionId = savedRef.version.id
-      }
+          : existing?.activeReferenceVersionId ?? null
 
       const imageSize: GeminiImageSize = input.imageSize ?? settings.imageSize ?? '1K'
       const modeLabel = outputMode === 'svg_layering' ? '矢量分层 SVG' : '透明光栅 PNG'
 
-      const prepared: GeneratePrepared = {
-        uiId: target.id,
-        name: target.name,
+      const basePrepared: GeneratePrepared = {
+        uiId: existing?.id ?? '',
+        name,
         category,
         outputMode,
         aspectRatio,
@@ -301,22 +278,28 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
         suiteRefAssetId,
         suiteRefVersionId,
         suiteRefName,
-        referenceVersionId,
+        referenceVersionId: initialReferenceVersionId,
         applySuggestedMargins: input.applySuggestedMargins !== false,
         imageSize,
         models: input.models,
       }
 
       return {
-        title: `生成 UI「${target.name}」(${modeLabel})`,
-        target: {
-          workshop: 'ui',
-          assetId: target.id,
-          step: 'create',
-          href: `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(target.id)}/create`,
-        },
-        input: prepared,
-        locks: [`ui:${target.id}`],
+        title: `生成 UI「${name}」(${modeLabel})`,
+        target: existing
+          ? {
+              workshop: 'ui',
+              assetId: existing.id,
+              step: 'create',
+              href: `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(existing.id)}/create`,
+            }
+          : {
+              workshop: 'ui',
+              step: 'create',
+              href: `/g/${encodeURIComponent(gameId)}/ui/create`,
+            },
+        input: basePrepared,
+        locks: existing ? [`ui:${existing.id}`] : [],
         items: [
           {
             key: 'generate',
@@ -324,6 +307,57 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
             cancellable: true,
           },
         ],
+        commit: () => {
+          const target = existing
+            ? ctx.uiStore.update(existing.id, {
+                name,
+                category,
+                outputMode,
+                aspectRatio,
+                prompt,
+                paletteNote,
+                suiteRefAssetId,
+              })
+            : ctx.uiStore.create({
+                name,
+                category,
+                outputMode,
+                aspectRatio,
+                prompt,
+                paletteNote,
+                stylePackId: ctx.stylePack.id,
+                isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+                suiteRefAssetId,
+              })
+
+          let referenceVersionId = initialReferenceVersionId
+          if (input.referenceUploadId) {
+            const uploaded = consumeUploadIntoBuffer(scope, input.referenceUploadId, uploadOptions)
+            const savedRef = ctx.uiStore.saveReferenceVersion(target.id, {
+              buffer: uploaded.buffer,
+              filename: uploaded.filename,
+              label: '生成参考图',
+            })
+            referenceVersionId = savedRef.version.id
+          }
+
+          return {
+            title: `生成 UI「${target.name}」(${modeLabel})`,
+            target: {
+              workshop: 'ui',
+              assetId: target.id,
+              step: 'create',
+              href: `/g/${encodeURIComponent(gameId)}/ui/${encodeURIComponent(target.id)}/create`,
+            },
+            locks: [`ui:${target.id}`],
+            input: {
+              ...basePrepared,
+              uiId: target.id,
+              name: target.name,
+              referenceVersionId,
+            },
+          }
+        },
       }
     },
     run: async (input, helpers) => {

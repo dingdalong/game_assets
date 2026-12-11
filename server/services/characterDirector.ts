@@ -24,11 +24,10 @@ import {
   type MasterEntryRule,
 } from './promptBlocks.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractTextFromInteraction,
   parseDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
 
@@ -159,8 +158,6 @@ export async function buildCharacterBible(
   masterImageDataUrl?: string | null,
   stylePack?: StylePack | null
 ): Promise<CharacterBible> {
-  const ai = createGeminiClient()
-
   const isHd2dArt = (stylePack?.techSpecs.sourceRenderMode ?? config.sourceRenderMode) === 'hd_2d_art'
   const isHdCel = (stylePack?.techSpecs.sourceRenderMode ?? config.sourceRenderMode) === 'hd_cel'
   const isHdPixel = (stylePack?.techSpecs.defaultSpriteSize ?? config.spriteSize) >= 64
@@ -237,17 +234,18 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     input.push({ type: 'text', text: directive })
   }
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: CHARACTER_BIBLE_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:bible', background: false }
   )
 
   const rawText = extractTextFromInteraction(interaction)
@@ -359,15 +357,14 @@ export async function syncBibleFromMasterImage(
   settings: ModelSettings,
   editInstruction?: string
 ): Promise<CharacterBible> {
-  const ai = createGeminiClient()
   const rawMaster = parseDataUrl(masterImageDataUrl)
   const compact = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const editNote = editInstruction
     ? `\nThe user just edited this sprite with instruction: "${editInstruction}". Make sure the updated details reflect the new image accurately.`
     : ''
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
       input: toUserInput([
         {
@@ -386,14 +383,15 @@ STRICT ANATOMY RULE (DO NOT CONFUSE SCREEN SIDES WITH CHARACTER BODY SIDES!):
 
 Record EVERY visible detail on each side (weapons, shields, empty hands, single pauldrons, hair parting or ponytail direction, eye-patches, scars, prosthetics, cape drape, belt pouches) and extract the 6–10 true #RRGGBB hex colors actually rendered on the character. Keep side/back outfit details cohesive with the front.`,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: MASTER_VISION_LOCK_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:sync-bible-master', background: false }
   )
 
   const rawText = extractTextFromInteraction(interaction)
@@ -563,15 +561,14 @@ export async function syncBibleFromBackImage(
   settings: ModelSettings,
   editInstruction?: string
 ): Promise<CharacterBible> {
-  const ai = createGeminiClient()
   const rawBack = parseDataUrl(backImageDataUrl)
   const compact = await compactReferencePngBase64(rawBack.data, rawBack.mime_type, 512)
   const editNote = editInstruction
     ? `\nThe user just edited this back view with instruction: "${editInstruction}". Make sure backDesign strictly reflects this edited image.`
     : ''
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
       input: toUserInput([
         {
@@ -592,14 +589,15 @@ Describe objectively and precisely EVERY structure visible from behind in this i
 - Any back-mounted gear (backpack, quiver, wings, scabbard, straps, tail, pouches)
 - Back of legs, greaves, boots/heels.`,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: BACK_VISION_LOCK_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:sync-bible-back', background: false }
   )
 
   const rawText = extractTextFromInteraction(interaction)
@@ -643,14 +641,13 @@ export async function evaluateSpriteSheetQA(
   bible: CharacterBible,
   settings: ModelSettings
 ): Promise<{ report: QAFrameReport; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
   const rawImg = parseDataUrl(sheetDataUrl)
   // Cap QA sheet input to <=1024px so high-res HD 2D sheets (up to 4096x4096 at 512px x 8x8)
   // never inflate vision input tokens or risk request timeouts.
   const parsedImg = await compactReferencePngBase64(rawImg.data, rawImg.mime_type, 1024)
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
       input: toUserInput([
         {
@@ -664,14 +661,15 @@ export async function evaluateSpriteSheetQA(
 Expected character design: ${bible.englishPrompt}. Outfit: ${bible.outfitDetails}.
 Evaluate visual consistency, direction accuracy, animation smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: QA_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:qa', background: false }
   )
 
   const estimatedCostUsd = estimateTextCostUsd()
@@ -847,7 +845,7 @@ const MASTER_ENTRY_AUDIT_SCHEMA = {
  * Composites transparent RGBA master onto dark slate #1A1F27 so white halos/fog stand out, then
  * enforces server-side `strictPass` combining deterministic pixel checks + VLM rubric scores.
  */
-export async function auditMasterConceptEntry(params: {
+export async function auditMasterEntry(params: {
   masterImageDataUrl: string
   bible?: CharacterBible | null
   settings?: ModelSettings
@@ -912,9 +910,8 @@ export async function auditMasterConceptEntry(params: {
     'image/png',
     512
   )
-  const ai = createGeminiClient()
-  const resp = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const resp = await callGemini(
+    {
       model: params.settings!.textModel,
       input: toUserInput([
         { type: 'image', data: compactPreview.data, mime_type: compactPreview.mime_type },
@@ -935,14 +932,15 @@ ${buildMasterEntryAuditChecklist()}
 Set passed=true ONLY if artQualityScore >= 75, turnaroundReadinessScore >= 72, framingScore >= 72, and ZERO blocker/major issues exist.
 Return strict JSON in concise Chinese.`,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: MASTER_ENTRY_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:audit-master', background: false }
   )
 
   const parsed = safeParseJsonObject<Partial<MasterEntryAuditReport>>(

@@ -8,7 +8,7 @@
     "last 2 Safari versions",
     "last 2 Firefox versions"
   ],
-  "description": "AI 2D & Pixel Character 8-Direction Animation Studio powered by Google Gemini API (Nano Banana 3, Gemini 4 Hydrogen, Omni 1.2 Flash)",
+  "description": "Full-suite AI 2D & Pixel Game Art Production Studio (Style Lab, Modular Equipment, Character, Scene, Prop, UI & Bundle Workshops) powered by Google Gemini API (Nano Banana 3, Gemini 4 Hydrogen, Omni 1.2 Flash)",
   "scripts": {
     "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "tsx watch server/index.ts",

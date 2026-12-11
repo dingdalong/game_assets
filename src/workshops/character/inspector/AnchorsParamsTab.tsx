@@ -1,5 +1,4 @@
-import { useRef } from 'react'
-import { AlertTriangle, Compass, RefreshCw, Upload } from 'lucide-react'
+import { AlertTriangle, Compass, RefreshCw } from 'lucide-react'
 import {
   CANONICAL_5,
   DIRECTION_MODE_LABELS_ZH,
@@ -25,7 +24,6 @@ export interface AnchorsParamsTabProps {
   anchorsJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onGenerateAnchors: (targetDirections?: Direction8[]) => void | Promise<void>
-  onImportExternalTurnaround?: (file: File, cols: 4 | 8) => void | Promise<void>
   onCancelJob: (jobId: string) => void | Promise<void>
 }
 
@@ -41,10 +39,8 @@ export function AnchorsParamsTab({
   anchorsJob,
   activeJobs,
   onGenerateAnchors,
-  onImportExternalTurnaround,
   onCancelJob,
 }: AnchorsParamsTabProps) {
-  const importRef = useRef<HTMLInputElement>(null)
   const unitCost = estimateImageUnitUsd(imageSize)
   const canonicalDirs: Direction8[] =
     directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
@@ -177,32 +173,6 @@ export function AnchorsParamsTab({
           />
         )}
       </div>
-
-      {/* Optional External Strip Import */}
-      {onImportExternalTurnaround && !demoMode && (
-        <div className="border-t border-slate-800/80 pt-3">
-          <input
-            ref={importRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) void onImportExternalTurnaround(f, directionMode === 'mirror_5' ? 4 : 8)
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            disabled={isRunning}
-            onClick={() => importRef.current?.click()}
-            className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-2 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-700 hover:text-white disabled:opacity-45"
-          >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>导入外部横排转向图 ($0)</span>
-          </button>
-        </div>
-      )}
     </div>
   )
 }

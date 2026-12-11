@@ -201,18 +201,6 @@ export function getMotionAssetFile(
   }
 }
 
-export function getMotionBinary(
-  id: string
-): { bytes: Buffer; mimeType: string; filename: string } | null {
-  const asset = getMotionAssetFile(id)
-  if (!asset) return null
-  return {
-    bytes: fs.readFileSync(asset.absPath),
-    mimeType: asset.mimeType,
-    filename: asset.filename,
-  }
-}
-
 export function registerCustomMotionFromBuffer(params: {
   id?: string
   labelZh: string
@@ -309,26 +297,6 @@ export function registerCustomMotionFromBuffer(params: {
   saveCustomIndex(nextIndex)
 
   return toPublicMeta({ ...newMeta, absPath, format: parsed.format })
-}
-
-export function registerCustomMotion(params: {
-  id?: string
-  labelZh: string
-  filename: string
-  fileBase64: string
-  clipName?: string
-  loopMode?: MotionLoopMode
-  recommendedFps?: number
-  yawOffsetDeg?: number
-  preserveVerticalArc?: boolean
-  promptHint?: string
-  description?: string
-}): MotionClipMeta {
-  const { fileBase64, ...rest } = params
-  // Strip optional data URL prefix if sent directly from FileReader
-  const rawB64 = fileBase64.includes(',') ? fileBase64.slice(fileBase64.indexOf(',') + 1) : fileBase64
-  const buffer = Buffer.from(rawB64, 'base64')
-  return registerCustomMotionFromBuffer({ ...rest, buffer })
 }
 
 export function deleteCustomMotion(id: string): boolean {

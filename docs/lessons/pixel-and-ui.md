@@ -14,7 +14,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-005 非正方形精灵总表 `<canvas>` 预览禁止混用固定 `width` 与 `max-h`
 
-给 8×4 / 8×6 / 8×8 精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 3 步动画工坊核对总表渲染宽高比与原始像素比一致。 [CharacterExportTab.tsx](../../src/workshops/character/inspector/CharacterExportTab.tsx)
+给 8×4 / 8×6 / 8×8 精灵总表 `<canvas>` 同时设置行内固定 `width` 与 Tailwind `max-h-*`（配 `height: auto`）时，浏览器只压低高度不按比例缩宽，导致人物被横向压扁；应先按统一缩放因子 `Math.min(maxH / h, maxW / w, maxScale)` 同时计算宽高，并在第 ③ 步动作生成 / 右侧导出页核对总表渲染宽高比与原始像素比一致。 [CharacterExportTab.tsx](../../src/workshops/character/inspector/CharacterExportTab.tsx)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -66,7 +66,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-016 同组固定机位视频序列严禁逐帧按各自 `totalBBox` 居中对齐，须锁定组级连续相机坐标 `(anchorSrcX, anchorSrcY, scale)`
 
-即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线 `groupGroundMaxY`（仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
+即使 AI 原视频（Gemini Omni 1.2 Flash）中角色双脚和躯干在画面里纹丝不动（`footX` 偏移 `0.0px`），只要后期 `quantizeAndAlignFrame` / `resizeAndAlignSmoothFrame` 对每一帧单独执行 `dstStartX = (targetSize - dstW) / 2` 并按各自 `bbox` 重算 `scaleX/scaleY`，就会在披风飘动、手臂/长枪挥出或 3/4 视角抬脚时反向推着整个人物身体和站立双脚左右滑步、上下微抖（待机整身浮动、走路晃动、攻击挥刀时人物反冲后退）。正确架构是在 `processSpriteBatch` 中对同方向固定机位帧组计算统一的躯干-双脚主轴 `measureCoreAnchorX`（中位数并按组联合包围盒一次钳位防裁边）与共享地面基线（组内 `groundMaxY` / `sharedAnchorY`，仅在用户显式选 `lock_feet` 或漂移超阈值时退回逐帧），在重采样时直接以连续相机坐标 `sx = anchorSrcX + (tx + 0.5 - targetCenterX) / scale - 0.5` 映射输出像素，实现静止部位逐帧 0px 像素级锁稳。 [pixelCore.ts](../../shared/pixelCore.ts) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -98,7 +98,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-026 `<StrictMode>` 开发态无 `cancelled` / 序号取消守卫的启动异步水合与重型 `useMemo` 会触发双倍 40MB 拉取与双倍帧处理卡死
 
-`main.tsx` 开启 `<StrictMode>` 后，React 在开发态会立即「挂载 → 卸载 → 重挂载」并双次调用每个 `useMemo`；若角色水合缺少中止取消守卫，会并发跑两遍完整解码拉取（单角色 `158MB` 存档直接拉取 99 次 / 43MB、JS 堆冲到 `1.22GB`、主线程连续两次 7.1 秒假死），且未做精确输入去重的 `buildProcessed8DirWalk` 会在单次渲染内把 64 帧去背 + Lanczos3 算两遍。应在 `useVersionFrames` 中将 React Query 的 `signal` 直接透传给 `createImageBitmap` 按格 `getImageData` 切帧解码（设短 `gcTime: 10_000` 与 `structuralSharing: false` 自动作废过期加载并及时释放内存），首屏仅拉取当前激活主动作，重型次要动作（如 `512px` 攻击）改为点击/按 `J`/导出时按需载入，并在 `buildProcessed8DirWalk` 中保留 4 槽精确输入去重缓存；改动后用 Chrome Long Task 探针核对冷刷新阻塞与堆内存。 [useVersionFrames.ts](../../src/workshops/character/hooks/useVersionFrames.ts) · [useProcessedCharacter.ts](../../src/workshops/character/hooks/useProcessedCharacter.ts) · [CharacterWorkshop.tsx](../../src/workshops/character/CharacterWorkshop.tsx) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
+`main.tsx` 开启 `<StrictMode>` 后，React 在开发态会立即「挂载 → 卸载 → 重挂载」并双次调用每个 `useMemo`；若角色水合缺少中止取消守卫，会并发跑两遍完整解码拉取（单角色 `158MB` 存档直接拉取 99 次 / 43MB、JS 堆冲到 `1.22GB`、主线程连续两次 7.1 秒假死），且未做精确输入去重的 `buildProcessed8DirAction` 会在单次渲染内把 64 帧去背 + Lanczos3 算两遍。应在 `useVersionFrames` 中将 React Query 的 `signal` 直接透传给 `createImageBitmap` 按格 `getImageData` 切帧解码（设短 `gcTime: 10_000` 与 `structuralSharing: false` 自动作废过期加载并及时释放内存），首屏仅拉取当前激活主动作，重型次要动作（如 `512px` 攻击）改为点击/按 `J`/导出时按需载入，并在 `buildProcessed8DirAction` 中保留 4 槽精确输入去重缓存；改动后用 Chrome Long Task 探针核对冷刷新阻塞与堆内存。 [useVersionFrames.ts](../../src/workshops/character/hooks/useVersionFrames.ts) · [useProcessedCharacter.ts](../../src/workshops/character/hooks/useProcessedCharacter.ts) · [CharacterWorkshop.tsx](../../src/workshops/character/CharacterWorkshop.tsx) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
 
 Verified · Seen: 1× (2026-12-11)
 

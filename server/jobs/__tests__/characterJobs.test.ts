@@ -39,6 +39,18 @@ vi.mock('../../services/geminiClient.js', async (importOriginal) => {
       }
       return actual.createGeminiClient(...args)
     }),
+    callGemini: vi.fn((params, options) =>
+      actual.callGemini(
+        params,
+        mockSdkState.client
+          ? {
+              ...options,
+              client: mockSdkState.client as never,
+              pollIntervalMs: 50,
+            }
+          : options
+      )
+    ),
   }
 })
 
@@ -517,7 +529,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
       resolveGameContext: h.resolveGameContext,
       getAutoCalibrate: () => false,
       services: {
-        generateMasterConcept: vi.fn(async (_cfg, bible) => {
+        generateMaster: vi.fn(async (_cfg, bible) => {
           await masterBarrier
           return {
             interactionId: 'int_lock_master',
@@ -1101,7 +1113,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
           ...makeTestBible('重装圣骑士'),
           recommendedChromaHex: '#00FF00' as const,
         })),
-        auditMasterConceptEntry: vi.fn(async () => ({
+        auditMasterEntry: vi.fn(async () => ({
           report: {
             passed: true,
             strictPass: true,

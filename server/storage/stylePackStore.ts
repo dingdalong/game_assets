@@ -1718,25 +1718,8 @@ export type StylePackStore = ReturnType<typeof createStylePackStore>
 
 export const defaultStyleStore = createStylePackStore(DEFAULT_STYLES_DIR, { seedStarters: true })
 
-export const ensureStarterStylePacks = defaultStyleStore.ensureStarterStylePacks
-export const listStylePacks = defaultStyleStore.listStylePacks
 export const loadStylePack = defaultStyleStore.loadStylePack
-export const getStylePackView = defaultStyleStore.getView
-export const findChildStylePacks = defaultStyleStore.findChildStylePacks
-export const createStylePack = defaultStyleStore.createStylePack
-export const deriveStylePack = defaultStyleStore.deriveStylePack
-export const cloneStylePack = defaultStyleStore.cloneStylePack
-export const detachStylePack = defaultStyleStore.detachStylePack
-export const updateStylePack = defaultStyleStore.updateStylePack
-export const deleteStylePack = defaultStyleStore.deleteStylePack
-export const saveBenchmarkVersion = defaultStyleStore.saveBenchmarkVersion
-export const saveStyleBenchmarkImage = defaultStyleStore.saveStyleBenchmarkImage
-export const addReferenceImage = defaultStyleStore.addReferenceImage
-export const removeReferenceImage = defaultStyleStore.removeReferenceImage
-export const readReferenceDataUrl = defaultStyleStore.readReferenceDataUrl
 export const readStyleAnchorDataUrl = defaultStyleStore.readStyleAnchorDataUrl
-export const resolveStyleAssetPath = defaultStyleStore.resolveStyleAssetPath
-export const resolveStyleAssetFile = defaultStyleStore.resolveAssetFile
 
 // ============================================================================
 // Asset Registry Entry Export (for `server/assets/registry.ts`)
@@ -1812,5 +1795,3 @@ export function createStyleAssetRegistryEntry(
     },
   }
 }
-
-export const styleAssetRegistryEntry: AssetRegistryEntry = createStyleAssetRegistryEntry()

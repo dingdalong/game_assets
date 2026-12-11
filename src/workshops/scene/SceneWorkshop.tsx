@@ -31,11 +31,13 @@ import {
   type SyncExportResult,
 } from '@shared/types'
 import { usePrefsStore } from '@/app/prefsStore'
+import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
 import { Button } from '@/components/ui/button'
+import { formatErrorMessage } from '@/lib/format'
 import { RELIGHT_MOOD_PRESETS } from '@/lib/relight2d'
 import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
@@ -51,7 +53,6 @@ import { SceneVersionsTab } from './inspector/SceneVersionsTab'
 import {
   buildSceneExportFiles,
   dataUrlToBlob,
-  formatSceneError,
 } from './sceneHelpers'
 import { LayersStep } from './steps/LayersStep'
 import { MasterStep, type MasterStageTab } from './steps/MasterStep'
@@ -299,7 +300,7 @@ export function SceneWorkshop() {
           { replace: true }
         )
       } catch (err) {
-        const msg = formatSceneError(err)
+        const msg = formatErrorMessage(err)
         setCreatingNewError(msg)
         toast.error('新建场景失败', { description: msg })
       }
@@ -342,8 +343,14 @@ export function SceneWorkshop() {
   const persistSceneSnapshot = useCallback(
     async (snapshot: SceneDraftSnapshot) => {
       if (!gameId || !snapshot.id) return
-      setSaveStatus('saving')
+      const previous = inFlightSaveRef.current
       const promise = (async () => {
+        if (previous) {
+          await previous.catch(() => {})
+        }
+        if (draftRef.current?.id === snapshot.id) {
+          setSaveStatus('saving')
+        }
         try {
           const updated = await trpcClient.scene.update.mutate(
             buildSceneUpdatePayload(gameId, snapshot)
@@ -358,14 +365,18 @@ export function SceneWorkshop() {
           void queryClient.invalidateQueries({
             queryKey: trpc.scene.list.queryKey({ gameId }),
           })
-          if (draftRef.current?.id === updated.id && !isDirtyRef.current) {
-            draftRef.current = updated
-            setDraftScene(updated)
+          if (draftRef.current?.id === updated.id) {
+            if (!isDirtyRef.current) {
+              draftRef.current = updated
+              setDraftScene(updated)
+            }
+            setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
           }
-          setSaveStatus(isDirtyRef.current ? 'dirty' : 'idle')
         } catch (err) {
-          setSaveStatus('error')
-          toast.error('保存场景草稿失败', { description: formatSceneError(err) })
+          if (draftRef.current?.id === snapshot.id) {
+            setSaveStatus('error')
+          }
+          toast.error('保存场景草稿失败', { description: formatErrorMessage(err) })
         }
       })()
       inFlightSaveRef.current = promise
@@ -388,13 +399,20 @@ export function SceneWorkshop() {
     }
   }, [clearSaveTimer, persistSceneSnapshot])
 
-  // Hydrate draft whenever serverView changes (only replacing if clean or switching scenes)
+  // Hydrate draft whenever serverView changes (flush outgoing scene before resetting dirty flag)
   useEffect(() => {
     if (!serverView) {
       if (!resolvedSceneId) {
+        if (isDirtyRef.current && draftRef.current?.id) {
+          const outgoing = draftRef.current
+          clearSaveTimer()
+          isDirtyRef.current = false
+          void persistSceneSnapshot(outgoing)
+        } else {
+          isDirtyRef.current = false
+        }
         draftRef.current = null
         setDraftScene(null)
-        isDirtyRef.current = false
         setSaveStatus('idle')
       }
       return
@@ -402,7 +420,13 @@ export function SceneWorkshop() {
     const switchedScene = draftRef.current?.id !== serverView.id
     if (switchedScene) {
       clearSaveTimer()
-      isDirtyRef.current = false
+      if (isDirtyRef.current && draftRef.current?.id) {
+        const outgoing = draftRef.current
+        isDirtyRef.current = false
+        void persistSceneSnapshot(outgoing)
+      } else {
+        isDirtyRef.current = false
+      }
       draftRef.current = serverView
       setDraftScene(serverView)
       setSaveStatus('idle')
@@ -432,11 +456,30 @@ export function SceneWorkshop() {
       draftRef.current = merged
       setDraftScene(merged)
     }
-  }, [serverView, resolvedSceneId, clearSaveTimer])
+  }, [serverView, resolvedSceneId, clearSaveTimer, persistSceneSnapshot])
 
-  // Flush dirty edits on unmount (includes layers & relight settings)
+  // Flush dirty edits on `pagehide` (keepalive) and SPA unmount (includes layers & relight settings)
   useEffect(() => {
+    const flushOnPageHide = () => {
+      if (!isDirtyRef.current || !draftRef.current?.id || !gameId) return
+      const payload = buildSceneUpdatePayload(gameId, draftRef.current)
+      clearSaveTimer()
+      isDirtyRef.current = false
+      try {
+        void fetch('/api/trpc/scene.update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          keepalive: true,
+        })
+      } catch {
+        // Best-effort flush during page unload
+      }
+    }
+
+    window.addEventListener('pagehide', flushOnPageHide)
     return () => {
+      window.removeEventListener('pagehide', flushOnPageHide)
       clearSaveTimer()
       if (isDirtyRef.current && draftRef.current?.id && gameId) {
         const snap = draftRef.current
@@ -736,7 +779,7 @@ export function SceneWorkshop() {
         `/g/${encodeURIComponent(gameId)}/scene/${encodeURIComponent(created.id)}/master`
       )
     } catch (err) {
-      toast.error('新建场景失败', { description: formatSceneError(err) })
+      toast.error('新建场景失败', { description: formatErrorMessage(err) })
     }
   }, [gameId, sceneSummaries.length, flushPendingDraft, invalidateSceneCaches, navigate])
 
@@ -761,7 +804,7 @@ export function SceneWorkshop() {
           }
         }
       } catch (err) {
-        toast.error('无法删除场景', { description: formatSceneError(err) })
+        toast.error('无法删除场景', { description: formatErrorMessage(err) })
         throw err
       }
     },
@@ -788,7 +831,7 @@ export function SceneWorkshop() {
         await invalidateSceneCaches(activeScene.id)
         toast.success(target === 'master' ? '已上传并保存为定调图新版本' : '已上传并保存为无缝地砖新版本')
       } catch (err) {
-        toast.error('上传图片失败', { description: formatSceneError(err) })
+        toast.error('上传图片失败', { description: formatErrorMessage(err) })
       } finally {
         setUploadingAsset(false)
       }
@@ -816,7 +859,7 @@ export function SceneWorkshop() {
           { description: res.audit?.summary }
         )
       } catch (err) {
-        toast.error('本地重算审计失败', { description: formatSceneError(err) })
+        toast.error('本地重算审计失败', { description: formatErrorMessage(err) })
       } finally {
         setRecomputingAudit(false)
       }
@@ -836,7 +879,7 @@ export function SceneWorkshop() {
         await invalidateSceneCaches(activeScene.id)
         toast.info('已删除提取物件')
       } catch (err) {
-        toast.error('删除物件失败', { description: formatSceneError(err) })
+        toast.error('删除物件失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeScene.id, invalidateSceneCaches]
@@ -862,7 +905,7 @@ export function SceneWorkshop() {
           },
         })
       } catch (err) {
-        toast.error('升格为道具失败', { description: formatSceneError(err) })
+        toast.error('升格为道具失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeScene.id, invalidateSceneCaches, handleOpenPropWorkshop]
@@ -885,7 +928,7 @@ export function SceneWorkshop() {
             : `已切换生效版本「${entry.label}」`
         )
       } catch (err) {
-        toast.error('切换版本失败', { description: formatSceneError(err) })
+        toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeScene.id, flushPendingDraft, invalidateSceneCaches]
@@ -903,7 +946,7 @@ export function SceneWorkshop() {
         })
         await invalidateSceneCaches(activeScene.id)
       } catch (err) {
-        toast.error('星标保护操作失败', { description: formatSceneError(err) })
+        toast.error('星标保护操作失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeScene.id, invalidateSceneCaches]
@@ -920,7 +963,7 @@ export function SceneWorkshop() {
         })
         await invalidateSceneCaches(activeScene.id)
       } catch (err) {
-        toast.error('删除版本失败', { description: formatSceneError(err) })
+        toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
     [gameId, activeScene.id, invalidateSceneCaches]
@@ -934,13 +977,19 @@ export function SceneWorkshop() {
         targetEngine: config.preset,
       })
       const slug = `scene_${activeScene.id}`
-      const res = await trpcClient.scene.syncExport.mutate({
+      const res = await syncExportFiles({
         gameId,
-        id: activeScene.id,
         targetDir: config.targetDir,
-        createSubfolder: config.createSubfolder,
-        subfolderSlug: slug,
         files,
+        sendBatch: (batch) =>
+          trpcClient.scene.syncExport.mutate({
+            gameId,
+            id: activeScene.id,
+            targetDir: config.targetDir,
+            createSubfolder: config.createSubfolder,
+            subfolderSlug: slug,
+            files: batch,
+          }),
       })
       await invalidateSceneCaches(activeScene.id)
       toast.success(`已同步 ${res.writtenFiles.length} 个场景文件到本地引擎目录`, {
@@ -969,7 +1018,7 @@ export function SceneWorkshop() {
       })
       setMasterStageTab('master')
     } catch (err) {
-      toast.error('启动生成场景定调图任务失败', { description: formatSceneError(err) })
+      toast.error('启动生成场景定调图任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -1017,7 +1066,7 @@ export function SceneWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动场景局部修改任务失败', { description: formatSceneError(err) })
+        toast.error('启动场景局部修改任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1040,7 +1089,7 @@ export function SceneWorkshop() {
       })
       setMasterStageTab('tile')
     } catch (err) {
-      toast.error('启动无缝地砖任务失败', { description: formatSceneError(err) })
+      toast.error('启动无缝地砖任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -1060,7 +1109,7 @@ export function SceneWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动地砖修缝任务失败', { description: formatSceneError(err) })
+        toast.error('启动地砖修缝任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1087,7 +1136,7 @@ export function SceneWorkshop() {
       })
       setMasterStageTab('auto_tile')
     } catch (err) {
-      toast.error('启动自动砖任务失败', { description: formatSceneError(err) })
+      toast.error('启动自动砖任务失败', { description: formatErrorMessage(err) })
     } finally {
       setSubmittingJob(false)
     }
@@ -1120,7 +1169,7 @@ export function SceneWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动场景拆层任务失败', { description: formatSceneError(err) })
+        toast.error('启动场景拆层任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1144,7 +1193,7 @@ export function SceneWorkshop() {
           imageSize,
         })
       } catch (err) {
-        toast.error('启动单层重拆任务失败', { description: formatSceneError(err) })
+        toast.error('启动单层重拆任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1180,7 +1229,7 @@ export function SceneWorkshop() {
           imageSize: opts?.imageSize ?? '1K',
         })
       } catch (err) {
-        toast.error('启动重光照任务失败', { description: formatSceneError(err) })
+        toast.error('启动重光照任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1232,7 +1281,7 @@ export function SceneWorkshop() {
           })
         }
       } catch (err) {
-        toast.error('启动场景物件提取任务失败', { description: formatSceneError(err) })
+        toast.error('启动场景物件提取任务失败', { description: formatErrorMessage(err) })
       } finally {
         setSubmittingJob(false)
       }
@@ -1247,7 +1296,7 @@ export function SceneWorkshop() {
         await jobsState.retryJob(jobId)
         toast.info('已重新提交失败子项')
       } catch (err) {
-        toast.error('重试失败子项出错', { description: formatSceneError(err) })
+        toast.error('重试失败子项出错', { description: formatErrorMessage(err) })
       } finally {
         setRetryingJobId(null)
       }

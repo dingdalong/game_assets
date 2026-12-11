@@ -11,11 +11,10 @@ import {
 import { estimateTextCostUsd } from '../config.js'
 import { safeParseJsonObject } from './characterDirector.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractTextFromInteraction,
   parseDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 
 const VALID_DIRS = new Set<string>(DIRECTIONS_8)
@@ -467,9 +466,8 @@ For EACH labeled cell independently, measure coordinates strictly RELATIVE TO TH
 
 CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different viewing angles — keep anatomical landmark choice 100% consistent across all cells (e.g. always head crown/hair bun top to boot sole bottom). Return strict JSON.`
 
-  const ai = createGeminiClient()
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
       input: toUserInput([
         {
@@ -481,14 +479,15 @@ CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different vi
           type: 'text',
           text: prompt,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: CALIBRATION_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    { label: 'character:calibrate', background: false }
   )
 
   const rawText = extractTextFromInteraction(interaction)

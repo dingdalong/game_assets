@@ -15,8 +15,24 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+          if (
+            id.includes('node_modules/react-dom') ||
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/scheduler')
+          ) {
             return 'react-vendor'
+          }
+          if (id.includes('node_modules/react-router')) {
+            return 'router-vendor'
+          }
+          if (id.includes('node_modules/@tanstack/')) {
+            return 'query-vendor'
+          }
+          if (id.includes('node_modules/@trpc/')) {
+            return 'trpc-vendor'
+          }
+          if (id.includes('node_modules/radix-ui') || id.includes('node_modules/@radix-ui/')) {
+            return 'radix-vendor'
           }
           if (id.includes('node_modules/jszip') || id.includes('node_modules/gifenc')) {
             return 'export-vendor'

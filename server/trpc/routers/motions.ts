@@ -15,6 +15,8 @@ import {
   listMotionLibrary,
   registerCustomMotionFromBuffer,
 } from '../../services/motionLibrary.js'
+import { sanitizeId } from '../../storage/fsUtils.js'
+import { loadGameProject } from '../../storage/gameProjectStore.js'
 import { gameProcedure, publicProcedure, router } from '../trpc.js'
 
 const uploadScopeSchema = z.discriminatedUnion('kind', [
@@ -31,6 +33,41 @@ const motionLoopModeSchema = z.enum(['loop', 'oneshot_return', 'oneshot_hold'])
 
 export interface MotionsRouterDeps {
   uploadOptions?: UploadStorageOptions
+  verifyGameExists?: (gameId: string) => boolean
+}
+
+function validateMotionUploadScope(
+  rawScope: JobScope,
+  deps: MotionsRouterDeps
+): JobScope {
+  if (rawScope.kind === 'styles') {
+    return rawScope
+  }
+  const rawGameId = String(rawScope.gameId || '').trim()
+  if (
+    !rawGameId ||
+    rawGameId.startsWith('.') ||
+    rawGameId.startsWith('_') ||
+    rawGameId.includes('..') ||
+    rawGameId.includes('/') ||
+    rawGameId.includes('\\') ||
+    rawGameId.includes('\0')
+  ) {
+    throw new TRPCError({
+      code: 'BAD_REQUEST',
+      message: '非法的游戏项目 ID。',
+    })
+  }
+  const safeGameId = sanitizeId(rawGameId, 'game', 48)
+  const verify = deps.verifyGameExists ?? deps.uploadOptions?.verifyGameExists
+  const exists = verify ? verify(safeGameId) : Boolean(loadGameProject(safeGameId))
+  if (!exists) {
+    throw new TRPCError({
+      code: 'NOT_FOUND',
+      message: `游戏项目 "${safeGameId}" 不存在。`,
+    })
+  }
+  return { kind: 'game', gameId: safeGameId }
 }
 
 export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
@@ -59,7 +96,7 @@ export function createMotionsRouter(deps: MotionsRouterDeps = {}) {
         })
       )
       .mutation(({ input }): { motion: MotionClipMeta } => {
-        const scope: JobScope = input.scope
+        const scope = validateMotionUploadScope(input.scope, deps)
         let filePath: string
         try {
           filePath = resolveUploadFilePath(scope, input.uploadId, uploadOptions)

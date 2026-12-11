@@ -70,12 +70,27 @@ export interface JobItemSeed {
   cancellable?: boolean
 }
 
+export interface PreparedJobCommitPatch<TPreparedInput = unknown> {
+  title?: string
+  target?: JobTarget
+  input?: TPreparedInput
+  locks?: string[]
+}
+
 export interface PreparedJobPlan<TPreparedInput = unknown> {
   title: string
   target?: JobTarget
   input?: TPreparedInput
   locks?: string[]
   items: JobItemSeed[]
+  /**
+   * Optional side-effect hook executed ONLY AFTER lock conflict validation passes,
+   * ensuring 409 lock conflicts never mutate disk or unlink uploaded temp files.
+   */
+  commit?: () =>
+    | Promise<PreparedJobCommitPatch<TPreparedInput> | void>
+    | PreparedJobCommitPatch<TPreparedInput>
+    | void
 }
 
 export interface JobItemRunContext<TInput = unknown> {
@@ -162,28 +177,6 @@ export interface RecoverJobsResult {
   recoveredJobIds: string[]
 }
 
-export interface ExternalJobInit {
-  scope: JobScope
-  kind: string
-  title: string
-  target?: JobTarget
-  input?: unknown
-  locks?: string[]
-  itemKey?: string
-  itemLabel?: string
-  retryable?: boolean
-}
-
-export interface ExternalJobHandle {
-  readonly job: Readonly<JobRecord>
-  readonly controller: AbortController
-  readonly contextInit: JobContextInit
-  complete: (options?: { costUsd?: number; versionId?: string }) => JobRecord
-  fail: (errorMessage: string, options?: { costUsd?: number; skipped?: boolean }) => JobRecord
-  cancel: () => JobRecord
-  isCancelled: () => boolean
-}
-
 export type JobEventListener = (event: JobEvent) => void
 
 interface ActiveJobRuntime {
@@ -257,6 +250,8 @@ export class JobEngine {
   private readonly registry = new Map<string, JobKindDefinition<any, any>>()
   private readonly scopeCaches = new Map<string, Map<string, JobRecord>>()
   private readonly activeJobs = new Map<string, ActiveJobRuntime>()
+  /** Cancelled jobs whose `def.run()` coroutine is still tearing down; holds locks until `finalizeJob`. */
+  private readonly drainingJobs = new Map<string, ActiveJobRuntime>()
   private readonly listeners = new Set<JobEventListener>()
   private readonly progressLastEmitMs = new Map<string, number>()
 
@@ -394,8 +389,9 @@ export class JobEngine {
   private assertNoLockConflict(scope: JobScope, locks: readonly string[]): void {
     if (locks.length === 0) return
     const safeScope = normalizeScope(scope)
-    for (const active of this.activeJobs.values()) {
-      if (active.locksReleased || active.cancelled || active.purged) continue
+    const lockHolders = [...this.activeJobs.values(), ...this.drainingJobs.values()]
+    for (const active of lockHolders) {
+      if (active.locksReleased || active.purged) continue
       if (!isSameJobScope(active.job.scope, safeScope)) continue
       const conflict = findLockConflict(locks, active.job.locks)
       if (conflict) {
@@ -625,6 +621,7 @@ export class JobEngine {
     let target = def.target ? def.target(preparedInput, safeScope) : undefined
     let seeds: JobItemSeed[] = [{ key: 'main', label: title }]
     let locksFromPrepare: string[] | undefined
+    let commitFromPrepare: PreparedJobPlan<TPrepared>['commit']
 
     if (def.prepare) {
       const plan = await def.prepare(parsedInput, safeScope)
@@ -632,13 +629,27 @@ export class JobEngine {
       title = plan.title || title
       target = plan.target ?? target
       locksFromPrepare = plan.locks
+      commitFromPrepare = plan.commit
       if (Array.isArray(plan.items) && plan.items.length > 0) {
         seeds = plan.items
       }
     }
 
-    const locks = normalizeLocks(locksFromPrepare ?? def.locks(preparedInput, safeScope))
+    let locks = normalizeLocks(locksFromPrepare ?? def.locks(preparedInput, safeScope))
     this.assertNoLockConflict(safeScope, locks)
+
+    if (commitFromPrepare) {
+      const committed = await commitFromPrepare()
+      if (committed) {
+        if (committed.input !== undefined) preparedInput = committed.input
+        if (committed.title) title = committed.title
+        if (committed.target !== undefined) target = committed.target
+        if (committed.locks !== undefined) {
+          locks = normalizeLocks(committed.locks)
+          this.assertNoLockConflict(safeScope, locks)
+        }
+      }
+    }
 
     return this.launchJob(def, {
       scope: safeScope,
@@ -1009,6 +1020,7 @@ export class JobEngine {
     const job = active.job
     active.locksReleased = true
     this.activeJobs.delete(job.id)
+    this.drainingJobs.delete(job.id)
     this.clearProgressThrottle(job.id)
 
     if (active.purged) {
@@ -1121,132 +1133,6 @@ export class JobEngine {
     active.resolvePromise(cloneJobRecord(job))
   }
 
-  /**
-   * Begin an externally driven job managed outside `defineJobKind`.
-   * Registers the job, persists it to disk, exposes its AbortController and ALS JobContextInit,
-   * and integrates seamlessly with `list`, `cancel`, `costSummary`, SSE, and startup recovery.
-   */
-  beginExternalJob(init: ExternalJobInit): ExternalJobHandle {
-    const safeScope = normalizeScope(init.scope)
-    const locks = normalizeLocks(init.locks)
-    this.assertNoLockConflict(safeScope, locks)
-
-    const now = this.nowIso()
-    const itemKey = init.itemKey || 'main'
-    const job: JobRecord = {
-      id: generateJobId(init.kind),
-      kind: init.kind,
-      scope: safeScope,
-      target: init.target ? { ...init.target } : undefined,
-      title: init.title,
-      input: init.input ?? {},
-      locks,
-      state: 'running',
-      items: [
-        {
-          key: itemKey,
-          label: init.itemLabel || init.title,
-          state: 'running',
-          costUsd: 0,
-          interactions: {},
-          cancellable: false,
-          startedAt: now,
-        },
-      ],
-      costUsd: 0,
-      retryable: Boolean(init.retryable),
-      createdAt: now,
-      updatedAt: now,
-    }
-
-    const cache = this.ensureScopeCache(safeScope)
-    cache.set(job.id, job)
-    this.persistJob(job, 'create')
-
-    const controller = new AbortController()
-    let resolvePromise!: (j: JobRecord) => void
-    const promise = new Promise<JobRecord>((resolve) => {
-      resolvePromise = resolve
-    })
-
-    const active: ActiveJobRuntime = {
-      job,
-      controller,
-      cancelled: false,
-      purged: false,
-      locksReleased: false,
-      finishedEmitted: false,
-      promise,
-      resolvePromise,
-    }
-    this.activeJobs.set(job.id, active)
-
-    this.emit({
-      type: 'job.created',
-      scope: safeScope,
-      job: cloneJobRecord(job),
-      timestamp: now,
-    })
-
-    const callbacks = this.buildItemContextCallbacks(active, itemKey)
-    const contextInit: JobContextInit = {
-      jobId: job.id,
-      scope: safeScope,
-      itemKey,
-      signal: controller.signal,
-      ...callbacks,
-    }
-
-    const applyExplicitCost = (costUsd?: number) => {
-      if (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd > 0) {
-        const item = job.items[0]
-        if (item) {
-          item.costUsd = roundUsd(Math.max(item.costUsd, costUsd))
-        }
-        this.recomputeTotalCost(job)
-      }
-    }
-
-    return {
-      get job() {
-        return cloneJobRecord(job)
-      },
-      controller,
-      contextInit,
-      complete: (opts) => {
-        if (active.cancelled || active.purged || active.finishedEmitted) {
-          return cloneJobRecord(job)
-        }
-        applyExplicitCost(opts?.costUsd)
-        if (opts?.versionId && job.items[0]) {
-          job.items[0].versionId = opts.versionId
-        }
-        this.finalizeJob(active)
-        return cloneJobRecord(job)
-      },
-      fail: (errorMessage, opts) => {
-        if (active.cancelled || active.purged || active.finishedEmitted) {
-          return cloneJobRecord(job)
-        }
-        applyExplicitCost(opts?.costUsd)
-        const item = job.items[0]
-        const finishedAt = this.nowIso()
-        if (item) {
-          item.state = opts?.skipped ? 'skipped' : 'failed'
-          item.error = errorMessage
-          item.cancellable = false
-          item.progressMessage = undefined
-          item.finishedAt = finishedAt
-        }
-        job.error = errorMessage
-        this.finalizeJob(active)
-        return cloneJobRecord(job)
-      },
-      cancel: () => this.cancel(safeScope, job.id),
-      isCancelled: () => active.cancelled || active.purged || controller.signal.aborted,
-    }
-  }
-
   cancel(scope: JobScope, jobId: string): JobRecord {
     const safeScope = normalizeScope(scope)
     const cache = this.ensureScopeCache(safeScope)
@@ -1262,7 +1148,10 @@ export class JobEngine {
     const now = this.nowIso()
     if (active) {
       active.cancelled = true
-      active.locksReleased = true
+      // Keep locks held in `drainingJobs` until `def.run()` exits via `finalizeJob`
+      // so concurrent retries or new jobs cannot re-enter the same asset while teardown is running.
+      this.activeJobs.delete(jobId)
+      this.drainingJobs.set(jobId, active)
       if (!active.controller.signal.aborted) {
         active.controller.abort(createAbortError())
       }
@@ -1280,7 +1169,6 @@ export class JobEngine {
     job.updatedAt = now
     job.finishedAt = now
 
-    this.activeJobs.delete(jobId)
     this.clearProgressThrottle(jobId)
 
     if (!active?.purged) {
@@ -1295,10 +1183,6 @@ export class JobEngine {
           timestamp: now,
         })
       }
-    }
-
-    if (active) {
-      active.resolvePromise(cloneJobRecord(job))
     }
 
     return cloneJobRecord(job)
@@ -1329,10 +1213,10 @@ export class JobEngine {
   }
 
   /**
-   * Wait for an active job to settle (useful for deterministic orchestration and testing).
+   * Wait for an active (or cancelling/draining) job to fully settle and release its locks.
    */
   async waitForJob(scope: JobScope, jobId: string): Promise<JobRecord> {
-    const active = this.activeJobs.get(jobId)
+    const active = this.activeJobs.get(jobId) ?? this.drainingJobs.get(jobId)
     if (active) {
       return active.promise
     }
@@ -1350,7 +1234,8 @@ export class JobEngine {
   purgeScope(scope: JobScope): void {
     const safeScope = normalizeScope(scope)
     const key = jobScopeKey(safeScope)
-    for (const active of [...this.activeJobs.values()]) {
+    const scopeRunners = [...this.activeJobs.values(), ...this.drainingJobs.values()]
+    for (const active of scopeRunners) {
       if (!isSameJobScope(active.job.scope, safeScope)) continue
       active.purged = true
       active.cancelled = true
@@ -1359,6 +1244,7 @@ export class JobEngine {
         active.controller.abort(createAbortError())
       }
       this.activeJobs.delete(active.job.id)
+      this.drainingJobs.delete(active.job.id)
       this.clearProgressThrottle(active.job.id)
       active.resolvePromise(cloneJobRecord(active.job))
     }
@@ -1434,12 +1320,6 @@ export function createJobEngine(options?: JobEngineOptions): JobEngine {
 }
 
 export const jobEngine = createJobEngine()
-
-export const jobEvents = {
-  subscribe: (listener: JobEventListener) => jobEngine.subscribe(listener),
-  subscribeScope: (scope: JobScope, listener: JobEventListener) =>
-    jobEngine.subscribeScope(scope, listener),
-}
 
 export function recoverInterruptedOnStartup(): RecoverJobsResult {
   return jobEngine.recoverInterruptedOnStartup()

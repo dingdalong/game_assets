@@ -1,8 +1,8 @@
 /**
  * Shared Playable 8-Direction Animated Character Canvas.
  * Uses the exact same `PlayableCharacterRuntime`, `stepPreviewController`, `compileRuntimeCanvases`,
- * and `drawCharacterFrameOnCanvas` core as `AnimationStudioStage` so character walk/idle/attack
- * animations behave identically across `角色工坊`, `场景工坊`, and future `UI 工坊`.
+ * and `drawCharacterFrameOnCanvas` core across `角色工坊`, `场景工坊`, `道具工坊`, `UI 工坊`,
+ * and `整包总控台` so character walk/idle/attack animations behave identically everywhere.
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -302,7 +302,7 @@ export function PlayableCharacterCanvas({
     if (autoWalk) wakeLoopRef.current?.()
   }, [autoWalk])
 
-  // Keyboard listener (WASD / Arrows + J/Space Attack) — identical ergonomics to AnimationStudioStage
+  // Keyboard listener (WASD / Arrows + J/Space Attack) — unified ergonomics across all playtest stages
   useEffect(() => {
     if (!active) return
     const onKeyDown = (e: KeyboardEvent) => {

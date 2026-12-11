@@ -1,5 +1,5 @@
 /**
- * Loads pre-generated real Gemini Nano Banana 2.1 showcase suites from `/demo/<suiteId>/`
+ * Loads pre-generated Gemini showcase suites from `/demo/<suiteId>/`
  * into live PixelBuffers so users can immediately inspect, tweak pixel-engine sliders,
  * walk in the 8-direction WASD sandbox, and export Godot/Unity/ZIP bundles.
  */
@@ -28,7 +28,6 @@ export interface RealDemoManifest {
   masterInteractionId?: string
   files: {
     master: string
-    turnaround?: string
     anchors: Partial<Record<Direction8, string>>
     walkStrips: Partial<
       Record<Direction8, { file: string; cols: number; rows: number; frameCount: number }>
@@ -41,7 +40,6 @@ export interface LoadedDemoSuite {
   manifest: RealDemoManifest
   rawMasterBuf: PixelBuffer
   rawMasterDataUrl: string
-  rawTurnaroundSheetUrl: string | null
   rawAnchors: Partial<Record<Direction8, PixelBuffer>>
   rawAnchorsDataUrl: Partial<Record<Direction8, string>>
   rawWalkFrames: Partial<Record<Direction8, PixelBuffer[]>>
@@ -73,14 +71,7 @@ export async function loadRealAiDemoSuite(suiteId: string): Promise<LoadedDemoSu
   if (!manifestResp.ok) return null
   const manifest = (await manifestResp.json()) as RealDemoManifest
 
-  // Fetch master & turnaround sheet in parallel
-  const [rawMasterDataUrl, rawTurnaroundSheetUrl] = await Promise.all([
-    fetchImageAsDataUrl(`${base}/${manifest.files.master}`),
-    manifest.files.turnaround
-      ? fetchImageAsDataUrl(`${base}/${manifest.files.turnaround}`).catch(() => null)
-      : Promise.resolve(null),
-  ])
-
+  const rawMasterDataUrl = await fetchImageAsDataUrl(`${base}/${manifest.files.master}`)
   const rawMasterBuf = await dataUrlToPixelBuffer(rawMasterDataUrl)
 
   // Fetch anchors
@@ -115,7 +106,6 @@ export async function loadRealAiDemoSuite(suiteId: string): Promise<LoadedDemoSu
     manifest,
     rawMasterBuf,
     rawMasterDataUrl,
-    rawTurnaroundSheetUrl,
     rawAnchors,
     rawAnchorsDataUrl,
     rawWalkFrames,

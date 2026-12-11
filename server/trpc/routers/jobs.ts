@@ -1,9 +1,10 @@
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { JobScope } from '../../../shared/jobs.js'
-import { jobEngine, JobLockConflictError, type JobEngine } from '../../jobs/jobEngine.js'
+import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
 import { sanitizeId } from '../../storage/fsUtils.js'
 import { loadGameProject } from '../../storage/gameProjectStore.js'
+import { mapRouterError as mapJobEngineError } from '../routerHelpers.js'
 import { publicProcedure, router } from '../trpc.js'
 
 const jobScopeSchema = z.discriminatedUnion('kind', [
@@ -53,42 +54,6 @@ function resolveValidatedScope(
     })
   }
   return { kind: 'game', gameId: safeId }
-}
-
-function mapJobEngineError(err: unknown): never {
-  if (err instanceof TRPCError) throw err
-  if (err instanceof JobLockConflictError) {
-    throw new TRPCError({
-      code: 'CONFLICT',
-      message: err.message,
-      cause: err,
-    })
-  }
-  const message = err instanceof Error ? err.message : String(err)
-  if (message.includes('不存在')) {
-    throw new TRPCError({
-      code: 'NOT_FOUND',
-      message,
-      cause: err,
-    })
-  }
-  if (
-    message.includes('不支持重试') ||
-    message.includes('无法重试') ||
-    message.includes('不能隐藏') ||
-    message.includes('没有需要重试')
-  ) {
-    throw new TRPCError({
-      code: 'BAD_REQUEST',
-      message,
-      cause: err,
-    })
-  }
-  throw new TRPCError({
-    code: 'INTERNAL_SERVER_ERROR',
-    message,
-    cause: err,
-  })
 }
 
 export function createJobsRouter(options: JobsRouterOptions = {}) {

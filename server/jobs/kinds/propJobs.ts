@@ -299,52 +299,33 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
       assertUploadExists(scope, input.referenceUploadId, uploadOptions, '参考图')
       assertUploadExists(scope, input.maskUploadId, uploadOptions, '遮罩 Mask')
 
-      let prop: PropView
-      if (input.propId) {
-        prop = requirePropView(ctx.propStore, input.propId)
-      } else {
-        if (effectiveMode === 'edit') {
-          throw new Error('执行局部编辑时必须指定已有道具 ID。')
-        }
-        const initialPrompt = (input.prompt ?? '').trim()
-        if (!initialPrompt) {
-          throw new Error('请输入道具或图标的外观描述。')
-        }
-        const cat = input.category ?? 'inventory_icon'
-        const framing: SkillIconFraming =
-          cat === 'skill_icon' ? input.framing ?? 'full_bleed' : 'transparent_emblem'
-        prop = ctx.propStore.create({
-          name: input.name?.trim() || initialPrompt.slice(0, 14),
-          category: cat,
-          framing,
-          rarityHint: input.rarityHint ?? 'rare',
-          worldHeightRatio: input.worldHeightRatio,
-          sheetCols: cat === 'vfx_sheet' ? input.frameCount ?? 6 : undefined,
-          sheetRows: cat === 'vfx_sheet' ? 1 : undefined,
-          frameCount: cat === 'vfx_sheet' ? input.frameCount ?? 6 : undefined,
-          fps: cat === 'vfx_sheet' ? input.fps ?? 10 : undefined,
-          prompt: initialPrompt,
-          paletteNote: input.paletteNote,
-          stylePackId: ctx.stylePack.id,
-          perspective: ctx.stylePack.techSpecs.perspective,
-          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
-        })
+      const existing = input.propId ? requirePropView(ctx.propStore, input.propId) : null
+      if (!existing && effectiveMode === 'edit') {
+        throw new Error('执行局部编辑时必须指定已有道具 ID。')
       }
 
-      assertStepReady(PROP_STEPS, prop.progress, 'create')
+      const previewProgress = existing?.progress ?? {
+        hasProps: false,
+        hasImage: false,
+        hasVariants: false,
+        hasExported: false,
+      }
+      assertStepReady(PROP_STEPS, previewProgress, 'create')
 
-      const category = input.category ?? prop.category
+      const category = input.category ?? existing?.category ?? 'inventory_icon'
       const framing: SkillIconFraming =
         category === 'skill_icon'
-          ? input.framing ?? prop.framing ?? 'full_bleed'
+          ? input.framing ?? existing?.framing ?? 'full_bleed'
           : 'transparent_emblem'
-      const rarityHint = input.rarityHint ?? prop.rarityHint
-      const worldHeightRatio = input.worldHeightRatio ?? prop.worldHeightRatio
+      const rarityHint = input.rarityHint ?? existing?.rarityHint ?? 'rare'
+      const worldHeightRatio = input.worldHeightRatio ?? existing?.worldHeightRatio
       const frameCount =
-        category === 'vfx_sheet' ? input.frameCount ?? prop.frameCount ?? 6 : undefined
-      const fps = category === 'vfx_sheet' ? input.fps ?? prop.fps ?? 10 : undefined
-      const prompt = (input.prompt ?? prop.prompt ?? '').trim()
-      const paletteNote = input.paletteNote !== undefined ? input.paletteNote.trim() : prop.paletteNote
+        category === 'vfx_sheet' ? input.frameCount ?? existing?.frameCount ?? 6 : undefined
+      const fps = category === 'vfx_sheet' ? input.fps ?? existing?.fps ?? 10 : undefined
+      const prompt = (input.prompt ?? existing?.prompt ?? '').trim()
+      const paletteNote =
+        input.paletteNote !== undefined ? input.paletteNote.trim() : existing?.paletteNote
+      const resolvedName = input.name?.trim() || existing?.name || prompt.slice(0, 14)
 
       let pinnedBaseVersionId: string | null = null
       let editInstruction: string | undefined
@@ -352,7 +333,7 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
       if (effectiveMode === 'edit') {
         const baseImg = readPropVersionImageDataUrl(
           ctx.propStore,
-          prop.id,
+          existing!.id,
           input.baseVersionId,
           PROP_BASE_SLOT
         )
@@ -364,61 +345,102 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
         if (!editInstruction) {
           throw new Error('请填写道具局部修改指令。')
         }
-      } else {
-        if (!prompt) {
-          throw new Error('请输入道具或图标的外观描述。')
-        }
-        if (input.propId) {
-          prop = ctx.propStore.update(prop.id, {
-            ...(input.name?.trim() ? { name: input.name.trim() } : {}),
-            category,
-            framing,
-            rarityHint,
-            ...(worldHeightRatio !== undefined ? { worldHeightRatio } : {}),
-            ...(frameCount !== undefined ? { frameCount, sheetCols: frameCount, sheetRows: 1 } : {}),
-            ...(fps !== undefined ? { fps } : {}),
-            prompt,
-            ...(paletteNote !== undefined ? { paletteNote } : {}),
-          })
-        }
+      } else if (!prompt) {
+        throw new Error('请输入道具或图标的外观描述。')
+      }
+
+      const basePrepared: GeneratePrepared = {
+        propId: existing?.id ?? '',
+        mode: effectiveMode,
+        name: resolvedName,
+        category,
+        framing,
+        rarityHint,
+        worldHeightRatio,
+        frameCount,
+        fps,
+        prompt,
+        editInstruction,
+        paletteNote,
+        seriesRefPropId: input.seriesRefPropId ?? null,
+        seriesRefPartId: input.seriesRefPartId ?? null,
+        referenceUploadId: input.referenceUploadId ?? null,
+        maskUploadId: input.maskUploadId ?? null,
+        pinnedBaseVersionId,
+        imageSize: input.imageSize,
+        models: input.models,
       }
 
       return {
         title:
           effectiveMode === 'edit'
-            ? `局部编辑道具：${prop.name}`
-            : `生成道具：${prop.name}`,
-        target: { workshop: 'prop', assetId: prop.id, step: 'create', slot: PROP_BASE_SLOT },
-        input: {
-          propId: prop.id,
-          mode: effectiveMode,
-          name: prop.name,
-          category,
-          framing,
-          rarityHint,
-          worldHeightRatio,
-          frameCount,
-          fps,
-          prompt,
-          editInstruction,
-          paletteNote,
-          seriesRefPropId: input.seriesRefPropId ?? null,
-          seriesRefPartId: input.seriesRefPartId ?? null,
-          referenceUploadId: input.referenceUploadId ?? null,
-          maskUploadId: input.maskUploadId ?? null,
-          pinnedBaseVersionId,
-          imageSize: input.imageSize,
-          models: input.models,
-        },
+            ? `局部编辑道具：${resolvedName}`
+            : `生成道具：${resolvedName}`,
+        target: existing
+          ? { workshop: 'prop', assetId: existing.id, step: 'create', slot: PROP_BASE_SLOT }
+          : { workshop: 'prop', step: 'create', slot: PROP_BASE_SLOT },
+        locks: existing ? [`prop:${existing.id}`] : [],
+        input: basePrepared,
         items: [
           {
             key: 'base',
             label:
               effectiveMode === 'edit'
-                ? `局部编辑「${prop.name}」`
-                : `生成主图「${prop.name}」`,
+                ? `局部编辑「${resolvedName}」`
+                : `生成主图「${resolvedName}」`,
           },
         ],
+        commit: () => {
+          let prop: PropView
+          if (!existing) {
+            prop = ctx.propStore.create({
+              name: resolvedName,
+              category,
+              framing,
+              rarityHint,
+              worldHeightRatio,
+              sheetCols: category === 'vfx_sheet' ? frameCount ?? 6 : undefined,
+              sheetRows: category === 'vfx_sheet' ? 1 : undefined,
+              frameCount: category === 'vfx_sheet' ? frameCount ?? 6 : undefined,
+              fps: category === 'vfx_sheet' ? fps ?? 10 : undefined,
+              prompt,
+              paletteNote,
+              stylePackId: ctx.stylePack.id,
+              perspective: ctx.stylePack.techSpecs.perspective,
+              isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+            })
+          } else if (effectiveMode === 'generate') {
+            prop = ctx.propStore.update(existing.id, {
+              ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+              category,
+              framing,
+              rarityHint,
+              ...(worldHeightRatio !== undefined ? { worldHeightRatio } : {}),
+              ...(frameCount !== undefined
+                ? { frameCount, sheetCols: frameCount, sheetRows: 1 }
+                : {}),
+              ...(fps !== undefined ? { fps } : {}),
+              prompt,
+              ...(paletteNote !== undefined ? { paletteNote } : {}),
+            })
+          } else {
+            prop = existing
+          }
+
+          return {
+            title:
+              effectiveMode === 'edit'
+                ? `局部编辑道具：${prop.name}`
+                : `生成道具：${prop.name}`,
+            target: { workshop: 'prop', assetId: prop.id, step: 'create', slot: PROP_BASE_SLOT },
+            locks: [`prop:${prop.id}`],
+            input: {
+              ...basePrepared,
+              propId: prop.id,
+              name: prop.name,
+            },
+          }
+        },
       }
     },
     run: async (input, helpers) => {

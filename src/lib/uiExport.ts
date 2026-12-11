@@ -7,7 +7,6 @@
  *   cropped PNGs + editable Nano Banana 3 `.svg` files as `.ZIP` or direct disk sync.
  */
 
-import JSZip from 'jszip'
 import type { NineSliceMargins, SyncExportFilePayload, UiAsset } from '@shared/types'
 import { computeTightAlphaBounds } from './iconExport'
 
@@ -417,22 +416,4 @@ export async function buildUiPackExportFiles(params: {
   })
 
   return files
-}
-
-/** Package all selected UI 9-slice textures, SVG vectors, Godot .tres, and Unity border JSON into `.ZIP`. */
-export async function exportUiPackZipBlob(params: {
-  assets: UiAsset[]
-  maxDim?: 256 | 512 | 1024
-  includeButtonStates?: boolean
-}): Promise<Blob> {
-  const files = await buildUiPackExportFiles(params)
-  const zip = new JSZip()
-  for (const f of files) {
-    if (f.encoding === 'base64') {
-      zip.file(f.relativePath, f.content, { base64: true })
-    } else {
-      zip.file(f.relativePath, f.content)
-    }
-  }
-  return zip.generateAsync({ type: 'blob' })
 }

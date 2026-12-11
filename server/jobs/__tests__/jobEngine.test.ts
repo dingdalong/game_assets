@@ -66,7 +66,7 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
-describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
+describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
   let baseDir: string
   let gamesRootDir: string
   let stylesRootDir: string
@@ -606,19 +606,33 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
     expect(parsedEvents[0].type).toBe('snapshot')
 
     // 2) Unrelated styles job must NOT appear in game_alpha stream; game_alpha job MUST appear
-    const styleHandle = engine.beginExternalJob({
-      scope: { kind: 'styles' },
-      kind: 'legacy.style.extract',
-      title: '风格提取',
+    const styleKind = defineJobKind({
+      kind: 'style.extract',
+      input: z.object({}),
+      locks: () => ['style:demo'],
+      title: () => '风格提取',
+      run: async (_input, helpers) => {
+        await helpers.runItem('main', (itemCtx) => {
+          itemCtx.addCost(0.01)
+        })
+      },
     })
-    styleHandle.complete({ costUsd: 0.01 })
+    const propKind = defineJobKind({
+      kind: 'prop.generate',
+      input: z.object({}),
+      locks: () => ['prop:potion'],
+      title: () => '生成药水',
+      run: async (_input, helpers) => {
+        await helpers.runItem('main', (itemCtx) => {
+          itemCtx.addCost(0.045)
+        })
+      },
+    })
+    const styleJob = await engine.start(styleKind, { kind: 'styles' }, {})
+    await engine.waitForJob({ kind: 'styles' }, styleJob.id)
 
-    const gameHandle = engine.beginExternalJob({
-      scope: { kind: 'game', gameId: 'game_alpha' },
-      kind: 'legacy.prop.generate',
-      title: '生成药水',
-    })
-    gameHandle.complete({ costUsd: 0.045 })
+    const gameJob = await engine.start(propKind, { kind: 'game', gameId: 'game_alpha' }, {})
+    await engine.waitForJob({ kind: 'game', gameId: 'game_alpha' }, gameJob.id)
 
     await readUntil(
       () =>
@@ -735,6 +749,18 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
         body: 'Shader "PixelForge/Relight2D" {}\n',
         expectedExt: '.shader',
       },
+      {
+        filename: 'ui_variables.css',
+        contentType: 'text/css; charset=utf-8',
+        body: ':root { --ui-accent: #f59e0b; }\n',
+        expectedExt: '.css',
+      },
+      {
+        filename: 'panel.png.meta',
+        contentType: 'text/plain; charset=utf-8',
+        body: 'fileFormatVersion: 2\n',
+        expectedExt: '.meta',
+      },
     ]
 
     for (const item of exportUploads) {
@@ -803,6 +829,36 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
     )
     expect(mismatchRes.status).toBe(400)
 
+    // Pre-validation rejects oversized image Content-Length (>25MB) BEFORE buffering into RAM
+    const oversizedStatus = await new Promise<number>((resolve, reject) => {
+      const parsed = new URL(`${srv.baseUrl}/api/uploads?gameId=game_alpha&filename=huge.png`)
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: parsed.pathname + parsed.search,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'image/png',
+            'Content-Length': String(30 * 1024 * 1024),
+          },
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        }
+      )
+      req.on('error', (err) => {
+        // Server closing socket immediately after sending 413 before full body arrives is expected
+        if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+          return
+        }
+        reject(err)
+      })
+      req.write(pngBytes)
+    })
+    expect(oversizedStatus).toBe(413)
+
     // Stale upload (>24h) cleanup removes old file and keeps fresh file
     const stalePath = path.join(gamesRootDir, 'game_alpha', '_uploads', 'upl_old.png')
     fs.writeFileSync(stalePath, pngBytes)
@@ -847,8 +903,13 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
     const cancelled = await caller.cancel({ scope, jobId: running.id })
     expect(cancelled.state).toBe('cancelled')
 
+    // While cancelled runner is still blocked on `gate.promise`, draining lock MUST reject concurrent retry
+    await expect(caller.retry({ scope, jobId: running.id })).rejects.toThrow(/正在生成中/)
+
     shouldFail = false
     gate.resolve()
+    await engine.waitForJob(scope, running.id)
+
     const retried = await caller.retry({ scope, jobId: running.id })
     expect(retried.retryOf).toBe(running.id)
     await engine.waitForJob(scope, retried.id)

@@ -1588,42 +1588,6 @@ export function createModularStore(
     }
   }
 
-  const countModularSnapshots = (
-    kind: ModularAssetDirKind | ModularAssetSubKind,
-    id: string
-  ): number => {
-    try {
-      const dirKind = normalizeDirKind(kind)
-      const { dir } = getItemDir(dirKind, id)
-      if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return 0
-      return versionStoreForDir(dir).list(MODULAR_IMAGE_SLOT).length
-    } catch {
-      return 0
-    }
-  }
-
-  const restoreModularSnapshot = (
-    kind: ModularAssetDirKind | ModularAssetSubKind,
-    id: string
-  ): boolean => {
-    try {
-      const dirKind = normalizeDirKind(kind)
-      const { dir } = getItemDir(dirKind, id)
-      if (!fs.existsSync(path.join(dir, ASSET_MANIFEST_FILE))) return false
-      const vStore = versionStoreForDir(dir)
-      const activeId = vStore.active(MODULAR_IMAGE_SLOT)?.id
-      const prev = vStore.list(MODULAR_IMAGE_SLOT).find((e) => e.id !== activeId)
-      if (!prev) return false
-      vStore.activate(prev.id)
-      const subKind: ModularAssetSubKind =
-        dirKind === 'bodies' ? 'body' : dirKind === 'parts' ? 'part' : 'composite'
-      touchManifestUpdatedAt({ subKind, dir })
-      return true
-    } catch {
-      return false
-    }
-  }
-
   return {
     listBaseBodies,
     loadBaseBody,
@@ -1669,41 +1633,7 @@ export function createModularStore(
     getVersionStore,
     resolveVersionFile,
     resolveActiveImageFile,
-    countModularSnapshots,
-    restoreModularSnapshot,
   }
 }
 
 export type ModularStore = ReturnType<typeof createModularStore>
-
-const defaultStore = createModularStore()
-
-export const listBaseBodies = defaultStore.listBaseBodies
-export const loadBaseBody = defaultStore.loadBaseBody
-export const createBaseBody = defaultStore.createBaseBody
-export const saveBaseBody = defaultStore.saveBaseBody
-export const updateBaseBody = defaultStore.updateBaseBody
-export const replaceBodyImage = defaultStore.replaceBodyImage
-export const deleteBaseBody = defaultStore.deleteBaseBody
-export const readBaseBodyBuffer = defaultStore.readBaseBodyBuffer
-export const readBaseBodyDataUrl = defaultStore.readBaseBodyDataUrl
-export const listEquipmentParts = defaultStore.listEquipmentParts
-export const loadEquipmentPart = defaultStore.loadEquipmentPart
-export const createEquipmentPart = defaultStore.createEquipmentPart
-export const saveEquipmentPart = defaultStore.saveEquipmentPart
-export const updateEquipmentPart = defaultStore.updateEquipmentPart
-export const replacePartImage = defaultStore.replacePartImage
-export const deleteEquipmentPart = defaultStore.deleteEquipmentPart
-export const readEquipmentPartBuffer = defaultStore.readEquipmentPartBuffer
-export const readEquipmentPartDataUrl = defaultStore.readEquipmentPartDataUrl
-export const listComposites = defaultStore.listComposites
-export const loadComposite = defaultStore.loadComposite
-export const createComposite = defaultStore.createComposite
-export const saveComposite = defaultStore.saveComposite
-export const updateComposite = defaultStore.updateComposite
-export const replaceCompositeImage = defaultStore.replaceCompositeImage
-export const deleteComposite = defaultStore.deleteComposite
-export const readCompositeBuffer = defaultStore.readCompositeBuffer
-export const readCompositeDataUrl = defaultStore.readCompositeDataUrl
-export const countModularSnapshots = defaultStore.countModularSnapshots
-export const restoreModularSnapshot = defaultStore.restoreModularSnapshot

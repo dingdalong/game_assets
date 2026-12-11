@@ -424,7 +424,7 @@ function drawAnatomicalTurnaroundCell(
  * foot baseline, head crown line, facing direction arrows, AND true anatomical right (AMBER) vs
  * left (DARK BLUE-SLATE) body-side depth coding for Nano Banana 3 guidance.
  */
-export function renderTurnaroundGuideBase64(directions: readonly Direction8[]): string {
+export function renderAnchorGuideBase64(directions: readonly Direction8[]): string {
   const cellSize = 256
   const width = directions.length * cellSize
   const height = cellSize

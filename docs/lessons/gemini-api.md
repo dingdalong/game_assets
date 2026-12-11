@@ -14,7 +14,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-002 单方向 1:1 旋转重刷必须随原图一并传入姿态朝向蓝图
 
-仅把正面定妆图和方向文字传给 `gemini-nano-banana-2.1` 时，模型会强锚定原图正面姿态而拒绝转向；单方向重刷必须同时传入 `renderTurnaroundGuideBase64([direction])` 生成的单格朝向蓝图，并在提示词中要求以蓝图朝向为准、禁止绘制蓝图辅助线，修改后用真实 `E`/`SE` 方向出图核验。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [templateRenderer.ts](../../server/services/templateRenderer.ts)
+仅把正面定妆图和方向文字传给图像模型（Nano Banana 系列）时，模型会强锚定原图正面姿态而拒绝转向；单方向重刷必须同时传入 `renderAnchorGuideBase64([direction])`（或 3D 素模朝向图）生成的单格朝向蓝图，并在提示词中要求以蓝图朝向为准、禁止绘制蓝图辅助线，修改后用真实 `E`/`SE` 方向出图核验。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [templateRenderer.ts](../../server/services/templateRenderer.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -44,9 +44,9 @@ Verified · Seen: 1× (2026-12-08)
 
 <a id="l-011"></a>
 
-### L-011 8 向转向锚点应并行独立 `1:1` 生成，且深蓝/赛博系角色优先选 `#00FF00` 绿幕防紫雾串色
+### L-011 8 向锚点应并行独立 `1:1` 生成，且深蓝/赛博系角色优先选 `#00FF00` 绿幕防紫雾串色
 
-用单张 `4:1` `2K` 宽图一次生成 `SE/E/NE/N` 转向表时，中间格（`E`/`NE`）极易出现半透明重影、局部模糊与肩部染色雾块；且深靛蓝/赛博霓虹题材配 `#FF00FF` 洋红底会诱发模型把背景当霓虹灯反光涂进深蓝肩甲。`generateTurnaroundSheet` 应改为并行调用 `generateSingleDirectionAnchor` 生成独立 `1:1`（`1K`）单人方图再拼接，`buildBackgroundRules` 强禁背景反光染色，且 `buildCharacterBible` 对蓝紫/赛博系默认选 `#00FF00` 绿幕，改动后需目视验收 5 向锚点无重影、无雾块。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [characterDirector.ts](../../server/services/characterDirector.ts)
+用单张 `4:1` `2K` 宽图一次生成 `SE/E/NE/N` 多向拼图时，中间格（`E`/`NE`）极易出现半透明重影、局部模糊与肩部染色雾块；且深靛蓝/赛博霓虹题材配 `#FF00FF` 洋红底会诱发模型把背景当霓虹灯反光涂进深蓝肩甲。8 向锚点应逐方向并行调用 `generateSingleDirectionAnchor` 生成独立 `1:1` 单人方图，在 `buildTransparentBackgroundRules` 与 `promptBlocks.ts` 规则中强禁背景反光与雾晕染色，且 `buildCharacterBible` 对蓝紫/赛博系默认选 `#00FF00` 绿幕，改动后需目视验收多向锚点无重影、无雾块。 [spriteGenerator.ts](../../server/services/spriteGenerator.ts) · [promptBlocks.ts](../../server/services/promptBlocks.ts) · [characterDirector.ts](../../server/services/characterDirector.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -54,7 +54,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-014 Node 后端直连 Gemini 会忽略 macOS 系统代理并因 SDK 5 次建连重试卡死约 59 秒
 
-Node.js 内置 `fetch`（Undici）与 `@google/genai` 默认不读取 macOS 系统代理（`scutil --proxy`）及未启用 `NODE_USE_ENV_PROXY` 的环境变量，未开 TUN 模式时会直接走物理网卡裸连 Google；且 SDK 的 `attempt-count-backoff` 默认对连接错误重试 4 次（共 5 次 × 10 秒 Undici 建连超时 + 退避 ≈ 59 秒，且不检查 `maxElapsedTime`）。后端应通过 `GoogleGenAI({ httpOptions: { fetch } })` 注入纯 Node 标准库 HTTP `CONNECT` 代理转发（`https.request({ socket, servername, agent: false })`，切勿在外层重复 `tls.connect` 导致 `EPROTO`），按「手动配置 → 环境变量 → macOS `scutil --proxy` → 直连」自动解析出口，仅对建连/TLS 握手设 8 秒超时（建连后不截断长视频/出图响应）并将默认 `maxRetries` 降至 1（连通测试为 0）；改动后需实测代理连通、强制直连 8 秒快失败与真实 `/api/generate/master` 出图。 [proxyFetch.ts](../../server/services/proxyFetch.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
+Node.js 内置 `fetch`（Undici）与 `@google/genai` 默认不读取 macOS 系统代理（`scutil --proxy`）及未启用 `NODE_USE_ENV_PROXY` 的环境变量，未开 TUN 模式时会直接走物理网卡裸连 Google；且 SDK 的 `attempt-count-backoff` 默认对连接错误重试 4 次（共 5 次 × 10 秒 Undici 建连超时 + 退避 ≈ 59 秒，且不检查 `maxElapsedTime`）。后端应通过 `GoogleGenAI({ httpOptions: { fetch } })` 注入纯 Node 标准库 HTTP `CONNECT` 代理转发（`https.request({ socket, servername, agent: false })`，切勿在外层重复 `tls.connect` 导致 `EPROTO`），按「手动配置 → 环境变量 → macOS `scutil --proxy` → 直连」自动解析出口，仅对建连/TLS 握手设 8 秒超时（建连后不截断长视频/出图响应）并将默认 `retries.maxRetries` 降至 1（连通测试禁用重试）；改动后需实测代理连通、强制直连 8 秒快失败与真实 `character.master` 定妆图生成。 [proxyFetch.ts](../../server/services/proxyFetch.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -70,7 +70,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-017 Nano Banana 3 场景拆层须先做互斥清单再逐层专抽，且重叠体检须排除 `ground_base` 地板并按同色像素判重
 
-单轮 `background: 'auto'` 让 `gemini-nano-banana-3` 一次连续吐出 4 张场景图时，模型容易把台阶、栏杆与碎石重复画进相邻层，并把同一棵树的树干与树冠拆散（实测重叠率高达 27–29%）；而若直接按纯 Alpha 交集判重，又会把「已干净补全在前景物件下方的 `ground_base` 可通行地面」误判为重影。场景拆层必须拆成两阶段：先由 Gemini 4 视觉输出互斥归属清单（整棵树锁同层、远景背景与基准地面解绑），再经 `runGeminiBatch`（≤3 路并发 + 429/503 熔断保本，内层 `maxRetries: 0` 防重试叠乘）分别按 `opaque` / `transparent` 逐层专抽；像素重叠体检须跳过 `ground_base` 连续地面层，仅对立面透明层按同色 RGB 相似度（`meanRgbDiff <= 28`）统计真实重影，改动后需用真实场景拆层与单层重拆核验重叠率与 0 偏移回叠图。 [sceneDirector.ts](../../server/services/sceneDirector.ts) · [sceneLayerMetrics.ts](../../server/services/sceneLayerMetrics.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
+单轮 `background: 'auto'` 让 `gemini-nano-banana-3` 一次连续吐出 4 张场景图时，模型容易把台阶、栏杆与碎石重复画进相邻层，并把同一棵树的树干与树冠拆散（实测重叠率高达 27–29%）；而若直接按纯 Alpha 交集判重，又会把「已干净补全在前景物件下方的 `ground_base` 可通行地面」误判为重影。场景拆层必须拆成两阶段：先由 Gemini 4 视觉输出互斥归属清单（整棵树锁同层、远景背景与基准地面解绑），再通过 `runGeminiBatch` 并发分发并由 `geminiScheduler.ts` 全进程分道调度统一承载图像通道 ≤3 路并发与 429/503 单道 60 秒熔断保本（内层关闭应用级重试防叠乘），分别按 `opaque` / `transparent` 逐层专抽；像素重叠体检须跳过 `ground_base` 连续地面层，仅对立面透明层按同色 RGB 相似度（`meanRgbDiff <= 28`）统计真实重影，改动后需用真实场景拆层与单层重拆核验重叠率与 0 偏移回叠图。 [sceneDirector.ts](../../server/services/sceneDirector.ts) · [sceneLayerMetrics.ts](../../server/services/sceneLayerMetrics.ts) · [geminiScheduler.ts](../../server/jobs/geminiScheduler.ts) · [geminiClient.ts](../../server/services/geminiClient.ts)
 
 Verified · Seen: 1× (2026-12-10)
 

@@ -8,7 +8,7 @@ import {
   type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
-import { useCharacterRuntime } from '@/hooks/useCharacterRuntime'
+import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
 import {
   buildPlayableCharacterRuntime,
   compileRuntimeCanvases,

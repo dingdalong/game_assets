@@ -584,11 +584,6 @@ export function buildSceneRelightAuditReport(params: {
 // 5. Scene Export Utilities (ZIP / PSD / Godot 4 / Unity / Sync)
 // ============================================================================
 
-export function formatSceneError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err || '操作失败')
-}
-
 export async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   const resp = await fetch(dataUrl)
   return resp.blob()

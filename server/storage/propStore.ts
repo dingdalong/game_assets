@@ -1508,29 +1508,6 @@ export function createPropStore(
     }).view
   }
 
-  const countPropSnapshots = (id: string, targetFile = 'base.png'): number => {
-    try {
-      const { dir } = getPropDirForLookup(id)
-      if (!fs.existsSync(manifestPathFor(dir))) return 0
-      const slot = mapLegacyRelPathToSlot(dir, targetFile)
-      if (!slot) return 0
-      return versionStoreForDir(dir).list(slot).length
-    } catch {
-      return 0
-    }
-  }
-
-  const restorePropSnapshot = (id: string, targetFile = 'base.png'): PropView | null => {
-    try {
-      const { dir, record } = requireRecord(id)
-      const slot = mapLegacyRelPathToSlot(dir, targetFile)
-      if (!slot) return null
-      return restorePreviousSlotVersion(record.id, slot)
-    } catch {
-      return null
-    }
-  }
-
   return {
     // Primary Phase 4 API
     list,
@@ -1566,8 +1543,6 @@ export function createPropStore(
     updateProp: update,
     replacePropImage,
     replaceVariantImage,
-    countPropSnapshots,
-    restorePropSnapshot,
     addVariant,
     resolveAssetPath,
     readBaseImageDataUrl,
@@ -1575,8 +1550,6 @@ export function createPropStore(
 }
 
 export type PropStore = ReturnType<typeof createPropStore>
-
-export const propStore = createPropStore()
 
 // ============================================================================
 // Asset Registry Entry Export (for `server/assets/registry.ts`)

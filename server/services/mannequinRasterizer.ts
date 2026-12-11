@@ -599,7 +599,7 @@ function transformPoint(m: Float32Array, p: [number, number, number]): [number, 
  * - Step 1 (`S` 0-degree strict front master concept) to prevent diagonal 3/4 stance drift
  * - Step 2 (all 8 compass angles) to physically lock 3D facing angle & left/right hand chirality
  */
-export function renderTurnaroundMannequinProxyPng(params: {
+export function renderAnchorMannequinProxyPng(params: {
   direction: Direction8
   perspective?: PerspectiveMode
   size?: number
@@ -998,14 +998,14 @@ export function renderTurnaroundMannequinProxyPng(params: {
   return png
 }
 
-export function renderTurnaroundMannequinProxyBase64(params: {
+export function renderAnchorMannequinProxyBase64(params: {
   direction: Direction8
   perspective?: PerspectiveMode
   size?: number
   rightProp?: HandPropKind
   leftProp?: HandPropKind
 }): string | null {
-  const png = renderTurnaroundMannequinProxyPng(params)
+  const png = renderAnchorMannequinProxyPng(params)
   if (!png) return null
   return PNG.sync.write(png).toString('base64')
 }

@@ -29,7 +29,7 @@ export interface DemoPreset {
   tier: PixelTier
   title: string
   badge: string
-  /** True when backed by real pre-generated Gemini Nano Banana 2.1 showcase PNGs under public/demo/ */
+  /** True when backed by real pre-generated Gemini showcase PNGs under public/demo/ */
   hasRealAiAssets?: boolean
   recommendedSize: SpriteSize
   recommendedFrames: WalkFrameCount

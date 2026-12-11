@@ -29,7 +29,7 @@ interface UploadTypeRule {
 const TEXT_EXPORT_RULE: UploadTypeRule = {
   canonicalMime: 'text/plain; charset=utf-8',
   defaultExt: '.txt',
-  allowedExts: ['.cube', '.tres', '.tscn', '.gdshader', '.shader'],
+  allowedExts: ['.cube', '.tres', '.tscn', '.gdshader', '.shader', '.css', '.meta'],
   maxBytes: 25 * 1024 * 1024,
   category: 'export_text',
 }
@@ -43,6 +43,8 @@ const TEXT_PLAIN_ALLOWED_EXTS = new Set<string>([
   '.tscn',
   '.gdshader',
   '.shader',
+  '.css',
+  '.meta',
 ])
 
 const MIME_RULES: Record<string, UploadTypeRule> = {
@@ -85,6 +87,13 @@ const MIME_RULES: Record<string, UploadTypeRule> = {
     canonicalMime: 'application/json',
     defaultExt: '.json',
     allowedExts: ['.json'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'export_text',
+  },
+  'text/css': {
+    canonicalMime: 'text/css; charset=utf-8',
+    defaultExt: '.css',
+    allowedExts: ['.css'],
     maxBytes: 25 * 1024 * 1024,
     category: 'export_text',
   },
@@ -150,6 +159,8 @@ const EXT_TO_RULE: Record<string, UploadTypeRule> = {
   '.tscn': TEXT_EXPORT_RULE,
   '.gdshader': TEXT_EXPORT_RULE,
   '.shader': TEXT_EXPORT_RULE,
+  '.css': MIME_RULES['text/css'],
+  '.meta': TEXT_EXPORT_RULE,
 }
 
 export interface UploadStorageOptions {
@@ -226,13 +237,13 @@ function resolveUploadType(
     if (!rule) {
       return {
         error:
-          '无法识别上传文件类型，请设置正确的 Content-Type 或提供合法扩展名（png/jpg/webp/gif/svg/json/mp4/webm/mov/glb/bvh/cube/tres/tscn/gdshader/shader）。',
+          '无法识别上传文件类型，请设置正确的 Content-Type 或提供合法扩展名（png/jpg/webp/gif/svg/json/mp4/webm/mov/glb/bvh/cube/tres/tscn/gdshader/shader/css/meta）。',
       }
     }
     if (baseMime === 'text/plain' && !TEXT_PLAIN_ALLOWED_EXTS.has(rawExt)) {
       return {
         error:
-          'text/plain 仅允许上传白名单文本导出或动作文件（.bvh/.svg/.json/.cube/.tres/.tscn/.gdshader/.shader）。',
+          'text/plain 仅允许上传白名单文本导出或动作文件（.bvh/.svg/.json/.cube/.tres/.tscn/.gdshader/.shader/.css/.meta）。',
       }
     }
     return { rule, ext: rawExt, originalName }
@@ -278,6 +289,8 @@ function resolveScopeFromUploadRequest(
   }
 
   if (
+    rawGameId.startsWith('.') ||
+    rawGameId.startsWith('_') ||
     rawGameId.includes('..') ||
     rawGameId.includes('/') ||
     rawGameId.includes('\\') ||
@@ -304,32 +317,81 @@ function formatMaxSizeLabel(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))}MB`
 }
 
+interface ValidatedUploadLocals {
+  uploadScope?: JobScope
+  uploadType?: { rule: UploadTypeRule; ext: string; originalName?: string }
+  uploadMaxBytes?: number
+}
+
 export function createUploadRouter(options: UploadStorageOptions = {}): Router {
   const router = Router()
+  const rawParsersByLimit = new Map<number, ReturnType<typeof express.raw>>()
+  const getRawParserForLimit = (limitBytes: number) => {
+    const capped = Math.min(limitBytes, MAX_RAW_BODY_BYTES)
+    let parser = rawParsersByLimit.get(capped)
+    if (!parser) {
+      parser = express.raw({
+        type: () => true,
+        limit: capped,
+      })
+      rawParsersByLimit.set(capped, parser)
+    }
+    return parser
+  }
 
-  const rawParser = express.raw({
-    type: () => true,
-    limit: MAX_RAW_BODY_BYTES,
-  })
+  // Pre-validate scope, MIME/extension, and Content-Length BEFORE buffering body into RAM.
+  const preValidateUpload = (req: Request, res: Response, next: NextFunction): void => {
+    const scopeResult = resolveScopeFromUploadRequest(req, options)
+    if ('error' in scopeResult) {
+      res.status(scopeResult.status).json({ error: scopeResult.error })
+      return
+    }
+
+    const rawFilename =
+      (typeof req.query.filename === 'string' ? req.query.filename : undefined) ||
+      req.header('x-upload-filename') ||
+      req.header('x-filename')
+
+    const typeResult = resolveUploadType(req.header('content-type'), rawFilename)
+    if ('error' in typeResult) {
+      res.status(400).json({ error: typeResult.error })
+      return
+    }
+
+    const rawContentLength = req.header('content-length')
+    if (rawContentLength !== undefined) {
+      const declaredBytes = Number(rawContentLength)
+      if (Number.isFinite(declaredBytes) && declaredBytes >= 0) {
+        if (declaredBytes === 0) {
+          res.status(400).json({ error: '上传文件内容为空。' })
+          return
+        }
+        if (declaredBytes > typeResult.rule.maxBytes) {
+          res.status(413).json({
+            error: `文件体积超限（当前 ${(declaredBytes / (1024 * 1024)).toFixed(1)}MB，该类型上限为 ${formatMaxSizeLabel(typeResult.rule.maxBytes)}）。`,
+          })
+          return
+        }
+      }
+    }
+
+    const locals = res.locals as ValidatedUploadLocals
+    locals.uploadScope = scopeResult.scope
+    locals.uploadType = typeResult
+    locals.uploadMaxBytes = typeResult.rule.maxBytes
+
+    getRawParserForLimit(typeResult.rule.maxBytes)(req, res, next)
+  }
 
   router.post(
     '/api/uploads',
-    rawParser,
+    preValidateUpload,
     (req: Request, res: Response) => {
-      const scopeResult = resolveScopeFromUploadRequest(req, options)
-      if ('error' in scopeResult) {
-        res.status(scopeResult.status).json({ error: scopeResult.error })
-        return
-      }
-
-      const rawFilename =
-        (typeof req.query.filename === 'string' ? req.query.filename : undefined) ||
-        req.header('x-upload-filename') ||
-        req.header('x-filename')
-
-      const typeResult = resolveUploadType(req.header('content-type'), rawFilename)
-      if ('error' in typeResult) {
-        res.status(400).json({ error: typeResult.error })
+      const locals = res.locals as ValidatedUploadLocals
+      const scope = locals.uploadScope
+      const typeResult = locals.uploadType
+      if (!scope || !typeResult) {
+        res.status(500).json({ error: '上传预校验状态缺失。' })
         return
       }
 
@@ -348,12 +410,12 @@ export function createUploadRouter(options: UploadStorageOptions = {}): Router {
 
       try {
         const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}${typeResult.ext}`
-        const targetPath = resolveUploadFilePath(scopeResult.scope, uploadId, options)
+        const targetPath = resolveUploadFilePath(scope, uploadId, options)
         atomicWriteFile(targetPath, body)
 
         const payload: UploadMetadataResponse = {
           uploadId,
-          scope: scopeResult.scope,
+          scope,
           mimeType: typeResult.rule.canonicalMime,
           extension: typeResult.ext,
           sizeBytes: body.length,
@@ -377,8 +439,10 @@ export function createUploadRouter(options: UploadStorageOptions = {}): Router {
     }
     const status = (err as { status?: number; type?: string } | null)?.status
     if (status === 413 || (err as { type?: string } | null)?.type === 'entity.too.large') {
+      const locals = res.locals as ValidatedUploadLocals
+      const limitBytes = locals.uploadMaxBytes ?? MAX_RAW_BODY_BYTES
       res.status(413).json({
-        error: `上传文件体积超出单次最大限制（${formatMaxSizeLabel(MAX_RAW_BODY_BYTES)}）。`,
+        error: `上传文件体积超出限制（该类型上限为 ${formatMaxSizeLabel(limitBytes)}）。`,
       })
       return
     }

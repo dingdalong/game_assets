@@ -132,7 +132,7 @@ export function MasterStep({
   }, [isHdSmooth])
 
   const hasMaster = Boolean(processedMaster || rawMasterUrl)
-  const isBusy =
+  const isMasterJobRunning =
     masterJob?.state === 'running' ||
     editJob?.state === 'running' ||
     variantJob?.state === 'running'
@@ -162,7 +162,7 @@ export function MasterStep({
   }
 
   const handleSubmitEdit = async () => {
-    if (!editPrompt.trim() || isBusy || demoMode) return
+    if (!editPrompt.trim() || isMasterJobRunning || demoMode) return
     const cmd = editPrompt.trim()
     const payload = overlayOpen && overlayPayload?.hasDrawing ? overlayPayload : null
     setEditPrompt('')
@@ -234,7 +234,7 @@ export function MasterStep({
                 panelTitle="正面定妆版本"
                 showQuickCompare
                 quickCompareLabel="切上一版"
-                disabled={isBusy}
+                disabled={isMasterJobRunning}
                 onActivate={(e) => onActivateVersion(e.id)}
                 onToggleStar={(e, s) => onToggleStarVersion(e.id, s)}
                 onDelete={(e) => onDeleteVersion(e.id)}
@@ -257,7 +257,7 @@ export function MasterStep({
 
         {/* Canvas Viewport */}
         <div className="relative flex min-h-[320px] items-center justify-center rounded-lg border border-slate-800 pixel-checker p-5">
-          {isBusy && (
+          {isMasterJobRunning && (
             <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-lg bg-slate-950/75 backdrop-blur-[1px]">
               <Loader2 className="h-6 w-6 animate-spin text-cyan-400" aria-hidden="true" />
               <span className="text-xs font-medium text-cyan-200">
@@ -474,7 +474,7 @@ export function MasterStep({
                       type="text"
                       aria-label="定妆局部修改指令"
                       value={editPrompt}
-                      disabled={isBusy}
+                      disabled={isMasterJobRunning}
                       onChange={(e) => setEditPrompt(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
@@ -509,7 +509,7 @@ export function MasterStep({
                   </button>
                   <button
                     type="button"
-                    disabled={isBusy || !editPrompt.trim()}
+                    disabled={isMasterJobRunning || !editPrompt.trim()}
                     onClick={() => void handleSubmitEdit()}
                     className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
                   >
@@ -602,7 +602,7 @@ export function MasterStep({
                     <button
                       key={preset.id}
                       type="button"
-                      disabled={isBusy || demoMode}
+                      disabled={isMasterJobRunning || demoMode}
                       onClick={() => {
                         setVariantLabelInput(preset.label)
                         setVariantPromptInput(preset.prompt)
@@ -630,7 +630,7 @@ export function MasterStep({
                     value={variantLabelInput}
                     onChange={(e) => setVariantLabelInput(e.target.value)}
                     placeholder={variantTab === 'expression' ? '名称（如：冷笑）' : '名称（如：沙漠金）'}
-                    disabled={isBusy || demoMode}
+                    disabled={isMasterJobRunning || demoMode}
                     className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none sm:w-28"
                   />
                   <input
@@ -639,12 +639,12 @@ export function MasterStep({
                     value={variantPromptInput}
                     onChange={(e) => setVariantPromptInput(e.target.value)}
                     placeholder="输入自定义表情或阵营配色描述…"
-                    disabled={isBusy || demoMode}
+                    disabled={isMasterJobRunning || demoMode}
                     className="flex-1 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
                   />
                   <button
                     type="button"
-                    disabled={isBusy || demoMode || !variantPromptInput.trim()}
+                    disabled={isMasterJobRunning || demoMode || !variantPromptInput.trim()}
                     onClick={() =>
                       void onGenerateVariant({
                         kind: variantTab,
@@ -714,7 +714,7 @@ export function MasterStep({
                         {v.kind === 'palette_swap' && !demoMode && (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isMasterJobRunning}
                             onClick={() => void onForkVariant(v.id)}
                             className="w-full cursor-pointer rounded border border-violet-500/40 bg-violet-500/12 px-2 py-1 text-[10px] font-medium text-violet-100 hover:bg-violet-500/25 disabled:opacity-45"
                           >
