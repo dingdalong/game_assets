@@ -248,6 +248,47 @@ dialog.pf-drawer-dialog::backdrop {
   contain: layout style paint;
 }
 
+/* Viewport-aware tethered popover (Native Popover API + CSS Anchor Positioning) */
+[popover].pf-anchored-popover {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+[popover].pf-anchored-popover:not(:popover-open) {
+  display: none;
+}
+
+@supports not selector(:popover-open) {
+  [popover].pf-anchored-popover:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+@supports (position-area: block-end) {
+  [popover].pf-anchored-popover {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 6px;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+
+  [popover].pf-anchored-popover.pf-popover-align-start {
+    position-area: block-end span-inline-end;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].pf-anchored-popover {
+    margin: auto;
+    max-width: calc(100vw - 1.5rem);
+    max-height: 80dvh;
+  }
+}
+
 /* Below-the-fold heavy 8-direction frame matrix: defer layout/paint until near viewport */
 .pf-deferred-matrix {
   content-visibility: auto;

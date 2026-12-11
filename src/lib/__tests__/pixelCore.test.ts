@@ -1239,9 +1239,9 @@ Frame Time: 0.1
       const activeMasterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
       expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[2]).toBe(220)
 
-      // 2. Restore v1 (red) -> active master becomes red AND v2 (blue) is auto-snapshotted before restore!
+      // 2. Restore v1 (red) -> lossless swap: active master becomes red AND v2 (blue) replaces v1 in history (zero duplicates!)
       const afterRestore = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
-      expect(afterRestore.history).toHaveLength(2)
+      expect(afterRestore.history).toHaveLength(1)
       expect(PNG.sync.read(fs.readFileSync(activeMasterPath)).data[0]).toBe(220)
 
       // 3. Rolling retention guard: never exceeds 40 snapshots on disk
@@ -1738,9 +1738,9 @@ Frame Time: 0.1
       const afterMeta = store.updateProjectMetadata(created.id, { name: 'Valkyrie Renamed' })
       expect(afterMeta.history).toHaveLength(2)
 
-      // Restoring master snapshot v1 (red) must sync BOTH master.png AND anchors/S.png to red!
+      // Restoring master snapshot v1 (red) swaps v2 into history (zero duplicate entries) and syncs BOTH master.png AND anchors/S.png to red!
       const restored = store.restoreHistorySnapshot(created.id, afterV2.history[0].id)
-      expect(restored.history).toHaveLength(3)
+      expect(restored.history).toHaveLength(2)
       const masterPath = store.resolveProjectAssetFile(created.id, 'master.png')!.absPath
       const southAnchorPath = store.resolveProjectAssetFile(created.id, 'anchors/S.png')!.absPath
       expect(PNG.sync.read(fs.readFileSync(masterPath)).data[0]).toBe(210)

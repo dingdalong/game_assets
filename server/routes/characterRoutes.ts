@@ -32,8 +32,10 @@ import {
   registerCustomMotion,
 } from '../services/motionLibrary.js'
 import {
+  createActionBatchSnapshot,
   createManualMasterSnapshot,
   createProject,
+  createTurnaroundBatchSnapshot,
   deleteHistorySnapshot,
   deleteProject,
   deleteProjectVariant,
@@ -43,18 +45,21 @@ import {
   loadProject,
   resolveProjectAssetFile,
   restoreHistorySnapshot,
+  saveBakedAsset,
   saveProjectActionDir,
   saveProjectAnchor,
   saveProjectMaster,
   saveProjectOverride,
   saveProjectTurnaround,
   saveProjectVariant,
+  toggleHistoryStar,
   updateProjectMetadata,
   updateStudioConfig,
   type ProjectMetadataPatch,
 } from '../storage/projectStore.js'
 import type {
   ActionType,
+  AssetChromaSource,
   CalibrateSpritesRequest,
   CharacterBible,
   CharacterConfig,
@@ -63,6 +68,8 @@ import type {
   Direction8,
   ModelSettings,
   MotionLoopMode,
+  GeminiVideoResolution,
+  WalkEngineMode,
   MotionRenderStyle,
   PerspectiveMode,
   PixelProcessConfig,
@@ -757,6 +764,7 @@ export function createCharacterRouter(): Router {
         req.body as {
           direction: Direction8
           imageDataUrl: string
+          chromaHex?: AssetChromaSource
           label?: string
           skipHistory?: boolean
         }
@@ -781,8 +789,33 @@ export function createCharacterRouter(): Router {
           videoDataUrl?: string
           startNorm?: number
           periodNorm?: number
+          chromaHex?: AssetChromaSource
+          walkEngine?: WalkEngineMode
+          videoResolution?: GeminiVideoResolution
           label?: string
           skipHistory?: boolean
+        }
+      )
+      res.json({ project })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/projects/:id/baked', (req, res) => {
+    try {
+      const project = saveBakedAsset(
+        req.params.id,
+        req.body as {
+          kind: 'master' | 'anchor' | 'action_dir'
+          direction?: Direction8
+          actionType?: ActionType
+          imageDataUrl: string
+          processHash: string
+          frameSize: number
+          cols?: number
+          rows?: number
+          frameCount?: number
         }
       )
       res.json({ project })
@@ -818,6 +851,43 @@ export function createCharacterRouter(): Router {
         `[PixelForge API] !! POST /api/projects/${req.params.id}/history/snapshot:`,
         err
       )
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/projects/:id/history/turnaround-batch', (req, res) => {
+    try {
+      const { label } = (req.body || {}) as { label?: string }
+      const project = createTurnaroundBatchSnapshot(req.params.id, label)
+      res.json({ project })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/projects/:id/history/action-batch', (req, res) => {
+    try {
+      const { actionType, label } = (req.body || {}) as {
+        actionType: ActionType
+        label?: string
+      }
+      if (!actionType) {
+        res.status(400).json({ error: '缺少 actionType 参数' })
+        return
+      }
+      const project = createActionBatchSnapshot(req.params.id, actionType, label)
+      res.json({ project })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.patch('/api/projects/:id/history/:snapshotId', (req, res) => {
+    try {
+      const { starred } = (req.body || {}) as { starred?: boolean }
+      const project = toggleHistoryStar(req.params.id, req.params.snapshotId, starred)
+      res.json({ project })
+    } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }
   })

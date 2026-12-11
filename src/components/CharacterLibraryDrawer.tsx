@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react'
@@ -43,6 +44,7 @@ interface CharacterLibraryDrawerProps {
   onDeleteProject: (id: string) => Promise<void>
   onCreateManualSnapshot?: () => Promise<void>
   onRestoreHistory: (snapshotId: string) => Promise<void>
+  onToggleHistoryStar?: (snapshotId: string) => Promise<void>
   onDeleteHistory: (snapshotId: string) => Promise<void>
   onSyncExportCurrent: () => Promise<void>
   onOpenSettings: () => void
@@ -65,8 +67,10 @@ function formatDateTime(iso: string): string {
 const HISTORY_KIND_LABELS: Record<'all' | ProjectHistoryKind, string> = {
   all: '全部留档',
   master: '正面定妆',
-  anchor: '方位锚点',
-  action_dir: '动作序列',
+  turnaround_batch: '转向批次',
+  anchor: '单向锚点',
+  action_batch: '动作批次',
+  action_dir: '单向动作',
 }
 
 export function CharacterLibraryDrawer({
@@ -89,6 +93,7 @@ export function CharacterLibraryDrawer({
   onDeleteProject,
   onCreateManualSnapshot,
   onRestoreHistory,
+  onToggleHistoryStar,
   onDeleteHistory,
   onSyncExportCurrent,
   onOpenSettings,
@@ -527,11 +532,11 @@ export function CharacterLibraryDrawer({
               )}
 
               <div className="rounded-xl border border-indigo-500/25 bg-indigo-950/25 px-3 py-2 text-[11px] leading-relaxed text-indigo-200">
-                下方列表存放<span className="font-semibold text-white">历史旧版</span>与<span className="font-semibold text-white">手动快照</span>：每次重新生成、微调或恢复覆盖前，系统会自动把被替换的旧版留档（最新 20 条）；若生成失败，当前图与留档均不会变动。
+                下方列表按部位独立留档（定妆 10 版 / 转向批次 6 批 / 单向锚点 6 版 / 动作批次 8 批 / 单向动作 6 版），含完整工作流上下文与烘焙缓存；点星标锁存的版本永不自动淘汰。
               </div>
 
               <div className="flex flex-wrap gap-1.5">
-                {(['all', 'master', 'anchor', 'action_dir'] as const).map((k) => (
+                {(['all', 'master', 'turnaround_batch', 'anchor', 'action_batch', 'action_dir'] as const).map((k) => (
                   <button
                     key={k}
                     type="button"
@@ -585,6 +590,11 @@ export function CharacterLibraryDrawer({
                               {snap.direction}
                             </span>
                           )}
+                          {snap.directions && snap.directions.length > 1 && (
+                            <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300 tabular-nums">
+                              {snap.directions.length}向
+                            </span>
+                          )}
                           {snap.hasVideo && (
                             <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
                               含MP4
@@ -598,6 +608,25 @@ export function CharacterLibraryDrawer({
                     </div>
 
                     <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2">
+                      {onToggleHistoryStar && (
+                        <button
+                          type="button"
+                          disabled={busy || Boolean(workingId)}
+                          onClick={() =>
+                            void runAction(`star_${snap.id}`, () => onToggleHistoryStar(snap.id))
+                          }
+                          title={snap.starred ? '取消星标锁定' : '星标锁定（永不自动淘汰）'}
+                          className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-45 ${
+                            snap.starred
+                              ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                              : 'border-slate-800 bg-[#111622] text-slate-400 hover:border-amber-400/40 hover:text-amber-200'
+                          }`}
+                        >
+                          <Star
+                            className={`h-3 w-3 ${snap.starred ? 'fill-amber-400 text-amber-400' : ''}`}
+                          />
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busy || Boolean(workingId)}
@@ -613,7 +642,7 @@ export function CharacterLibraryDrawer({
                         ) : (
                           <RotateCcw className="h-3 w-3" />
                         )}
-                        恢复此版本
+                        采纳此版
                       </button>
                       <button
                         type="button"

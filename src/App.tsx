@@ -4,6 +4,7 @@ import {
   ACTION_LABELS_ZH,
   buildStyleBibleFromFusion,
   CANONICAL_5,
+  computeBakedProcessHash,
   computeCanonicalBodyPx,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
@@ -23,6 +24,7 @@ import {
   resolveWorldMetrics,
   stylePackToLegacyCharacterStyle,
   type ActionType,
+  type AssetChromaSource,
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
@@ -67,9 +69,11 @@ import {
   apiAuditMasterEntry,
   apiCalibrateSprites,
   apiComposeModularCharacter,
+  apiCreateActionBatchSnapshot,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
   apiCreateStylePack,
+  apiCreateTurnaroundBatchSnapshot,
   apiDeleteModularBody,
   apiDeleteModularComposite,
   apiDeleteModularPart,
@@ -108,10 +112,12 @@ import {
   apiRunStyleBenchmark,
   apiSaveProjectActionDir,
   apiSaveProjectAnchor,
+  apiSaveProjectBaked,
   apiSaveProjectMaster,
   apiSaveProjectOverride,
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
+  apiToggleProjectHistoryStar,
   apiUpdateModularBody,
   apiUpdateModularComposite,
   apiUpdateModularPart,
@@ -412,6 +418,28 @@ export default function App() {
   const [rawTurnaroundSheetUrl, setRawTurnaroundSheetUrl] = useState<string | null>(null)
   const [rawAnchors, setRawAnchors] = useState<Partial<Record<Direction8, PixelBuffer>>>({})
   const [rawAnchorsDataUrl, setRawAnchorsDataUrl] = useState<Partial<Record<Direction8, string>>>({})
+  const [anchorChromaMap, setAnchorChromaMap] = useState<
+    Partial<Record<Direction8, AssetChromaSource>>
+  >({})
+  const [actionChromaMap, setActionChromaMap] = useState<
+    Record<ActionType, Partial<Record<Direction8, AssetChromaSource>>>
+  >({ walk: {}, idle: {}, attack: {} })
+  const [bakedMasterCache, setBakedMasterCache] = useState<{
+    hash: string
+    buf: PixelBuffer
+  } | null>(null)
+  const [bakedAnchorsCache, setBakedAnchorsCache] = useState<
+    Partial<Record<Direction8, { hash: string; buf: PixelBuffer }>>
+  >({})
+  const [bakedActionsCache, setBakedActionsCache] = useState<
+    Record<ActionType, Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>>>
+  >({ walk: {}, idle: {}, attack: {} })
+  const bakedActionsCacheRef = useRef(bakedActionsCache)
+  bakedActionsCacheRef.current = bakedActionsCache
+  const [persistedOverrideKeysMap, setPersistedOverrideKeysMap] = useState<
+    Record<ActionType, Partial<Record<Direction8, number[]>>>
+  >({ walk: {}, idle: {}, attack: {} })
+  const bakedWrittenHashRef = useRef<Map<string, string>>(new Map())
   const [rawActionFrames, setRawActionFrames] = useState<
     Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
   >({ walk: {}, idle: {}, attack: {} })
@@ -641,12 +669,26 @@ export default function App() {
     }
   }
 
+  const computeManifestCanonicalBodyPx = (
+    manifest: ProjectManifest,
+    pack: StylePack | null
+  ): number => {
+    const metrics = resolveWorldMetrics(pack, manifest.processConfig.outputMode !== 'hd_smooth')
+    const hs =
+      typeof manifest.config.heightScale === 'number' && Number.isFinite(manifest.config.heightScale)
+        ? Math.max(0.35, Math.min(2.0, manifest.config.heightScale))
+        : 1.0
+    return computeCanonicalBodyPx(manifest.processConfig.targetSize, metrics, hs)
+  }
+
   const hydrateSingleActionFromManifest = async (
     manifest: ProjectManifest,
     act: ActionType,
-    seq: number
+    seq: number,
+    options?: { forceRaw?: boolean; canonicalBodyPxHint?: number }
   ): Promise<void> => {
-    const promiseKey = `${seq}:${act}`
+    const forceRaw = Boolean(options?.forceRaw)
+    const promiseKey = `${seq}:${act}:${forceRaw ? 'raw' : 'auto'}`
     const existing = actionHydratePromisesRef.current.get(promiseKey)
     if (existing) return existing
 
@@ -662,23 +704,69 @@ export default function App() {
 
       const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
       const ver = encodeURIComponent(manifest.updatedAt)
+      const bodyPx =
+        options?.canonicalBodyPxHint ??
+        computeManifestCanonicalBodyPx(
+          manifest,
+          boundStylePack?.id === manifest.config.stylePackId ? boundStylePack : null
+        )
+      const actMeta = motionCatalog.find((m) => m.id === act)
+      const actScale = resolveActionCanvasScale(
+        act,
+        manifest.config.actionCanvasScales,
+        actMeta?.framingProfile
+      )
+      const actTargetSize = Math.round(manifest.processConfig.targetSize * actScale)
+
       const dirFrames: Partial<Record<Direction8, PixelBuffer[]>> = {}
+      const dirBaked: Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>> = {}
       const dirOverrides: Partial<Record<Direction8, Record<number, PixelBuffer>>> = {}
       const tasks: Promise<void>[] = []
 
       for (const [dir, ref] of entries) {
         if (!ref) continue
-        tasks.push(
-          loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
-            .then((tiles) => {
-              dirFrames[dir] = tiles.slice(0, ref.frameCount)
-            })
-            .catch(() => {})
-        )
+        const expectedHash = computeBakedProcessHash({
+          processConfig: manifest.processConfig,
+          canonicalBodyPx: bodyPx,
+          targetSize: actTargetSize,
+          calibration: manifest.calibrations?.actions?.[act]?.[dir] ?? null,
+          offsets: manifest.actionOffsets?.[act]?.[dir],
+          overrideKeys: Object.keys(manifest.assets.overrides?.[act]?.[dir] || {}).map(Number),
+          matchAnchorColorDir: Boolean(manifest.processConfig.matchAnchorColorDirs?.[dir]),
+          preserveVerticalArc: Boolean(actMeta?.preserveVerticalArc),
+        })
+        if (!forceRaw && ref.bakedFile && ref.bakedProcessHash === expectedHash) {
+          tasks.push(
+            loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+              .then((tiles) => {
+                const sliced = tiles.slice(0, ref.frameCount)
+                if (sliced.length > 0) {
+                  dirBaked[dir] = { hash: expectedHash, frames: sliced }
+                  bakedWrittenHashRef.current.set(`action:${act}:${dir}`, expectedHash)
+                }
+              })
+              .catch(async () => {
+                const rawTiles = await loadAndSliceUrlToBuffers(
+                  `${assetBase}/${ref.file}?v=${ver}`,
+                  ref.cols,
+                  ref.rows
+                ).catch(() => [])
+                if (rawTiles.length > 0) dirFrames[dir] = rawTiles.slice(0, ref.frameCount)
+              })
+          )
+        } else {
+          tasks.push(
+            loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+              .then((tiles) => {
+                dirFrames[dir] = tiles.slice(0, ref.frameCount)
+              })
+              .catch(() => {})
+          )
+        }
       }
 
       const ovMap = manifest.assets.overrides?.[act]
-      if (ovMap) {
+      if (ovMap && (forceRaw || Object.keys(dirBaked).length < entries.length)) {
         for (const [dir, frameMap] of Object.entries(ovMap) as [
           Direction8,
           Record<number, string>,
@@ -700,8 +788,22 @@ export default function App() {
       await Promise.all(tasks)
       if (hydrateSeqRef.current !== seq) return
 
-      rawActionFramesRef.current = { ...rawActionFramesRef.current, [act]: dirFrames }
-      setRawActionFrames((prev) => ({ ...prev, [act]: dirFrames }))
+      if (Object.keys(dirBaked).length > 0) {
+        setBakedActionsCache((prev) => ({
+          ...prev,
+          [act]: { ...(prev[act] || {}), ...dirBaked },
+        }))
+      }
+      if (Object.keys(dirFrames).length > 0) {
+        rawActionFramesRef.current = {
+          ...rawActionFramesRef.current,
+          [act]: { ...(rawActionFramesRef.current[act] || {}), ...dirFrames },
+        }
+        setRawActionFrames((prev) => ({
+          ...prev,
+          [act]: { ...(prev[act] || {}), ...dirFrames },
+        }))
+      }
       if (Object.keys(dirOverrides).length > 0) {
         setActionManualOverrides((prev) => ({ ...prev, [act]: dirOverrides }))
       }
@@ -711,26 +813,29 @@ export default function App() {
     return task
   }
 
-  const ensureManifestActionLoaded = async (act: ActionType): Promise<void> => {
+  const ensureManifestActionLoaded = async (
+    act: ActionType,
+    opts?: { forceRaw?: boolean }
+  ): Promise<void> => {
     const manifest = activeManifestRef.current
     if (!manifest) return
-    await hydrateSingleActionFromManifest(manifest, act, hydrateSeqRef.current)
+    await hydrateSingleActionFromManifest(manifest, act, hydrateSeqRef.current, opts)
   }
 
-  const ensureAllManifestActionsLoaded = async (): Promise<void> => {
+  const ensureAllManifestActionsLoaded = async (opts?: { forceRaw?: boolean }): Promise<void> => {
     const manifest = activeManifestRef.current
     if (!manifest) return
     const seq = hydrateSeqRef.current
     const acts = Object.keys(manifest.assets.actions || {})
     for (const act of acts) {
       if (hydrateSeqRef.current !== seq) return
-      await hydrateSingleActionFromManifest(manifest, act, seq)
+      await hydrateSingleActionFromManifest(manifest, act, seq, opts)
     }
   }
 
   const hydrateProjectFromManifest = async (
     manifest: ProjectManifest,
-    opts?: { autoSelectStep?: boolean }
+    opts?: { autoSelectStep?: boolean; preferredAction?: ActionType }
   ) => {
     const seq = ++hydrateSeqRef.current
     activeManifestRef.current = manifest
@@ -740,7 +845,13 @@ export default function App() {
       const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
       const ver = encodeURIComponent(manifest.updatedAt)
       const hydratedView = pickHydratedProjectView(manifest)
-      const primaryAction = hydratedView.action
+      const preferredAct = opts?.preferredAction
+      const primaryAction =
+        preferredAct &&
+        (hydratedView.pinnedActions.includes(preferredAct) ||
+          Boolean(manifest.assets.actions?.[preferredAct]))
+          ? preferredAct
+          : hydratedView.action
 
       // Load bound StylePack + Master + Turnaround + Anchors + ONLY Primary Action in ONE parallel pass!
       // Secondary actions (e.g. idle / heavy 512px attack) trickle-load in the background after first paint
@@ -751,17 +862,40 @@ export default function App() {
           : apiLoadStylePack(manifest.config.stylePackId).catch(() => null)
         : Promise.resolve(null)
 
+      const loadedBoundPack = await boundPackPromise
+      if (hydrateSeqRef.current !== seq) return
+      const expectedBodyPx = computeManifestCanonicalBodyPx(manifest, loadedBoundPack)
+      bakedWrittenHashRef.current.clear()
+
       let masterUrl: string | null = null
       let masterBuf: PixelBuffer | null = null
+      let loadedBakedMaster: { hash: string; buf: PixelBuffer } | null = null
       let turnaroundUrl: string | null = null
       const loadedAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
       const loadedAnchorUrls: Partial<Record<Direction8, string>> = {}
+      const loadedBakedAnchors: Partial<Record<Direction8, { hash: string; buf: PixelBuffer }>> = {}
       const loadedFrames: Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>> = {
         walk: {},
         idle: {},
         attack: {},
       }
+      const loadedBakedActions: Record<
+        ActionType,
+        Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>>
+      > = {
+        walk: {},
+        idle: {},
+        attack: {},
+      }
       const loadedVideos: Record<ActionType, Partial<Record<Direction8, CachedDirVideo>>> = {
+        walk: {},
+        idle: {},
+        attack: {},
+      }
+      const loadedActionChroma: Record<
+        ActionType,
+        Partial<Record<Direction8, AssetChromaSource>>
+      > = {
         walk: {},
         idle: {},
         attack: {},
@@ -774,12 +908,31 @@ export default function App() {
         idle: {},
         attack: {},
       }
+      const loadedOverrideKeys: Record<ActionType, Partial<Record<Direction8, number[]>>> = {
+        walk: {},
+        idle: {},
+        attack: {},
+      }
+      for (const [act, ovDirMap] of Object.entries(manifest.assets.overrides || {})) {
+        loadedOverrideKeys[act] = {}
+        for (const [dir, fMap] of Object.entries(ovDirMap || {}) as [
+          Direction8,
+          Record<number, string>,
+        ][]) {
+          const keys = Object.keys(fMap || {})
+            .map(Number)
+            .filter((n) => Number.isFinite(n))
+          if (keys.length > 0) loadedOverrideKeys[act][dir] = keys
+        }
+      }
       const persistedDirs: Record<string, Direction8[]> = {}
 
-      // Seed video URLs & persisted dir counts synchronously from manifest JSON (0 network bytes!)
+      // Seed video URLs, recorded per-asset chromaHex & persisted dir counts synchronously from manifest JSON (0 bytes!)
       for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
         if (!loadedFrames[act]) loadedFrames[act] = {}
+        if (!loadedBakedActions[act]) loadedBakedActions[act] = {}
         if (!loadedVideos[act]) loadedVideos[act] = {}
+        if (!loadedActionChroma[act]) loadedActionChroma[act] = {}
         if (!loadedOverrides[act]) loadedOverrides[act] = {}
         const dirs: Direction8[] = []
         for (const [dir, ref] of Object.entries(dirMap || {}) as [
@@ -788,6 +941,10 @@ export default function App() {
         ][]) {
           if (!ref) continue
           dirs.push(dir)
+          if (ref.chromaHex) loadedActionChroma[act][dir] = ref.chromaHex
+          if (ref.bakedProcessHash) {
+            bakedWrittenHashRef.current.set(`action:${act}:${dir}`, ref.bakedProcessHash)
+          }
           if (ref.videoFile) {
             loadedVideos[act][dir] = {
               videoUrl: `${assetBase}/${ref.videoFile}?v=${ver}`,
@@ -802,6 +959,25 @@ export default function App() {
       const phase1Tasks: Promise<void>[] = []
 
       if (manifest.assets.hasMaster) {
+        const expectedMasterHash = computeBakedProcessHash({
+          processConfig: manifest.processConfig,
+          canonicalBodyPx: expectedBodyPx,
+          targetSize: manifest.processConfig.targetSize,
+          calibration: manifest.calibrations?.master || manifest.calibrations?.anchors?.S || null,
+        })
+        if (
+          manifest.assets.bakedMaster?.file &&
+          manifest.assets.bakedMaster.processHash === expectedMasterHash
+        ) {
+          bakedWrittenHashRef.current.set('master', expectedMasterHash)
+          phase1Tasks.push(
+            loadUrlToPixelBuffer(`${assetBase}/${manifest.assets.bakedMaster.file}?v=${ver}`)
+              .then((buf) => {
+                loadedBakedMaster = { hash: expectedMasterHash, buf }
+              })
+              .catch(() => {})
+          )
+        }
         phase1Tasks.push(
           (async () => {
             const url = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
@@ -829,6 +1005,23 @@ export default function App() {
         string,
       ][]) {
         if (!rel) continue
+        const expectedAnchorHash = computeBakedProcessHash({
+          processConfig: manifest.processConfig,
+          canonicalBodyPx: expectedBodyPx,
+          targetSize: manifest.processConfig.targetSize,
+          calibration: manifest.calibrations?.anchors?.[dir] ?? null,
+        })
+        const bakedAnchorRef = manifest.assets.bakedAnchors?.[dir]
+        if (bakedAnchorRef?.file && bakedAnchorRef.processHash === expectedAnchorHash) {
+          bakedWrittenHashRef.current.set(`anchor:${dir}`, expectedAnchorHash)
+          phase1Tasks.push(
+            loadUrlToPixelBuffer(`${assetBase}/${bakedAnchorRef.file}?v=${ver}`)
+              .then((buf) => {
+                loadedBakedAnchors[dir] = { hash: expectedAnchorHash, buf }
+              })
+              .catch(() => {})
+          )
+        }
         // `anchors/S.png` is identical to `master.png` — reuse master buffer instead of downloading 1.5MB twice!
         if (dir === 'S' && manifest.assets.hasMaster) continue
         phase1Tasks.push(
@@ -844,28 +1037,75 @@ export default function App() {
         )
       }
 
-      // Phase 1 action: decode ONLY `primaryAction` strips via zero-copy `createImageBitmap`!
+      // Phase 1 action: hit persisted `baked` transparent strip (0ms CPU!) when `processHash` matches,
+      // falling back cleanly to lossless raw strip decoding only on cache miss!
       const primaryDirMap = manifest.assets.actions?.[primaryAction]
+      let primaryUsedRaw = false
       if (primaryDirMap) {
+        const primaryMeta = motionCatalog.find((m) => m.id === primaryAction)
+        const primaryScale = resolveActionCanvasScale(
+          primaryAction,
+          manifest.config.actionCanvasScales,
+          primaryMeta?.framingProfile
+        )
+        const primaryTargetSize = Math.round(manifest.processConfig.targetSize * primaryScale)
         for (const [dir, ref] of Object.entries(primaryDirMap) as [
           Direction8,
           NonNullable<typeof primaryDirMap>[Direction8],
         ][]) {
           if (!ref) continue
-          phase1Tasks.push(
-            loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
-              .then((tiles) => {
-                loadedFrames[primaryAction][dir] = tiles.slice(0, ref.frameCount)
-              })
-              .catch(() => {})
-          )
+          const expectedHash = computeBakedProcessHash({
+            processConfig: manifest.processConfig,
+            canonicalBodyPx: expectedBodyPx,
+            targetSize: primaryTargetSize,
+            calibration: manifest.calibrations?.actions?.[primaryAction]?.[dir] ?? null,
+            offsets: manifest.actionOffsets?.[primaryAction]?.[dir],
+            overrideKeys: Object.keys(manifest.assets.overrides?.[primaryAction]?.[dir] || {}).map(
+              Number
+            ),
+            matchAnchorColorDir: Boolean(manifest.processConfig.matchAnchorColorDirs?.[dir]),
+            preserveVerticalArc: Boolean(primaryMeta?.preserveVerticalArc),
+          })
+          if (ref.bakedFile && ref.bakedProcessHash === expectedHash) {
+            phase1Tasks.push(
+              loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+                .then((tiles) => {
+                  const sliced = tiles.slice(0, ref.frameCount)
+                  if (sliced.length > 0) {
+                    loadedBakedActions[primaryAction][dir] = { hash: expectedHash, frames: sliced }
+                  }
+                })
+                .catch(async () => {
+                  const rawTiles = await loadAndSliceUrlToBuffers(
+                    `${assetBase}/${ref.file}?v=${ver}`,
+                    ref.cols,
+                    ref.rows
+                  ).catch(() => [])
+                  if (rawTiles.length > 0) {
+                    loadedFrames[primaryAction][dir] = rawTiles.slice(0, ref.frameCount)
+                  }
+                })
+            )
+          } else {
+            primaryUsedRaw = true
+            phase1Tasks.push(
+              loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+                .then((tiles) => {
+                  loadedFrames[primaryAction][dir] = tiles.slice(0, ref.frameCount)
+                })
+                .catch(() => {})
+            )
+          }
         }
-        // Mark primary action as already fulfilled so background queue skips it
-        actionHydratePromisesRef.current.set(`${seq}:${primaryAction}`, Promise.resolve())
+        // Mark primary action auto-hydration fulfilled
+        actionHydratePromisesRef.current.set(`${seq}:${primaryAction}:auto`, Promise.resolve())
+        if (primaryUsedRaw) {
+          actionHydratePromisesRef.current.set(`${seq}:${primaryAction}:raw`, Promise.resolve())
+        }
       }
 
       const primaryOvMap = manifest.assets.overrides?.[primaryAction]
-      if (primaryOvMap) {
+      if (primaryOvMap && primaryUsedRaw) {
         for (const [dir, frameMap] of Object.entries(primaryOvMap) as [
           Direction8,
           Record<number, string>,
@@ -884,7 +1124,7 @@ export default function App() {
         }
       }
 
-      const [loadedBoundPack] = await Promise.all([boundPackPromise, Promise.all(phase1Tasks)])
+      await Promise.all(phase1Tasks)
       if (hydrateSeqRef.current !== seq) return
 
       const normalizedBible = manifest.bible
@@ -904,6 +1144,13 @@ export default function App() {
       setLastSyncResult(null)
       setActivePresetId('')
       setPersistedActionDirMap(persistedDirs)
+      setPersistedOverrideKeysMap(loadedOverrideKeys)
+      setAnchorChromaMap(manifest.assets.anchorChroma || {})
+      setActionChromaMap(loadedActionChroma)
+      setBakedMasterCache(loadedBakedMaster)
+      setBakedAnchorsCache(loadedBakedAnchors)
+      bakedActionsCacheRef.current = loadedBakedActions
+      setBakedActionsCache(loadedBakedActions)
       setBoundStylePack(loadedBoundPack)
       setConfig(manifest.config)
       setBible(normalizedBible)
@@ -911,7 +1158,7 @@ export default function App() {
       setMasterInteractionId(manifest.masterInteractionId)
       setProcessConfig(manifest.processConfig)
       setPinnedActions(hydratedView.pinnedActions)
-      setActiveAction(hydratedView.action)
+      setActiveAction(primaryAction)
       if (opts?.autoSelectStep) {
         setActiveStep(hydratedView.step)
       }
@@ -931,6 +1178,7 @@ export default function App() {
       setRawTurnaroundSheetUrl(turnaroundUrl)
       setRawAnchors(loadedAnchors)
       setRawAnchorsDataUrl(loadedAnchorUrls)
+      rawActionFramesRef.current = loadedFrames
       setRawActionFrames(loadedFrames)
       setActionCachedVideos(loadedVideos)
       setActionManualOverrides(loadedOverrides)
@@ -950,8 +1198,10 @@ export default function App() {
                 (activeModuleRef.current === 'character' && activeStepRef.current === 'studio') ||
                 (activeModuleRef.current === 'scene' && activeSceneStepRef.current === 'playtest')
               if (!needsIdleNow) return
-              void hydrateSingleActionFromManifest(manifest, 'idle', seq)
-            }, 1200)
+              void hydrateSingleActionFromManifest(manifest, 'idle', seq, {
+                canonicalBodyPxHint: expectedBodyPx,
+              })
+            }, 900)
           })
         })
       }
@@ -1199,6 +1449,14 @@ export default function App() {
     activeManifestRef.current = null
     actionHydratePromisesRef.current.clear()
     setPersistedActionDirMap({})
+    setPersistedOverrideKeysMap({ walk: {}, idle: {}, attack: {} })
+    setAnchorChromaMap({})
+    setActionChromaMap({ walk: {}, idle: {}, attack: {} })
+    setBakedMasterCache(null)
+    setBakedAnchorsCache({})
+    bakedActionsCacheRef.current = { walk: {}, idle: {}, attack: {} }
+    setBakedActionsCache({ walk: {}, idle: {}, attack: {} })
+    bakedWrittenHashRef.current.clear()
     setActiveProjectId(null)
     setActiveProjectName(preset.bible.name)
     setActiveHistory([])
@@ -1239,6 +1497,14 @@ export default function App() {
     frameCount = config.walkFrameCount,
     spriteSize = config.spriteSize
   ) => {
+    setPersistedOverrideKeysMap({ walk: {}, idle: {}, attack: {} })
+    setAnchorChromaMap({})
+    setActionChromaMap({ walk: {}, idle: {}, attack: {} })
+    setBakedMasterCache(null)
+    setBakedAnchorsCache({})
+    bakedActionsCacheRef.current = { walk: {}, idle: {}, attack: {} }
+    setBakedActionsCache({ walk: {}, idle: {}, attack: {} })
+    bakedWrittenHashRef.current.clear()
     // 1. Prefer real pre-generated Gemini Nano Banana 2.1 assets under /demo/<id>/
     try {
       const realSuite = await loadRealAiDemoSuite(presetId)
@@ -1339,14 +1605,10 @@ export default function App() {
     [processConfig, deferredProcessConfig]
   )
 
-  const resolvedProcessConfig = useMemo(
-    () => ({
-      ...effectiveProcessConfig,
-      chromaHex:
-        effectiveProcessConfig.chromaHex === 'auto' ? chromaHex : effectiveProcessConfig.chromaHex,
-    }),
-    [effectiveProcessConfig, chromaHex]
-  )
+  // Keep `chromaHex: 'auto'` intact so each asset uses its own true recorded chromaHex
+  // (or real border-pixel auto-detection) instead of letting a newer magenta master override
+  // an older green-screen Take!
+  const resolvedProcessConfig = effectiveProcessConfig
 
   // Unified World Metric Ruler (Single Source of Truth across Master, 8-Dir Anchors, Walk, Idle, Attack, Scene & Bundle)
   const activeWorldMetrics = useMemo(
@@ -1438,16 +1700,38 @@ export default function App() {
     [actionCustomFrameCounts, config.walkFrameCount]
   )
 
-  // Real-time processed South Master preview locked to canonicalBodyPx (~10ms, 0px drift vs all actions!)
+  // Real-time processed South Master preview locked to canonicalBodyPx (~0ms on baked cache hit!)
   const masterCalibration = calibrations.master || calibrations.anchors.S || null
+  const expectedMasterBakedHash = useMemo(
+    () =>
+      computeBakedProcessHash({
+        processConfig: resolvedProcessConfig,
+        canonicalBodyPx,
+        targetSize: resolvedProcessConfig.targetSize,
+        calibration: masterCalibration,
+      }),
+    [resolvedProcessConfig, canonicalBodyPx, masterCalibration]
+  )
   const processedMaster = useMemo(() => {
-    if (!rawMasterBuf) return null
+    if (bakedMasterCache && bakedMasterCache.hash === expectedMasterBakedHash) {
+      return bakedMasterCache.buf
+    }
+    if (!rawMasterBuf) return bakedMasterCache?.buf ?? null
     const { frames } = processSpriteBatch([rawMasterBuf], resolvedProcessConfig, ['S'], {
       fixedTargetBodyPx: canonicalBodyPx,
       calibrationsByGroup: masterCalibration ? { S: masterCalibration } : undefined,
+      chromaHexByGroup: anchorChromaMap.S ? { S: anchorChromaMap.S } : undefined,
     })
     return frames[0] ?? null
-  }, [rawMasterBuf, resolvedProcessConfig, canonicalBodyPx, masterCalibration])
+  }, [
+    bakedMasterCache,
+    expectedMasterBakedHash,
+    rawMasterBuf,
+    resolvedProcessConfig,
+    canonicalBodyPx,
+    masterCalibration,
+    anchorChromaMap.S,
+  ])
 
   // Defer heavy Step 2/3 batch computation while sitting on Step 1 so preset clicks paint in < 15ms!
   // Compare object identity (`settledWalkRef === rawActionFrames`) so Render #1 immediately skips heavy
@@ -1471,46 +1755,119 @@ export default function App() {
     activeStep !== 'concept' ||
     settledWalkRef === rawActionFrames
 
-  const hasActionFrames = (action: ActionType): boolean =>
-    Object.values(rawActionFrames[action] || {}).some((arr) => arr && arr.length > 0)
-
-  const hasWalkFrames = useMemo(() => hasActionFrames('walk'), [rawActionFrames])
-  const hasIdleFrames = useMemo(() => hasActionFrames('idle'), [rawActionFrames])
-  const hasAttackFrames = useMemo(() => hasActionFrames('attack'), [rawActionFrames])
-  const activeActionHasFrames = useMemo(
-    () => hasActionFrames(activeAction),
-    [rawActionFrames, activeAction]
+  const getCombinedActionDirMap = useCallback(
+    (action: ActionType): Partial<Record<Direction8, PixelBuffer[]>> => {
+      const rawMap = rawActionFrames[action] || {}
+      const bakedMap = bakedActionsCache[action] || {}
+      const merged: Partial<Record<Direction8, PixelBuffer[]>> = {}
+      for (const dir of DIRECTIONS_8) {
+        if ((rawMap[dir]?.length || 0) > 0) {
+          merged[dir] = rawMap[dir]
+        } else if ((bakedMap[dir]?.frames?.length || 0) > 0) {
+          merged[dir] = bakedMap[dir]!.frames
+        }
+      }
+      return merged
+    },
+    [rawActionFrames, bakedActionsCache]
   )
 
-  // Effective direction mode for static anchors: mirror SW/W/NW when independent raw anchors don't exist yet.
+  const hasActionFrames = useCallback(
+    (action: ActionType): boolean =>
+      Object.values(rawActionFrames[action] || {}).some((arr) => arr && arr.length > 0) ||
+      Object.values(bakedActionsCache[action] || {}).some(
+        (entry) => entry && entry.frames.length > 0
+      ),
+    [rawActionFrames, bakedActionsCache]
+  )
+
+  const hasWalkFrames = useMemo(() => hasActionFrames('walk'), [hasActionFrames])
+  const hasIdleFrames = useMemo(() => hasActionFrames('idle'), [hasActionFrames])
+  const hasAttackFrames = useMemo(() => hasActionFrames('attack'), [hasActionFrames])
+  const activeActionHasFrames = useMemo(
+    () => hasActionFrames(activeAction),
+    [hasActionFrames, activeAction]
+  )
+
+  // Effective direction mode for static anchors: mirror SW/W/NW when independent raw/baked anchors don't exist yet.
   const anchorsEffectiveMode: 'mirror_5' | 'full_8' =
-    config.directionMode === 'full_8' && Boolean(rawAnchors.SW || rawAnchors.W || rawAnchors.NW)
+    config.directionMode === 'full_8' &&
+    Boolean(
+      rawAnchors.SW ||
+        rawAnchors.W ||
+        rawAnchors.NW ||
+        bakedAnchorsCache.SW ||
+        bakedAnchorsCache.W ||
+        bakedAnchorsCache.NW
+    )
       ? 'full_8'
       : 'mirror_5'
+
+  const expectedAnchorBakedHashes = useMemo(() => {
+    const out: Partial<Record<Direction8, string>> = {}
+    for (const dir of DIRECTIONS_8) {
+      out[dir] = computeBakedProcessHash({
+        processConfig: resolvedProcessConfig,
+        canonicalBodyPx,
+        targetSize: resolvedProcessConfig.targetSize,
+        calibration: calibrations.anchors[dir] ?? null,
+      })
+    }
+    return out
+  }, [resolvedProcessConfig, canonicalBodyPx, calibrations.anchors])
 
   const processedAnchors = useMemo(() => {
     if (!shouldComputeDownstream) return {} as Partial<Record<Direction8, PixelBuffer>>
     const canonicalDirs: Direction8[] =
       anchorsEffectiveMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
-    const rawList: PixelBuffer[] = []
-    const dirList: Direction8[] = []
+    const out: Partial<Record<Direction8, PixelBuffer>> = {}
+    const missRawList: PixelBuffer[] = []
+    const missDirList: Direction8[] = []
+    let hitCount = 0
+
     for (const dir of canonicalDirs) {
-      const buf = rawAnchors[dir]
-      if (buf) {
-        rawList.push(buf)
-        dirList.push(dir)
+      const cached = bakedAnchorsCache[dir]
+      if (cached && cached.hash === expectedAnchorBakedHashes[dir]) {
+        out[dir] = cached.buf
+        hitCount++
+      } else if (rawAnchors[dir]) {
+        missRawList.push(rawAnchors[dir]!)
+        missDirList.push(dir)
+      } else if (cached) {
+        out[dir] = cached.buf
       }
     }
-    if (rawList.length === 0) return {} as Partial<Record<Direction8, PixelBuffer>>
 
-    const { frames } = processSpriteBatch(rawList, resolvedProcessConfig, dirList, {
-      fixedTargetBodyPx: canonicalBodyPx,
-      calibrationsByGroup: calibrations.anchors,
-    })
-    const out: Partial<Record<Direction8, PixelBuffer>> = {}
-    dirList.forEach((d, idx) => {
-      out[d] = frames[idx]
-    })
+    if (missRawList.length > 0) {
+      // In global-palette pixel mode, recompute all available raw anchors together when any misses
+      // so the shared palette stays 100% locked across all 8 directions.
+      const recomputeAll =
+        resolvedProcessConfig.lockGlobalPalette &&
+        hitCount > 0 &&
+        canonicalDirs.every((d) => !out[d] || Boolean(rawAnchors[d]))
+      const batchRaw: PixelBuffer[] = recomputeAll ? [] : missRawList
+      const batchDirs: Direction8[] = recomputeAll ? [] : missDirList
+      if (recomputeAll) {
+        for (const d of canonicalDirs) {
+          if (rawAnchors[d]) {
+            batchRaw.push(rawAnchors[d]!)
+            batchDirs.push(d)
+          }
+        }
+      }
+      if (batchRaw.length > 0) {
+        const { frames } = processSpriteBatch(batchRaw, resolvedProcessConfig, batchDirs, {
+          fixedTargetBodyPx: canonicalBodyPx,
+          calibrationsByGroup: calibrations.anchors,
+          chromaHexByGroup: anchorChromaMap,
+        })
+        batchDirs.forEach((d, idx) => {
+          out[d] = frames[idx]
+        })
+      }
+    }
+
+    if (Object.keys(out).length === 0) return out
     for (const [targetDir, srcDir] of Object.entries(MIRROR_SOURCE) as [
       Direction8,
       Direction8,
@@ -1523,10 +1880,13 @@ export default function App() {
   }, [
     shouldComputeDownstream,
     rawAnchors,
+    bakedAnchorsCache,
+    expectedAnchorBakedHashes,
     anchorsEffectiveMode,
     resolvedProcessConfig,
     canonicalBodyPx,
     calibrations.anchors,
+    anchorChromaMap,
   ])
 
   // Guaranteed non-blank static 8-direction fallback map (falls back to South master if Step 2 not generated yet)
@@ -1540,115 +1900,278 @@ export default function App() {
     return out
   }, [processedAnchors, processedMaster])
 
-  const buildStaticActionFallback = (paletteHint: string[] = [], frameCountOverride?: number) => {
-    const fc = frameCountOverride ?? config.walkFrameCount
-    const framesByDir = {} as Record<Direction8, PixelBuffer[]>
-    const blank = createPixelBuffer(
-      resolvedProcessConfig.targetSize,
-      resolvedProcessConfig.targetSize
-    )
-    for (const d of DIRECTIONS_8) {
-      const anchor = staticAnchors8Dir[d] || blank
-      framesByDir[d] = Array.from({ length: fc }, () => anchor)
-    }
-    return { framesByDir, palette: paletteHint, scaleClamped: false }
-  }
+  const computeActionDirBakedHash = useCallback(
+    (action: ActionType, dir: Direction8): string => {
+      const actCfg = resolveActionProcessConfig(action)
+      const actMeta = motionCatalog.find((m) => m.id === action)
+      const localOv = actionManualOverrides[action]?.[dir]
+      const overrideKeys = localOv
+        ? Object.keys(localOv)
+            .map(Number)
+            .filter((n) => Number.isFinite(n))
+        : (persistedOverrideKeysMap[action]?.[dir] ?? [])
+      return computeBakedProcessHash({
+        processConfig: actCfg,
+        canonicalBodyPx,
+        targetSize: actCfg.targetSize,
+        calibration: calibrations.actions[action]?.[dir] ?? null,
+        offsets: actionOffsets[action]?.[dir],
+        overrideKeys,
+        matchAnchorColorDir: Boolean(actCfg.matchAnchorColorDirs?.[dir]),
+        preserveVerticalArc: Boolean(actMeta?.preserveVerticalArc),
+      })
+    },
+    [
+      resolveActionProcessConfig,
+      motionCatalog,
+      canonicalBodyPx,
+      calibrations.actions,
+      actionOffsets,
+      actionManualOverrides,
+      persistedOverrideKeysMap,
+    ]
+  )
+
+  const buildStaticActionFallback = useCallback(
+    (paletteHint: string[] = [], frameCountOverride?: number, targetSizeOverride?: number) => {
+      const fc = frameCountOverride ?? config.walkFrameCount
+      const targetSz = targetSizeOverride ?? resolvedProcessConfig.targetSize
+      const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+      const blank = createPixelBuffer(targetSz, targetSz)
+      for (const d of DIRECTIONS_8) {
+        const anchor = staticAnchors8Dir[d] || blank
+        framesByDir[d] = Array.from({ length: fc }, () => anchor)
+      }
+      return { framesByDir, palette: paletteHint, scaleClamped: false }
+    },
+    [config.walkFrameCount, resolvedProcessConfig.targetSize, staticAnchors8Dir]
+  )
+
+  const buildActionWithBakedCache = useCallback(
+    (
+      action: ActionType,
+      actRawMap: Partial<Record<Direction8, PixelBuffer[]>>,
+      actBakedMap: Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>>,
+      actProcessConfig: PixelProcessConfig,
+      fc: number,
+      paletteFallback: string[] = [],
+      preserveVerticalArc = false
+    ): {
+      framesByDir: Record<Direction8, PixelBuffer[]>
+      palette: string[]
+      scaleClamped: boolean
+    } => {
+      const canonicalDirs: Direction8[] =
+        config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+      const hitMap: Partial<Record<Direction8, PixelBuffer[]>> = {}
+      const staleMap: Partial<Record<Direction8, PixelBuffer[]>> = {}
+      const missRawMap: Partial<Record<Direction8, PixelBuffer[]>> = {}
+
+      const resampleFrames = (frames: PixelBuffer[], count: number): PixelBuffer[] =>
+        Array.from({ length: count }, (_, i) =>
+          frames.length >= count
+            ? frames[Math.floor((i * frames.length) / count)]
+            : frames[i % frames.length]
+        )
+
+      for (const dir of canonicalDirs) {
+        const expectedHash = computeActionDirBakedHash(action, dir)
+        const cached = actBakedMap[dir]
+        if (cached && cached.hash === expectedHash && cached.frames.length === fc) {
+          hitMap[dir] = cached.frames
+        } else if (actRawMap[dir] && actRawMap[dir]!.length > 0) {
+          missRawMap[dir] = actRawMap[dir]
+        } else if (cached && cached.frames.length > 0) {
+          // Stale-while-revalidate placeholder while raw PNGs load from disk (zero visual flash!)
+          const resampled = resampleFrames(cached.frames, fc)
+          const localOv = actionManualOverrides[action]?.[dir]
+          staleMap[dir] = localOv
+            ? resampled.map((f, idx) => localOv[idx] ?? f)
+            : resampled
+        }
+      }
+
+      const missDirs = Object.keys(missRawMap) as Direction8[]
+      const padAnchor = (candidate: PixelBuffer, targetSize: number): PixelBuffer => {
+        if (candidate.width === targetSize && candidate.height === targetSize) return candidate
+        if (candidate.width > targetSize || candidate.height > targetSize) return candidate
+        const out = createPixelBuffer(targetSize, targetSize)
+        const ox = Math.floor((targetSize - candidate.width) / 2)
+        const oy = targetSize - candidate.height
+        for (let y = 0; y < candidate.height; y++) {
+          const dstRow = ((oy + y) * targetSize + ox) * 4
+          const srcRow = y * candidate.width * 4
+          out.data.set(candidate.data.subarray(srcRow, srcRow + candidate.width * 4), dstRow)
+        }
+        return out
+      }
+
+      // Fast path: 100% baked cache hit -> 0ms CPU (zero chroma BFS, zero Lanczos3!)
+      if (missDirs.length === 0) {
+        const framesByDir = {} as Record<Direction8, PixelBuffer[]>
+        const blank = createPixelBuffer(actProcessConfig.targetSize, actProcessConfig.targetSize)
+        const hasBakedDir = new Set<Direction8>()
+        for (const dir of DIRECTIONS_8) {
+          const hit = hitMap[dir] || staleMap[dir]
+          if (hit) {
+            framesByDir[dir] = hit
+            hasBakedDir.add(dir)
+          } else {
+            const candidate = staticAnchors8Dir[dir] || staticAnchors8Dir.S
+            const fallback = candidate ? padAnchor(candidate, actProcessConfig.targetSize) : blank
+            framesByDir[dir] = Array.from({ length: fc }, () => fallback)
+          }
+        }
+        for (const [targetDir, srcDir] of Object.entries(MIRROR_SOURCE) as [
+          Direction8,
+          Direction8,
+        ][]) {
+          if (!hasBakedDir.has(srcDir)) continue
+          const hasIndependent = hasBakedDir.has(targetDir)
+          const hasStaticAnchor = Boolean(
+            staticAnchors8Dir[targetDir] &&
+              staticAnchors8Dir[targetDir]!.width <= actProcessConfig.targetSize &&
+              staticAnchors8Dir[targetDir]!.height <= actProcessConfig.targetSize
+          )
+          if (config.directionMode === 'mirror_5' || (!hasIndependent && !hasStaticAnchor)) {
+            framesByDir[targetDir] = framesByDir[srcDir].map((f) => mirrorHorizontal(f))
+          }
+        }
+        return { framesByDir, palette: paletteFallback, scaleClamped: false }
+      }
+
+      // Partial or full cache miss: compute missing dirs from lossless raw using each dir's true chromaHex
+      const useFullRawForGlobalPalette =
+        actProcessConfig.lockGlobalPalette &&
+        Object.keys(hitMap).length > 0 &&
+        canonicalDirs.every((d) => !hitMap[d] || Boolean(actRawMap[d]?.length))
+      const computed = buildProcessed8DirWalk({
+        rawFramesByDir: useFullRawForGlobalPalette ? actRawMap : missRawMap,
+        directionMode: config.directionMode,
+        frameCount: fc,
+        processConfig: actProcessConfig,
+        actionPreserveVerticalArc: preserveVerticalArc,
+        fixedTargetBodyPx: canonicalBodyPx,
+        fallbackAnchors: staticAnchors8Dir,
+        calibrationsByDir: calibrations.actions[action],
+        chromaHexByDir: actionChromaMap[action],
+        skipMasterSheet: true,
+        offsets: actionOffsets[action],
+        manualOverrides: actionManualOverrides[action],
+      })
+
+      if (useFullRawForGlobalPalette || (Object.keys(hitMap).length === 0 && Object.keys(staleMap).length === 0)) {
+        return computed
+      }
+
+      const mergedFramesByDir: Record<Direction8, PixelBuffer[]> = { ...computed.framesByDir }
+      for (const dir of canonicalDirs) {
+        const preserved = hitMap[dir] || staleMap[dir]
+        if (preserved) mergedFramesByDir[dir] = preserved
+      }
+      for (const [targetDir, srcDir] of Object.entries(MIRROR_SOURCE) as [
+        Direction8,
+        Direction8,
+      ][]) {
+        const srcPreserved = hitMap[srcDir] || staleMap[srcDir]
+        if (!srcPreserved) continue
+        const targetHasOwn = Boolean(missRawMap[targetDir] || hitMap[targetDir] || staleMap[targetDir])
+        if (config.directionMode === 'mirror_5' || !targetHasOwn) {
+          mergedFramesByDir[targetDir] = srcPreserved.map((f) => mirrorHorizontal(f))
+        }
+      }
+      return {
+        framesByDir: mergedFramesByDir,
+        palette: computed.palette.length > 0 ? computed.palette : paletteFallback,
+        scaleClamped: computed.scaleClamped,
+      }
+    },
+    [
+      config.directionMode,
+      computeActionDirBakedHash,
+      actionManualOverrides,
+      staticAnchors8Dir,
+      canonicalBodyPx,
+      calibrations.actions,
+      actionChromaMap,
+      actionOffsets,
+    ]
+  )
 
   // Real-time processed 8-Direction Matrices for the 3 fixed core actions (`walk`, `idle`, `attack`)
   // All locked to `fixedTargetBodyPx: canonicalBodyPx` -> guaranteed 0px height jump across Walk / Idle / Attack!
   const processedWalk = useMemo(() => {
     const fc = resolveActionFrameCount('walk')
     if (!hasWalkFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback([], fc)
+      return buildStaticActionFallback([], fc, walkProcessConfig.targetSize)
     }
-    return buildProcessed8DirWalk({
-      rawFramesByDir: rawActionFrames.walk || {},
-      directionMode: config.directionMode,
-      frameCount: fc,
-      processConfig: walkProcessConfig,
-      fixedTargetBodyPx: canonicalBodyPx,
-      fallbackAnchors: staticAnchors8Dir,
-      calibrationsByDir: calibrations.actions.walk,
-      skipMasterSheet: true,
-      offsets: actionOffsets.walk,
-      manualOverrides: actionManualOverrides.walk,
-    })
+    return buildActionWithBakedCache(
+      'walk',
+      rawActionFrames.walk || {},
+      bakedActionsCache.walk || {},
+      walkProcessConfig,
+      fc,
+      []
+    )
   }, [
     hasWalkFrames,
     shouldComputeDownstream,
-    staticAnchors8Dir,
+    buildStaticActionFallback,
+    buildActionWithBakedCache,
     rawActionFrames.walk,
-    config.directionMode,
+    bakedActionsCache.walk,
     resolveActionFrameCount,
     walkProcessConfig,
-    canonicalBodyPx,
-    calibrations.actions.walk,
-    actionOffsets.walk,
-    actionManualOverrides.walk,
   ])
 
   const processedIdle = useMemo(() => {
     const fc = resolveActionFrameCount('idle')
     if (!hasIdleFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette, fc)
+      return buildStaticActionFallback(processedWalk.palette, fc, idleProcessConfig.targetSize)
     }
-    return buildProcessed8DirWalk({
-      rawFramesByDir: rawActionFrames.idle || {},
-      directionMode: config.directionMode,
-      frameCount: fc,
-      processConfig: idleProcessConfig,
-      fixedTargetBodyPx: canonicalBodyPx,
-      fallbackAnchors: staticAnchors8Dir,
-      calibrationsByDir: calibrations.actions.idle,
-      skipMasterSheet: true,
-      offsets: actionOffsets.idle,
-      manualOverrides: actionManualOverrides.idle,
-    })
+    return buildActionWithBakedCache(
+      'idle',
+      rawActionFrames.idle || {},
+      bakedActionsCache.idle || {},
+      idleProcessConfig,
+      fc,
+      processedWalk.palette
+    )
   }, [
     hasIdleFrames,
     shouldComputeDownstream,
-    staticAnchors8Dir,
+    buildStaticActionFallback,
+    buildActionWithBakedCache,
     processedWalk.palette,
     rawActionFrames.idle,
-    config.directionMode,
+    bakedActionsCache.idle,
     resolveActionFrameCount,
     idleProcessConfig,
-    canonicalBodyPx,
-    calibrations.actions.idle,
-    actionOffsets.idle,
-    actionManualOverrides.idle,
   ])
 
   const processedAttack = useMemo(() => {
     const fc = resolveActionFrameCount('attack')
     if (!hasAttackFrames || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette, fc)
+      return buildStaticActionFallback(processedWalk.palette, fc, attackProcessConfig.targetSize)
     }
-    return buildProcessed8DirWalk({
-      rawFramesByDir: rawActionFrames.attack || {},
-      directionMode: config.directionMode,
-      frameCount: fc,
-      processConfig: attackProcessConfig,
-      fixedTargetBodyPx: canonicalBodyPx,
-      fallbackAnchors: staticAnchors8Dir,
-      calibrationsByDir: calibrations.actions.attack,
-      skipMasterSheet: true,
-      offsets: actionOffsets.attack,
-      manualOverrides: actionManualOverrides.attack,
-    })
+    return buildActionWithBakedCache(
+      'attack',
+      rawActionFrames.attack || {},
+      bakedActionsCache.attack || {},
+      attackProcessConfig,
+      fc,
+      processedWalk.palette
+    )
   }, [
     hasAttackFrames,
     shouldComputeDownstream,
-    staticAnchors8Dir,
+    buildStaticActionFallback,
+    buildActionWithBakedCache,
     processedWalk.palette,
     rawActionFrames.attack,
-    config.directionMode,
+    bakedActionsCache.attack,
     resolveActionFrameCount,
     attackProcessConfig,
-    canonicalBodyPx,
-    calibrations.actions.attack,
-    actionOffsets.attack,
-    actionManualOverrides.attack,
   ])
 
   // Compute any extra selected action from the 3D motion library on-demand
@@ -1657,41 +2180,241 @@ export default function App() {
     if (activeAction === 'idle') return processedIdle
     if (activeAction === 'attack') return processedAttack
     const fc = resolveActionFrameCount(activeAction)
-    const rawMap = rawActionFrames[activeAction]
-    const hasData = Object.values(rawMap || {}).some((arr) => arr && arr.length > 0)
-    if (!hasData || !shouldComputeDownstream) {
-      return buildStaticActionFallback(processedWalk.palette, fc)
+    const actCfg = resolveActionProcessConfig(activeAction)
+    if (!hasActionFrames(activeAction) || !shouldComputeDownstream) {
+      return buildStaticActionFallback(processedWalk.palette, fc, actCfg.targetSize)
     }
     const activeMeta = motionCatalog.find((m) => m.id === activeAction)
-    return buildProcessed8DirWalk({
-      rawFramesByDir: rawMap || {},
-      directionMode: config.directionMode,
-      frameCount: fc,
-      processConfig: resolveActionProcessConfig(activeAction),
-      actionPreserveVerticalArc: Boolean(activeMeta?.preserveVerticalArc),
-      fixedTargetBodyPx: canonicalBodyPx,
-      fallbackAnchors: staticAnchors8Dir,
-      calibrationsByDir: calibrations.actions[activeAction],
-      skipMasterSheet: true,
-      offsets: actionOffsets[activeAction],
-      manualOverrides: actionManualOverrides[activeAction],
-    })
+    return buildActionWithBakedCache(
+      activeAction,
+      rawActionFrames[activeAction] || {},
+      bakedActionsCache[activeAction] || {},
+      actCfg,
+      fc,
+      processedWalk.palette,
+      Boolean(activeMeta?.preserveVerticalArc)
+    )
   }, [
     activeAction,
     motionCatalog,
     processedWalk,
     processedIdle,
     processedAttack,
-    rawActionFrames,
+    hasActionFrames,
     shouldComputeDownstream,
-    staticAnchors8Dir,
-    config.directionMode,
+    buildStaticActionFallback,
+    buildActionWithBakedCache,
+    rawActionFrames,
+    bakedActionsCache,
     resolveActionFrameCount,
     resolveActionProcessConfig,
-    canonicalBodyPx,
-    calibrations.actions,
-    actionOffsets,
-    actionManualOverrides,
+  ])
+
+  // Lazy-raw hydration: if user modifies post-processing sliders/calibrations/overrides on a baked-only action,
+  // automatically fetch its lossless raw strips + manual overrides in the background so recomputation succeeds.
+  useEffect(() => {
+    if (!activeProjectId || hydratingRef.current || !activeManifestRef.current) return
+    const actionsToCheck = Array.from(new Set<ActionType>([activeAction, 'walk', 'idle', 'attack']))
+    const canonicalDirs: Direction8[] =
+      config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+    for (const act of actionsToCheck) {
+      const bakedMap = bakedActionsCache[act]
+      if (!bakedMap) continue
+      const fc = resolveActionFrameCount(act)
+      const needsRaw = canonicalDirs.some((dir) => {
+        const cached = bakedMap[dir]
+        if (!cached) return false
+        const expectedHash = computeActionDirBakedHash(act, dir)
+        const mismatch = cached.hash !== expectedHash || cached.frames.length !== fc
+        return mismatch && !(rawActionFrames[act]?.[dir]?.length)
+      })
+      if (needsRaw) {
+        void ensureManifestActionLoaded(act, { forceRaw: true })
+      }
+    }
+  }, [
+    activeProjectId,
+    activeAction,
+    config.directionMode,
+    bakedActionsCache,
+    rawActionFrames,
+    resolveActionFrameCount,
+    computeActionDirBakedHash,
+  ])
+
+  // Also ensure lossless raw frames are loaded when opening the ruler calibrator on a baked-only action
+  useEffect(() => {
+    if (calibratorTarget?.scope !== 'action' || !calibratorTarget.actionType) return
+    const act = calibratorTarget.actionType
+    if (!rawActionFrames[act]?.[calibratorTarget.direction]?.length) {
+      void ensureManifestActionLoaded(act, { forceRaw: true })
+    }
+  }, [calibratorTarget, rawActionFrames])
+
+  // Silent debounced background bake persistence: writes newly computed transparent PNGs to `baked/`
+  // 1 file per tick (40ms yield) so subsequent refreshes, Take switches & Scene Playtests hit 0ms CPU cache!
+  useEffect(() => {
+    if (
+      demoMode ||
+      !activeProjectId ||
+      busy ||
+      regeneratingDir ||
+      hydratingRef.current ||
+      savingBinaryRef.current ||
+      !shouldComputeDownstream
+    ) {
+      return
+    }
+    const projId = activeProjectId
+    let cancelled = false
+
+    const timer = window.setTimeout(() => {
+      if (cancelled || activeProjectIdRef.current !== projId || savingBinaryRef.current) return
+
+      type BakeTask = {
+        key: string
+        hash: string
+        run: () => Promise<ProjectManifest>
+      }
+      const queue: BakeTask[] = []
+
+      if (
+        rawMasterBuf &&
+        processedMaster &&
+        bakedWrittenHashRef.current.get('master') !== expectedMasterBakedHash
+      ) {
+        const masterSnap = processedMaster
+        const hash = expectedMasterBakedHash
+        queue.push({
+          key: 'master',
+          hash,
+          run: () =>
+            apiSaveProjectBaked(projId, {
+              kind: 'master',
+              imageDataUrl: pixelBufferToDataUrl(masterSnap),
+              processHash: hash,
+              frameSize: masterSnap.width,
+            }),
+        })
+      }
+
+      const anchorDirs: Direction8[] =
+        anchorsEffectiveMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+      for (const dir of anchorDirs) {
+        const expected = expectedAnchorBakedHashes[dir]
+        const processed = processedAnchors[dir]
+        if (
+          rawAnchors[dir] &&
+          processed &&
+          expected &&
+          bakedWrittenHashRef.current.get(`anchor:${dir}`) !== expected
+        ) {
+          queue.push({
+            key: `anchor:${dir}`,
+            hash: expected,
+            run: () =>
+              apiSaveProjectBaked(projId, {
+                kind: 'anchor',
+                direction: dir,
+                imageDataUrl: pixelBufferToDataUrl(processed),
+                processHash: expected,
+                frameSize: processed.width,
+              }),
+          })
+        }
+      }
+
+      const actionDirs: Direction8[] =
+        config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
+      const computedByAction: Partial<Record<ActionType, Record<Direction8, PixelBuffer[]>>> = {
+        walk: processedWalk.framesByDir,
+        idle: processedIdle.framesByDir,
+        attack: processedAttack.framesByDir,
+        [activeAction]: processedActiveCustom.framesByDir,
+      }
+      const actionsToPersist = Array.from(
+        new Set<ActionType>([activeAction, 'walk', 'idle', 'attack'])
+      )
+      for (const act of actionsToPersist) {
+        const rawDirMap = rawActionFrames[act]
+        const builtDirMap = computedByAction[act]
+        if (!rawDirMap || !builtDirMap) continue
+        for (const dir of actionDirs) {
+          if (!(rawDirMap[dir]?.length)) continue
+          const frames = builtDirMap[dir]
+          if (!frames || frames.length === 0) continue
+          const expected = computeActionDirBakedHash(act, dir)
+          if (bakedWrittenHashRef.current.get(`action:${act}:${dir}`) === expected) continue
+          const framesSnap = frames
+          queue.push({
+            key: `action:${act}:${dir}`,
+            hash: expected,
+            run: () =>
+              apiSaveProjectBaked(projId, {
+                kind: 'action_dir',
+                actionType: act,
+                direction: dir,
+                imageDataUrl: pixelBufferToDataUrl(composeSpriteSheet([framesSnap])),
+                processHash: expected,
+                frameSize: framesSnap[0]?.width || resolvedProcessConfig.targetSize,
+                cols: framesSnap.length,
+                rows: 1,
+                frameCount: framesSnap.length,
+              }),
+          })
+        }
+      }
+
+      if (queue.length === 0) return
+
+      void (async () => {
+        for (const item of queue) {
+          if (
+            cancelled ||
+            activeProjectIdRef.current !== projId ||
+            hydratingRef.current ||
+            savingBinaryRef.current
+          ) {
+            return
+          }
+          try {
+            const updated = await item.run()
+            if (cancelled || activeProjectIdRef.current !== projId) return
+            bakedWrittenHashRef.current.set(item.key, item.hash)
+            activeManifestRef.current = updated
+          } catch {
+            // Non-blocking background cache write; will retry cleanly on next idle cycle
+          }
+          await new Promise((r) => window.setTimeout(r, 40))
+        }
+      })()
+    }, 900)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    demoMode,
+    activeProjectId,
+    busy,
+    regeneratingDir,
+    shouldComputeDownstream,
+    rawMasterBuf,
+    processedMaster,
+    expectedMasterBakedHash,
+    anchorsEffectiveMode,
+    rawAnchors,
+    processedAnchors,
+    expectedAnchorBakedHashes,
+    config.directionMode,
+    activeAction,
+    rawActionFrames,
+    processedWalk.framesByDir,
+    processedIdle.framesByDir,
+    processedAttack.framesByDir,
+    processedActiveCustom.framesByDir,
+    computeActionDirBakedHash,
   ])
 
   const isStudioStepMounted = activeModule === 'character' && activeStep === 'studio'
@@ -1712,17 +2435,20 @@ export default function App() {
     () => ({
       walk: {
         framesByDir: processedWalk.framesByDir,
-        animatedDirs: resolveAnimatedDirections(rawActionFrames.walk, config.directionMode),
+        animatedDirs: resolveAnimatedDirections(getCombinedActionDirMap('walk'), config.directionMode),
         fps: actionFps.walk ?? CORE_STUDIO_ACTION_FPS.walk,
       },
       idle: {
         framesByDir: processedIdle.framesByDir,
-        animatedDirs: resolveAnimatedDirections(rawActionFrames.idle, config.directionMode),
+        animatedDirs: resolveAnimatedDirections(getCombinedActionDirMap('idle'), config.directionMode),
         fps: actionFps.idle ?? CORE_STUDIO_ACTION_FPS.idle,
       },
       attack: {
         framesByDir: processedAttack.framesByDir,
-        animatedDirs: resolveAnimatedDirections(rawActionFrames.attack, config.directionMode),
+        animatedDirs: resolveAnimatedDirections(
+          getCombinedActionDirMap('attack'),
+          config.directionMode
+        ),
         fps: actionFps.attack ?? CORE_STUDIO_ACTION_FPS.attack,
       },
     }),
@@ -1730,9 +2456,7 @@ export default function App() {
       processedWalk.framesByDir,
       processedIdle.framesByDir,
       processedAttack.framesByDir,
-      rawActionFrames.walk,
-      rawActionFrames.idle,
-      rawActionFrames.attack,
+      getCombinedActionDirMap,
       config.directionMode,
       actionFps.walk,
       actionFps.idle,
@@ -1740,8 +2464,8 @@ export default function App() {
     ]
   )
   const activeAnimatedDirs = useMemo(
-    () => resolveAnimatedDirections(rawActionFrames[activeAction], config.directionMode),
-    [rawActionFrames, activeAction, config.directionMode]
+    () => resolveAnimatedDirections(getCombinedActionDirMap(activeAction), config.directionMode),
+    [getCombinedActionDirMap, activeAction, config.directionMode]
   )
 
   // Unified playable runtime shared directly with SceneWorkshopStage & PropIconWorkshopStage (zero duplication!)
@@ -1784,33 +2508,51 @@ export default function App() {
     const allIds = new Set<string>([
       ...pinnedActions,
       ...Object.keys(rawActionFrames),
+      ...Object.keys(bakedActionsCache),
       ...Object.keys(persistedActionDirMap),
     ])
     for (const act of allIds) {
-      const map = rawActionFrames[act] || {}
-      const loadedCnt = canonicalDirsForCount.filter((d) => (map[d]?.length || 0) > 0).length
+      const rawMap = rawActionFrames[act] || {}
+      const bakedMap = bakedActionsCache[act] || {}
+      const loadedCnt = canonicalDirsForCount.filter(
+        (d) => (rawMap[d]?.length || 0) > 0 || (bakedMap[d]?.frames?.length || 0) > 0
+      ).length
       const persistedDirs = persistedActionDirMap[act] || []
       const persistedCnt = canonicalDirsForCount.filter((d) => persistedDirs.includes(d)).length
       counts[act] = Math.max(loadedCnt, persistedCnt)
     }
     return counts
-  }, [pinnedActions, rawActionFrames, persistedActionDirMap, canonicalDirsForCount])
+  }, [pinnedActions, rawActionFrames, bakedActionsCache, persistedActionDirMap, canonicalDirsForCount])
 
   // Helper to build extra export actions (shared by Step 3 UI & on-demand sync/ZIP export)
   const buildExtraExportActionsList = (
     sourceActionFrames: Record<
       ActionType,
       Partial<Record<Direction8, PixelBuffer[]>>
-    > = rawActionFrames
+    > = rawActionFrames,
+    sourceBakedActions: Record<
+      ActionType,
+      Partial<Record<Direction8, { hash: string; frames: PixelBuffer[] }>>
+    > = bakedActionsCache
   ): ExportActionPayload[] => {
     const extras: ExportActionPayload[] = []
-    for (const act of Object.keys(sourceActionFrames)) {
+    const allActs = new Set<ActionType>([
+      ...Object.keys(sourceActionFrames),
+      ...Object.keys(sourceBakedActions),
+    ])
+    for (const act of allActs) {
       if (act === activeAction) continue
-      const rawMap = sourceActionFrames[act]
-      if (!rawMap || !Object.values(rawMap).some((arr) => arr && arr.length > 0)) continue
+      const rawMap = sourceActionFrames[act] || {}
+      const bakedMap = sourceBakedActions[act] || {}
+      const hasRaw = Object.values(rawMap).some((arr) => arr && arr.length > 0)
+      const hasBaked = Object.values(bakedMap).some((e) => e && e.frames.length > 0)
+      if (!hasRaw && !hasBaked) continue
       const meta = motionCatalog.find((m) => m.id === act)
       const loop = (meta?.loopMode ?? (act === 'death' ? 'oneshot_hold' : 'loop')) === 'loop'
-      const useCachedBuilt = sourceActionFrames === rawActionFrames
+      const useCachedBuilt =
+        sourceActionFrames === rawActionFrames && sourceBakedActions === bakedActionsCache
+      const actCfg = resolveActionProcessConfig(act)
+      const actFc = resolveActionFrameCount(act)
       const built =
         useCachedBuilt && act === 'walk'
           ? processedWalk
@@ -1818,27 +2560,23 @@ export default function App() {
             ? processedIdle
             : useCachedBuilt && act === 'attack'
               ? processedAttack
-              : buildProcessed8DirWalk({
-                  rawFramesByDir: rawMap,
-                  directionMode: config.directionMode,
-                  frameCount: resolveActionFrameCount(act),
-                  processConfig: resolveActionProcessConfig(act),
-                  actionPreserveVerticalArc: Boolean(meta?.preserveVerticalArc),
-                  fixedTargetBodyPx: canonicalBodyPx,
-                  fallbackAnchors: staticAnchors8Dir,
-                  calibrationsByDir: calibrations.actions[act],
-                  skipMasterSheet: true,
-                  offsets: actionOffsets[act],
-                  manualOverrides: actionManualOverrides[act],
-                })
+              : buildActionWithBakedCache(
+                  act,
+                  rawMap,
+                  bakedMap,
+                  actCfg,
+                  actFc,
+                  processedWalk.palette,
+                  Boolean(meta?.preserveVerticalArc)
+                )
       extras.push({
         actionType: act,
         // Never allocate 16MB–67MB composed sprite sheets during React render/tab switches!
         // `exportFullAssetBundleZip` and `buildSyncExportFiles` lazily compose `masterSheet` on click.
         masterSheet: emptyMasterSheet,
         framesByDir: built.framesByDir,
-        frameSize: resolveActionProcessConfig(act).targetSize,
-        frameCount: resolveActionFrameCount(act),
+        frameSize: actCfg.targetSize,
+        frameCount: actFc,
         fps: actionFps[act] ?? meta?.recommendedFps ?? 10,
         loop,
       })
@@ -1848,7 +2586,7 @@ export default function App() {
 
   const handleResolveExtraExportActions = async (): Promise<ExportActionPayload[]> => {
     await ensureAllManifestActionsLoaded()
-    return buildExtraExportActionsList(rawActionFramesRef.current)
+    return buildExtraExportActionsList(rawActionFramesRef.current, bakedActionsCacheRef.current)
   }
 
   // Build extra export actions ONLY when Step 3 (`动画与导出`) is mounted
@@ -1859,17 +2597,15 @@ export default function App() {
     shouldComputeDownstream,
     isStudioStepMounted,
     rawActionFrames,
+    bakedActionsCache,
     activeAction,
     motionCatalog,
     processedWalk,
     processedIdle,
     processedAttack,
-    staticAnchors8Dir,
-    config.directionMode,
-    config.walkFrameCount,
-    resolvedProcessConfig,
-    actionOffsets,
-    actionManualOverrides,
+    buildActionWithBakedCache,
+    resolveActionProcessConfig,
+    resolveActionFrameCount,
     actionFps,
   ])
 
@@ -2221,17 +2957,38 @@ export default function App() {
     const snap = activeHistory.find((h) => h.id === snapshotId)
     try {
       const restored = await apiRestoreProjectHistory(activeProjectId, snapshotId)
-      await hydrateProjectFromManifest(restored)
+      await hydrateProjectFromManifest(restored, {
+        preferredAction: snap?.actionType || activeAction,
+      })
       await refreshSavedProjects()
       notify({
         level: 'success',
-        title: `已恢复历史留档${snap ? `：${snap.label}` : ''}`,
-        detail: '恢复前的当前版本也已自动备份进「留档」，随时可反悔。',
+        title: `已采纳版本${snap ? `：${snap.label}` : ''}`,
+        detail: '切换前的当前版本与完整工作流上下文已自动留档，随时可切回对比。',
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
-      notify({ level: 'error', title: '恢复历史留档失败', detail: msg })
+      notify({ level: 'error', title: '切换历史版本失败', detail: msg })
+    }
+  }
+
+  const handleToggleHistoryStar = async (snapshotId: string) => {
+    if (!activeProjectId) return
+    const target = activeHistory.find((h) => h.id === snapshotId)
+    if (!target) return
+    try {
+      const updated = await apiToggleProjectHistoryStar(
+        activeProjectId,
+        snapshotId,
+        !target.starred
+      )
+      setActiveHistory(updated.history)
+      activeManifestRef.current = updated
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '更新收藏状态失败', detail: msg })
     }
   }
 
@@ -2295,7 +3052,10 @@ export default function App() {
       activeProcessed.masterSheet.width > 0
         ? activeProcessed.masterSheet
         : composeSpriteSheet(DIRECTIONS_8.map((d) => activeProcessed.framesByDir[d]))
-    const syncExtras = buildExtraExportActionsList(rawActionFramesRef.current)
+    const syncExtras = buildExtraExportActionsList(
+      rawActionFramesRef.current,
+      bakedActionsCacheRef.current
+    )
     const { slug, files } = await buildSyncExportFiles({
       characterName: activeProjectName || bible?.name || 'pixel_hero',
       bible,
@@ -2511,7 +3271,8 @@ export default function App() {
   }
 
   const handleCalibrateActiveAction = async () => {
-    const rawMap = rawActionFrames[activeAction] || {}
+    await ensureManifestActionLoaded(activeAction, { forceRaw: true })
+    const rawMap = rawActionFramesRef.current[activeAction] || {}
     const canonicalDirs: Direction8[] =
       config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
     const items: Partial<Record<Direction8, PixelBuffer>> = {}
@@ -2626,10 +3387,19 @@ export default function App() {
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors({ S: buf })
       setRawAnchorsDataUrl({ S: res.imageDataUrl })
+      setAnchorChromaMap({ S: res.chromaHex })
+      setActionChromaMap({ walk: {}, idle: {}, attack: {} })
+      setBakedMasterCache(null)
+      setBakedAnchorsCache({})
+      bakedActionsCacheRef.current = { walk: {}, idle: {}, attack: {} }
+      setBakedActionsCache({ walk: {}, idle: {}, attack: {} })
+      setPersistedOverrideKeysMap({ walk: {}, idle: {}, attack: {} })
+      bakedWrittenHashRef.current.clear()
       hydrateSeqRef.current++
       activeManifestRef.current = null
       actionHydratePromisesRef.current.clear()
       setPersistedActionDirMap({})
+      rawActionFramesRef.current = { walk: {}, idle: {}, attack: {} }
       setRawActionFrames({ walk: {}, idle: {}, attack: {} })
       setActionOffsets({ walk: {}, idle: {}, attack: {} })
       setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
@@ -2840,6 +3610,15 @@ export default function App() {
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors((prev) => ({ ...prev, S: buf }))
       setRawAnchorsDataUrl((prev) => ({ ...prev, S: res.imageDataUrl }))
+      setAnchorChromaMap((prev) => ({ ...prev, S: nextChromaHex }))
+      setBakedMasterCache(null)
+      setBakedAnchorsCache((prev) => {
+        const next = { ...prev }
+        delete next.S
+        return next
+      })
+      bakedWrittenHashRef.current.delete('master')
+      bakedWrittenHashRef.current.delete('anchor:S')
       addCost({ imageCalls: 1, textCalls: res.bible ? 1 : 0, estimatedUsd: res.estimatedCostUsd })
 
       savingBinaryRef.current = true
@@ -3085,8 +3864,20 @@ export default function App() {
         })
       }
 
+      const existingAnchorCount = DIRECTIONS_8.filter(
+        (d) => Boolean(rawAnchors[d] || bakedAnchorsCache[d])
+      ).length
+      const willOverwriteExistingAnchors = freshDirs.some((d) =>
+        Boolean(rawAnchors[d] || bakedAnchorsCache[d])
+      )
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextAnchorUrls)
+      setBakedAnchorsCache((prev) => {
+        const next = { ...prev }
+        for (const d of freshDirs) delete next[d]
+        return next
+      })
+      for (const d of freshDirs) bakedWrittenHashRef.current.delete(`anchor:${d}`)
       addCost({
         imageCalls: freshDirs.length,
         textCalls: includesBack ? 1 : 0,
@@ -3097,8 +3888,14 @@ export default function App() {
       try {
         const projId = await ensurePersistentProject()
         if (projId) {
-          await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
           let latest: ProjectManifest | null = null
+          if (existingAnchorCount >= 2 && willOverwriteExistingAnchors && freshDirs.length > 1) {
+            latest = await apiCreateTurnaroundBatchSnapshot(
+              projId,
+              `${opts?.modeLabel || '重刷 8 向锚点'}前批次留档`
+            )
+          }
+          await apiSaveProjectTurnaround(projId, res.sheetDataUrl)
           for (const dir of freshDirs) {
             const url = nextAnchorUrls[dir]
             if (url) {
@@ -3112,7 +3909,11 @@ export default function App() {
           if (res.bible) {
             latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
           }
-          if (latest) applySavedManifestMeta(latest)
+          if (latest) {
+            setAnchorChromaMap(latest.assets.anchorChroma || {})
+            activeManifestRef.current = latest
+            applySavedManifestMeta(latest)
+          }
         }
       } finally {
         savingBinaryRef.current = false
@@ -3209,9 +4010,17 @@ export default function App() {
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setRawAnchors((prev) => ({ ...prev, [dir]: buf }))
       setRawAnchorsDataUrl((prev) => ({ ...prev, [dir]: res.imageDataUrl }))
+      setBakedAnchorsCache((prev) => {
+        const next = { ...prev }
+        delete next[dir]
+        return next
+      })
+      bakedWrittenHashRef.current.delete(`anchor:${dir}`)
       if (dir === 'S') {
         setRawMasterBuf(buf)
         setRawMasterDataUrl(res.imageDataUrl)
+        setBakedMasterCache(null)
+        bakedWrittenHashRef.current.delete('master')
       }
       if (res.bible) {
         setBible(res.bible)
@@ -3240,6 +4049,8 @@ export default function App() {
           if (res.bible) {
             latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
           }
+          setAnchorChromaMap(latest.assets.anchorChroma || {})
+          activeManifestRef.current = latest
           applySavedManifestMeta(latest)
         }
       } finally {
@@ -3323,9 +4134,17 @@ export default function App() {
       const buf = await dataUrlToPixelBuffer(res.imageDataUrl)
       setRawAnchors((prev) => ({ ...prev, [dir]: buf }))
       setRawAnchorsDataUrl((prev) => ({ ...prev, [dir]: res.imageDataUrl }))
+      setBakedAnchorsCache((prev) => {
+        const next = { ...prev }
+        delete next[dir]
+        return next
+      })
+      bakedWrittenHashRef.current.delete(`anchor:${dir}`)
       if (dir === 'S') {
         setRawMasterBuf(buf)
         setRawMasterDataUrl(res.imageDataUrl)
+        setBakedMasterCache(null)
+        bakedWrittenHashRef.current.delete('master')
       }
       if (res.bible) {
         setBible(res.bible)
@@ -3354,6 +4173,8 @@ export default function App() {
           if (res.bible) {
             latest = await apiUpdateProjectMeta(projId, { bible: res.bible })
           }
+          setAnchorChromaMap(latest.assets.anchorChroma || {})
+          activeManifestRef.current = latest
           applySavedManifestMeta(latest)
         }
       } finally {
@@ -3428,12 +4249,27 @@ export default function App() {
           nextUrls[d] = pixelBufferToDataUrl(tiles[i])
         }
       })
+      const prevAnchorCount = DIRECTIONS_8.filter(
+        (d) => Boolean(rawAnchors[d] || bakedAnchorsCache[d])
+      ).length
       setRawAnchors(nextAnchors)
       setRawAnchorsDataUrl(nextUrls)
+      setBakedAnchorsCache((prev) => {
+        const next = { ...prev }
+        for (const d of dirs) delete next[d]
+        return next
+      })
+      for (const d of dirs) bakedWrittenHashRef.current.delete(`anchor:${d}`)
       if (activeProjectIdRef.current) {
         const projId = activeProjectIdRef.current
-        await apiSaveProjectTurnaround(projId, dataUrl)
         let latest: ProjectManifest | null = null
+        if (prevAnchorCount >= 2) {
+          latest = await apiCreateTurnaroundBatchSnapshot(
+            projId,
+            `导入外部 ${cols} 向转向图前批次留档`
+          )
+        }
+        await apiSaveProjectTurnaround(projId, dataUrl)
         for (const d of dirs) {
           if (nextUrls[d]) {
             latest = await apiSaveProjectAnchor(projId, {
@@ -3443,7 +4279,11 @@ export default function App() {
             })
           }
         }
-        if (latest) applySavedManifestMeta(latest)
+        if (latest) {
+          setAnchorChromaMap(latest.assets.anchorChroma || {})
+          activeManifestRef.current = latest
+          applySavedManifestMeta(latest)
+        }
       }
       notify({
         level: 'success',
@@ -3485,6 +4325,9 @@ export default function App() {
     const isOmni =
       config.walkEngine !== 'nb3_mocap_strip' &&
       (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || action !== 'walk')
+    const currentRunEngine: CharacterConfig['walkEngine'] = isOmni
+      ? 'video_omni'
+      : config.walkEngine
     const startedAt = Date.now()
     setBusy(true)
     setBusyLabel(`正在生成「${actionNameZh}」(${targetDirs.join(' / ')})…`)
@@ -3495,6 +4338,53 @@ export default function App() {
       }
       return { ...prev, [action]: nextAct }
     })
+
+    // Snapshot the full existing action Take BEFORE overwriting multiple directions or switching engines,
+    // so the user can always A/B switch across N complete Takes (zero data loss, zero broken context!).
+    if (activeProjectIdRef.current) {
+      const manifestActionMap = activeManifestRef.current?.assets.actions?.[action] || {}
+      const existingActionDirs = DIRECTIONS_8.filter(
+        (d) =>
+          Boolean(rawActionFrames[action]?.[d]?.length) ||
+          Boolean(bakedActionsCache[action]?.[d]?.frames?.length) ||
+          Boolean(manifestActionMap[d])
+      )
+      const willOverwriteExisting = targetDirs.some((d) => existingActionDirs.includes(d))
+      const engineSwitched = targetDirs.some((d) => {
+        const prevEngine = manifestActionMap[d]?.walkEngine
+        return Boolean(prevEngine && prevEngine !== currentRunEngine)
+      })
+      if (
+        existingActionDirs.length >= 2 &&
+        willOverwriteExisting &&
+        (targetDirs.length > 1 || engineSwitched)
+      ) {
+        try {
+          const prevEngines = new Set(
+            existingActionDirs
+              .map((d) => manifestActionMap[d]?.walkEngine)
+              .filter(Boolean)
+          )
+          const prevEngineTag =
+            prevEngines.size === 1
+              ? prevEngines.has('nb3_mocap_strip')
+                ? 'NB3 动捕'
+                : prevEngines.has('keyframe_image')
+                  ? 'AI 静图'
+                  : 'AI 视频'
+              : '混合引擎'
+          const batchSnapManifest = await apiCreateActionBatchSnapshot(
+            activeProjectIdRef.current,
+            action,
+            `${actionNameZh} · ${prevEngineTag} (${existingActionDirs.length}向)`
+          )
+          activeManifestRef.current = batchSnapManifest
+          applySavedManifestMeta(batchSnapManifest)
+        } catch {
+          // Non-fatal: per-direction history snapshots still protect individual strips
+        }
+      }
+    }
 
     const succeededDirs: Direction8[] = []
     const succeededFramesByDir: Partial<Record<Direction8, PixelBuffer[]>> = {}
@@ -3600,6 +4490,19 @@ export default function App() {
           ...prev,
           [action]: { ...(prev[action] || {}), [dir]: slicedFrames },
         }))
+        setBakedActionsCache((prev) => {
+          const nextAct = { ...(prev[action] || {}) }
+          delete nextAct[dir]
+          const next = { ...prev, [action]: nextAct }
+          bakedActionsCacheRef.current = next
+          return next
+        })
+        bakedWrittenHashRef.current.delete(`action:${action}:${dir}`)
+        setPersistedOverrideKeysMap((prev) => {
+          const nextAct = { ...(prev[action] || {}) }
+          delete nextAct[dir]
+          return { ...prev, [action]: nextAct }
+        })
         setActionManualOverrides((prev) => {
           const nextAct = { ...(prev[action] || {}) }
           delete nextAct[dir]
@@ -3653,8 +4556,18 @@ export default function App() {
             videoDataUrl: res.videoDataUrl,
             startNorm: cm && cm.decodedFrames > 0 ? cm.startIdx / cm.decodedFrames : 0.12,
             periodNorm: cm && cm.decodedFrames > 0 ? cm.period / cm.decodedFrames : 0.48,
+            walkEngine: currentRunEngine,
+            videoResolution: isOmni ? config.videoResolution || '720p' : undefined,
             label: `重新生成「${activeMeta?.labelZh || action} · ${dir}」前留档`,
           })
+          const detectedChroma = updated.assets.actions?.[action]?.[dir]?.chromaHex
+          if (detectedChroma) {
+            setActionChromaMap((prev) => ({
+              ...prev,
+              [action]: { ...(prev[action] || {}), [dir]: detectedChroma },
+            }))
+          }
+          activeManifestRef.current = updated
           applySavedManifestMeta(updated)
         }
         return slicedFrames
@@ -3909,6 +4822,12 @@ export default function App() {
     buf: PixelBuffer,
     offset: FrameOffset
   ) => {
+    bakedWrittenHashRef.current.delete(`action:${activeAction}:${dir}`)
+    setPersistedOverrideKeysMap((prev) => {
+      const nextAct = { ...(prev[activeAction] || {}) }
+      delete nextAct[dir]
+      return { ...prev, [activeAction]: nextAct }
+    })
     setActionManualOverrides((prev) => ({
       ...prev,
       [activeAction]: {
@@ -3937,6 +4856,12 @@ export default function App() {
   }
 
   const handleResetFrameEdit = (dir: Direction8, frameIdx: number) => {
+    bakedWrittenHashRef.current.delete(`action:${activeAction}:${dir}`)
+    setPersistedOverrideKeysMap((prev) => {
+      const nextAct = { ...(prev[activeAction] || {}) }
+      delete nextAct[dir]
+      return { ...prev, [activeAction]: nextAct }
+    })
     setActionManualOverrides((prev) => {
       const actPrev = prev[activeAction] || {}
       const copy = { ...(actPrev[dir] || {}) }
@@ -3991,6 +4916,19 @@ export default function App() {
       ...prev,
       [activeAction]: { ...(prev[activeAction] || {}), [dir]: rawFrames },
     }))
+    setBakedActionsCache((prev) => {
+      const nextAct = { ...(prev[activeAction] || {}) }
+      delete nextAct[dir]
+      const next = { ...prev, [activeAction]: nextAct }
+      bakedActionsCacheRef.current = next
+      return next
+    })
+    bakedWrittenHashRef.current.delete(`action:${activeAction}:${dir}`)
+    setPersistedOverrideKeysMap((prev) => {
+      const nextAct = { ...(prev[activeAction] || {}) }
+      delete nextAct[dir]
+      return { ...prev, [activeAction]: nextAct }
+    })
     setActionManualOverrides((prev) => {
       const nextAct = { ...(prev[activeAction] || {}) }
       delete nextAct[dir]
@@ -4053,6 +4991,14 @@ export default function App() {
         label: `视频重剪「${activeAction} · ${dir}」前留档`,
       })
         .then((updated) => {
+          const detectedChroma = updated.assets.actions?.[activeAction]?.[dir]?.chromaHex
+          if (detectedChroma) {
+            setActionChromaMap((prev) => ({
+              ...prev,
+              [activeAction]: { ...(prev[activeAction] || {}), [dir]: detectedChroma },
+            }))
+          }
+          activeManifestRef.current = updated
           applySavedManifestMeta(updated)
           notify({
             level: 'success',
@@ -4999,13 +5945,35 @@ export default function App() {
 
   const completedSteps: Record<StudioStep, boolean> = useMemo(
     () => ({
-      concept: Boolean(rawMasterBuf && bible),
-      turnaround: Boolean(rawAnchors.S && rawAnchors.N && rawAnchors.E),
-      studio: Object.values(rawActionFrames).some((actMap) =>
-        Object.values(actMap || {}).some((frames) => frames && frames.length > 0)
+      concept: Boolean((rawMasterBuf || bakedMasterCache) && bible),
+      turnaround: Boolean(
+        (rawAnchors.S || bakedAnchorsCache.S) &&
+          (rawAnchors.N || bakedAnchorsCache.N) &&
+          (rawAnchors.E || bakedAnchorsCache.E)
       ),
+      studio:
+        Object.values(rawActionFrames).some((actMap) =>
+          Object.values(actMap || {}).some((frames) => frames && frames.length > 0)
+        ) ||
+        Object.values(bakedActionsCache).some((actMap) =>
+          Object.values(actMap || {}).some((entry) => entry && entry.frames.length > 0)
+        ) ||
+        Object.values(persistedActionDirMap).some((dirs) => dirs && dirs.length > 0),
     }),
-    [rawMasterBuf, bible, rawAnchors.S, rawAnchors.N, rawAnchors.E, rawActionFrames]
+    [
+      rawMasterBuf,
+      bakedMasterCache,
+      bible,
+      rawAnchors.S,
+      rawAnchors.N,
+      rawAnchors.E,
+      bakedAnchorsCache.S,
+      bakedAnchorsCache.N,
+      bakedAnchorsCache.E,
+      rawActionFrames,
+      bakedActionsCache,
+      persistedActionDirMap,
+    ]
   )
 
   const completedStyleSteps: Record<StyleLabStep, boolean> = useMemo(
@@ -5023,16 +5991,24 @@ export default function App() {
   )
 
   const readyActionDirs = useMemo(
-    () => DIRECTIONS_8.filter((d) => (rawActionFrames[activeAction]?.[d]?.length || 0) > 0),
-    [rawActionFrames, activeAction]
+    () =>
+      DIRECTIONS_8.filter(
+        (d) =>
+          (rawActionFrames[activeAction]?.[d]?.length || 0) > 0 ||
+          (bakedActionsCache[activeAction]?.[d]?.frames?.length || 0) > 0
+      ),
+    [rawActionFrames, bakedActionsCache, activeAction]
   )
 
   const rawActionFrameSize = useMemo(() => {
     const dirMap = rawActionFrames[activeAction] || {}
     const firstArr = Object.values(dirMap).find((arr) => arr && arr.length > 0)
     const first = firstArr?.[0]
-    return first ? { width: first.width, height: first.height } : null
-  }, [rawActionFrames, activeAction])
+    if (first) return { width: first.width, height: first.height }
+    const bakedMap = bakedActionsCache[activeAction] || {}
+    const firstBaked = Object.values(bakedMap).find((e) => e && e.frames.length > 0)?.frames[0]
+    return firstBaked ? { width: firstBaked.width, height: firstBaked.height } : null
+  }, [rawActionFrames, bakedActionsCache, activeAction])
 
   const activeActionOffsets = useMemo(
     () => actionOffsets[activeAction] || {},
@@ -5046,6 +6022,36 @@ export default function App() {
     () => actionCachedVideos[activeAction] || {},
     [actionCachedVideos, activeAction]
   )
+  const masterHistory = useMemo(
+    () => activeHistory.filter((h) => h.kind === 'master'),
+    [activeHistory]
+  )
+  const turnaroundBatchHistory = useMemo(
+    () => activeHistory.filter((h) => h.kind === 'turnaround_batch'),
+    [activeHistory]
+  )
+  const anchorHistoryByDir = useMemo(() => {
+    const grouped: Partial<Record<Direction8, ProjectHistoryEntry[]>> = {}
+    for (const h of activeHistory) {
+      if (h.kind !== 'anchor' || !h.direction) continue
+      if (!grouped[h.direction]) grouped[h.direction] = []
+      grouped[h.direction]!.push(h)
+    }
+    return grouped
+  }, [activeHistory])
+  const activeActionBatchHistory = useMemo(
+    () => activeHistory.filter((h) => h.kind === 'action_batch' && h.actionType === activeAction),
+    [activeHistory, activeAction]
+  )
+  const activeActionDirHistoryByDir = useMemo(() => {
+    const grouped: Partial<Record<Direction8, ProjectHistoryEntry[]>> = {}
+    for (const h of activeHistory) {
+      if (h.kind !== 'action_dir' || h.actionType !== activeAction || !h.direction) continue
+      if (!grouped[h.direction]) grouped[h.direction] = []
+      grouped[h.direction]!.push(h)
+    }
+    return grouped
+  }, [activeHistory, activeAction])
   const activeActionHistorySnapshots = useMemo(() => {
     const seen = new Set<Direction8>()
     const picked: ProjectHistoryEntry[] = []
@@ -5464,6 +6470,10 @@ export default function App() {
             busyLabel={busyLabel}
             onGenerateMaster={handleGenerateMaster}
             onEditMaster={handleEditMaster}
+            masterHistory={masterHistory}
+            onRestoreHistoryVersion={handleRestoreHistory}
+            onToggleHistoryStar={handleToggleHistoryStar}
+            onDeleteHistoryVersion={handleDeleteHistory}
             onNextStage={() => setActiveStep('turnaround')}
           />
         )}
@@ -5504,6 +6514,11 @@ export default function App() {
             calibratingAnchors={calibratingScope === 'anchors'}
             onCalibrateAllAnchors={handleCalibrateAllAnchors}
             onOpenAnchorCalibrator={(dir) => setCalibratorTarget({ scope: 'anchors', direction: dir })}
+            turnaroundBatchHistory={turnaroundBatchHistory}
+            anchorHistoryByDir={anchorHistoryByDir}
+            onRestoreHistoryVersion={handleRestoreHistory}
+            onToggleHistoryStar={handleToggleHistoryStar}
+            onDeleteHistoryVersion={handleDeleteHistory}
             onPrevStage={() => setActiveStep('concept')}
             onNextStage={() => setActiveStep('studio')}
           />
@@ -5557,7 +6572,12 @@ export default function App() {
             qaBusy={qaBusy}
             onGenerateDirections={handleGenerateDirections}
             actionHistorySnapshots={activeActionHistorySnapshots}
+            actionBatchHistory={activeActionBatchHistory}
+            actionDirHistoryByDir={activeActionDirHistoryByDir}
             onRestoreActionHistoryBatch={handleRestoreActionHistoryBatch}
+            onRestoreHistoryVersion={handleRestoreHistory}
+            onToggleHistoryStar={handleToggleHistoryStar}
+            onDeleteHistoryVersion={handleDeleteHistory}
             onRunQA={handleRunQA}
             onApplyFrameEdit={handleApplyFrameEdit}
             onResetFrameEdit={handleResetFrameEdit}
@@ -5610,6 +6630,7 @@ export default function App() {
         onDeleteProject={handleDeleteProject}
         onCreateManualSnapshot={handleCreateManualSnapshot}
         onRestoreHistory={handleRestoreHistory}
+        onToggleHistoryStar={handleToggleHistoryStar}
         onDeleteHistory={handleDeleteHistory}
         onSyncExportCurrent={async () => {
           await handleSyncExportToDisk()

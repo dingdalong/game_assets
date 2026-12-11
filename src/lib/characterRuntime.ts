@@ -10,10 +10,12 @@ import {
   CORE_STUDIO_ACTION_FPS,
   DIRECTIONS_8,
   MIRROR_SOURCE,
+  computeBakedProcessHash,
   computeCanonicalBodyPx,
   resolveActionCanvasScale,
   resolveWorldMetrics,
   type ActionType,
+  type AssetChromaSource,
   type CharacterCalibrationMap,
   type CharacterConfig,
   type ChromaKeyColor,
@@ -103,13 +105,16 @@ export function buildPlayableCharacterRuntime(params: {
     Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
   >
   calibrations?: CharacterCalibrationMap
+  anchorChroma?: Partial<Record<Direction8, AssetChromaSource>>
+  actionChroma?: Partial<Record<ActionType, Partial<Record<Direction8, AssetChromaSource>>>>
+  preBakedActions?: Partial<Record<PreviewActionState, Partial<Record<Direction8, PixelBuffer[]>>>>
 }): PlayableCharacterRuntime {
   const {
     projectId,
     name,
     config,
     processConfig,
-    chromaHex,
+    chromaHex: _projectChromaHex,
     worldMetrics,
     rawMasterBuf,
     rawAnchors,
@@ -118,12 +123,14 @@ export function buildPlayableCharacterRuntime(params: {
     actionOffsets = {},
     actionManualOverrides = {},
     calibrations,
+    anchorChroma,
+    actionChroma,
+    preBakedActions,
   } = params
+  void _projectChromaHex
 
-  const resolvedProcess: PixelProcessConfig = {
-    ...processConfig,
-    chromaHex: processConfig.chromaHex === 'auto' ? chromaHex : processConfig.chromaHex,
-  }
+  // Keep `chromaHex === 'auto'` so each frame uses its own recorded chroma / border pixels (never mismatches old green vs magenta!)
+  const resolvedProcess: PixelProcessConfig = processConfig
   const resolvedMetrics =
     worldMetrics ?? resolveWorldMetrics(null, resolvedProcess.outputMode !== 'hd_smooth')
   const heightScale =
@@ -166,6 +173,7 @@ export function buildPlayableCharacterRuntime(params: {
     const { frames } = processSpriteBatch(rawAnchorList, resolvedProcess, dirList, {
       fixedTargetBodyPx: canonicalBodyPx,
       calibrationsByGroup: calibrations?.anchors,
+      chromaHexByGroup: anchorChroma,
     })
     dirList.forEach((d, idx) => {
       processedAnchors[d] = frames[idx]
@@ -201,10 +209,19 @@ export function buildPlayableCharacterRuntime(params: {
   }
 
   const buildStatePool = (state: PreviewActionState): PlayableActionPool => {
+    const bakedMap = preBakedActions?.[state]
     const rawMap = rawActionFrames[state]
-    const hasFrames = Boolean(
-      rawMap && Object.values(rawMap).some((arr) => arr && arr.length > 0)
+    const hasBakedAll = Boolean(
+      bakedMap &&
+        DIRECTIONS_8.every((d) => {
+          const hasRaw = Boolean(rawMap?.[d]?.length)
+          return !hasRaw || Boolean(bakedMap[d]?.length)
+        }) &&
+        Object.values(bakedMap).some((arr) => arr && arr.length > 0)
     )
+    const hasFrames =
+      hasBakedAll ||
+      Boolean(rawMap && Object.values(rawMap).some((arr) => arr && arr.length > 0))
     const scaleMult = resolveActionCanvasScale(state, config.actionCanvasScales)
     const stateTargetSize = Math.round(resolvedProcess.targetSize * scaleMult)
     actionFrameSizes[state] = hasFrames ? stateTargetSize : resolvedProcess.targetSize
@@ -212,23 +229,45 @@ export function buildPlayableCharacterRuntime(params: {
       stateTargetSize === resolvedProcess.targetSize
         ? resolvedProcess
         : { ...resolvedProcess, targetSize: stateTargetSize }
-    const framesByDir = hasFrames
-      ? buildProcessed8DirWalk({
-          rawFramesByDir: rawMap || {},
-          directionMode: config.directionMode,
-          frameCount: config.walkFrameCount,
-          processConfig: stateProcess,
-          fixedTargetBodyPx: canonicalBodyPx,
-          fallbackAnchors: staticAnchors8Dir,
-          calibrationsByDir: calibrations?.actions?.[state],
-          skipMasterSheet: true,
-          offsets: actionOffsets[state],
-          manualOverrides: actionManualOverrides[state],
-        }).framesByDir
-      : buildStaticFrames()
+    let framesByDir: Record<Direction8, PixelBuffer[]>
+    if (hasBakedAll && bakedMap) {
+      framesByDir = buildStaticFrames()
+      for (const dir of DIRECTIONS_8) {
+        if (bakedMap[dir]?.length) framesByDir[dir] = bakedMap[dir]!
+      }
+      for (const [targetDir, sourceDir] of Object.entries(MIRROR_SOURCE) as [
+        Direction8,
+        Direction8,
+      ][]) {
+        if (
+          config.directionMode === 'mirror_5' &&
+          bakedMap[sourceDir]?.length &&
+          !bakedMap[targetDir]?.length
+        ) {
+          framesByDir[targetDir] = bakedMap[sourceDir]!.map((f) => mirrorHorizontal(f))
+        }
+      }
+    } else if (hasFrames) {
+      framesByDir = buildProcessed8DirWalk({
+        rawFramesByDir: rawMap || {},
+        directionMode: config.directionMode,
+        frameCount: config.walkFrameCount,
+        processConfig: stateProcess,
+        fixedTargetBodyPx: canonicalBodyPx,
+        fallbackAnchors: staticAnchors8Dir,
+        calibrationsByDir: calibrations?.actions?.[state],
+        chromaHexByDir: actionChroma?.[state],
+        skipMasterSheet: true,
+        offsets: actionOffsets[state],
+        manualOverrides: actionManualOverrides[state],
+      }).framesByDir
+    } else {
+      framesByDir = buildStaticFrames()
+    }
+    const animatedSource = hasBakedAll && bakedMap ? bakedMap : rawMap
     return {
       framesByDir,
-      animatedDirs: resolveAnimatedDirections(rawMap, config.directionMode),
+      animatedDirs: resolveAnimatedDirections(animatedSource, config.directionMode),
       fps: actionFps[state] ?? CORE_STUDIO_ACTION_FPS[state],
     }
   }
@@ -464,20 +503,63 @@ export async function loadSavedCharacterRuntime(
     )
   }
 
+  const resolvedMetrics =
+    worldMetrics ?? resolveWorldMetrics(null, manifest.processConfig.outputMode !== 'hd_smooth')
+  const heightScale =
+    typeof manifest.config.heightScale === 'number' && Number.isFinite(manifest.config.heightScale)
+      ? Math.max(0.35, Math.min(2.0, manifest.config.heightScale))
+      : 1.0
+  const canonicalBodyPx = computeCanonicalBodyPx(
+    manifest.processConfig.targetSize,
+    resolvedMetrics,
+    heightScale
+  )
+
+  const preBakedActions: Partial<
+    Record<PreviewActionState, Partial<Record<Direction8, PixelBuffer[]>>>
+  > = { walk: {}, idle: {}, attack: {} }
+  const actionChroma: Partial<Record<ActionType, Partial<Record<Direction8, AssetChromaSource>>>> = {
+    walk: {},
+    idle: {},
+    attack: {},
+  }
+
   for (const act of coreActions) {
     const dirMap = manifest.assets.actions?.[act] || {}
+    const scaleMult = resolveActionCanvasScale(act, manifest.config.actionCanvasScales)
+    const actTargetSize = Math.round(manifest.processConfig.targetSize * scaleMult)
     for (const [dir, ref] of Object.entries(dirMap) as [
       Direction8,
       NonNullable<(typeof dirMap)[Direction8]>,
     ][]) {
       if (!ref) continue
-      allTasks.push(
-        loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
-          .then((tiles) => {
-            rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
-          })
-          .catch(() => {})
-      )
+      if (ref.chromaHex) actionChroma[act]![dir] = ref.chromaHex
+      const expectedHash = computeBakedProcessHash({
+        processConfig: manifest.processConfig,
+        canonicalBodyPx,
+        targetSize: actTargetSize,
+        calibration: manifest.calibrations?.actions?.[act]?.[dir] ?? null,
+        offsets: manifest.actionOffsets?.[act]?.[dir],
+        overrideKeys: Object.keys(manifest.assets.overrides?.[act]?.[dir] || {}).map(Number),
+        matchAnchorColorDir: Boolean(manifest.processConfig.matchAnchorColorDirs?.[dir]),
+      })
+      if (ref.bakedFile && ref.bakedProcessHash === expectedHash) {
+        allTasks.push(
+          loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+            .then((tiles) => {
+              preBakedActions[act]![dir] = tiles.slice(0, ref.frameCount)
+            })
+            .catch(() => {})
+        )
+      } else {
+        allTasks.push(
+          loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+            .then((tiles) => {
+              rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
+            })
+            .catch(() => {})
+        )
+      }
     }
   }
 
@@ -517,6 +599,9 @@ export async function loadSavedCharacterRuntime(
     actionOffsets: manifest.actionOffsets,
     actionManualOverrides: rawOverrides,
     calibrations: manifest.calibrations,
+    anchorChroma: manifest.assets.anchorChroma,
+    actionChroma,
+    preBakedActions,
   })
 
   runtimeCache.set(exactKey, runtime)

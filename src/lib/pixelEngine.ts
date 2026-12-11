@@ -6,6 +6,7 @@
 import {
   DIRECTIONS_8,
   MIRROR_SOURCE,
+  type AssetChromaSource,
   type Direction8,
   type DirectionMode,
   type FrameOffset,
@@ -205,6 +206,7 @@ interface WalkBuildCacheEntry {
   fixedTargetBodyPx: number | undefined
   fallbackAnchors: Partial<Record<Direction8, PixelBuffer>> | undefined
   calibrationsByDir: Partial<Record<Direction8, SpriteCalibrationAnchor>> | undefined
+  chromaHexByDir: Partial<Record<Direction8, AssetChromaSource>> | undefined
   skipMasterSheet: boolean
   offsets: Partial<Record<Direction8, FrameOffset[]>> | undefined
   manualOverrides: Partial<Record<Direction8, Record<number, PixelBuffer>>> | undefined
@@ -268,6 +270,8 @@ export function buildProcessed8DirWalk(params: {
   fallbackAnchors?: Partial<Record<Direction8, PixelBuffer>>
   /** Persisted AI vision or manual ruler calibrations per direction for this action */
   calibrationsByDir?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  /** True recorded chroma source per direction (`#00FF00` / `#FF00FF` / `#00FFFF` / `'transparent'`) */
+  chromaHexByDir?: Partial<Record<Direction8, AssetChromaSource>>
   /** Skip allocating the 8xN composed master sprite sheet when only per-frame preview buffers are needed */
   skipMasterSheet?: boolean
   offsets?: Partial<Record<Direction8, FrameOffset[]>>
@@ -287,6 +291,7 @@ export function buildProcessed8DirWalk(params: {
     fixedTargetBodyPx,
     fallbackAnchors,
     calibrationsByDir,
+    chromaHexByDir,
     skipMasterSheet = false,
     offsets,
     manualOverrides,
@@ -302,6 +307,7 @@ export function buildProcessed8DirWalk(params: {
       c.fixedTargetBodyPx === fixedTargetBodyPx &&
       c.fallbackAnchors === fallbackAnchors &&
       c.calibrationsByDir === calibrationsByDir &&
+      c.chromaHexByDir === chromaHexByDir &&
       c.skipMasterSheet === skipMasterSheet &&
       c.offsets === offsets &&
       c.manualOverrides === manualOverrides &&
@@ -347,6 +353,7 @@ export function buildProcessed8DirWalk(params: {
           fixedTargetBodyPx,
           referenceAnchorsByGroup: fallbackAnchors,
           calibrationsByGroup: calibrationsByDir,
+          chromaHexByGroup: chromaHexByDir,
         })
       : { frames: [] as PixelBuffer[], palette: [] as string[], scaleClamped: false }
 
@@ -424,6 +431,7 @@ export function buildProcessed8DirWalk(params: {
     fixedTargetBodyPx,
     fallbackAnchors,
     calibrationsByDir,
+    chromaHexByDir,
     skipMasterSheet,
     offsets,
     manualOverrides,

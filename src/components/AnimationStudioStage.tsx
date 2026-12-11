@@ -102,6 +102,7 @@ import {
 } from '@/lib/previewState'
 import { slugifyName, type ExportActionPayload } from '@/lib/exporters'
 import { PixelCanvas } from './PixelCanvas'
+import { VersionPickerPopover } from './VersionPickerPopover'
 import { StudioInspectorPanel } from './StudioInspectorPanel'
 
 const PixelFrameEditorModal = lazy(() =>
@@ -180,7 +181,12 @@ interface AnimationStudioStageProps {
   qaBusy: boolean
   onGenerateDirections: (dirs: Direction8[]) => Promise<void>
   actionHistorySnapshots?: ProjectHistoryEntry[]
+  actionBatchHistory?: ProjectHistoryEntry[]
+  actionDirHistoryByDir?: Partial<Record<Direction8, ProjectHistoryEntry[]>>
   onRestoreActionHistoryBatch?: (snapshotIds: string[]) => Promise<void>
+  onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
+  onToggleHistoryStar?: (snapshotId: string) => Promise<void>
+  onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
   onRunQA: () => Promise<void>
   onApplyFrameEdit: (
     dir: Direction8,
@@ -495,7 +501,12 @@ export function AnimationStudioStage({
   qaBusy,
   onGenerateDirections,
   actionHistorySnapshots = [],
+  actionBatchHistory = [],
+  actionDirHistoryByDir = {},
   onRestoreActionHistoryBatch,
+  onRestoreHistoryVersion,
+  onToggleHistoryStar,
+  onDeleteHistoryVersion,
   onRunQA,
   onApplyFrameEdit,
   onResetFrameEdit,
@@ -1798,30 +1809,46 @@ export function AnimationStudioStage({
               )}
             </button>
 
-            {!demoMode && actionHistorySnapshots.length > 0 && onRestoreActionHistoryBatch && (
-              <button
-                type="button"
-                disabled={busy || restoringActionHistory}
-                onClick={async () => {
-                  setRestoringActionHistory(true)
-                  try {
-                    await onRestoreActionHistoryBatch(actionHistorySnapshots.map((s) => s.id))
-                  } finally {
-                    setRestoringActionHistory(false)
-                  }
-                }}
-                title={`一键还原「${actionLabelShort}」的上一版留档（${actionHistorySnapshots.map((s) => s.direction).join(' / ')} 共 ${actionHistorySnapshots.length} 向${actionHistorySnapshots.some((s) => s.hasVideo) ? ' · 含原视频' : ''}）；当前版本会自动备份，再点一次即可来回切回对比`}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors duration-150 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {restoringActionHistory ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span className="tabular-nums">
-                  还原上一版「{actionLabelShort}」({actionHistorySnapshots.length}向)
-                </span>
-              </button>
+            {!demoMode && actionBatchHistory.length > 0 && onRestoreHistoryVersion ? (
+              <VersionPickerPopover
+                entries={actionBatchHistory}
+                triggerLabel="批次版本"
+                panelTitle={`「${actionLabelShort}」候选批次`}
+                showQuickCompare
+                quickCompareLabel="切上一批"
+                disabled={busy}
+                onSelectVersion={onRestoreHistoryVersion}
+                onToggleStar={onToggleHistoryStar}
+                onDeleteVersion={onDeleteHistoryVersion}
+              />
+            ) : (
+              !demoMode &&
+              actionHistorySnapshots.length > 0 &&
+              onRestoreActionHistoryBatch && (
+                <button
+                  type="button"
+                  disabled={busy || restoringActionHistory}
+                  onClick={async () => {
+                    setRestoringActionHistory(true)
+                    try {
+                      await onRestoreActionHistoryBatch(actionHistorySnapshots.map((s) => s.id))
+                    } finally {
+                      setRestoringActionHistory(false)
+                    }
+                  }}
+                  title={`一键还原「${actionLabelShort}」的上一版留档（${actionHistorySnapshots.map((s) => s.direction).join(' / ')} 共 ${actionHistorySnapshots.length} 向${actionHistorySnapshots.some((s) => s.hasVideo) ? ' · 含原视频' : ''}）；当前版本会自动备份，再点一次即可来回切回对比`}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors duration-150 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {restoringActionHistory ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span className="tabular-nums">
+                    切上一版「{actionLabelShort}」({actionHistorySnapshots.length}向)
+                  </span>
+                </button>
+              )
             )}
 
             {!demoMode && (
@@ -3774,6 +3801,21 @@ export function AnimationStudioStage({
                                 </span>
                               </button>
                             )}
+                            {!demoMode &&
+                              (actionDirHistoryByDir[dir]?.length || 0) > 0 &&
+                              onRestoreHistoryVersion && (
+                                <VersionPickerPopover
+                                  entries={actionDirHistoryByDir[dir]!}
+                                  triggerLabel="历史"
+                                  panelTitle={`「${actionLabelShort} · ${dir}」候选版本`}
+                                  compact
+                                  alignStart
+                                  disabled={busy || isRunning}
+                                  onSelectVersion={onRestoreHistoryVersion}
+                                  onToggleStar={onToggleHistoryStar}
+                                  onDeleteVersion={onDeleteHistoryVersion}
+                                />
+                              )}
 
                             {hasCachedVideo ? (
                               <>

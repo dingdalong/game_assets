@@ -35,6 +35,7 @@ import {
   type GeminiImageSize,
   type PerspectiveMode,
   type PixelProcessConfig,
+  type ProjectHistoryEntry,
   type SourceRenderMode,
   type SpriteCalibrationAnchor,
   type SpriteSize,
@@ -45,6 +46,7 @@ import {
   CanvasMarkupMaskOverlay,
   type CanvasOverlayExport,
 } from './CanvasMarkupMaskOverlay'
+import { VersionPickerPopover } from './VersionPickerPopover'
 
 interface TurnaroundStageProps {
   directionMode: DirectionMode
@@ -81,6 +83,11 @@ interface TurnaroundStageProps {
   calibratingAnchors?: boolean
   onCalibrateAllAnchors?: () => Promise<void>
   onOpenAnchorCalibrator?: (dir: Direction8) => void
+  turnaroundBatchHistory?: ProjectHistoryEntry[]
+  anchorHistoryByDir?: Partial<Record<Direction8, ProjectHistoryEntry[]>>
+  onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
+  onToggleHistoryStar?: (snapshotId: string) => Promise<void>
+  onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
   onPrevStage: () => void
   onNextStage: () => void
 }
@@ -126,6 +133,11 @@ export function TurnaroundStage({
   calibratingAnchors = false,
   onCalibrateAllAnchors,
   onOpenAnchorCalibrator,
+  turnaroundBatchHistory = [],
+  anchorHistoryByDir = {},
+  onRestoreHistoryVersion,
+  onToggleHistoryStar,
+  onDeleteHistoryVersion,
   onPrevStage,
   onNextStage,
 }: TurnaroundStageProps) {
@@ -274,6 +286,20 @@ export function TurnaroundStage({
                   )
                 })}
               </div>
+            )}
+
+            {!demoMode && turnaroundBatchHistory.length > 0 && onRestoreHistoryVersion && (
+              <VersionPickerPopover
+                entries={turnaroundBatchHistory}
+                triggerLabel="转向批次"
+                panelTitle="8 方位转向候选批次"
+                showQuickCompare
+                quickCompareLabel="切上一批"
+                disabled={busy}
+                onSelectVersion={onRestoreHistoryVersion}
+                onToggleStar={onToggleHistoryStar}
+                onDeleteVersion={onDeleteHistoryVersion}
+              />
             )}
 
             {onOpenBibleModal && (
@@ -784,6 +810,20 @@ export function TurnaroundStage({
                           {isRegen ? '重刷中…' : demoMode ? '重刷' : `重刷 ${singleCostLabel}`}
                         </span>
                       </button>
+                      {!demoMode &&
+                        (anchorHistoryByDir[slot]?.length || 0) > 0 &&
+                        onRestoreHistoryVersion && (
+                          <VersionPickerPopover
+                            entries={anchorHistoryByDir[slot]!}
+                            triggerLabel="历史"
+                            panelTitle={`${slot} 方向锚点候选版本`}
+                            compact
+                            disabled={busy || isRegen}
+                            onSelectVersion={onRestoreHistoryVersion}
+                            onToggleStar={onToggleHistoryStar}
+                            onDeleteVersion={onDeleteHistoryVersion}
+                          />
+                        )}
                     </div>
                   )}
                 </div>

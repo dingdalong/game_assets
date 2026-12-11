@@ -1,5 +1,6 @@
 import type {
   ActionType,
+  AssetChromaSource,
   AssetManageAction,
   AssetManageResult,
   AssetUpscaleResult,
@@ -70,6 +71,8 @@ import type {
   UiAssetReadabilityAudit,
   UiOutputMode,
   UpscalableAssetKind,
+  GeminiVideoResolution,
+  WalkEngineMode,
   WalkStripResult,
 } from '@shared/types'
 
@@ -461,6 +464,7 @@ export async function apiSaveProjectAnchor(
   params: {
     direction: Direction8
     imageDataUrl: string
+    chromaHex?: AssetChromaSource
     label?: string
     skipHistory?: boolean
   }
@@ -484,12 +488,36 @@ export async function apiSaveProjectActionDir(
     videoDataUrl?: string
     startNorm?: number
     periodNorm?: number
+    chromaHex?: AssetChromaSource
+    walkEngine?: WalkEngineMode
+    videoResolution?: GeminiVideoResolution
     label?: string
     skipHistory?: boolean
   }
 ): Promise<ProjectManifest> {
   const data = await postJson<{ project: ProjectManifest }>(
     `/api/projects/${encodeURIComponent(id)}/action-dir`,
+    params
+  )
+  return data.project
+}
+
+export async function apiSaveProjectBaked(
+  id: string,
+  params: {
+    kind: 'master' | 'anchor' | 'action_dir'
+    direction?: Direction8
+    actionType?: ActionType
+    imageDataUrl: string
+    processHash: string
+    frameSize: number
+    cols?: number
+    rows?: number
+    frameCount?: number
+  }
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/baked`,
     params
   )
   return data.project
@@ -518,6 +546,42 @@ export async function apiCreateManualMasterSnapshot(
   const data = await postJson<{ project: ProjectManifest }>(
     `/api/projects/${encodeURIComponent(id)}/history/snapshot`,
     { label }
+  )
+  return data.project
+}
+
+export async function apiCreateTurnaroundBatchSnapshot(
+  id: string,
+  label?: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/turnaround-batch`,
+    { label }
+  )
+  return data.project
+}
+
+export async function apiCreateActionBatchSnapshot(
+  id: string,
+  actionType: ActionType,
+  label?: string
+): Promise<ProjectManifest> {
+  const data = await postJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/action-batch`,
+    { actionType, label }
+  )
+  return data.project
+}
+
+export async function apiToggleProjectHistoryStar(
+  id: string,
+  snapshotId: string,
+  starred?: boolean
+): Promise<ProjectManifest> {
+  const data = await requestJson<{ project: ProjectManifest }>(
+    `/api/projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`,
+    'PATCH',
+    { starred }
   )
   return data.project
 }

@@ -49,6 +49,7 @@ import {
   type PerspectiveMode,
   type PixelArtStyle,
   type PixelProcessConfig,
+  type ProjectHistoryEntry,
   type SavedProjectSummary,
   type SpriteCalibrationAnchor,
   type SpriteSize,
@@ -64,6 +65,7 @@ import {
   CanvasMarkupMaskOverlay,
   type CanvasOverlayExport,
 } from './CanvasMarkupMaskOverlay'
+import { VersionPickerPopover } from './VersionPickerPopover'
 
 interface ConceptStageProps {
   config: CharacterConfig
@@ -115,6 +117,10 @@ interface ConceptStageProps {
   }) => Promise<void>
   onDeleteCharacterVariant?: (variantId: string) => Promise<void>
   onForkCharacterVariant?: (variantId: string, newName?: string) => Promise<void>
+  masterHistory?: ProjectHistoryEntry[]
+  onRestoreHistoryVersion?: (snapshotId: string) => Promise<void>
+  onToggleHistoryStar?: (snapshotId: string) => Promise<void>
+  onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
 }
 
 const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
@@ -181,6 +187,10 @@ export function ConceptStage({
   onGenerateCharacterVariant,
   onDeleteCharacterVariant,
   onForkCharacterVariant,
+  masterHistory = [],
+  onRestoreHistoryVersion,
+  onToggleHistoryStar,
+  onDeleteHistoryVersion,
 }: ConceptStageProps) {
   const [viewMode, setViewMode] = useState<'pixel' | 'raw'>('pixel')
   const [stageLayoutMode, setStageLayoutMode] = useState<'single' | 'lineup'>('single')
@@ -1149,6 +1159,20 @@ export function ConceptStage({
                     <span>合影 ({lineupPeers.length + 1})</span>
                   </button>
                 </div>
+              )}
+
+              {!demoMode && masterHistory.length > 0 && onRestoreHistoryVersion && (
+                <VersionPickerPopover
+                  entries={masterHistory}
+                  triggerLabel="定妆版本"
+                  panelTitle="正面定妆候选版本"
+                  showQuickCompare
+                  quickCompareLabel="切上一版"
+                  disabled={busy}
+                  onSelectVersion={onRestoreHistoryVersion}
+                  onToggleStar={onToggleHistoryStar}
+                  onDeleteVersion={onDeleteHistoryVersion}
+                />
               )}
 
               {onOpenBibleModal && (

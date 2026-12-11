@@ -7,12 +7,14 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { PNG } from 'pngjs'
 import {
   CORE_STUDIO_ACTION_FPS,
   createEmptyCalibrationMap,
   DIRECTIONS_8,
   normalizePinnedActions,
   type ActionType,
+  type AssetChromaSource,
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
@@ -26,6 +28,7 @@ import {
   type ProjectHistoryEntry,
   type ProjectHistoryKind,
   type ProjectManifest,
+  type ProjectSnapshotContext,
   type QAFrameReport,
   type SavedProjectSummary,
   type StudioWorkspaceConfig,
@@ -34,11 +37,95 @@ import {
   type SyncExportFilePayload,
   type SyncExportResult,
   type UiHudThemeBinding,
+  type GeminiVideoResolution,
+  type WalkEngineMode,
 } from '../../shared/types.js'
 
 const DEFAULT_PROJECTS_DIR = path.join(process.cwd(), 'projects')
 const STUDIO_CONFIG_FILENAME = '_studio_config.json'
-const MAX_HISTORY_SNAPSHOTS = 40
+
+/** Independent per-slot unstarred history caps (starred items never count toward caps and never evict!) */
+const SLOT_HISTORY_LIMITS: Record<ProjectHistoryKind, number> = {
+  master: 10,
+  turnaround_batch: 6,
+  anchor: 6,
+  action_batch: 8,
+  action_dir: 6,
+}
+
+/**
+ * Pure Node ($0) border-pixel chroma detector for any saved PNG buffer.
+ * Detects whether a raw anchor or action strip has native transparency or a green/magenta/cyan backdrop
+ * so historical versions ALWAYS preserve their true chroma key even if the character later changes keys!
+ */
+export function detectPngChromaSource(
+  pngBuf: Buffer,
+  fallback: AssetChromaSource = '#FF00FF'
+): AssetChromaSource {
+  try {
+    const png = PNG.sync.read(pngBuf)
+    const { width: w, height: h, data } = png
+    if (w < 2 || h < 2) return fallback
+    const pts: Array<[number, number]> = [
+      [0, 0],
+      [w - 1, 0],
+      [0, h - 1],
+      [w - 1, h - 1],
+      [Math.floor(w / 2), 0],
+      [Math.floor(w / 2), h - 1],
+      [0, Math.floor(h / 2)],
+      [w - 1, Math.floor(h / 2)],
+    ]
+    let transparentPts = 0
+    let opaquePts = 0
+    let sR = 0
+    let sG = 0
+    let sB = 0
+    for (const [x, y] of pts) {
+      const o = (y * w + x) * 4
+      const a = data[o + 3]
+      if (a < 24) {
+        transparentPts++
+      } else {
+        opaquePts++
+        sR += data[o]
+        sG += data[o + 1]
+        sB += data[o + 2]
+      }
+    }
+    if (transparentPts >= 5) return 'transparent'
+    if (opaquePts === 0) return fallback
+    const r = sR / opaquePts
+    const g = sG / opaquePts
+    const b = sB / opaquePts
+    if (g >= 140 && g - Math.max(r, b) >= 45) return '#00FF00'
+    if (r >= 140 && b >= 140 && Math.min(r, b) - g >= 45) return '#FF00FF'
+    if (g >= 140 && b >= 140 && Math.min(g, b) - r >= 45) return '#00FFFF'
+    return fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** Crop frame 0 out of a horizontal sprite strip PNG so version-picker thumbnails stay square and readable! */
+function extractFirstFramePngBuffer(stripBuf: Buffer, cols: number): Buffer {
+  if (cols <= 1) return stripBuf
+  try {
+    const src = PNG.sync.read(stripBuf)
+    const fw = Math.floor(src.width / cols)
+    const fh = src.height
+    if (fw < 8 || fh < 8 || fw >= src.width) return stripBuf
+    const out = new PNG({ width: fw, height: fh })
+    for (let y = 0; y < fh; y++) {
+      const srcStart = y * src.width * 4
+      const dstStart = y * fw * 4
+      src.data.copy(out.data, dstStart, srcStart, srcStart + fw * 4)
+    }
+    return PNG.sync.write(out)
+  } catch {
+    return stripBuf
+  }
+}
 
 const FORBIDDEN_EXPORT_ROOTS = [
   '/',
@@ -286,6 +373,46 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     }
   }
 
+  const historySlotKey = (entry: ProjectHistoryEntry): string => {
+    if (entry.kind === 'master') return 'master'
+    if (entry.kind === 'turnaround_batch') return 'turnaround_batch'
+    if (entry.kind === 'anchor') return `anchor:${entry.direction || 'S'}`
+    if (entry.kind === 'action_batch') return `action_batch:${entry.actionType || 'walk'}`
+    return `action_dir:${entry.actionType || 'walk'}:${entry.direction || 'S'}`
+  }
+
+  const pruneHistoryBySlot = (dir: string, manifest: ProjectManifest): void => {
+    const slotCounts = new Map<string, number>()
+    const kept: ProjectHistoryEntry[] = []
+    const evicted: ProjectHistoryEntry[] = []
+
+    for (const entry of manifest.history) {
+      if (entry.starred) {
+        kept.push(entry)
+        continue
+      }
+      const key = historySlotKey(entry)
+      const cap = SLOT_HISTORY_LIMITS[entry.kind] ?? 6
+      const seen = slotCounts.get(key) ?? 0
+      if (seen < cap) {
+        slotCounts.set(key, seen + 1)
+        kept.push(entry)
+      } else {
+        evicted.push(entry)
+      }
+    }
+
+    manifest.history = kept
+    for (const old of evicted) {
+      try {
+        const oldDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(old.id, 'snap')))
+        if (fs.existsSync(oldDir)) fs.rmSync(oldDir, { recursive: true, force: true })
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
   const createHistorySnapshot = (
     dir: string,
     manifest: ProjectManifest,
@@ -294,11 +421,19 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       label: string
       sourcePngPath: string
       sourceVideoPath?: string
+      sourceBakedPngPath?: string
+      bakedProcessHash?: string
+      bakedFrameSize?: number
+      sourceOverrideFiles?: Record<number, string>
       direction?: Direction8
       actionType?: ActionType
       cols?: number
       rows?: number
       frameCount?: number
+      chromaHex?: AssetChromaSource
+      walkEngine?: WalkEngineMode
+      videoResolution?: GeminiVideoResolution
+      context?: ProjectSnapshotContext
     }
   ): ProjectHistoryEntry | null => {
     if (!fs.existsSync(params.sourcePngPath)) return null
@@ -308,14 +443,56 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     const payloadPng = path.join(snapDir, 'payload.png')
     const previewPng = path.join(snapDir, 'preview.png')
-    fs.copyFileSync(params.sourcePngPath, payloadPng)
-    fs.copyFileSync(params.sourcePngPath, previewPng)
+    const rawBuf = fs.readFileSync(params.sourcePngPath)
+    fs.writeFileSync(payloadPng, rawBuf)
+
+    const detectedChroma =
+      params.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+
+    let bakedFile: string | undefined
+    if (params.sourceBakedPngPath && fs.existsSync(params.sourceBakedPngPath)) {
+      const bakedBuf = fs.readFileSync(params.sourceBakedPngPath)
+      fs.writeFileSync(path.join(snapDir, 'baked.png'), bakedBuf)
+      bakedFile = `history/${snapId}/baked.png`
+      const thumbBuf =
+        params.kind === 'action_dir' && (params.cols ?? 1) > 1
+          ? extractFirstFramePngBuffer(bakedBuf, params.cols ?? 1)
+          : bakedBuf
+      fs.writeFileSync(previewPng, thumbBuf)
+    } else {
+      const thumbBuf =
+        params.kind === 'action_dir' && (params.cols ?? 1) > 1
+          ? extractFirstFramePngBuffer(rawBuf, params.cols ?? 1)
+          : rawBuf
+      fs.writeFileSync(previewPng, thumbBuf)
+    }
 
     let hasVideo = false
     if (params.sourceVideoPath && fs.existsSync(params.sourceVideoPath)) {
       fs.copyFileSync(params.sourceVideoPath, path.join(snapDir, 'payload.mp4'))
       hasVideo = true
     }
+
+    let hasOverrides = false
+    if (params.sourceOverrideFiles) {
+      const ovEntries = Object.entries(params.sourceOverrideFiles)
+      if (ovEntries.length > 0) {
+        const ovDir = path.join(snapDir, 'overrides')
+        for (const [idxStr, rel] of ovEntries) {
+          const absOv = assertInsideDir(dir, path.join(dir, rel))
+          if (!fs.existsSync(absOv)) continue
+          fs.mkdirSync(ovDir, { recursive: true })
+          fs.copyFileSync(absOv, path.join(ovDir, `f${idxStr}.png`))
+          hasOverrides = true
+        }
+      }
+    }
+
+    const context: ProjectSnapshotContext | undefined = params.context
+      ? { ...params.context, ...(hasOverrides ? { hasOverrides: true } : {}) }
+      : hasOverrides
+        ? { hasOverrides: true }
+        : undefined
 
     const entry: ProjectHistoryEntry = {
       id: snapId,
@@ -328,27 +505,485 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       rows: params.rows,
       frameCount: params.frameCount,
       hasVideo,
+      chromaHex: detectedChroma,
+      walkEngine: params.walkEngine,
+      videoResolution: params.videoResolution,
+      bakedFile,
+      bakedProcessHash: bakedFile ? params.bakedProcessHash : undefined,
+      bakedFrameSize: bakedFile ? params.bakedFrameSize : undefined,
       previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(snapId)}/preview.png`,
+      context,
     }
 
     atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
     manifest.history = [entry, ...manifest.history]
+    pruneHistoryBySlot(dir, manifest)
 
-    // Rolling retention: keep latest MAX_HISTORY_SNAPSHOTS and prune oldest folders on disk
-    if (manifest.history.length > MAX_HISTORY_SNAPSHOTS) {
-      const evicted = manifest.history.slice(MAX_HISTORY_SNAPSHOTS)
-      manifest.history = manifest.history.slice(0, MAX_HISTORY_SNAPSHOTS)
-      for (const old of evicted) {
-        try {
-          const oldDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(old.id, 'snap')))
-          if (fs.existsSync(oldDir)) fs.rmSync(oldDir, { recursive: true, force: true })
-        } catch {
-          // ignore cleanup failure
+    return entry
+  }
+
+  /** Capture ALL current 8-dir anchors + turnaround sheet + calibrations + baked cache as one atomic batch snapshot */
+  const archiveTurnaroundBatchInManifest = (
+    dir: string,
+    manifest: ProjectManifest,
+    label?: string
+  ): ProjectHistoryEntry | null => {
+    const presentDirs = DIRECTIONS_8.filter((d) => {
+      const rel = manifest.assets.anchors?.[d]
+      return Boolean(rel && fs.existsSync(assertInsideDir(dir, path.join(dir, rel))))
+    })
+    if (presentDirs.length === 0) return null
+
+    const snapId = `${Date.now()}_turnaround_batch_${Math.random().toString(36).slice(2, 6)}`
+    const snapDir = assertInsideDir(dir, path.join(dir, 'history', snapId))
+    const anchorsOutDir = path.join(snapDir, 'anchors')
+    const bakedOutDir = path.join(snapDir, 'baked')
+    fs.mkdirSync(anchorsOutDir, { recursive: true })
+
+    const anchorChroma: Partial<Record<Direction8, AssetChromaSource>> = {}
+    const anchorCalibrations: Partial<Record<Direction8, NonNullable<CharacterCalibrationMap['anchors']>[Direction8]>> = {}
+    const anchorBakedMeta: Partial<Record<Direction8, { processHash: string; frameSize: number }>> = {}
+    let previewWritten = false
+
+    for (const d of presentDirs) {
+      const rel = manifest.assets.anchors[d]!
+      const abs = assertInsideDir(dir, path.join(dir, rel))
+      const rawBuf = fs.readFileSync(abs)
+      fs.writeFileSync(path.join(anchorsOutDir, `${d}.png`), rawBuf)
+      anchorChroma[d] =
+        manifest.assets.anchorChroma?.[d] ??
+        detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+      if (manifest.calibrations?.anchors?.[d]) {
+        anchorCalibrations[d] = manifest.calibrations.anchors[d]
+      }
+      const bakedRef = manifest.assets.bakedAnchors?.[d]
+      if (bakedRef?.file) {
+        const bakedAbs = assertInsideDir(dir, path.join(dir, bakedRef.file))
+        if (fs.existsSync(bakedAbs)) {
+          fs.mkdirSync(bakedOutDir, { recursive: true })
+          fs.copyFileSync(bakedAbs, path.join(bakedOutDir, `${d}.png`))
+          anchorBakedMeta[d] = {
+            processHash: bakedRef.processHash,
+            frameSize: bakedRef.frameSize,
+          }
+          if (!previewWritten && (d === 'E' || d === 'S')) {
+            fs.copyFileSync(bakedAbs, path.join(snapDir, 'preview.png'))
+            previewWritten = true
+          }
         }
       }
     }
 
+    const turnaroundAbs = path.join(dir, 'turnaround.png')
+    if (fs.existsSync(turnaroundAbs)) {
+      fs.copyFileSync(turnaroundAbs, path.join(snapDir, 'turnaround.png'))
+    }
+    if (!previewWritten) {
+      const fallbackDir = presentDirs.includes('E') ? 'E' : presentDirs[0]
+      fs.copyFileSync(path.join(anchorsOutDir, `${fallbackDir}.png`), path.join(snapDir, 'preview.png'))
+    }
+
+    const entry: ProjectHistoryEntry = {
+      id: snapId,
+      kind: 'turnaround_batch',
+      label: label?.trim() || `8 方位转向批次 (${presentDirs.length}向)`,
+      createdAt: new Date().toISOString(),
+      directions: presentDirs,
+      previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(snapId)}/preview.png`,
+      context: {
+        anchorChroma,
+        anchorCalibrations:
+          Object.keys(anchorCalibrations).length > 0 ? anchorCalibrations : undefined,
+        anchorBakedMeta:
+          Object.keys(anchorBakedMeta).length > 0 ? anchorBakedMeta : undefined,
+        backBiblePatch: manifest.bible
+          ? {
+              backDesign: manifest.bible.backDesign,
+              outfitDetails: manifest.bible.outfitDetails,
+            }
+          : undefined,
+        configPatch: {
+          directionMode: manifest.config.directionMode,
+          perspective: manifest.config.perspective,
+          sourceRenderMode: manifest.config.sourceRenderMode,
+        },
+        sourceMasterInteractionId: manifest.masterInteractionId,
+      },
+    }
+
+    atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+    manifest.history = [entry, ...manifest.history]
+    pruneHistoryBySlot(dir, manifest)
     return entry
+  }
+
+  /** Capture ALL current directions of an action (raw strips + MP4s + baked strips + overrides + full workflow context!) as ONE Take */
+  const archiveActionBatchInManifest = (
+    dir: string,
+    manifest: ProjectManifest,
+    actionType: ActionType,
+    label?: string
+  ): ProjectHistoryEntry | null => {
+    const dirMap = manifest.assets.actions?.[actionType]
+    if (!dirMap) return null
+    const presentDirs = DIRECTIONS_8.filter((d) => {
+      const ref = dirMap[d]
+      return Boolean(ref?.file && fs.existsSync(assertInsideDir(dir, path.join(dir, ref.file))))
+    })
+    if (presentDirs.length === 0) return null
+
+    const snapId = `${Date.now()}_action_batch_${Math.random().toString(36).slice(2, 6)}`
+    const snapDir = assertInsideDir(dir, path.join(dir, 'history', snapId))
+    const dirsOut = path.join(snapDir, 'dirs')
+    const bakedOut = path.join(snapDir, 'baked')
+    fs.mkdirSync(dirsOut, { recursive: true })
+
+    const dirMeta: NonNullable<ProjectSnapshotContext['dirMeta']> = {}
+    const actionCalibrations: Partial<Record<Direction8, NonNullable<CharacterCalibrationMap['anchors']>[Direction8]>> = {}
+    const actionOffsets: Partial<Record<Direction8, FrameOffset[]>> = {}
+    let hasAnyVideo = false
+    let hasAnyOverrides = false
+    let inferredEngine: WalkEngineMode | undefined
+    let inferredRes: GeminiVideoResolution | undefined
+    let inferredCols = 8
+    let inferredRows = 1
+    let inferredFrames = 8
+    let previewWritten = false
+
+    for (const d of presentDirs) {
+      const ref = dirMap[d]!
+      const stripAbs = assertInsideDir(dir, path.join(dir, ref.file))
+      const rawBuf = fs.readFileSync(stripAbs)
+      fs.writeFileSync(path.join(dirsOut, `${d}_strip.png`), rawBuf)
+
+      const chroma = ref.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+      let dirHasVideo = false
+      if (ref.videoFile) {
+        const vidAbs = assertInsideDir(dir, path.join(dir, ref.videoFile))
+        if (fs.existsSync(vidAbs)) {
+          fs.copyFileSync(vidAbs, path.join(dirsOut, `${d}_raw.mp4`))
+          dirHasVideo = true
+          hasAnyVideo = true
+        }
+      }
+
+      const dirEngine: WalkEngineMode | undefined =
+        ref.walkEngine ??
+        (dirHasVideo
+          ? 'video_omni'
+          : chroma === 'transparent'
+            ? 'nb3_mocap_strip'
+            : manifest.config.walkEngine)
+      if (!inferredEngine && dirEngine) inferredEngine = dirEngine
+      if (!inferredRes && ref.videoResolution) inferredRes = ref.videoResolution
+      inferredCols = ref.cols
+      inferredRows = ref.rows
+      inferredFrames = ref.frameCount
+
+      let bakedHash: string | undefined
+      let bakedSize: number | undefined
+      if (ref.bakedFile) {
+        const bakedAbs = assertInsideDir(dir, path.join(dir, ref.bakedFile))
+        if (fs.existsSync(bakedAbs)) {
+          fs.mkdirSync(bakedOut, { recursive: true })
+          const bakedBuf = fs.readFileSync(bakedAbs)
+          fs.writeFileSync(path.join(bakedOut, `${d}_baked.png`), bakedBuf)
+          bakedHash = ref.bakedProcessHash
+          bakedSize = ref.bakedFrameSize
+          if (!previewWritten && (d === 'E' || d === 'S')) {
+            fs.writeFileSync(
+              path.join(snapDir, 'preview.png'),
+              extractFirstFramePngBuffer(bakedBuf, ref.cols)
+            )
+            previewWritten = true
+          }
+        }
+      }
+
+      const ovMap = manifest.assets.overrides?.[actionType]?.[d]
+      if (ovMap) {
+        for (const [idxStr, rel] of Object.entries(ovMap)) {
+          const ovAbs = assertInsideDir(dir, path.join(dir, rel))
+          if (!fs.existsSync(ovAbs)) continue
+          const ovDir = path.join(snapDir, 'overrides', d)
+          fs.mkdirSync(ovDir, { recursive: true })
+          fs.copyFileSync(ovAbs, path.join(ovDir, `f${idxStr}.png`))
+          hasAnyOverrides = true
+        }
+      }
+
+      if (manifest.calibrations?.actions?.[actionType]?.[d]) {
+        actionCalibrations[d] = manifest.calibrations.actions[actionType]![d]
+      }
+      if (manifest.actionOffsets?.[actionType]?.[d]?.length) {
+        actionOffsets[d] = manifest.actionOffsets[actionType]![d]
+      }
+
+      dirMeta[d] = {
+        cols: ref.cols,
+        rows: ref.rows,
+        frameCount: ref.frameCount,
+        hasVideo: dirHasVideo,
+        startNorm: ref.startNorm,
+        periodNorm: ref.periodNorm,
+        chromaHex: chroma,
+        walkEngine: dirEngine,
+        videoResolution: ref.videoResolution,
+        bakedProcessHash: bakedHash,
+        bakedFrameSize: bakedSize,
+      }
+    }
+
+    if (!previewWritten) {
+      const pick = presentDirs.includes('E')
+        ? 'E'
+        : presentDirs.includes('S')
+          ? 'S'
+          : presentDirs[0]
+      const pickBuf = fs.readFileSync(path.join(dirsOut, `${pick}_strip.png`))
+      fs.writeFileSync(
+        path.join(snapDir, 'preview.png'),
+        extractFirstFramePngBuffer(pickBuf, dirMeta[pick]?.cols ?? 8)
+      )
+    }
+
+    const engineLabel =
+      inferredEngine === 'nb3_mocap_strip'
+        ? 'NB3 动捕条'
+        : inferredEngine === 'keyframe_image'
+          ? 'AI 静图'
+          : 'AI 视频 (Omni)'
+
+    const entry: ProjectHistoryEntry = {
+      id: snapId,
+      kind: 'action_batch',
+      actionType,
+      directions: presentDirs,
+      cols: inferredCols,
+      rows: inferredRows,
+      frameCount: inferredFrames,
+      hasVideo: hasAnyVideo,
+      walkEngine: inferredEngine,
+      videoResolution: inferredRes ?? manifest.config.videoResolution,
+      chromaHex: dirMeta[presentDirs[0]]?.chromaHex,
+      label: label?.trim() || `${engineLabel} · ${presentDirs.length}向`,
+      createdAt: new Date().toISOString(),
+      previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(snapId)}/preview.png`,
+      context: {
+        actionFps: manifest.actionFps?.[actionType],
+        actionCanvasScale: manifest.config.actionCanvasScales?.[actionType],
+        choreography: manifest.config.actionChoreographies?.[actionType],
+        actionCalibrations:
+          Object.keys(actionCalibrations).length > 0 ? actionCalibrations : undefined,
+        actionOffsets: Object.keys(actionOffsets).length > 0 ? actionOffsets : undefined,
+        dirMeta,
+        matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+          ? { ...manifest.processConfig.matchAnchorColorDirs }
+          : undefined,
+        hasOverrides: hasAnyOverrides || undefined,
+        sourceMasterInteractionId: manifest.masterInteractionId,
+      },
+    }
+
+    atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(entry, null, 2)}\n`)
+    manifest.history = [entry, ...manifest.history]
+    pruneHistoryBySlot(dir, manifest)
+    return entry
+  }
+
+  /**
+   * One-time pure-Node ($0) migration for pre-existing project folders:
+   * 1. Backfills true `chromaHex` on current anchors, actions, and legacy history entries by inspecting PNG corners.
+   * 2. Clusters legacy per-dir `action_dir` timestamp runs (>=4 dirs within 8 min) into clean `action_batch` Takes
+   *    so existing projects (like `valkyrie_paladin`) immediately gain full multi-take comparison with zero green boxes!
+   */
+  const migrateLegacyManifestIfNeeded = (dir: string, manifest: ProjectManifest): boolean => {
+    let dirty = false
+
+    // 1. Backfill true per-anchor chromaHex
+    if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
+    for (const [d, rel] of Object.entries(manifest.assets.anchors || {}) as [
+      Direction8,
+      string,
+    ][]) {
+      if (!rel || manifest.assets.anchorChroma[d]) continue
+      const abs = assertInsideDir(dir, path.join(dir, rel))
+      if (fs.existsSync(abs)) {
+        manifest.assets.anchorChroma[d] = detectPngChromaSource(
+          fs.readFileSync(abs),
+          manifest.chromaHex || '#FF00FF'
+        )
+        dirty = true
+      }
+    }
+
+    // 2. Backfill true per-action-dir chromaHex & inferred walkEngine
+    for (const [, dirMap] of Object.entries(manifest.assets.actions || {})) {
+      for (const [, ref] of Object.entries(dirMap || {}) as [
+        Direction8,
+        NonNullable<typeof dirMap>[Direction8],
+      ][]) {
+        if (!ref?.file) continue
+        if (!ref.chromaHex) {
+          const abs = assertInsideDir(dir, path.join(dir, ref.file))
+          if (fs.existsSync(abs)) {
+            ref.chromaHex = detectPngChromaSource(
+              fs.readFileSync(abs),
+              manifest.chromaHex || '#FF00FF'
+            )
+            dirty = true
+          }
+        }
+        if (!ref.walkEngine) {
+          ref.walkEngine = ref.videoFile
+            ? 'video_omni'
+            : ref.chromaHex === 'transparent'
+              ? 'nb3_mocap_strip'
+              : manifest.config.walkEngine
+          dirty = true
+        }
+      }
+    }
+
+    // 3. Backfill chromaHex & cropped first-frame thumbnail on legacy history entries
+    for (const h of manifest.history) {
+      if (h.chromaHex || h.kind === 'action_batch' || h.kind === 'turnaround_batch') continue
+      const snapDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(h.id, 'snap')))
+      const payloadPng = path.join(snapDir, 'payload.png')
+      if (!fs.existsSync(payloadPng)) continue
+      const buf = fs.readFileSync(payloadPng)
+      h.chromaHex = detectPngChromaSource(buf, manifest.chromaHex || '#FF00FF')
+      if (h.kind === 'action_dir' && !h.walkEngine) {
+        h.walkEngine = h.hasVideo
+          ? 'video_omni'
+          : h.chromaHex === 'transparent'
+            ? 'nb3_mocap_strip'
+            : 'video_omni'
+      }
+      dirty = true
+    }
+
+    // 4. Synthesize `action_batch` Takes from legacy ungrouped `action_dir` clusters (only once per action)
+    const actionsWithBatch = new Set<string>(
+      manifest.history
+        .filter((h) => h.kind === 'action_batch' && h.actionType)
+        .map((h) => h.actionType!)
+    )
+    const legacyByAction = new Map<ActionType, ProjectHistoryEntry[]>()
+    for (const h of manifest.history) {
+      if (h.kind !== 'action_dir' || !h.actionType || !h.direction || h.batchId) continue
+      if (actionsWithBatch.has(h.actionType)) continue
+      const list = legacyByAction.get(h.actionType) || []
+      list.push(h)
+      legacyByAction.set(h.actionType, list)
+    }
+
+    const synthesized: ProjectHistoryEntry[] = []
+    for (const [act, entries] of legacyByAction.entries()) {
+      const sorted = [...entries].sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      )
+      const clusters: ProjectHistoryEntry[][] = []
+      for (const item of sorted) {
+        const ts = new Date(item.createdAt).getTime()
+        const targetCluster = clusters.find((cl) => {
+          const refTs = new Date(cl[0].createdAt).getTime()
+          return Math.abs(refTs - ts) <= 8 * 60 * 1000 && !cl.some((x) => x.direction === item.direction)
+        })
+        if (targetCluster) targetCluster.push(item)
+        else clusters.push([item])
+      }
+
+      for (const cluster of clusters) {
+        if (cluster.length < 4) continue
+        const snapId = `${Date.now()}_action_batch_${Math.random().toString(36).slice(2, 6)}`
+        const snapDir = assertInsideDir(dir, path.join(dir, 'history', snapId))
+        const dirsOut = path.join(snapDir, 'dirs')
+        fs.mkdirSync(dirsOut, { recursive: true })
+
+        const dirMeta: NonNullable<ProjectSnapshotContext['dirMeta']> = {}
+        const dirs: Direction8[] = []
+        let hasAnyVideo = false
+        let previewDone = false
+        let engine: WalkEngineMode = 'video_omni'
+
+        for (const item of cluster) {
+          const d = item.direction!
+          const srcDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(item.id, 'snap')))
+          const srcPng = path.join(srcDir, 'payload.png')
+          if (!fs.existsSync(srcPng)) continue
+          const rawBuf = fs.readFileSync(srcPng)
+          fs.writeFileSync(path.join(dirsOut, `${d}_strip.png`), rawBuf)
+          const srcMp4 = path.join(srcDir, 'payload.mp4')
+          let dVid = false
+          if (fs.existsSync(srcMp4)) {
+            fs.copyFileSync(srcMp4, path.join(dirsOut, `${d}_raw.mp4`))
+            dVid = true
+            hasAnyVideo = true
+          }
+          const ch = item.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+          engine = dVid ? 'video_omni' : ch === 'transparent' ? 'nb3_mocap_strip' : 'video_omni'
+          dirs.push(d)
+          item.batchId = snapId
+          dirMeta[d] = {
+            cols: item.cols ?? 8,
+            rows: item.rows ?? 1,
+            frameCount: item.frameCount ?? 8,
+            hasVideo: dVid,
+            chromaHex: ch,
+            walkEngine: engine,
+          }
+          if (!previewDone && (d === 'E' || d === 'S')) {
+            fs.writeFileSync(
+              path.join(snapDir, 'preview.png'),
+              extractFirstFramePngBuffer(rawBuf, item.cols ?? 8)
+            )
+            previewDone = true
+          }
+        }
+        if (dirs.length < 4) {
+          fs.rmSync(snapDir, { recursive: true, force: true })
+          continue
+        }
+        if (!previewDone) {
+          const pick = dirs[0]
+          const pickBuf = fs.readFileSync(path.join(dirsOut, `${pick}_strip.png`))
+          fs.writeFileSync(
+            path.join(snapDir, 'preview.png'),
+            extractFirstFramePngBuffer(pickBuf, dirMeta[pick]?.cols ?? 8)
+          )
+        }
+        const engLabel = engine === 'nb3_mocap_strip' ? 'NB3 动捕条' : 'AI 视频 (Omni)'
+        const batchEntry: ProjectHistoryEntry = {
+          id: snapId,
+          kind: 'action_batch',
+          actionType: act,
+          directions: DIRECTIONS_8.filter((d) => dirs.includes(d)),
+          cols: cluster[0].cols ?? 8,
+          rows: cluster[0].rows ?? 1,
+          frameCount: cluster[0].frameCount ?? 8,
+          hasVideo: hasAnyVideo,
+          walkEngine: engine,
+          chromaHex: dirMeta[dirs[0]]?.chromaHex,
+          label: `${engLabel} · ${dirs.length}向（历史归档）`,
+          createdAt: cluster[0].createdAt,
+          previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(snapId)}/preview.png`,
+          context: { dirMeta },
+        }
+        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(batchEntry, null, 2)}\n`)
+        synthesized.push(batchEntry)
+        dirty = true
+      }
+    }
+
+    if (synthesized.length > 0) {
+      manifest.history = [...synthesized, ...manifest.history].sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      )
+      pruneHistoryBySlot(dir, manifest)
+    }
+
+    return dirty
   }
 
   // --- Studio Global Workspace Config ---
@@ -535,7 +1170,12 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
   const loadProject = (id: string): ProjectManifest | null => {
     ensureRoot()
     const { dir } = getProjectDir(id)
-    return readManifestFromDir(dir)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) return null
+    if (migrateLegacyManifestIfNeeded(dir, manifest)) {
+      return writeManifestToDir(dir, manifest)
+    }
+    return manifest
   }
 
   const updateProjectMetadata = (id: string, patch: ProjectMetadataPatch): ProjectManifest => {
@@ -636,10 +1276,28 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     const masterPath = path.join(dir, 'master.png')
     if (!params.skipHistory && fs.existsSync(masterPath)) {
+      const bakedMasterAbs = manifest.assets.bakedMaster?.file
+        ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+        : undefined
       createHistorySnapshot(dir, manifest, {
         kind: 'master',
         label: params.label || '更新正面定妆图前留档',
         sourcePngPath: masterPath,
+        sourceBakedPngPath: bakedMasterAbs,
+        bakedProcessHash: manifest.assets.bakedMaster?.processHash,
+        bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
+        context: {
+          masterInteractionId: manifest.masterInteractionId,
+          bible: manifest.bible,
+          chromaHex: manifest.chromaHex,
+          masterCalibration: manifest.calibrations?.master,
+          configPatch: {
+            prompt: manifest.config.prompt,
+            style: manifest.config.style,
+            perspective: manifest.config.perspective,
+            sourceRenderMode: manifest.config.sourceRenderMode,
+          },
+        },
       })
     }
 
@@ -650,6 +1308,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       params.previewDataUrl ? decodeDataUrlOrBase64(params.previewDataUrl) : masterBuf
     )
     manifest.assets.hasMaster = true
+    delete manifest.assets.bakedMaster
     // Invalidate stale South/Master calibrations when Master image changes
     if (manifest.calibrations) {
       delete manifest.calibrations.master
@@ -672,6 +1331,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     params: {
       direction: Direction8
       imageDataUrl: string
+      chromaHex?: AssetChromaSource
       label?: string
       skipHistory?: boolean
     }
@@ -684,16 +1344,42 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const rel = `anchors/${dirCode}.png`
     const absPath = assertInsideDir(dir, path.join(dir, rel))
     if (!params.skipHistory && fs.existsSync(absPath)) {
+      const prevBaked = manifest.assets.bakedAnchors?.[dirCode]
+      const prevBakedAbs = prevBaked?.file
+        ? assertInsideDir(dir, path.join(dir, prevBaked.file))
+        : undefined
       createHistorySnapshot(dir, manifest, {
         kind: 'anchor',
         direction: dirCode,
         label: params.label || `重刷 ${dirCode} 方向锚点前留档`,
         sourcePngPath: absPath,
+        sourceBakedPngPath: prevBakedAbs,
+        bakedProcessHash: prevBaked?.processHash,
+        bakedFrameSize: prevBaked?.frameSize,
+        chromaHex: manifest.assets.anchorChroma?.[dirCode],
+        context: {
+          anchorCalibration: manifest.calibrations?.anchors?.[dirCode],
+          backBiblePatch:
+            dirCode === 'N' && manifest.bible
+              ? {
+                  backDesign: manifest.bible.backDesign,
+                  outfitDetails: manifest.bible.outfitDetails,
+                }
+              : undefined,
+          sourceMasterInteractionId: manifest.masterInteractionId,
+        },
       })
     }
 
-    atomicWriteFile(absPath, decodeDataUrlOrBase64(params.imageDataUrl))
+    const rawBuf = decodeDataUrlOrBase64(params.imageDataUrl)
+    atomicWriteFile(absPath, rawBuf)
     manifest.assets.anchors[dirCode] = rel
+    if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
+    manifest.assets.anchorChroma[dirCode] =
+      params.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+    if (manifest.assets.bakedAnchors) {
+      delete manifest.assets.bakedAnchors[dirCode]
+    }
     // Invalidate stale calibration for this single regenerated anchor direction
     if (manifest.calibrations?.anchors) {
       delete manifest.calibrations.anchors[dirCode]
@@ -713,6 +1399,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       videoDataUrl?: string
       startNorm?: number
       periodNorm?: number
+      chromaHex?: AssetChromaSource
+      walkEngine?: WalkEngineMode
+      videoResolution?: GeminiVideoResolution
       label?: string
       skipHistory?: boolean
     }
@@ -730,6 +1419,9 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     const prevRef = manifest.assets.actions[params.actionType]?.[dirCode]
     if (!params.skipHistory && fs.existsSync(stripAbs)) {
+      const prevBakedAbs = prevRef?.bakedFile
+        ? assertInsideDir(dir, path.join(dir, prevRef.bakedFile))
+        : undefined
       createHistorySnapshot(dir, manifest, {
         kind: 'action_dir',
         actionType: params.actionType,
@@ -740,15 +1432,46 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
         label: params.label || `更新「${params.actionType} · ${dirCode}」前留档`,
         sourcePngPath: stripAbs,
         sourceVideoPath: fs.existsSync(videoAbs) ? videoAbs : undefined,
+        sourceBakedPngPath: prevBakedAbs,
+        bakedProcessHash: prevRef?.bakedProcessHash,
+        bakedFrameSize: prevRef?.bakedFrameSize,
+        sourceOverrideFiles: manifest.assets.overrides?.[params.actionType]?.[dirCode],
+        chromaHex: prevRef?.chromaHex,
+        walkEngine: prevRef?.walkEngine,
+        videoResolution: prevRef?.videoResolution,
+        context: {
+          actionFps: manifest.actionFps?.[params.actionType],
+          actionCanvasScale: manifest.config.actionCanvasScales?.[params.actionType],
+          choreography: manifest.config.actionChoreographies?.[params.actionType],
+          startNorm: prevRef?.startNorm,
+          periodNorm: prevRef?.periodNorm,
+          actionCalibration: manifest.calibrations?.actions?.[params.actionType]?.[dirCode],
+          dirOffsets: manifest.actionOffsets?.[params.actionType]?.[dirCode],
+          matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+            ? { [dirCode]: Boolean(manifest.processConfig.matchAnchorColorDirs[dirCode]) }
+            : undefined,
+          sourceMasterInteractionId: manifest.masterInteractionId,
+        },
       })
     }
 
-    atomicWriteFile(stripAbs, decodeDataUrlOrBase64(params.stripDataUrl))
+    const rawBuf = decodeDataUrlOrBase64(params.stripDataUrl)
+    atomicWriteFile(stripAbs, rawBuf)
     let savedVideoFile = prevRef?.videoFile
     if (params.videoDataUrl) {
       atomicWriteFile(videoAbs, decodeDataUrlOrBase64(params.videoDataUrl))
       savedVideoFile = videoRel
     }
+
+    const resolvedChroma =
+      params.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+    const resolvedEngine =
+      params.walkEngine ??
+      (params.videoDataUrl
+        ? 'video_omni'
+        : resolvedChroma === 'transparent'
+          ? 'nb3_mocap_strip'
+          : manifest.config.walkEngine)
 
     if (!manifest.assets.actions[params.actionType]) {
       manifest.assets.actions[params.actionType] = {}
@@ -761,10 +1484,107 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       videoFile: savedVideoFile,
       startNorm: params.startNorm ?? prevRef?.startNorm,
       periodNorm: params.periodNorm ?? prevRef?.periodNorm,
+      chromaHex: resolvedChroma,
+      walkEngine: resolvedEngine,
+      videoResolution: params.videoResolution ?? manifest.config.videoResolution,
     }
     // Invalidate stale calibration for this single regenerated/retrimmed action direction
     if (manifest.calibrations?.actions?.[params.actionType]) {
       delete manifest.calibrations.actions[params.actionType][dirCode]
+    }
+    return writeManifestToDir(dir, manifest)
+  }
+
+  /** Persist a transparent post-processed (baked) PNG + `processHash` for instant 0ms reload/switching */
+  const saveBakedAsset = (
+    id: string,
+    params: {
+      kind: 'master' | 'anchor' | 'action_dir'
+      direction?: Direction8
+      actionType?: ActionType
+      imageDataUrl: string
+      processHash: string
+      frameSize: number
+      cols?: number
+      rows?: number
+      frameCount?: number
+    }
+  ): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    const pngBuf = decodeDataUrlOrBase64(params.imageDataUrl)
+
+    if (params.kind === 'master') {
+      const rel = 'baked/master.png'
+      atomicWriteFile(assertInsideDir(dir, path.join(dir, rel)), pngBuf)
+      manifest.assets.bakedMaster = {
+        file: rel,
+        processHash: params.processHash,
+        frameSize: params.frameSize,
+      }
+    } else if (params.kind === 'anchor' && params.direction) {
+      const dirCode = assertValidDirection(params.direction)
+      const rel = `baked/anchors/${dirCode}.png`
+      atomicWriteFile(assertInsideDir(dir, path.join(dir, rel)), pngBuf)
+      if (!manifest.assets.bakedAnchors) manifest.assets.bakedAnchors = {}
+      manifest.assets.bakedAnchors[dirCode] = {
+        file: rel,
+        processHash: params.processHash,
+        frameSize: params.frameSize,
+      }
+    } else if (params.kind === 'action_dir' && params.actionType && params.direction) {
+      const dirCode = assertValidDirection(params.direction)
+      const actSeg = sanitizeActionSegment(params.actionType)
+      const ref = manifest.assets.actions[params.actionType]?.[dirCode]
+      if (!ref) return manifest
+      const rel = `baked/actions/${actSeg}/${dirCode}_baked.png`
+      atomicWriteFile(assertInsideDir(dir, path.join(dir, rel)), pngBuf)
+      ref.bakedFile = rel
+      ref.bakedProcessHash = params.processHash
+      ref.bakedFrameSize = params.frameSize
+    }
+    return writeManifestToDir(dir, manifest)
+  }
+
+  const createTurnaroundBatchSnapshot = (id: string, label?: string): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    archiveTurnaroundBatchInManifest(dir, manifest, label)
+    return writeManifestToDir(dir, manifest)
+  }
+
+  const createActionBatchSnapshot = (
+    id: string,
+    actionType: ActionType,
+    label?: string
+  ): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    archiveActionBatchInManifest(dir, manifest, actionType, label)
+    return writeManifestToDir(dir, manifest)
+  }
+
+  const toggleHistoryStar = (
+    id: string,
+    snapshotId: string,
+    starred?: boolean
+  ): ProjectManifest => {
+    const { dir } = getProjectDir(id)
+    const manifest = readManifestFromDir(dir)
+    if (!manifest) throw new Error(`角色项目 "${id}" 不存在。`)
+    const snap = manifest.history.find((h) => h.id === snapshotId)
+    if (!snap) throw new Error(`未找到历史快照：${snapshotId}`)
+    snap.starred = typeof starred === 'boolean' ? starred : !snap.starred
+    try {
+      const snapDir = assertInsideDir(dir, path.join(dir, 'history', sanitizeId(snap.id, 'snap')))
+      if (fs.existsSync(snapDir)) {
+        atomicWriteFile(path.join(snapDir, 'snapshot.json'), `${JSON.stringify(snap, null, 2)}\n`)
+      }
+    } catch {
+      // non-fatal
     }
     return writeManifestToDir(dir, manifest)
   }
@@ -923,8 +1743,224 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
 
     const safeSnapId = sanitizeId(snap.id, 'snap')
     const snapDir = assertInsideDir(dir, path.join(dir, 'history', safeSnapId))
+    const ctx = snap.context
+
+    if (snap.kind === 'turnaround_batch') {
+      const anchorsSrcDir = path.join(snapDir, 'anchors')
+      if (!fs.existsSync(anchorsSrcDir)) {
+        throw new Error('历史转向批次文件已损坏或缺失。')
+      }
+      // Archive current turnaround state first, then swap target into active (removing unstarred duplicate from history!)
+      archiveTurnaroundBatchInManifest(dir, manifest)
+
+      const dirsToRestore = snap.directions?.length ? snap.directions : [...DIRECTIONS_8]
+      if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
+      if (!manifest.assets.bakedAnchors) manifest.assets.bakedAnchors = {}
+      if (!manifest.calibrations) manifest.calibrations = createEmptyCalibrationMap()
+      if (!manifest.calibrations.anchors) manifest.calibrations.anchors = {}
+
+      for (const d of dirsToRestore) {
+        const srcPng = path.join(anchorsSrcDir, `${d}.png`)
+        if (!fs.existsSync(srcPng)) continue
+        const rel = `anchors/${d}.png`
+        const dstAbs = assertInsideDir(dir, path.join(dir, rel))
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true })
+        const rawBuf = fs.readFileSync(srcPng)
+        fs.writeFileSync(dstAbs, rawBuf)
+        manifest.assets.anchors[d] = rel
+        manifest.assets.anchorChroma[d] =
+          ctx?.anchorChroma?.[d] ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+
+        const srcBaked = path.join(snapDir, 'baked', `${d}.png`)
+        if (fs.existsSync(srcBaked)) {
+          const bRel = `baked/anchors/${d}.png`
+          const bAbs = assertInsideDir(dir, path.join(dir, bRel))
+          fs.mkdirSync(path.dirname(bAbs), { recursive: true })
+          fs.copyFileSync(srcBaked, bAbs)
+          const savedBakedMeta = ctx?.anchorBakedMeta?.[d]
+          manifest.assets.bakedAnchors[d] = {
+            file: bRel,
+            processHash: savedBakedMeta?.processHash || snap.bakedProcessHash || '',
+            frameSize:
+              savedBakedMeta?.frameSize || snap.bakedFrameSize || manifest.processConfig.targetSize,
+          }
+        } else {
+          delete manifest.assets.bakedAnchors[d]
+        }
+
+        if (ctx?.anchorCalibrations?.[d]) {
+          manifest.calibrations.anchors[d] = ctx.anchorCalibrations[d]
+        } else {
+          delete manifest.calibrations.anchors[d]
+        }
+      }
+
+      const srcSheet = path.join(snapDir, 'turnaround.png')
+      if (fs.existsSync(srcSheet)) {
+        fs.copyFileSync(srcSheet, path.join(dir, 'turnaround.png'))
+        manifest.assets.hasTurnaround = true
+      }
+      if (ctx?.backBiblePatch && manifest.bible) {
+        if (ctx.backBiblePatch.backDesign !== undefined) {
+          manifest.bible.backDesign = ctx.backBiblePatch.backDesign
+        }
+        if (ctx.backBiblePatch.outfitDetails !== undefined) {
+          manifest.bible.outfitDetails = ctx.backBiblePatch.outfitDetails
+        }
+      }
+      if (ctx?.configPatch) {
+        manifest.config = { ...manifest.config, ...ctx.configPatch }
+      }
+      if (!snap.starred) {
+        manifest.history = manifest.history.filter((h) => h.id !== snap.id)
+        try {
+          fs.rmSync(snapDir, { recursive: true, force: true })
+        } catch {
+          // ignore
+        }
+      }
+      return writeManifestToDir(dir, manifest)
+    }
+
+    if (snap.kind === 'action_batch' && snap.actionType) {
+      const dirsSrc = path.join(snapDir, 'dirs')
+      if (!fs.existsSync(dirsSrc)) {
+        throw new Error('历史动作批次文件已损坏或缺失。')
+      }
+      const act = snap.actionType
+      const actSeg = sanitizeActionSegment(act)
+
+      // Archive current action batch first (using descriptive engine+dir label), then swap target into active!
+      archiveActionBatchInManifest(dir, manifest, act)
+
+      const dirsToRestore = snap.directions?.length ? snap.directions : [...DIRECTIONS_8]
+      if (!manifest.assets.actions[act]) manifest.assets.actions[act] = {}
+      if (!manifest.assets.overrides[act]) manifest.assets.overrides[act] = {}
+      if (!manifest.calibrations) manifest.calibrations = createEmptyCalibrationMap()
+      if (!manifest.calibrations.actions) manifest.calibrations.actions = {}
+      manifest.calibrations.actions[act] = {}
+      if (!manifest.actionOffsets) manifest.actionOffsets = {}
+      manifest.actionOffsets[act] = {}
+
+      for (const d of dirsToRestore) {
+        const srcStrip = path.join(dirsSrc, `${d}_strip.png`)
+        if (!fs.existsSync(srcStrip)) continue
+        const stripRel = `actions/${actSeg}/${d}_strip.png`
+        const videoRel = `actions/${actSeg}/${d}_raw.mp4`
+        const stripAbs = assertInsideDir(dir, path.join(dir, stripRel))
+        const videoAbs = assertInsideDir(dir, path.join(dir, videoRel))
+        fs.mkdirSync(path.dirname(stripAbs), { recursive: true })
+        const rawBuf = fs.readFileSync(srcStrip)
+        fs.writeFileSync(stripAbs, rawBuf)
+
+        const dMeta = ctx?.dirMeta?.[d]
+        const srcMp4 = path.join(dirsSrc, `${d}_raw.mp4`)
+        let restoredVideo: string | undefined
+        if (fs.existsSync(srcMp4)) {
+          fs.copyFileSync(srcMp4, videoAbs)
+          restoredVideo = videoRel
+        } else if (fs.existsSync(videoAbs)) {
+          // Avoid leaking stale MP4 from another engine onto a non-video NB3 Take
+          try {
+            fs.unlinkSync(videoAbs)
+          } catch {
+            // ignore
+          }
+        }
+
+        const srcBaked = path.join(snapDir, 'baked', `${d}_baked.png`)
+        let restoredBakedRel: string | undefined
+        if (fs.existsSync(srcBaked) && dMeta?.bakedProcessHash) {
+          restoredBakedRel = `baked/actions/${actSeg}/${d}_baked.png`
+          const bakedAbs = assertInsideDir(dir, path.join(dir, restoredBakedRel))
+          fs.mkdirSync(path.dirname(bakedAbs), { recursive: true })
+          fs.copyFileSync(srcBaked, bakedAbs)
+        }
+
+        const resolvedChroma =
+          dMeta?.chromaHex ??
+          snap.chromaHex ??
+          detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+        manifest.assets.actions[act][d] = {
+          file: stripRel,
+          cols: dMeta?.cols ?? snap.cols ?? 8,
+          rows: dMeta?.rows ?? snap.rows ?? 1,
+          frameCount: dMeta?.frameCount ?? snap.frameCount ?? 8,
+          videoFile: restoredVideo,
+          startNorm: dMeta?.startNorm,
+          periodNorm: dMeta?.periodNorm,
+          chromaHex: resolvedChroma,
+          walkEngine: dMeta?.walkEngine ?? snap.walkEngine,
+          videoResolution: dMeta?.videoResolution ?? snap.videoResolution,
+          bakedFile: restoredBakedRel,
+          bakedProcessHash: restoredBakedRel ? dMeta?.bakedProcessHash : undefined,
+          bakedFrameSize: restoredBakedRel ? dMeta?.bakedFrameSize : undefined,
+        }
+
+        // Restore per-dir overrides
+        const ovSrcDir = path.join(snapDir, 'overrides', d)
+        manifest.assets.overrides[act][d] = {}
+        if (fs.existsSync(ovSrcDir)) {
+          for (const fname of fs.readdirSync(ovSrcDir)) {
+            const m = /^f(\d+)\.png$/.exec(fname)
+            if (!m) continue
+            const fIdx = Number(m[1])
+            const ovRel = `actions/${actSeg}/overrides/${d}_f${fIdx}.png`
+            const ovAbs = assertInsideDir(dir, path.join(dir, ovRel))
+            fs.mkdirSync(path.dirname(ovAbs), { recursive: true })
+            fs.copyFileSync(path.join(ovSrcDir, fname), ovAbs)
+            manifest.assets.overrides[act][d]![fIdx] = ovRel
+          }
+        }
+
+        if (ctx?.actionCalibrations?.[d]) {
+          manifest.calibrations.actions[act]![d] = ctx.actionCalibrations[d]
+        }
+        if (ctx?.actionOffsets?.[d]) {
+          manifest.actionOffsets[act]![d] = ctx.actionOffsets[d]
+        }
+      }
+
+      // Restore batch-level workflow context so downstream generation/editing continues seamlessly!
+      if (snap.walkEngine) manifest.config.walkEngine = snap.walkEngine
+      if (snap.videoResolution) manifest.config.videoResolution = snap.videoResolution
+      if (snap.frameCount === 4 || snap.frameCount === 6 || snap.frameCount === 8) {
+        manifest.config.walkFrameCount = snap.frameCount
+      }
+      if (ctx?.actionFps) manifest.actionFps[act] = ctx.actionFps
+      if (ctx?.actionCanvasScale) {
+        manifest.config.actionCanvasScales = {
+          ...(manifest.config.actionCanvasScales || {}),
+          [act]: ctx.actionCanvasScale,
+        }
+      }
+      if (ctx?.choreography) {
+        manifest.config.actionChoreographies = {
+          ...(manifest.config.actionChoreographies || {}),
+          [act]: ctx.choreography,
+        }
+      }
+      if (ctx?.matchAnchorColorDirs && manifest.processConfig) {
+        manifest.processConfig = {
+          ...manifest.processConfig,
+          matchAnchorColorDirs: { ...ctx.matchAnchorColorDirs },
+        }
+      }
+      if (!snap.starred) {
+        manifest.history = manifest.history.filter((h) => h.id !== snap.id)
+        try {
+          fs.rmSync(snapDir, { recursive: true, force: true })
+        } catch {
+          // ignore
+        }
+      }
+
+      return writeManifestToDir(dir, manifest)
+    }
+
     const payloadPng = path.join(snapDir, 'payload.png')
     const payloadMp4 = path.join(snapDir, 'payload.mp4')
+    const bakedPng = path.join(snapDir, 'baked.png')
     if (!fs.existsSync(payloadPng)) {
       throw new Error('历史快照文件已损坏或缺失。')
     }
@@ -932,22 +1968,72 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     if (snap.kind === 'master') {
       const masterPath = path.join(dir, 'master.png')
       if (fs.existsSync(masterPath)) {
+        const curBakedAbs = manifest.assets.bakedMaster?.file
+          ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+          : undefined
         createHistorySnapshot(dir, manifest, {
           kind: 'master',
-          label: `恢复历史定妆前留档`,
+          label: manifest.bible?.name ? `正面定妆 · ${manifest.bible.name}` : '正面定妆版本',
           sourcePngPath: masterPath,
+          sourceBakedPngPath: curBakedAbs,
+          bakedProcessHash: manifest.assets.bakedMaster?.processHash,
+          bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
+          context: {
+            masterInteractionId: manifest.masterInteractionId,
+            bible: manifest.bible,
+            chromaHex: manifest.chromaHex,
+            masterCalibration: manifest.calibrations?.master,
+            configPatch: {
+              prompt: manifest.config.prompt,
+              style: manifest.config.style,
+              perspective: manifest.config.perspective,
+              sourceRenderMode: manifest.config.sourceRenderMode,
+            },
+          },
         })
       }
-      fs.copyFileSync(payloadPng, masterPath)
-      fs.copyFileSync(payloadPng, path.join(dir, 'preview.png'))
+      const rawBuf = fs.readFileSync(payloadPng)
+      fs.writeFileSync(masterPath, rawBuf)
+      if (fs.existsSync(bakedPng) && snap.bakedProcessHash) {
+        const bRel = 'baked/master.png'
+        const bAbs = assertInsideDir(dir, path.join(dir, bRel))
+        fs.mkdirSync(path.dirname(bAbs), { recursive: true })
+        fs.copyFileSync(bakedPng, bAbs)
+        fs.copyFileSync(bakedPng, path.join(dir, 'preview.png'))
+        manifest.assets.bakedMaster = {
+          file: bRel,
+          processHash: snap.bakedProcessHash,
+          frameSize: snap.bakedFrameSize || manifest.processConfig.targetSize,
+        }
+      } else {
+        fs.writeFileSync(path.join(dir, 'preview.png'), rawBuf)
+        delete manifest.assets.bakedMaster
+      }
       // Keep Step 2 South anchor synchronized with restored master portrait
       const southAnchorRel = 'anchors/S.png'
       const southAnchorAbs = assertInsideDir(dir, path.join(dir, southAnchorRel))
       fs.mkdirSync(path.dirname(southAnchorAbs), { recursive: true })
-      fs.copyFileSync(payloadPng, southAnchorAbs)
+      fs.writeFileSync(southAnchorAbs, rawBuf)
       manifest.assets.anchors.S = southAnchorRel
+      if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
+      manifest.assets.anchorChroma.S =
+        snap.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
       manifest.assets.hasMaster = true
-      if (manifest.calibrations) {
+
+      // Restore full Master workflow context (bible, interaction chain, chromaHex, calibration, prompt/style)!
+      if (ctx?.masterInteractionId !== undefined) {
+        manifest.masterInteractionId = ctx.masterInteractionId
+      }
+      if (ctx?.bible) manifest.bible = ctx.bible
+      if (ctx?.chromaHex) manifest.chromaHex = ctx.chromaHex
+      if (ctx?.configPatch) {
+        manifest.config = { ...manifest.config, ...ctx.configPatch }
+      }
+      if (!manifest.calibrations) manifest.calibrations = createEmptyCalibrationMap()
+      if (ctx?.masterCalibration) {
+        manifest.calibrations.master = ctx.masterCalibration
+        manifest.calibrations.anchors.S = ctx.masterCalibration
+      } else {
         delete manifest.calibrations.master
         if (manifest.calibrations.anchors) delete manifest.calibrations.anchors.S
       }
@@ -956,63 +2042,198 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       const rel = `anchors/${dirCode}.png`
       const absPath = assertInsideDir(dir, path.join(dir, rel))
       if (fs.existsSync(absPath)) {
+        const curBaked = manifest.assets.bakedAnchors?.[dirCode]
+        const curBakedAbs = curBaked?.file
+          ? assertInsideDir(dir, path.join(dir, curBaked.file))
+          : undefined
         createHistorySnapshot(dir, manifest, {
           kind: 'anchor',
           direction: dirCode,
-          label: `恢复 ${dirCode} 锚点前留档`,
+          label: `${dirCode} 方向锚点`,
           sourcePngPath: absPath,
+          sourceBakedPngPath: curBakedAbs,
+          bakedProcessHash: curBaked?.processHash,
+          bakedFrameSize: curBaked?.frameSize,
+          chromaHex: manifest.assets.anchorChroma?.[dirCode],
+          context: {
+            anchorCalibration: manifest.calibrations?.anchors?.[dirCode],
+            backBiblePatch:
+              dirCode === 'N' && manifest.bible
+                ? {
+                    backDesign: manifest.bible.backDesign,
+                    outfitDetails: manifest.bible.outfitDetails,
+                  }
+                : undefined,
+          },
         })
       }
       fs.mkdirSync(path.dirname(absPath), { recursive: true })
-      fs.copyFileSync(payloadPng, absPath)
+      const rawBuf = fs.readFileSync(payloadPng)
+      fs.writeFileSync(absPath, rawBuf)
       manifest.assets.anchors[dirCode] = rel
-      if (manifest.calibrations?.anchors) {
+      if (!manifest.assets.anchorChroma) manifest.assets.anchorChroma = {}
+      manifest.assets.anchorChroma[dirCode] =
+        snap.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+      if (!manifest.assets.bakedAnchors) manifest.assets.bakedAnchors = {}
+      if (fs.existsSync(bakedPng) && snap.bakedProcessHash) {
+        const bRel = `baked/anchors/${dirCode}.png`
+        const bAbs = assertInsideDir(dir, path.join(dir, bRel))
+        fs.mkdirSync(path.dirname(bAbs), { recursive: true })
+        fs.copyFileSync(bakedPng, bAbs)
+        manifest.assets.bakedAnchors[dirCode] = {
+          file: bRel,
+          processHash: snap.bakedProcessHash,
+          frameSize: snap.bakedFrameSize || manifest.processConfig.targetSize,
+        }
+      } else {
+        delete manifest.assets.bakedAnchors[dirCode]
+      }
+      if (!manifest.calibrations) manifest.calibrations = createEmptyCalibrationMap()
+      if (ctx?.anchorCalibration) {
+        manifest.calibrations.anchors[dirCode] = ctx.anchorCalibration
+      } else if (manifest.calibrations.anchors) {
         delete manifest.calibrations.anchors[dirCode]
+      }
+      if (dirCode === 'N' && ctx?.backBiblePatch && manifest.bible) {
+        if (ctx.backBiblePatch.backDesign !== undefined) {
+          manifest.bible.backDesign = ctx.backBiblePatch.backDesign
+        }
+        if (ctx.backBiblePatch.outfitDetails !== undefined) {
+          manifest.bible.outfitDetails = ctx.backBiblePatch.outfitDetails
+        }
       }
     } else if (snap.kind === 'action_dir' && snap.actionType && snap.direction) {
       const dirCode = assertValidDirection(snap.direction)
-      const actSeg = sanitizeActionSegment(snap.actionType)
+      const act = snap.actionType
+      const actSeg = sanitizeActionSegment(act)
       const stripRel = `actions/${actSeg}/${dirCode}_strip.png`
       const videoRel = `actions/${actSeg}/${dirCode}_raw.mp4`
       const stripAbs = assertInsideDir(dir, path.join(dir, stripRel))
       const videoAbs = assertInsideDir(dir, path.join(dir, videoRel))
-      const prevRef = manifest.assets.actions[snap.actionType]?.[dirCode]
+      const prevRef = manifest.assets.actions[act]?.[dirCode]
 
       if (fs.existsSync(stripAbs)) {
+        const curBakedAbs = prevRef?.bakedFile
+          ? assertInsideDir(dir, path.join(dir, prevRef.bakedFile))
+          : undefined
         createHistorySnapshot(dir, manifest, {
           kind: 'action_dir',
-          actionType: snap.actionType,
+          actionType: act,
           direction: dirCode,
           cols: prevRef?.cols ?? snap.cols ?? 8,
           rows: prevRef?.rows ?? snap.rows ?? 1,
           frameCount: prevRef?.frameCount ?? snap.frameCount ?? 8,
-          label: `恢复「${snap.actionType} · ${dirCode}」前留档`,
+          label: `${act} · ${dirCode} (${prevRef?.walkEngine === 'nb3_mocap_strip' ? 'NB3 动捕' : 'AI 视频'})`,
           sourcePngPath: stripAbs,
           sourceVideoPath: fs.existsSync(videoAbs) ? videoAbs : undefined,
+          sourceBakedPngPath: curBakedAbs,
+          bakedProcessHash: prevRef?.bakedProcessHash,
+          bakedFrameSize: prevRef?.bakedFrameSize,
+          sourceOverrideFiles: manifest.assets.overrides?.[act]?.[dirCode],
+          chromaHex: prevRef?.chromaHex,
+          walkEngine: prevRef?.walkEngine,
+          videoResolution: prevRef?.videoResolution,
+          context: {
+            startNorm: prevRef?.startNorm,
+            periodNorm: prevRef?.periodNorm,
+            actionCalibration: manifest.calibrations?.actions?.[act]?.[dirCode],
+            dirOffsets: manifest.actionOffsets?.[act]?.[dirCode],
+            matchAnchorColorDirs: manifest.processConfig?.matchAnchorColorDirs
+              ? { [dirCode]: Boolean(manifest.processConfig.matchAnchorColorDirs[dirCode]) }
+              : undefined,
+          },
         })
       }
 
       fs.mkdirSync(path.dirname(stripAbs), { recursive: true })
-      fs.copyFileSync(payloadPng, stripAbs)
+      const rawBuf = fs.readFileSync(payloadPng)
+      fs.writeFileSync(stripAbs, rawBuf)
       let restoredVideo: string | undefined
       if (fs.existsSync(payloadMp4)) {
         fs.copyFileSync(payloadMp4, videoAbs)
         restoredVideo = videoRel
+      } else if (fs.existsSync(videoAbs)) {
+        try {
+          fs.unlinkSync(videoAbs)
+        } catch {
+          // ignore
+        }
       }
-      if (!manifest.assets.actions[snap.actionType]) {
-        manifest.assets.actions[snap.actionType] = {}
+      let restoredBakedRel: string | undefined
+      if (fs.existsSync(bakedPng) && snap.bakedProcessHash) {
+        restoredBakedRel = `baked/actions/${actSeg}/${dirCode}_baked.png`
+        const bAbs = assertInsideDir(dir, path.join(dir, restoredBakedRel))
+        fs.mkdirSync(path.dirname(bAbs), { recursive: true })
+        fs.copyFileSync(bakedPng, bAbs)
       }
-      manifest.assets.actions[snap.actionType][dirCode] = {
+      if (!manifest.assets.actions[act]) manifest.assets.actions[act] = {}
+      const resolvedChroma =
+        snap.chromaHex ?? detectPngChromaSource(rawBuf, manifest.chromaHex || '#FF00FF')
+      manifest.assets.actions[act][dirCode] = {
         file: stripRel,
         cols: snap.cols ?? prevRef?.cols ?? 8,
         rows: snap.rows ?? prevRef?.rows ?? 1,
         frameCount: snap.frameCount ?? prevRef?.frameCount ?? 8,
-        videoFile: restoredVideo ?? prevRef?.videoFile,
-        startNorm: prevRef?.startNorm,
-        periodNorm: prevRef?.periodNorm,
+        videoFile: restoredVideo,
+        startNorm: ctx?.startNorm,
+        periodNorm: ctx?.periodNorm,
+        chromaHex: resolvedChroma,
+        walkEngine: snap.walkEngine ?? prevRef?.walkEngine,
+        videoResolution: snap.videoResolution ?? prevRef?.videoResolution,
+        bakedFile: restoredBakedRel,
+        bakedProcessHash: restoredBakedRel ? snap.bakedProcessHash : undefined,
+        bakedFrameSize: restoredBakedRel ? snap.bakedFrameSize : undefined,
       }
-      if (manifest.calibrations?.actions?.[snap.actionType]) {
-        delete manifest.calibrations.actions[snap.actionType][dirCode]
+
+      // Restore per-dir overrides if snap had them
+      const ovSrcDir = path.join(snapDir, 'overrides')
+      if (!manifest.assets.overrides[act]) manifest.assets.overrides[act] = {}
+      manifest.assets.overrides[act][dirCode] = {}
+      if (fs.existsSync(ovSrcDir)) {
+        for (const fname of fs.readdirSync(ovSrcDir)) {
+          const m = /^f(\d+)\.png$/.exec(fname)
+          if (!m) continue
+          const fIdx = Number(m[1])
+          const ovRel = `actions/${actSeg}/overrides/${dirCode}_f${fIdx}.png`
+          const ovAbs = assertInsideDir(dir, path.join(dir, ovRel))
+          fs.mkdirSync(path.dirname(ovAbs), { recursive: true })
+          fs.copyFileSync(path.join(ovSrcDir, fname), ovAbs)
+          manifest.assets.overrides[act][dirCode]![fIdx] = ovRel
+        }
+      }
+
+      // Restore per-dir calibration, offsets & brightness toggle!
+      if (!manifest.calibrations) manifest.calibrations = createEmptyCalibrationMap()
+      if (!manifest.calibrations.actions[act]) manifest.calibrations.actions[act] = {}
+      if (ctx?.actionCalibration) {
+        manifest.calibrations.actions[act]![dirCode] = ctx.actionCalibration
+      } else {
+        delete manifest.calibrations.actions[act]![dirCode]
+      }
+      if (!manifest.actionOffsets) manifest.actionOffsets = {}
+      if (!manifest.actionOffsets[act]) manifest.actionOffsets[act] = {}
+      if (ctx?.dirOffsets) {
+        manifest.actionOffsets[act]![dirCode] = ctx.dirOffsets
+      } else {
+        delete manifest.actionOffsets[act]![dirCode]
+      }
+      if (ctx?.matchAnchorColorDirs && dirCode in ctx.matchAnchorColorDirs && manifest.processConfig) {
+        manifest.processConfig = {
+          ...manifest.processConfig,
+          matchAnchorColorDirs: {
+            ...(manifest.processConfig.matchAnchorColorDirs || {}),
+            [dirCode]: Boolean(ctx.matchAnchorColorDirs[dirCode]),
+          },
+        }
+      }
+    }
+
+    if (!snap.starred) {
+      manifest.history = manifest.history.filter((h) => h.id !== snap.id)
+      try {
+        fs.rmSync(snapDir, { recursive: true, force: true })
+      } catch {
+        // ignore
       }
     }
 
@@ -1027,10 +2248,28 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     if (!fs.existsSync(masterPath)) {
       throw new Error('当前角色尚未生成正面定妆图，无法创建手动留档。')
     }
+    const bakedMasterAbs = manifest.assets.bakedMaster?.file
+      ? assertInsideDir(dir, path.join(dir, manifest.assets.bakedMaster.file))
+      : undefined
     createHistorySnapshot(dir, manifest, {
       kind: 'master',
       label: label?.trim() || '手动留档当前正面定妆',
       sourcePngPath: masterPath,
+      sourceBakedPngPath: bakedMasterAbs,
+      bakedProcessHash: manifest.assets.bakedMaster?.processHash,
+      bakedFrameSize: manifest.assets.bakedMaster?.frameSize,
+      context: {
+        masterInteractionId: manifest.masterInteractionId,
+        bible: manifest.bible,
+        chromaHex: manifest.chromaHex,
+        masterCalibration: manifest.calibrations?.master,
+        configPatch: {
+          prompt: manifest.config.prompt,
+          style: manifest.config.style,
+          perspective: manifest.config.perspective,
+          sourceRenderMode: manifest.config.sourceRenderMode,
+        },
+      },
     })
     return writeManifestToDir(dir, manifest)
   }
@@ -1142,11 +2381,15 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     saveProjectTurnaround,
     saveProjectAnchor,
     saveProjectActionDir,
+    saveBakedAsset,
     saveProjectOverride,
     saveProjectVariant,
     deleteProjectVariant,
     forkVariantToProject,
     createManualMasterSnapshot,
+    createTurnaroundBatchSnapshot,
+    createActionBatchSnapshot,
+    toggleHistoryStar,
     restoreHistorySnapshot,
     deleteHistorySnapshot,
     resolveProjectAssetFile,
@@ -1171,11 +2414,15 @@ export const saveProjectMaster = defaultStore.saveProjectMaster
 export const saveProjectTurnaround = defaultStore.saveProjectTurnaround
 export const saveProjectAnchor = defaultStore.saveProjectAnchor
 export const saveProjectActionDir = defaultStore.saveProjectActionDir
+export const saveBakedAsset = defaultStore.saveBakedAsset
 export const saveProjectOverride = defaultStore.saveProjectOverride
 export const saveProjectVariant = defaultStore.saveProjectVariant
 export const deleteProjectVariant = defaultStore.deleteProjectVariant
 export const forkVariantToProject = defaultStore.forkVariantToProject
 export const createManualMasterSnapshot = defaultStore.createManualMasterSnapshot
+export const createTurnaroundBatchSnapshot = defaultStore.createTurnaroundBatchSnapshot
+export const createActionBatchSnapshot = defaultStore.createActionBatchSnapshot
+export const toggleHistoryStar = defaultStore.toggleHistoryStar
 export const restoreHistorySnapshot = defaultStore.restoreHistorySnapshot
 export const deleteHistorySnapshot = defaultStore.deleteHistorySnapshot
 export const resolveProjectAssetFile = defaultStore.resolveProjectAssetFile

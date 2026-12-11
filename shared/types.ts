@@ -856,20 +856,105 @@ export interface StudioWorkspaceConfig {
   styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
 
-export type ProjectHistoryKind = 'master' | 'anchor' | 'action_dir'
+export type AssetChromaSource = ChromaKeyColor | 'transparent'
+
+export interface BakedAssetRef {
+  file: string
+  processHash: string
+  frameSize: number
+  cols?: number
+  rows?: number
+  frameCount?: number
+}
+
+export type ProjectHistoryKind =
+  | 'master'
+  | 'anchor'
+  | 'turnaround_batch'
+  | 'action_dir'
+  | 'action_batch'
+
+export interface ProjectSnapshotContext {
+  // Step 1 Master workflow context
+  masterInteractionId?: string
+  bible?: CharacterBible | null
+  chromaHex?: ChromaKeyColor
+  masterCalibration?: SpriteCalibrationAnchor
+  masterEntryAudit?: MasterEntryAuditReport | null
+  configPatch?: Partial<
+    Pick<
+      CharacterConfig,
+      | 'prompt'
+      | 'style'
+      | 'perspective'
+      | 'sourceRenderMode'
+      | 'directionMode'
+      | 'walkFrameCount'
+      | 'walkEngine'
+      | 'videoResolution'
+    >
+  >
+  // Step 2 Turnaround / Anchor workflow context
+  anchorCalibration?: SpriteCalibrationAnchor
+  anchorCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  anchorChroma?: Partial<Record<Direction8, AssetChromaSource>>
+  anchorBakedMeta?: Partial<Record<Direction8, { processHash: string; frameSize: number }>>
+  backBiblePatch?: { backDesign?: string; outfitDetails?: string }
+  // Step 3 Action (single-dir & batch Take) workflow context
+  actionFps?: number
+  actionCanvasScale?: ActionCanvasScale
+  choreography?: ActionChoreographySpec
+  startNorm?: number
+  periodNorm?: number
+  actionCalibration?: SpriteCalibrationAnchor
+  actionCalibrations?: Partial<Record<Direction8, SpriteCalibrationAnchor>>
+  dirOffsets?: FrameOffset[]
+  actionOffsets?: Partial<Record<Direction8, FrameOffset[]>>
+  dirMeta?: Partial<
+    Record<
+      Direction8,
+      {
+        cols: number
+        rows: number
+        frameCount: number
+        hasVideo?: boolean
+        startNorm?: number
+        periodNorm?: number
+        chromaHex?: AssetChromaSource
+        walkEngine?: WalkEngineMode
+        videoResolution?: GeminiVideoResolution
+        bakedProcessHash?: string
+        bakedFrameSize?: number
+      }
+    >
+  >
+  matchAnchorColorDirs?: Partial<Record<Direction8, boolean>>
+  hasOverrides?: boolean
+  sourceMasterInteractionId?: string
+}
 
 export interface ProjectHistoryEntry {
   id: string
   kind: ProjectHistoryKind
   label: string
   createdAt: string
+  starred?: boolean
+  batchId?: string
   direction?: Direction8
   actionType?: ActionType
+  directions?: Direction8[]
   cols?: number
   rows?: number
   frameCount?: number
   hasVideo?: boolean
+  chromaHex?: AssetChromaSource
+  walkEngine?: WalkEngineMode
+  videoResolution?: GeminiVideoResolution
+  bakedFile?: string
+  bakedProcessHash?: string
+  bakedFrameSize?: number
   previewUrl: string
+  context?: ProjectSnapshotContext
 }
 
 export interface ProjectActionStripRef {
@@ -880,14 +965,70 @@ export interface ProjectActionStripRef {
   videoFile?: string
   startNorm?: number
   periodNorm?: number
+  chromaHex?: AssetChromaSource
+  walkEngine?: WalkEngineMode
+  videoResolution?: GeminiVideoResolution
+  bakedFile?: string
+  bakedProcessHash?: string
+  bakedFrameSize?: number
 }
 
 export interface ProjectAssetIndex {
   hasMaster: boolean
   hasTurnaround: boolean
   anchors: Partial<Record<Direction8, string>>
+  anchorChroma?: Partial<Record<Direction8, AssetChromaSource>>
+  bakedMaster?: BakedAssetRef
+  bakedAnchors?: Partial<Record<Direction8, BakedAssetRef>>
   actions: Record<ActionType, Partial<Record<Direction8, ProjectActionStripRef>>>
   overrides: Record<ActionType, Partial<Record<Direction8, Record<number, string>>>>
+}
+
+/**
+ * Deterministic fingerprint of every post-processing knob that changes output pixels.
+ * When a persisted `baked` PNG's `bakedProcessHash` equals this value, the client loads
+ * the transparent baked output directly at 0ms CPU cost (skipping chroma BFS + Lanczos3!).
+ */
+export function computeBakedProcessHash(params: {
+  processConfig: PixelProcessConfig
+  canonicalBodyPx: number
+  targetSize: number
+  calibration?: SpriteCalibrationAnchor | null
+  offsets?: FrameOffset[]
+  overrideKeys?: number[]
+  matchAnchorColorDir?: boolean
+  preserveVerticalArc?: boolean
+}): string {
+  const c = params.processConfig
+  const isHd = c.outputMode === 'hd_smooth'
+  const cal = params.calibration
+  const calStr = cal
+    ? `${cal.source}:${Math.round(cal.coreTopNorm * 1000)}_${Math.round(cal.coreBottomNorm * 1000)}_${Math.round(cal.pivotXNorm * 1000)}`
+    : 'auto'
+  const offStr =
+    params.offsets && params.offsets.some((o) => o && (o.dx !== 0 || o.dy !== 0))
+      ? params.offsets.map((o) => `${o?.dx || 0},${o?.dy || 0}`).join(';')
+      : '0'
+  const ovStr =
+    params.overrideKeys && params.overrideKeys.length > 0
+      ? [...params.overrideKeys].sort((a, b) => a - b).join(',')
+      : '0'
+  return [
+    'v1',
+    c.outputMode,
+    params.targetSize,
+    `cb${Math.round(params.canonicalBodyPx)}`,
+    c.removeBackground ? `rm1:${c.chromaHex}:${c.chromaTolerance}:${c.despillStrength}` : 'rm0',
+    c.alignFeetBaseline ? `af1:${c.verticalAlignMode || 'auto'}:${c.footMarginPx}` : 'af0',
+    params.preserveVerticalArc ? 'arc1' : 'arc0',
+    isHd
+      ? 'hd'
+      : `px:${c.quantizeToGrid ? 1 : 0}:${c.sampleMethod}:${c.lockGlobalPalette ? c.maxColors : 0}:${c.addOutline ? c.outlineColor : '0'}`,
+    params.matchAnchorColorDir ? 'mac1' : 'mac0',
+    `cal:${calStr}`,
+    `off:${offStr}`,
+    `ov:${ovStr}`,
+  ].join('|')
 }
 
 export type CharacterVariantKind = 'expression' | 'palette_swap'

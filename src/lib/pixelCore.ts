@@ -10,7 +10,12 @@
  *  6. Optional 1px crisp pixel outline & horizontal mirroring
  */
 
-import type { Direction8, PixelProcessConfig, SpriteCalibrationAnchor } from '@shared/types'
+import type {
+  AssetChromaSource,
+  Direction8,
+  PixelProcessConfig,
+  SpriteCalibrationAnchor,
+} from '@shared/types'
 
 export interface PixelBuffer {
   width: number
@@ -2510,21 +2515,42 @@ export function processSpriteBatch(
      * quadrupeds, slimes, and bosses all normalize identically with zero species-specific hacks!
      */
     calibrationsByGroup?: Partial<Record<string, SpriteCalibrationAnchor>>
+    /**
+     * Optional true recorded chroma backdrop per group (`#00FF00` / `#FF00FF` / `#00FFFF` / `'transparent'`).
+     * Used when `config.chromaHex === 'auto'` so mixed-history Takes (green Omni + magenta Omni + transparent NB3)
+     * NEVER key out the wrong backdrop color! Verified against actual border pixels to guard against stale metadata.
+     */
+    chromaHexByGroup?: Partial<Record<string, AssetChromaSource>>
   }
 ): { frames: PixelBuffer[]; palette: string[]; scaleClamped?: boolean } {
   const isHdSmooth = config.outputMode === 'hd_smooth'
 
   // 1. Chroma key removal (skipped automatically when user turned off or asset already has native RGBA alpha from Nano Banana 3!)
-  // Downstream measurement & resampling are strictly read-only, so WeakMap caching is 100% safe.
-  const matteKey = `${config.chromaHex}|${config.chromaTolerance}|${config.despillStrength}|${isHdSmooth ? 1 : 0}`
-  const matted = rawFrames.map((frame) => {
+  // Downstream measurement & resampling are strictly read-only, so bounded FIFO caching is 100% safe.
+  const matted = rawFrames.map((frame, i) => {
     if (!config.removeBackground) return frame
     if (hasNativeTransparentBorder(frame)) return frame
+    const gid = groupIds?.[i] ?? '__all__'
+    let effectiveChroma: string | 'auto' = config.chromaHex
+    if (effectiveChroma === 'auto') {
+      const recorded = opts?.chromaHexByGroup?.[gid]
+      if (recorded === 'transparent') return frame
+      if (recorded) {
+        const border = detectBorderChromaStats(frame)
+        const recRgb = hexToRgb(recorded)
+        // Trust recorded chroma hint when border pixels agree; otherwise let removeChromaBackground auto-detect from border!
+        effectiveChroma =
+          colorDist(border.rgb.r, border.rgb.g, border.rgb.b, recRgb.r, recRgb.g, recRgb.b) <= 115
+            ? recorded
+            : 'auto'
+      }
+    }
+    const matteKey = `${effectiveChroma}|${config.chromaTolerance}|${config.despillStrength}|${isHdSmooth ? 1 : 0}`
     const cached = chromaMatteCache.get(frame)
     if (cached && cached.key === matteKey) return cached.matted
     const result = removeChromaBackground(
       frame,
-      config.chromaHex,
+      effectiveChroma,
       config.chromaTolerance,
       config.despillStrength,
       { softEdge: isHdSmooth }
