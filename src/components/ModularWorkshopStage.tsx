@@ -41,7 +41,7 @@ import {
   type ModularPartSlot,
   type ModularRecipe,
   type SavedProjectSummary,
-  type StylePackSummary,
+  type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
 import type { ModularStep } from './HeaderBar'
@@ -69,8 +69,7 @@ export interface ModularComposeSeed {
 interface ModularWorkshopStageProps {
   activeStep: ModularStep
   onStepChange: (step: ModularStep) => void
-  stylePacks: StylePackSummary[]
-  filterStylePackId: string
+  activeStylePack: StylePack | null
   bodies: ModularBaseBody[]
   parts: ModularEquipmentPart[]
   composites: ModularCompositeRecord[]
@@ -160,8 +159,7 @@ async function ensureImageDataUrl(urlOrDataUrl: string): Promise<string> {
 export function ModularWorkshopStage({
   activeStep,
   onStepChange,
-  stylePacks,
-  filterStylePackId,
+  activeStylePack,
   bodies,
   parts,
   composites,
@@ -187,38 +185,18 @@ export function ModularWorkshopStage({
   onCompose,
   onSendComposedToCharacter,
 }: ModularWorkshopStageProps) {
-  const activeStyleSummary = useMemo(
-    () => stylePacks.find((s) => s.id === filterStylePackId) || null,
-    [stylePacks, filterStylePackId]
-  )
-  const isPixelStyle = activeStyleSummary?.artRoute === 'pixel'
+  const activeStyleId = activeStylePack?.id || null
+  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const neutralAnchorUrl = activeStylePack?.benchmarks.neutral_char?.imageUrl || null
 
-  // Filter visible bodies/parts by selected StylePack (empty = show all)
-  const visibleBodies = useMemo(
-    () => (filterStylePackId ? bodies.filter((b) => b.stylePackId === filterStylePackId) : bodies),
-    [bodies, filterStylePackId]
-  )
-  const visibleParts = useMemo(
-    () => (filterStylePackId ? parts.filter((p) => p.stylePackId === filterStylePackId) : parts),
-    [parts, filterStylePackId]
-  )
-  const visibleComposites = useMemo(
-    () =>
-      filterStylePackId
-        ? composites.filter((c) => c.stylePackId === filterStylePackId || !c.stylePackId)
-        : composites,
-    [composites, filterStylePackId]
-  )
+  // Assets are already physically isolated to the active Game Project folder
+  const visibleBodies = bodies
+  const visibleParts = parts
+  const visibleComposites = composites
 
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [editingName, setEditingName] = useState('')
   const [activeCompositeId, setActiveCompositeId] = useState<string | null>(null)
-
-  const stylePackNameById = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const sp of stylePacks) map.set(sp.id, sp.name)
-    return map
-  }, [stylePacks])
 
   // --- Step 1: Base Body Creation State ---
   const [bodyType, setBodyType] = useState<ModularBodyType>('female_standard')
@@ -411,7 +389,7 @@ export function ModularWorkshopStage({
       prompt: bodyPrompt.trim(),
       skinTone: skinTone.trim() || undefined,
       hairStyle: hairStyle.trim() || undefined,
-      stylePackId: filterStylePackId || null,
+      stylePackId: activeStyleId,
       imageSize,
     })
     if (created) {
@@ -427,7 +405,7 @@ export function ModularWorkshopStage({
       slot: partSlot,
       prompt: partPrompt.trim(),
       paletteNote: partPaletteNote.trim() || undefined,
-      stylePackId: filterStylePackId || null,
+      stylePackId: activeStyleId,
       imageSize,
     })
     if (created) {
@@ -446,7 +424,7 @@ export function ModularWorkshopStage({
       projectId: extractUploadDataUrl ? undefined : extractProjectId || undefined,
       sourceImageDataUrl: extractUploadDataUrl || undefined,
       extraHint: extractHint.trim() || undefined,
-      stylePackId: filterStylePackId || srcProj?.stylePackId || null,
+      stylePackId: activeStyleId,
       imageSize,
     })
     if (created) {
@@ -522,7 +500,7 @@ export function ModularWorkshopStage({
         (mode === 'update_existing' && linkedProject ? linkedProject.name : '') ||
         composeResult.bible.name ||
         '模块化穿戴角色',
-      stylePackId: filterStylePackId || selectedBody?.stylePackId || null,
+      stylePackId: activeStyleId,
       result: { ...composeResult, imageDataUrl: resolvedDataUrl },
     })
   }
@@ -551,7 +529,7 @@ export function ModularWorkshopStage({
           : null,
       faceHairNote: faceHairNote.trim() || undefined,
       dressingNote: dressingNote.trim() || undefined,
-      stylePackId: filterStylePackId || selectedBody.stylePackId || null,
+      stylePackId: activeStyleId,
       imageSize,
     })
     if (res) {
@@ -620,17 +598,17 @@ export function ModularWorkshopStage({
             </p>
 
             {/* Quick $0 Reuse from StylePack Neutral Anchor */}
-            {activeStyleSummary?.hasNeutralAnchor && activeStyleSummary.previewUrl && (
+            {activeStylePack && neutralAnchorUrl && (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/8 p-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <img
-                    src={activeStyleSummary.previewUrl}
-                    alt={activeStyleSummary.name}
+                    src={neutralAnchorUrl}
+                    alt={activeStylePack.name}
                     className="h-11 w-11 shrink-0 rounded border border-emerald-500/30 object-contain pixel-checker-sm"
                   />
                   <div className="min-w-0">
                     <div className="truncate text-xs font-semibold text-emerald-200">
-                      快捷复用「{activeStyleSummary.name}」中立标杆
+                      快捷复用「{activeStylePack.name}」中立标杆
                     </div>
                     <div className="text-[11px] text-slate-400">
                       无需重新生图，直接存为可穿戴基础体模
@@ -642,8 +620,8 @@ export function ModularWorkshopStage({
                   disabled={isBusy}
                   onClick={() =>
                     void onPromoteStyleAnchorToBody({
-                      stylePackId: activeStyleSummary.id,
-                      name: `${activeStyleSummary.name}·标准素体`,
+                      stylePackId: activeStylePack.id,
+                      name: `${activeStylePack.name}·标准素体`,
                       bodyType: 'male_standard',
                     }).then((b) => {
                       if (b) setSelectedBodyId(b.id)
@@ -827,9 +805,9 @@ export function ModularWorkshopStage({
                 <h2 className="text-sm font-semibold text-white">
                   已保存标准体模库（{visibleBodies.length}）
                 </h2>
-                {activeStyleSummary && (
+                {activeStylePack && (
                   <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
-                    画风：{activeStyleSummary.name}
+                    画风：{activeStylePack.name}
                   </span>
                 )}
               </div>
@@ -922,7 +900,6 @@ export function ModularWorkshopStage({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {visibleBodies.map((b) => {
                   const isSelected = selectedBodyId === b.id
-                  const spName = b.stylePackId ? stylePackNameById.get(b.stylePackId) : null
                   return (
                     <div
                       key={b.id}
@@ -988,11 +965,6 @@ export function ModularWorkshopStage({
                           )}
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-400">
                             <span>{getModularBodyTypeMeta(b.bodyType).label}</span>
-                            {spName && (
-                              <span className="rounded bg-slate-800 px-1 text-amber-200/90">
-                                {spName}
-                              </span>
-                            )}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-0.5">

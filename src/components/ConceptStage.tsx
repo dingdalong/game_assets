@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  GitBranch,
   ImagePlus,
   Layers,
   Loader2,
@@ -14,7 +15,6 @@ import {
   Ruler,
   ShieldCheck,
   Shirt,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Users,
@@ -24,6 +24,8 @@ import {
   CHARACTER_EXPRESSION_PRESETS,
   CHARACTER_PALETTE_SWAP_PRESETS,
   CHARACTER_SCALE_CLASS_OPTIONS,
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   estimateDataUrlBytes,
   estimateImageUnitUsd,
   formatBytesApprox,
@@ -32,12 +34,9 @@ import {
   getCharacterScaleClassMeta,
   getModularPartSlotMeta,
   getStyleMediumMeta,
-  HD_2D_ART_STYLES,
   MODULAR_PART_SLOTS,
   normalizeHexColor,
   PERSPECTIVE_LABELS_ZH,
-  PIXEL_ART_STYLES,
-  SOURCE_RENDER_LABELS_ZH,
   type CharacterBible,
   type CharacterConfig,
   type CharacterScaleClass,
@@ -46,15 +45,13 @@ import {
   type ChromaKeyColor,
   type GeminiImageSize,
   type MasterEntryAuditReport,
-  type PerspectiveMode,
-  type PixelArtStyle,
   type PixelProcessConfig,
   type ProjectHistoryEntry,
   type SavedProjectSummary,
   type SpriteCalibrationAnchor,
   type SpriteSize,
+  type StyleCapabilities,
   type StylePack,
-  type StylePackSummary,
   type WorldMetricsSpec,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
@@ -93,10 +90,8 @@ interface ConceptStageProps {
     overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
   ) => Promise<void>
   onNextStage: () => void
-  stylePacks?: StylePackSummary[]
   boundStylePack?: StylePack | null
-  onBindStylePack?: (stylePackId: string | null) => void
-  onExtractStyleFromCurrentMaster?: () => void
+  capabilities?: StyleCapabilities
   onOpenStyleLab?: (stylePackId?: string | null) => void
   onOpenModularWorkshop?: (preferSwap?: boolean) => void
   savedProjects?: SavedProjectSummary[]
@@ -125,27 +120,6 @@ interface ConceptStageProps {
   onDeleteHistoryVersion?: (snapshotId: string) => Promise<void>
 }
 
-const PIXEL_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
-  { id: 'snes_16bit', label: '16-bit SNES', desc: '经典 RPG 质感' },
-  { id: 'gba_modern', label: '现代 GBA', desc: '明快色相偏移' },
-  { id: 'hd_2d', label: 'HD-2D 奇幻', desc: '精细光影层次' },
-  { id: 'dark_fantasy', label: '暗黑奇幻', desc: '硬派高对比轮廓' },
-  { id: 'cyberpunk_neon', label: '赛博霓虹', desc: '机能荧光线条' },
-  { id: 'chibi_cute', label: 'Q版萌系', desc: '2.5头身星露谷风' },
-  { id: 'gameboy_retro', label: '复古掌机', desc: '极简限色像素' },
-]
-
-const HD_2D_STYLE_OPTIONS: { id: PixelArtStyle; label: string; desc: string }[] = [
-  { id: 'anime_cel', label: '日系赛璐璐', desc: '黑帝斯/空洞骑士风' },
-  { id: 'hand_painted', label: '欧美手绘厚涂', desc: '笔触立体魔幻质感' },
-  { id: 'chibi_vector', label: 'Q版扁平插画', desc: '圆润矢量手游风' },
-  { id: 'ink_wuxia', label: '国风武侠水墨', desc: '流畅毛笔勾线设色' },
-]
-
-const ALL_STYLE_OPTIONS = [...HD_2D_STYLE_OPTIONS, ...PIXEL_STYLE_OPTIONS]
-
-const PERSPECTIVE_OPTIONS: PerspectiveMode[] = ['topdown_34', 'isometric', 'rpg_classic']
-
 export function ConceptStage({
   config,
   onConfigChange,
@@ -169,10 +143,8 @@ export function ConceptStage({
   onGenerateMaster,
   onEditMaster,
   onNextStage,
-  stylePacks = [],
   boundStylePack = null,
-  onBindStylePack,
-  onExtractStyleFromCurrentMaster,
+  capabilities,
   onOpenStyleLab,
   onOpenModularWorkshop,
   savedProjects = [],
@@ -209,7 +181,6 @@ export function ConceptStage({
   const [variantTab, setVariantTab] = useState<CharacterVariantKind>('expression')
   const [variantLabelInput, setVariantLabelInput] = useState('')
   const [variantPromptInput, setVariantPromptInput] = useState('')
-  const [advancedOpen, setAdvancedOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const activeHeightScale =
     typeof config.heightScale === 'number' && Number.isFinite(config.heightScale)
@@ -229,17 +200,13 @@ export function ConceptStage({
     setPreviewZoom(smooth ? 'actual' : 'fit')
   }, [smooth])
 
-  const isHd2dArt = config.sourceRenderMode === 'hd_2d_art'
-  const isPixelDensityHd = config.spriteSize >= 64
-  const activeStyleOptions = isHd2dArt ? HD_2D_STYLE_OPTIONS : PIXEL_STYLE_OPTIONS
-  const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
-  const postSizeOptions: SpriteSize[] = postIsHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
-  const currentStyleLabel =
-    ALL_STYLE_OPTIONS.find((s) => s.id === config.style)?.label || config.style
-  const currentPerspLabel = PERSPECTIVE_LABELS_ZH[config.perspective].split(' ')[0]
-  const currentPipelineLabel = isHd2dArt
-    ? '原生透明底直出'
-    : SOURCE_RENDER_LABELS_ZH[config.sourceRenderMode === 'hd_cel' ? 'hd_cel' : 'native_pixel']
+  const effectiveCapabilities =
+    capabilities ??
+    (processConfig.outputMode === 'hd_smooth'
+      ? DEFAULT_HD_STYLE_CAPABILITIES
+      : DEFAULT_PIXEL_STYLE_CAPABILITIES)
+  const postIsHdSmooth = effectiveCapabilities.outputMode === 'hd_smooth'
+  const postSizeOptions: SpriteSize[] = effectiveCapabilities.allowedSpriteSizes
   const hasMaster = Boolean(processedMaster || rawMasterDataUrl)
   const singleImageCostLabel = formatUsdApprox(estimateImageUnitUsd(imageSize))
   const rawMasterBytes = estimateDataUrlBytes(rawMasterDataUrl)
@@ -356,82 +323,38 @@ export function ConceptStage({
           </p>
         </div>
 
-        {/* Game-Wide Style Pack Binding Bar (Phase 1: Cross-Character Consistency) */}
-        {onBindStylePack && (
-          <div
-            className={`space-y-2 rounded-lg border p-3 ${
-              boundStylePack
-                ? 'border-amber-500/35 bg-amber-950/15'
-                : 'border-slate-800 bg-[#0D111A]'
-            }`}
-          >
+        {/* Read-Only Locked Project Style Card (Style rules & capabilities live exclusively in Style Lab) */}
+        {boundStylePack && (
+          <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-950/15 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <Palette
-                  className={`h-3.5 w-3.5 ${boundStylePack ? 'text-amber-300' : 'text-slate-400'}`}
-                  aria-hidden="true"
-                />
-                <label htmlFor="concept-style-pack" className={boundStylePack ? 'text-amber-200' : 'text-slate-300'}>
-                  游戏风格包
-                </label>
-                {boundStylePack && (
-                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                    画法已统一
+              <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-amber-200">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                <span className="truncate">{boundStylePack.name}</span>
+                {boundStylePack.parentStylePackName && (
+                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-violet-500/18 px-1.5 py-0.5 text-[10px] font-medium text-violet-200">
+                    <GitBranch className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>继承自 {boundStylePack.parentStylePackName}</span>
                   </span>
                 )}
               </div>
-
-              {rawMasterDataUrl && onExtractStyleFromCurrentMaster && !demoMode && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={onExtractStyleFromCurrentMaster}
-                  title="把当前正面定妆图送入风格实验室反推纯画法（自动剥离当前角色内容），设为全游戏标杆风格"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 disabled:opacity-45"
-                >
-                  <Sparkles className="h-3 w-3" aria-hidden="true" />
-                  <span>从当前角色反推新建风格包</span>
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                id="concept-style-pack"
-                disabled={busy}
-                value={config.stylePackId || ''}
-                onChange={(e) => onBindStylePack(e.target.value || null)}
-                className="min-w-[160px] flex-1 cursor-pointer rounded-md border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-amber-400 disabled:opacity-50"
-              >
-                <option value="">自由风格模式（单角色独立画风）</option>
-                {stylePacks.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name} ({sp.status === 'locked' ? '已锁定' : '草稿'}
-                    {sp.hasNeutralAnchor ? ' · 含中立锚点' : ''})
-                  </option>
-                ))}
-              </select>
-
               {onOpenStyleLab && (
                 <button
                   type="button"
-                  onClick={() => onOpenStyleLab(config.stylePackId || null)}
-                  className="shrink-0 cursor-pointer rounded-md border border-slate-700 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-amber-400/50 hover:text-amber-200"
+                  onClick={() => onOpenStyleLab(boundStylePack.id)}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-[#111622] px-2 py-1 text-[10px] font-medium text-amber-200 transition-colors hover:bg-amber-500/15"
                 >
-                  {boundStylePack ? '查看规则 →' : '去风格实验室 →'}
+                  <Palette className="h-3 w-3" aria-hidden="true" />
+                  <span>去风格实验室调整 →</span>
                 </button>
               )}
             </div>
-
-            {boundStylePack && (
-              <p className="font-mono text-[10px] leading-relaxed text-slate-300">
-                继承：{getStyleMediumMeta(boundStylePack.fusion.primaryMedium).label} ·{' '}
-                {PERSPECTIVE_LABELS_ZH[boundStylePack.techSpecs.perspective].split(' ')[0]} ·{' '}
-                {boundStylePack.techSpecs.defaultSpriteSize}px
-                {boundStylePack.benchmarks.neutral_char ? ' · 自动附带中立画风锚点图' : ' · 建议先在风格实验室生成中立锚点'}
-              </p>
-            )}
+            <p className="font-mono text-[10px] leading-relaxed text-slate-300">
+              已锁定：{boundStylePack.fusion.artRoute === 'pixel' ? '像素艺术' : '高清 2D'} ·{' '}
+              {getStyleMediumMeta(boundStylePack.fusion.primaryMedium).label} ·{' '}
+              {PERSPECTIVE_LABELS_ZH[boundStylePack.techSpecs.perspective].split(' ')[0]} · 可选尺寸{' '}
+              {effectiveCapabilities.allowedSpriteSizes.join('/')}px
+              {boundStylePack.benchmarks.neutral_char ? ' · 自动附带中立画风锚点' : ''}
+            </p>
           </div>
         )}
 
@@ -517,59 +440,61 @@ export function ConceptStage({
           )
         )}
 
-        {/* Compact 2x2 Showcase Presets (replaces double nested tier blocks) */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-300">快速范例</span>
-            <span className="text-[11px] text-slate-500">高清 96px 与复古像素对比</span>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            {DEMO_PRESETS.map((preset) => {
-              const active = activePresetId === preset.id
-              const isPresetHd = preset.tier === 'hd'
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => onSelectPreset(preset)}
-                  className={`flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 ${
-                    active
-                      ? 'border-cyan-400/70 bg-cyan-500/12 text-white'
-                      : 'border-slate-800 bg-[#0D111A] text-slate-300 hover:border-slate-700 hover:bg-slate-900'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-xs font-semibold">{preset.title}</span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
-                        preset.hasRealAiAssets
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {preset.recommendedSize}px
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1" aria-hidden="true">
-                      {preset.bible.colorPalette.slice(0, 4).map((hex) => (
-                        <span
-                          key={hex}
-                          className="h-2 w-2 rounded-xs border border-white/15"
-                          style={{ backgroundColor: hex }}
-                        />
-                      ))}
+        {/* Compact 2x2 Showcase Presets (Demo Mode only — real projects focus strictly on their own game roster) */}
+        {demoMode && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-300">快速范例（演示模式）</span>
+              <span className="text-[11px] text-slate-500">高清 96px 与复古像素对比</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {DEMO_PRESETS.map((preset) => {
+                const active = activePresetId === preset.id
+                const isPresetHd = preset.tier === 'hd'
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onSelectPreset(preset)}
+                    className={`flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 ${
+                      active
+                        ? 'border-cyan-400/70 bg-cyan-500/12 text-white'
+                        : 'border-slate-800 bg-[#0D111A] text-slate-300 hover:border-slate-700 hover:bg-slate-900'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold">{preset.title}</span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                          preset.hasRealAiAssets
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {preset.recommendedSize}px
+                      </span>
                     </div>
-                    <span className="truncate text-[10px] text-slate-400">
-                      {isPresetHd ? '高清 HD-2D' : '经典复古'}
-                      {preset.hasRealAiAssets ? ' · 实图' : ''}
-                    </span>
-                  </div>
-                </button>
-              )
-            })}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1" aria-hidden="true">
+                        {preset.bible.colorPalette.slice(0, 4).map((hex) => (
+                          <span
+                            key={hex}
+                            className="h-2 w-2 rounded-xs border border-white/15"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                      <span className="truncate text-[10px] text-slate-400">
+                        {isPresetHd ? '高清 HD-2D' : '经典复古'}
+                        {preset.hasRealAiAssets ? ' · 实图' : ''}
+                      </span>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Prompt Input + Inline Compact Reference Image Attachment */}
         <div className="space-y-2">
@@ -663,351 +588,38 @@ export function ConceptStage({
           )}
         </div>
 
-        {/* AI Generation Art Tier — Locked cleanly to StylePack when bound, or editable in Free Mode */}
-        {boundStylePack ? (
-          <div className="space-y-2 border-t border-slate-800/80 pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
-                <Lock className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-                <span>画质 / 画风 / 视角由风格包统一锁定</span>
-              </span>
-              {onImageSizeChange && (
-                <div
-                  role="group"
-                  aria-label="AI 出图分辨率"
-                  className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
-                >
-                  {(['1K', '2K', '4K'] as const).map((sz) => (
-                    <button
-                      key={sz}
-                      type="button"
-                      disabled={busy}
-                      aria-pressed={imageSize === sz}
-                      onClick={() => onImageSizeChange(sz)}
-                      className={`cursor-pointer rounded px-2 py-0.5 font-mono font-medium transition-colors ${
-                        imageSize === sz
-                          ? 'bg-cyan-500/20 text-cyan-200'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {sz}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : (
-        <div className="space-y-2.5 border-t border-slate-800/80 pt-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* AI Master Image Resolution (Style / Perspective / Art Tier are strictly owned by Style Lab) */}
+        {onImageSizeChange && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-xs">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-medium text-slate-300">美术画质</span>
-              <span className="text-[10px] text-slate-500">影响 AI 生图</span>
+              <span className="font-medium text-slate-300">定妆 AI 出图分辨率</span>
+              <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px · {singleImageCostLabel}
+              </span>
             </div>
             <div
               role="group"
-              aria-label="美术画质分类"
-              className="inline-flex rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+              aria-label="AI 出图分辨率"
+              className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
             >
-              <button
-                type="button"
-                aria-pressed={isHd2dArt}
-                onClick={() =>
-                  onConfigChange({
-                    ...config,
-                    sourceRenderMode: 'hd_2d_art',
-                    style: HD_2D_ART_STYLES.includes(config.style) ? config.style : 'anime_cel',
-                    spriteSize: 256,
-                    videoResolution: '720p',
-                  })
-                }
-                className={`cursor-pointer rounded-md px-3.5 py-1 font-medium transition-colors duration-150 ${
-                  isHd2dArt
-                    ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                高清 2D
-              </button>
-              <button
-                type="button"
-                aria-pressed={!isHd2dArt}
-                onClick={() =>
-                  onConfigChange({
-                    ...config,
-                    sourceRenderMode: config.sourceRenderMode === 'hd_cel' ? 'hd_cel' : 'native_pixel',
-                    style: PIXEL_ART_STYLES.includes(config.style) ? config.style : 'hd_2d',
-                    spriteSize: config.spriteSize <= 128 ? config.spriteSize : 96,
-                  })
-                }
-                className={`cursor-pointer rounded-md px-3.5 py-1 font-medium transition-colors duration-150 ${
-                  !isHd2dArt
-                    ? 'bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-400/35'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                像素风
-              </button>
+              {(['1K', '2K', '4K'] as const).map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={imageSize === sz}
+                  onClick={() => onImageSizeChange(sz)}
+                  className={`cursor-pointer rounded px-2.5 py-0.5 font-mono font-medium transition-colors ${
+                    imageSize === sz
+                      ? 'bg-cyan-500/20 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {sz}
+                </button>
+              ))}
             </div>
           </div>
-
-          {/* Progressive Disclosure: AI Generation Specs (Isolated per Art Tier, Decoupled from Post-Processing) */}
-          <div className="rounded-lg border border-slate-800/90 bg-[#0D111A]">
-            <button
-              type="button"
-              aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen((v) => !v)}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors duration-150 hover:bg-slate-900/60"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <SlidersHorizontal
-                  className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                  aria-hidden="true"
-                />
-                <span className="shrink-0 font-medium text-slate-300">生图规格</span>
-                <span className="truncate font-mono text-[11px] text-slate-500">
-                  {currentStyleLabel} · {currentPerspLabel} · {imageSize} · {currentPipelineLabel}
-                </span>
-              </div>
-              {advancedOpen ? (
-                <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              ) : (
-                <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              )}
-            </button>
-
-            {advancedOpen && (
-              <div className="space-y-4 border-t border-slate-800/80 p-3.5">
-                {/* Art Style (Strictly scoped to current tier) */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-300">
-                      {isHd2dArt ? '高清 2D 美术风格' : '像素美术风格'}
-                    </span>
-                    <span className="text-[10px] text-slate-500">仅影响 AI 生图</span>
-                  </div>
-                  <div
-                    className={`grid gap-1.5 ${isHd2dArt ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3'}`}
-                  >
-                    {activeStyleOptions.map((opt) => {
-                      const active = config.style === opt.id
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => onConfigChange({ ...config, style: opt.id })}
-                          className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-left transition-colors duration-150 ${
-                            active
-                              ? isHd2dArt
-                                ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
-                                : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                              : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                          }`}
-                        >
-                          <div className="truncate text-[11px] font-semibold">{opt.label}</div>
-                          <div className="truncate text-[10px] text-slate-400">{opt.desc}</div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-
-                {/* Camera Perspective */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-300">镜头视角</span>
-                    <span className="text-[10px] text-slate-500">需在定妆前确定</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {PERSPECTIVE_OPTIONS.map((persp) => (
-                      <button
-                        key={persp}
-                        type="button"
-                        onClick={() => onConfigChange({ ...config, perspective: persp })}
-                        className={`cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors duration-150 ${
-                          config.perspective === persp
-                            ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200'
-                            : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {PERSPECTIVE_LABELS_ZH[persp]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* AI Raw Output Resolution (Nano Banana 3 native tiers) */}
-                {onImageSizeChange && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-slate-300">AI 出图分辨率</span>
-                      <span className="text-[10px] text-slate-500">
-                        仅影响本步定妆，不带高第 2/3 步费用
-                      </span>
-                    </div>
-                    <div
-                      role="group"
-                      aria-label="AI 出图分辨率"
-                      className="grid grid-cols-3 gap-1.5"
-                    >
-                      {(
-                        [
-                          {
-                            id: '1K' as GeminiImageSize,
-                            title: '1K 推荐',
-                            sub: `1024px · ${formatUsdApprox(estimateImageUnitUsd('1K'))}`,
-                          },
-                          {
-                            id: '2K' as GeminiImageSize,
-                            title: '2K 高清',
-                            sub: `2048px · ${formatUsdApprox(estimateImageUnitUsd('2K'))}`,
-                          },
-                          {
-                            id: '4K' as GeminiImageSize,
-                            title: '4K 超清',
-                            sub: `4096px · ${formatUsdApprox(estimateImageUnitUsd('4K'))}`,
-                          },
-                        ] as const
-                      ).map((opt) => {
-                        const active = imageSize === opt.id
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={busy}
-                            aria-pressed={active}
-                            onClick={() => onImageSizeChange(opt.id)}
-                            className={`cursor-pointer rounded-lg border px-2 py-1.5 text-left transition-colors duration-150 disabled:opacity-50 ${
-                              active
-                                ? isHd2dArt
-                                  ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
-                                  : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                                : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                            }`}
-                          >
-                            <div className="text-[11px] font-semibold">{opt.title}</div>
-                            <div className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-                              {opt.sub}
-                            </div>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {/* Tier-Isolated Generation Pipeline & Composition Density (NEVER crosses HD <-> Pixel!) */}
-                {isHd2dArt ? (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-slate-300">高清 2D 生图管线</span>
-                      <span className="text-[10px] text-emerald-300">Nano Banana 3 专属</span>
-                    </div>
-                    <div className="rounded-lg border border-emerald-400/40 bg-emerald-500/10 p-2.5 text-left">
-                      <div className="text-[11px] font-semibold text-emerald-100">
-                        原生透明底直出（RGBA · 不像素化）
-                      </div>
-                      <div className="mt-0.5 text-[10px] leading-relaxed text-slate-300">
-                        定妆与 8 方位由 Nano Banana 3 直接生成 {GEMINI_IMAGE_SIZE_PIXELS[imageSize]}px ({imageSize}) 透明 PNG，第 3 步动作默认走 Omni 720p + 柔边抠图；最终导出尺寸（128/256/512px）可在右侧随时免费调节。
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    {/* Pixel-Only AI Composition Density (only guides AI head-to-body ratio & detail density) */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-slate-300">AI 原图构图密度</span>
-                        <span className="text-[10px] text-slate-500">仅影响 AI 比例，不改后期尺寸</span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        {(
-                          [
-                            {
-                              size: 96 as SpriteSize,
-                              active: isPixelDensityHd,
-                              title: '高清像素构图（推荐）',
-                              sub: '3.5~4 头身精细装备，适合 64~128px 后期输出',
-                            },
-                            {
-                              size: 48 as SpriteSize,
-                              active: !isPixelDensityHd,
-                              title: '复古紧凑构图',
-                              sub: '2.5 头身大块剪影，适合 32~48px 复古输出',
-                            },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.size}
-                            type="button"
-                            onClick={() => onConfigChange({ ...config, spriteSize: opt.size })}
-                            className={`cursor-pointer rounded-lg border p-2 text-left transition-colors duration-150 ${
-                              opt.active
-                                ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                                : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                            }`}
-                          >
-                            <div className="text-[11px] font-semibold">{opt.title}</div>
-                            <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
-                              {opt.sub}
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Pixel-Only Generation Pipeline (Strictly stays inside Pixel mode) */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-slate-300">像素生图管线</span>
-                        {config.sourceRenderMode === 'hd_cel' && !isPixelDensityHd && (
-                          <span className="text-[10px] text-amber-300">建议搭配高清像素构图</span>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        {(
-                          [
-                            {
-                              id: 'native_pixel',
-                              title: SOURCE_RENDER_LABELS_ZH.native_pixel,
-                              sub: 'AI 直接按硬边像素块绘制，32~96px 五官最清晰',
-                            },
-                            {
-                              id: 'hd_cel',
-                              title: SOURCE_RENDER_LABELS_ZH.hd_cel,
-                              sub: 'AI 先出粗描边平涂底片，后期再压像素（适 96px+）',
-                            },
-                          ] as const
-                        ).map((opt) => {
-                          const active =
-                            (config.sourceRenderMode === 'hd_cel' ? 'hd_cel' : 'native_pixel') ===
-                            opt.id
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => onConfigChange({ ...config, sourceRenderMode: opt.id })}
-                              className={`cursor-pointer rounded-lg border p-2.5 text-left transition-colors duration-150 ${
-                                active
-                                  ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                                  : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                              }`}
-                            >
-                              <div className="text-[11px] font-semibold">{opt.title}</div>
-                              <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
-                                {opt.sub}
-                              </div>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
         )}
 
         {/* Unified World Metric Height Class & Scale (Strictly local $0, locks Master + 8-Dir + ALL Actions!) */}

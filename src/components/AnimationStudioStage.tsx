@@ -80,6 +80,7 @@ import {
   type ProjectHistoryEntry,
   type QAFrameReport,
   type SpriteCalibrationAnchor,
+  type StyleCapabilities,
   type SyncExportConfig,
   type SyncExportResult,
   type WalkFrameCount,
@@ -170,6 +171,8 @@ interface AnimationStudioStageProps {
   palette: string[]
   processConfig: PixelProcessConfig
   onProcessConfigChange: (next: PixelProcessConfig) => void
+  capabilities?: StyleCapabilities
+  onOpenStyleLab?: () => void
   offsets: Partial<Record<Direction8, FrameOffset[]>>
   fps: number
   onFpsChange: (fps: number) => void
@@ -493,6 +496,8 @@ export function AnimationStudioStage({
   palette,
   processConfig,
   onProcessConfigChange,
+  capabilities,
+  onOpenStyleLab,
   offsets,
   fps,
   onFpsChange,
@@ -3927,6 +3932,8 @@ export function AnimationStudioStage({
           fps={fps}
           processConfig={processConfig}
           onProcessConfigChange={onProcessConfigChange}
+          capabilities={capabilities}
+          onOpenStyleLab={onOpenStyleLab}
           syncExportConfig={syncExportConfig}
           onSaveSyncExportConfig={onSaveSyncExportConfig}
           onSyncExportToDisk={onSyncExportToDisk}

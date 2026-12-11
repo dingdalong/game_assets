@@ -13,8 +13,10 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
   Map as MapIcon,
   PackagePlus,
+  Palette,
   Pause,
   Play,
   RefreshCw,
@@ -25,6 +27,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   estimateImageUnitUsd,
   formatUsdApprox,
   SCENE_BIOME_PRESETS,
@@ -36,7 +40,8 @@ import {
   type SceneAutoTileMode,
   type SceneLayerAsset,
   type SceneProject,
-  type StylePackSummary,
+  type StyleCapabilities,
+  type StylePack,
   type SyncExportFilePayload,
   type WorldMetricsSpec,
 } from '@shared/types'
@@ -125,7 +130,9 @@ interface SceneWorkshopStageProps {
   onDeleteProp: (propId: string) => Promise<void>
   onPromotePropToLibrary?: (propId: string) => Promise<unknown>
   onSyncExportScene?: (files: SyncExportFilePayload[], subfolderSlug: string) => Promise<void>
-  stylePacks: StylePackSummary[]
+  activeStylePack: StylePack | null
+  capabilities?: StyleCapabilities
+  onOpenStyleLab?: () => void
   savedProjects: SavedProjectSummary[]
   activeCharacterRuntime: PlayableCharacterRuntime
   worldMetrics?: WorldMetricsSpec
@@ -180,7 +187,9 @@ export function SceneWorkshopStage({
   onDeleteProp,
   onPromotePropToLibrary,
   onSyncExportScene,
-  stylePacks,
+  activeStylePack,
+  capabilities,
+  onOpenStyleLab,
   savedProjects,
   activeCharacterRuntime,
   worldMetrics,
@@ -458,11 +467,11 @@ export function SceneWorkshopStage({
     return planned.filter((p) => !existingIds.has(p.id))
   }, [scene.decompositionPlan, scene.layers])
 
-  const selectedStyle = useMemo(
-    () => stylePacks.find((s) => s.id === scene.stylePackId) || null,
-    [stylePacks, scene.stylePackId]
-  )
-  const isPixelStyle = selectedStyle?.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const effectiveCapabilities =
+    capabilities ??
+    (isPixelStyle ? DEFAULT_PIXEL_STYLE_CAPABILITIES : DEFAULT_HD_STYLE_CAPABILITIES)
+  const allowSceneRelight = effectiveCapabilities.allowSceneRelight
 
   const effectivePlaytestRuntime: PlayableCharacterRuntime =
     playtestCharId &&
@@ -711,26 +720,28 @@ export function SceneWorkshopStage({
                 />
               </div>
               <div className="space-y-1">
-                <label htmlFor="scene-style-pack" className="text-[11px] font-medium text-slate-300">
-                  继承游戏风格包
-                </label>
-                <select
-                  id="scene-style-pack"
-                  value={scene.stylePackId || ''}
-                  onChange={(e) => {
-                    const next = { ...scene, stylePackId: e.target.value || null }
-                    onUpdateSceneLocal(next)
-                    if (scene.id) void onPersistScene(next)
-                  }}
-                  className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-emerald-400"
-                >
-                  <option value="">自由风格模式</option>
-                  {stylePacks.map((sp) => (
-                    <option key={sp.id} value={sp.id}>
-                      {sp.name} ({sp.status === 'locked' ? '已锁定' : '草稿'})
-                    </option>
-                  ))}
-                </select>
+                <span className="block text-[11px] font-medium text-slate-300">
+                  项目锁定画风包
+                </span>
+                <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-950/15 px-2.5 py-1.5 text-xs">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-amber-200">
+                    <Lock className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+                    <span className="truncate">
+                      {activeStylePack
+                        ? `${activeStylePack.name} (${activeStylePack.fusion.artRoute === 'pixel' ? '像素' : '高清2D'})`
+                        : '内置演示风格'}
+                    </span>
+                  </span>
+                  {onOpenStyleLab && activeStylePack && (
+                    <button
+                      type="button"
+                      onClick={onOpenStyleLab}
+                      className="shrink-0 cursor-pointer text-[10px] font-medium text-amber-300 hover:text-amber-100"
+                    >
+                      去风格实验室 →
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -2544,14 +2555,34 @@ export function SceneWorkshopStage({
               sceneHeightHeroes={scene.sceneHeightHeroes}
               tileSpanUnits={scene.tileSpanUnits}
               showRulerOverlay={showRulerOverlay}
-              relightMood={relightMood}
-              lanternOn={lanternOn}
-              relightNormalUrl={scene.relightMaps?.normalUrl ?? null}
-              relightDepthMetalUrl={scene.relightMaps?.depthMetalUrl ?? null}
+              relightMood={allowSceneRelight ? relightMood : 'off'}
+              lanternOn={allowSceneRelight ? lanternOn : false}
+              relightNormalUrl={allowSceneRelight ? (scene.relightMaps?.normalUrl ?? null) : null}
+              relightDepthMetalUrl={
+                allowSceneRelight ? (scene.relightMaps?.depthMetalUrl ?? null) : null
+              }
               active={activeStep === 'playtest'}
             />
 
-            {/* Zero-Slider HD-2D Real-Time PBR Relighting Mood Bar + Lantern + Map Generator */}
+            {/* Zero-Slider HD-2D Real-Time PBR Relighting Mood Bar (Gated by StyleCapabilities.allowSceneRelight) */}
+            {!allowSceneRelight ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-2 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                  <span>当前风格包未开放「场景 2.5D 法线与实时打光」能力。</span>
+                </span>
+                {onOpenStyleLab && (
+                  <button
+                    type="button"
+                    onClick={onOpenStyleLab}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-amber-300 hover:text-amber-200"
+                  >
+                    <Palette className="h-3 w-3" aria-hidden="true" />
+                    <span>去风格实验室开启 →</span>
+                  </button>
+                )}
+              </div>
+            ) : (
             <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/25 bg-[#0D111A] px-3 py-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-semibold text-amber-200">
@@ -2682,6 +2713,7 @@ export function SceneWorkshopStage({
                 </button>
               </div>
             </div>
+            )}
           </div>
 
           {/* Export Bar */}

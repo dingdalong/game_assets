@@ -37,7 +37,7 @@ import {
   type SceneProject,
   type SceneProjectSummary,
   type SkillIconFraming,
-  type StylePackSummary,
+  type StylePack,
   type SyncExportFilePayload,
   type WorldMetricsSpec,
 } from '@shared/types'
@@ -63,8 +63,7 @@ import {
 interface PropIconWorkshopStageProps {
   activeStep: PropStep
   onStepChange: (step: PropStep) => void
-  stylePacks: StylePackSummary[]
-  filterStylePackId: string
+  activeStylePack: StylePack | null
   propsList: PropIconAsset[]
   modularParts: ModularEquipmentPart[]
   scenes: SceneProjectSummary[]
@@ -143,8 +142,7 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 export function PropIconWorkshopStage({
   activeStep,
   onStepChange,
-  stylePacks,
-  filterStylePackId,
+  activeStylePack,
   propsList,
   modularParts,
   scenes,
@@ -164,24 +162,13 @@ export function PropIconWorkshopStage({
   onDeleteVariant,
   onSyncExportProps,
 }: PropIconWorkshopStageProps) {
-  const activeStyleSummary = useMemo(
-    () => stylePacks.find((s) => s.id === filterStylePackId) || null,
-    [stylePacks, filterStylePackId]
-  )
-  const isPixelStyle = activeStyleSummary?.artRoute === 'pixel'
+  const activeStyleId = activeStylePack?.id || null
+  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
   const unitCostLabel = formatUsdApprox(estimateImageUnitUsd(imageSize))
 
-  const visibleProps = useMemo(
-    () => (filterStylePackId ? propsList.filter((p) => p.stylePackId === filterStylePackId) : propsList),
-    [propsList, filterStylePackId]
-  )
-  const visibleParts = useMemo(
-    () =>
-      filterStylePackId
-        ? modularParts.filter((p) => p.stylePackId === filterStylePackId)
-        : modularParts,
-    [modularParts, filterStylePackId]
-  )
+  // All props and modular parts are already physically isolated inside the active Game Project
+  const visibleProps = propsList
+  const visibleParts = modularParts
 
   // --- Step 1: Creation & State Variant Form State ---
   const [category, setCategory] = useState<PropIconCategory>('inventory_icon')
@@ -843,7 +830,7 @@ export function PropIconWorkshopStage({
       frameCount: category === 'vfx_sheet' ? vfxFrameCount : undefined,
       prompt: propPrompt.trim(),
       paletteNote: paletteNote.trim() || undefined,
-      stylePackId: filterStylePackId || null,
+      stylePackId: activeStyleId,
       seriesRefPropId,
       seriesRefPartId,
       imageSize,

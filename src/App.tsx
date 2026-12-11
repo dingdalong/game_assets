@@ -5716,59 +5716,12 @@ export default function App() {
     }
   }
 
-  const applyStylePackToCharacterState = (pack: StylePack) => {
-    const isHd2d = pack.techSpecs.sourceRenderMode === 'hd_2d_art'
-    setConfig((prev) => ({
-      ...prev,
-      stylePackId: pack.id,
-      style: stylePackToLegacyCharacterStyle(pack),
-      perspective: pack.techSpecs.perspective,
-      sourceRenderMode: pack.techSpecs.sourceRenderMode,
-      spriteSize: pack.techSpecs.defaultSpriteSize,
-      videoResolution: isHd2d ? '720p' : prev.videoResolution,
-    }))
-    setProcessConfig((p) =>
-      isHd2d
-        ? {
-            ...p,
-            outputMode: 'hd_smooth',
-            quantizeToGrid: false,
-            lockGlobalPalette: false,
-            addOutline: false,
-            targetSize: pack.techSpecs.defaultSpriteSize,
-            footMarginPx: 4,
-          }
-        : {
-            ...p,
-            outputMode: 'pixel',
-            quantizeToGrid: true,
-            lockGlobalPalette: true,
-            targetSize: pack.techSpecs.defaultSpriteSize,
-            footMarginPx: 2,
-          }
-    )
-    setBoundStylePack(pack)
-  }
-
-  const handleBindStylePackToCharacter = async (stylePackId: string | null) => {
-    if (!stylePackId) {
-      setConfig((prev) => ({ ...prev, stylePackId: null }))
-      setBoundStylePack(null)
-      return
+  const openActiveGameStyleInLab = useCallback(() => {
+    if (activeGameStylePack?.id) {
+      void handleSelectStylePack(activeGameStylePack.id)
     }
-    try {
-      const loaded = activeStylePack.id === stylePackId ? activeStylePack : await apiLoadStylePack(stylePackId)
-      applyStylePackToCharacterState(loaded)
-      notify({
-        level: 'info',
-        title: `已挂载游戏风格包「${loaded.name}」`,
-        detail: '画法、视角与比例尺已自动统一，填写本角色描述与配色倾向即可生成。',
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      notify({ level: 'error', title: '挂载风格包失败', detail: msg })
-    }
-  }
+    setActiveModule('style')
+  }, [activeGameStylePack?.id])
 
   const handleCreateGameWithStylePack = async (pack: StylePack) => {
     setErrorBanner(null)
@@ -5779,20 +5732,6 @@ export default function App() {
       persisted = saved
     }
     openGameModal('create', persisted.id)
-  }
-
-  const handleExtractStyleFromCurrentMaster = () => {
-    if (!rawMasterDataUrl) return
-    const draft = createDraftStylePack(`${activeProjectName || '游戏'}画风基准`)
-    setActiveStylePack(draft)
-    setActiveStyleStep('configure')
-    setActiveModule('style')
-    void handleExtractStyle({
-      projectId: activeProjectId || undefined,
-      referenceImages: activeProjectId ? undefined : [rawMasterDataUrl],
-      preferredArtRoute: config.sourceRenderMode === 'hd_2d_art' ? 'hd_2d' : 'pixel',
-      basePackOverride: draft,
-    })
   }
 
   // --- Phase 2: Modular Character Workshop Handlers ---
@@ -6705,8 +6644,7 @@ export default function App() {
             <ModularWorkshopStage
               activeStep={activeModularStep}
               onStepChange={setActiveModularStep}
-              stylePacks={stylePacks}
-              filterStylePackId={activeGameStylePackId || ''}
+              activeStylePack={activeGameStylePack}
               bodies={modularBodies}
               parts={modularParts}
               composites={modularComposites}
@@ -6755,7 +6693,9 @@ export default function App() {
               onDeleteProp={handleDeleteSceneProp}
               onPromotePropToLibrary={handlePromoteSceneProp}
               onSyncExportScene={handleSyncExportScene}
-              stylePacks={stylePacks}
+              activeStylePack={activeGameStylePack}
+              capabilities={activeCapabilities}
+              onOpenStyleLab={openActiveGameStyleInLab}
               savedProjects={savedProjects}
               activeCharacterRuntime={activeCharacterRuntime}
               worldMetrics={activeWorldMetrics}
@@ -6771,8 +6711,7 @@ export default function App() {
             <PropIconWorkshopStage
               activeStep={activePropStep}
               onStepChange={setActivePropStep}
-              stylePacks={stylePacks}
-              filterStylePackId={activeGameStylePackId || ''}
+              activeStylePack={activeGameStylePack}
               propsList={propAssets}
               modularParts={modularParts}
               scenes={scenes}
@@ -6798,8 +6737,9 @@ export default function App() {
             <UiWorkshopStage
               activeStep={activeUiStep}
               onStepChange={setActiveUiStep}
-              stylePacks={stylePacks}
-              filterStylePackId={activeGameStylePackId || ''}
+              activeStylePack={activeGameStylePack}
+              capabilities={activeCapabilities}
+              onOpenStyleLab={openActiveGameStyleInLab}
               uiAssets={uiAssets}
               propAssets={propAssets}
               modularParts={modularParts}
@@ -6830,9 +6770,9 @@ export default function App() {
             <BundleHubStage
               activeStep={activeBundleStep}
               onStepChange={setActiveBundleStep}
-              stylePacks={stylePacks}
               activeStylePack={activeGameStylePack}
-              globalStylePackId={activeGameStylePackId || ''}
+              capabilities={activeCapabilities}
+              onOpenStyleLab={openActiveGameStyleInLab}
               inventory={bundleInventory}
               inventoryLoading={inventoryLoading}
               onRefreshInventory={() => refreshBundleInventory()}
@@ -6886,10 +6826,8 @@ export default function App() {
             processedMaster={processedMaster}
             processConfig={processConfig}
             onProcessConfigChange={handleProcessConfigChange}
-            stylePacks={stylePacks}
             boundStylePack={boundStylePack}
-            onBindStylePack={(id) => void handleBindStylePackToCharacter(id)}
-            onExtractStyleFromCurrentMaster={handleExtractStyleFromCurrentMaster}
+            capabilities={activeCapabilities}
             onOpenStyleLab={(id) => {
               if (id) void handleSelectStylePack(id)
               setActiveModule('style')
@@ -6951,6 +6889,7 @@ export default function App() {
             processedAnchors={processedAnchors}
             processConfig={processConfig}
             onProcessConfigChange={handleProcessConfigChange}
+            capabilities={activeCapabilities}
             smooth={processConfig.outputMode === 'hd_smooth'}
             demoMode={demoMode}
             busy={busy}
@@ -7011,6 +6950,8 @@ export default function App() {
             palette={activeProcessed.palette}
             processConfig={processConfig}
             onProcessConfigChange={handleProcessConfigChange}
+            capabilities={activeCapabilities}
+            onOpenStyleLab={openActiveGameStyleInLab}
             offsets={activeActionOffsets}
             fps={actionFps[activeAction] ?? 10}
             onFpsChange={(nextFps) =>

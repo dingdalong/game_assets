@@ -12,7 +12,9 @@ import {
   History,
   Layers,
   Loader2,
+  Lock,
   PackageCheck,
+  Palette,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -56,7 +58,9 @@ import {
   COLOR_GRADE_PRESETS,
   computeCanonicalBodyPx,
   DEFAULT_COLOR_GRADE_CONFIG,
+  DEFAULT_HD_STYLE_CAPABILITIES,
   DEFAULT_PAPER_DOLL_SOCKETS,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   estimateUpscaleUnitUsd,
   resolveWorldMetrics,
   type AssetLineageRef,
@@ -78,8 +82,8 @@ import {
   type SavedProjectSummary,
   type SceneProject,
   type SceneProjectSummary,
+  type StyleCapabilities,
   type StylePack,
-  type StylePackSummary,
   type SyncExportConfig,
   type SyncExportFilePayload,
   type UiAsset,
@@ -89,9 +93,9 @@ import {
 export interface BundleHubStageProps {
   activeStep: BundleStep
   onStepChange: (step: BundleStep) => void
-  stylePacks: StylePackSummary[]
   activeStylePack: StylePack | null
-  globalStylePackId: string
+  capabilities?: StyleCapabilities
+  onOpenStyleLab?: () => void
   inventory: BundleInventoryResponse | null
   inventoryLoading: boolean
   onRefreshInventory: () => Promise<unknown>
@@ -162,9 +166,9 @@ function formatResolutionBadge(w: number, h: number): string {
 export function BundleHubStage({
   activeStep,
   onStepChange,
-  stylePacks,
   activeStylePack,
-  globalStylePackId,
+  capabilities,
+  onOpenStyleLab,
   inventory,
   inventoryLoading,
   onRefreshInventory,
@@ -262,52 +266,26 @@ export function BundleHubStage({
     return () => window.cancelAnimationFrame(raf)
   }, [activeStep, gradeSubMode, breatheAnim])
 
-  // Filtered assets matching the active Global StylePack
-  const matchedStylePackMeta = useMemo(
-    () => (globalStylePackId ? stylePacks.find((s) => s.id === globalStylePackId) || null : null),
-    [globalStylePackId, stylePacks]
+  const effectiveCapabilities =
+    capabilities ??
+    (activeStylePack?.fusion.artRoute === 'pixel'
+      ? DEFAULT_PIXEL_STYLE_CAPABILITIES
+      : DEFAULT_HD_STYLE_CAPABILITIES)
+  const allowGlobalLut = effectiveCapabilities.allowGlobalLut
+  const isPixelUpscaleRoute = effectiveCapabilities.upscaleMode === 'pixel_nearest'
+  const effectiveColorGrade: ColorGradeConfig = useMemo(
+    () => (allowGlobalLut ? colorGrade : { ...colorGrade, enabled: false }),
+    [allowGlobalLut, colorGrade]
   )
 
-  const filteredCharacters = useMemo(
-    () =>
-      globalStylePackId
-        ? savedProjects.filter((p) => p.stylePackId === globalStylePackId)
-        : savedProjects,
-    [savedProjects, globalStylePackId]
-  )
-  const filteredBodies = useMemo(
-    () =>
-      globalStylePackId
-        ? modularBodies.filter((b) => b.stylePackId === globalStylePackId)
-        : modularBodies,
-    [modularBodies, globalStylePackId]
-  )
-  const filteredParts = useMemo(
-    () =>
-      globalStylePackId
-        ? modularParts.filter((p) => p.stylePackId === globalStylePackId)
-        : modularParts,
-    [modularParts, globalStylePackId]
-  )
-  const filteredComposites = useMemo(
-    () =>
-      globalStylePackId
-        ? modularComposites.filter((c) => c.stylePackId === globalStylePackId)
-        : modularComposites,
-    [modularComposites, globalStylePackId]
-  )
-  const filteredProps = useMemo(
-    () =>
-      globalStylePackId
-        ? propAssets.filter((p) => p.stylePackId === globalStylePackId)
-        : propAssets,
-    [propAssets, globalStylePackId]
-  )
-  const filteredUi = useMemo(
-    () =>
-      globalStylePackId ? uiAssets.filter((u) => u.stylePackId === globalStylePackId) : uiAssets,
-    [uiAssets, globalStylePackId]
-  )
+  // All assets are physically isolated inside the active Game Project folder
+  const matchedStylePackMeta = activeStylePack
+  const filteredCharacters = savedProjects
+  const filteredBodies = modularBodies
+  const filteredParts = modularParts
+  const filteredComposites = modularComposites
+  const filteredProps = propAssets
+  const filteredUi = uiAssets
 
   const visibleInventoryItems = useMemo(() => {
     const list = inventory?.items || []
@@ -349,7 +327,10 @@ export function BundleHubStage({
   }, [filteredProps, filteredParts])
 
   // LUT CSS Filters & Playable Scene Backdrop
-  const lutCssFilter = useMemo(() => buildCssFilterFromGrade(colorGrade), [colorGrade])
+  const lutCssFilter = useMemo(
+    () => buildCssFilterFromGrade(effectiveColorGrade),
+    [effectiveColorGrade]
+  )
   const hudBackdrop: PlayableSceneBackdrop = useMemo(() => {
     if (activeScene.layers.length > 0) {
       return {
@@ -453,7 +434,7 @@ export function BundleHubStage({
     return buildFullGameBundleFiles({
       selection,
       stylePack: activeStylePack,
-      colorGrade,
+      colorGrade: effectiveColorGrade,
       characters: filteredCharacters,
       modularBodies: filteredBodies,
       modularParts: filteredParts,
@@ -511,7 +492,7 @@ export function BundleHubStage({
   }
 
   const renderPlayableLutStage = () => {
-    const showGradedOverlay = colorGrade.enabled
+    const showGradedOverlay = effectiveColorGrade.enabled
     const overlayLeftPct = enableSplitCompare ? splitPct : 0
     return (
       <div className="relative w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-950 select-none">
@@ -1109,8 +1090,6 @@ export function BundleHubStage({
                   const childRefs = item.lineage?.children || []
                   const blockedState = blockedDeleteMap[key]
                   const canRename = item.kind !== 'prop_variant'
-                  const canRebindStyle =
-                    item.kind !== 'scene_prop' && item.kind !== 'prop_variant'
 
                   const handleAttemptDelete = async (force = false) => {
                     setManagingKey(key)
@@ -1337,35 +1316,8 @@ export function BundleHubStage({
                       </div>
 
                       <div className="mt-2.5 space-y-1.5 border-t border-slate-800/80 pt-2">
-                        {/* Unified Management Row: Rebind Style + Rollback Snapshot + Safe Delete */}
-                        <div className="flex items-center gap-1.5">
-                          {canRebindStyle && (
-                            <select
-                              aria-label={`修改 ${item.name} 归属画风包`}
-                              value={item.stylePackId || ''}
-                              disabled={isManagingThis || busy}
-                              onChange={(e) => {
-                                const nextPackId = e.target.value || null
-                                setManagingKey(key)
-                                void onManageAsset({
-                                  action: 'rebind_style',
-                                  assetKind: item.kind,
-                                  assetId: item.id,
-                                  parentId: item.parentId,
-                                  stylePackId: nextPackId,
-                                }).finally(() => setManagingKey(null))
-                              }}
-                              className="min-w-0 flex-1 cursor-pointer truncate rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[10px] text-slate-300 outline-none focus-visible:border-teal-400"
-                            >
-                              <option value="">未绑定画风</option>
-                              {stylePacks.map((sp) => (
-                                <option key={sp.id} value={sp.id}>
-                                  {sp.name}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-
+                        {/* Unified Management Row: Rollback Snapshot + Safe Delete (Style is permanently locked by Game Project) */}
+                        <div className="flex items-center justify-end gap-1.5">
                           {(item.historyCount ?? 0) > 0 && (
                             <button
                               type="button"
@@ -1423,8 +1375,8 @@ export function BundleHubStage({
                           )}
                         </div>
 
-                        {/* Upscale Row: Pixel Nearest-Neighbor ($0) vs HD-2D Native 2K / 4K / 8K */}
-                        {item.isPixelStyle ? (
+                        {/* Upscale Row: Strictly driven by StyleCapabilities.upscaleMode */}
+                        {isPixelUpscaleRoute ? (
                           <div className="space-y-1">
                             <div className="flex items-center gap-1.5">
                               <button
@@ -1679,8 +1631,29 @@ export function BundleHubStage({
                 </div>
               </div>
 
-              {/* Right: Color Grading LUT Controls & Engine Exports */}
+              {/* Right: Color Grading LUT Controls & Engine Exports (Gated by StyleCapabilities.allowGlobalLut) */}
               <div className="space-y-3 lg:col-span-4">
+                {!allowGlobalLut ? (
+                  <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-[#0F141F] p-5">
+                    <div className="flex items-center gap-2 text-xs font-bold text-slate-200">
+                      <Lock className="h-4 w-4 text-amber-300" aria-hidden="true" />
+                      <span>全局 LUT 调色未开放</span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-slate-400">
+                      当前游戏项目绑定的风格包已关闭「整包全局 LUT 调色」能力，保持原画 100% 原始色彩输出。
+                    </p>
+                    {onOpenStyleLab && (
+                      <button
+                        type="button"
+                        onClick={onOpenStyleLab}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+                      >
+                        <Palette className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>去风格实验室开启 LUT 能力 →</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
                 <div className="rounded-2xl border border-slate-800/90 bg-[#0F141F] p-4">
                   <div className="flex items-center justify-between">
                     <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-white">
@@ -1855,6 +1828,7 @@ export function BundleHubStage({
                     </button>
                   </div>
                 </div>
+                )}
               </div>
             </div>
           )}

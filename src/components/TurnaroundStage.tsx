@@ -19,6 +19,8 @@ import {
 } from 'lucide-react'
 import {
   CANONICAL_5,
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   DIRECTION_LABELS_ZH,
   DIRECTION_MODE_LABELS_ZH,
   DIRECTIONS_8,
@@ -39,6 +41,7 @@ import {
   type SourceRenderMode,
   type SpriteCalibrationAnchor,
   type SpriteSize,
+  type StyleCapabilities,
 } from '@shared/types'
 import type { PixelBuffer } from '@/lib/pixelCore'
 import { PixelCanvas } from './PixelCanvas'
@@ -63,6 +66,7 @@ interface TurnaroundStageProps {
   processedAnchors: Partial<Record<Direction8, PixelBuffer>>
   processConfig: PixelProcessConfig
   onProcessConfigChange: (next: PixelProcessConfig) => void
+  capabilities?: StyleCapabilities
   smooth?: boolean
   demoMode: boolean
   busy: boolean
@@ -122,6 +126,7 @@ export function TurnaroundStage({
   processedAnchors,
   processConfig,
   onProcessConfigChange,
+  capabilities,
   smooth = false,
   demoMode,
   busy,
@@ -166,7 +171,10 @@ export function TurnaroundStage({
   const postIsHdSmooth = processConfig.outputMode === 'hd_smooth'
   const deviceDpr =
     typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
-  const postSizeOptions: SpriteSize[] = postIsHdSmooth ? [128, 256, 512] : [32, 48, 64, 96, 128]
+  const effectiveCapabilities =
+    capabilities ??
+    (postIsHdSmooth ? DEFAULT_HD_STYLE_CAPABILITIES : DEFAULT_PIXEL_STYLE_CAPABILITIES)
+  const postSizeOptions: SpriteSize[] = effectiveCapabilities.allowedSpriteSizes
   const singleImageCostUsd = estimateImageUnitUsd(imageSize)
   const singleCostLabel = formatUsdApprox(singleImageCostUsd)
   const batchImageCount = directionMode === 'mirror_5' ? 4 : 7

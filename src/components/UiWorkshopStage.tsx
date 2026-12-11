@@ -12,6 +12,8 @@ import {
   Heart,
   Layers,
   Loader2,
+  Lock,
+  Palette,
   Pencil,
   Ruler,
   ShieldCheck,
@@ -20,6 +22,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   estimateImageUnitUsd,
   estimateSvgLayeringUnitUsd,
   formatUsdApprox,
@@ -30,7 +34,8 @@ import {
   type NineSliceMargins,
   type PropIconAsset,
   type SceneProject,
-  type StylePackSummary,
+  type StyleCapabilities,
+  type StylePack,
   type SyncExportFilePayload,
   type UiAsset,
   type UiAssetCategory,
@@ -55,8 +60,9 @@ import { PlayableCharacterCanvas, type PlayableSceneBackdrop } from './PlayableC
 interface UiWorkshopStageProps {
   activeStep: UiStep
   onStepChange: (step: UiStep) => void
-  stylePacks: StylePackSummary[]
-  filterStylePackId: string
+  activeStylePack: StylePack | null
+  capabilities?: StyleCapabilities
+  onOpenStyleLab?: () => void
   uiAssets: UiAsset[]
   propAssets: PropIconAsset[]
   modularParts: ModularEquipmentPart[]
@@ -181,8 +187,9 @@ export function NineSliceBox({
 export function UiWorkshopStage({
   activeStep,
   onStepChange,
-  stylePacks,
-  filterStylePackId,
+  activeStylePack,
+  capabilities,
+  onOpenStyleLab,
   uiAssets,
   propAssets,
   modularParts,
@@ -203,11 +210,12 @@ export function UiWorkshopStage({
   hudBinding,
   onHudBindingChange,
 }: UiWorkshopStageProps) {
-  const activeStyleSummary = useMemo(
-    () => stylePacks.find((s) => s.id === filterStylePackId) || null,
-    [stylePacks, filterStylePackId]
-  )
-  const isPixelStyle = activeStyleSummary?.artRoute === 'pixel'
+  const activeStyleId = activeStylePack?.id || null
+  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const effectiveCapabilities =
+    capabilities ??
+    (isPixelStyle ? DEFAULT_PIXEL_STYLE_CAPABILITIES : DEFAULT_HD_STYLE_CAPABILITIES)
+  const allowUiSvgLayering = effectiveCapabilities.allowUiSvgLayering
   const [category, setCategory] = useState<UiAssetCategory>('panel')
   const [outputMode, setOutputMode] = useState<UiOutputMode>('png_rgba')
   const unitCostLabel = formatUsdApprox(
@@ -216,17 +224,14 @@ export function UiWorkshopStage({
       : estimateImageUnitUsd(imageSize)
   )
 
-  // Pixel-art guardrail: automatically fall back to raster PNG when switching to a pixel StylePack
+  // Strictly enforce StyleCapabilities.allowUiSvgLayering
   useEffect(() => {
-    if (isPixelStyle && outputMode === 'svg_layering') {
+    if (!allowUiSvgLayering && outputMode === 'svg_layering') {
       setOutputMode('png_rgba')
     }
-  }, [isPixelStyle, outputMode])
+  }, [allowUiSvgLayering, outputMode])
 
-  const visibleUiAssets = useMemo(
-    () => (filterStylePackId ? uiAssets.filter((a) => a.stylePackId === filterStylePackId) : uiAssets),
-    [uiAssets, filterStylePackId]
-  )
+  const visibleUiAssets = uiAssets
 
   // --- Step 1: Creation & 9-Slice Margin Calibrator ---
   const [uiName, setUiName] = useState('')
@@ -441,7 +446,7 @@ export function UiWorkshopStage({
       outputMode,
       prompt: uiPrompt.trim(),
       paletteNote: paletteNote.trim() || undefined,
-      stylePackId: filterStylePackId || null,
+      stylePackId: activeStyleId,
       suiteRefAssetId: suiteRefAssetId || null,
       imageSize,
     })
@@ -558,48 +563,64 @@ export function UiWorkshopStage({
               {UI_CATEGORY_META[category].desc}
             </p>
 
-            {/* Dual Output Engine Switch: PNG RGBA vs Nano Banana 3 Native SVG Layering */}
+            {/* Dual Output Engine Switch: PNG RGBA vs Nano Banana 3 Native SVG Layering (Capability-Gated) */}
             <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0D111A] p-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-slate-200">输出格式管线</span>
-                <div className="inline-flex gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    aria-pressed={outputMode === 'png_rgba'}
-                    onClick={() => setOutputMode('png_rgba')}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
-                      outputMode === 'png_rgba'
-                        ? 'bg-sky-500/20 text-sky-100'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    透明光栅 PNG
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={outputMode === 'svg_layering'}
-                    disabled={isPixelStyle}
-                    title={
-                      isPixelStyle
-                        ? '像素画风不支持矢量 SVG 分层，已自动锁定为透明光栅 PNG'
-                        : '生成带命名 <g> 图层的可编辑矢量 SVG（约 3–5 分钟）'
-                    }
-                    onClick={() => setOutputMode('svg_layering')}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
-                      outputMode === 'svg_layering'
-                        ? 'bg-indigo-500/25 text-indigo-100'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    矢量分层 SVG{isPixelStyle ? ' (仅高清2D)' : ''}
-                  </button>
-                </div>
+                {allowUiSvgLayering ? (
+                  <div className="inline-flex gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      aria-pressed={outputMode === 'png_rgba'}
+                      onClick={() => setOutputMode('png_rgba')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
+                        outputMode === 'png_rgba'
+                          ? 'bg-sky-500/20 text-sky-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      透明光栅 PNG
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={outputMode === 'svg_layering'}
+                      title="生成带命名 <g> 图层的可编辑矢量 SVG（约 3–5 分钟）"
+                      onClick={() => setOutputMode('svg_layering')}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-medium ${
+                        outputMode === 'svg_layering'
+                          ? 'bg-indigo-500/25 text-indigo-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      矢量分层 SVG
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
+                      <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                      <span>透明光栅 PNG</span>
+                    </span>
+                    {onOpenStyleLab && (
+                      <button
+                        type="button"
+                        onClick={onOpenStyleLab}
+                        className="inline-flex cursor-pointer items-center gap-0.5 text-[10px] font-medium text-amber-300 hover:text-amber-200"
+                      >
+                        <Palette className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>开启 SVG →</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               <p className="text-[10px] text-slate-400">
                 {outputMode === 'svg_layering'
                   ? '调用 Nano Banana 3 后台任务原生 svg_layering，同时输出带语义命名 <g> 的可编辑矢量 .svg 与预览图（约 3–5 分钟 · 思考消耗较高）'
-                  : isPixelStyle
-                    ? '像素画风已启用保护：仅使用原生透明光栅 PNG，100% 保留硬边缘像素格，直接切 9-Slice 进 Godot/Unity'
+                  : !allowUiSvgLayering
+                    ? isPixelStyle
+                      ? '像素路线已自动锁定为透明光栅 PNG，100% 保留硬边缘像素格，直接切 9-Slice 进 Godot/Unity'
+                      : '当前风格包未开放「UI 矢量分层 SVG」能力，默认输出透明光栅 PNG（可随时去风格实验室开启）'
                     : '输出原生透明底 RGBA PNG，最还原手绘/赛璐璐/像素材质质感，直接切 9-Slice 进 Godot/Unity'}
               </p>
             </div>
