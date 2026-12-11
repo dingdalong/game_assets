@@ -5,7 +5,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   FlaskConical,
+  FolderPlus,
+  GitBranch,
   ImagePlus,
   Layers,
   Loader2,
@@ -16,10 +19,11 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Unlink,
   Unlock,
-  UserPlus,
   Users,
   Wand2,
   X,
@@ -27,10 +31,15 @@ import {
 import {
   buildStyleBibleFromFusion,
   computeCanonicalBodyPx,
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   estimateImageUnitUsd,
   formatUsdApprox,
   getStyleMediumMeta,
+  HD_ALLOWED_SPRITE_SIZES,
+  normalizeStyleCapabilities,
   PERSPECTIVE_LABELS_ZH,
+  PIXEL_ALLOWED_SPRITE_SIZES,
   resolveWorldMetrics,
   STYLE_ACCENT_OPTIONS,
   STYLE_GENRE_OPTIONS,
@@ -44,8 +53,10 @@ import {
   type StyleBenchmarkMode,
   type StyleBenchmarkSlot,
   type StyleBible,
+  type StyleCapabilities,
   type StyleFusionSpec,
   type StylePack,
+  type StylePackOverrides,
   type StyleTechSpecs,
   type WorldMetricsSpec,
 } from '@shared/types'
@@ -58,6 +69,10 @@ interface StyleLabStageProps {
   onUpdatePackLocal: (updater: (prev: StylePack) => StylePack) => void
   onPersistPack: (pack: StylePack) => Promise<StylePack | null>
   onDeletePack: (id: string) => Promise<void>
+  onDerivePack: (parentId: string) => Promise<void>
+  onClonePack: (sourceId: string) => Promise<void>
+  onDetachPack: (id: string) => Promise<void>
+  onSelectStylePack: (id: string) => void
   onExtractStyle: (params: {
     referenceImages?: string[]
     projectId?: string
@@ -71,11 +86,21 @@ interface StyleLabStageProps {
     sourceRefDataUrl?: string | null
     reuseExistingNeutral?: boolean
   }) => Promise<void>
-  onCreateCharacterWithPack: (pack: StylePack) => void
+  onCreateGameWithPack: (pack: StylePack) => void
   savedProjects: SavedProjectSummary[]
   demoMode: boolean
   busy: boolean
   busyLabel: string
+}
+
+function countPackOverrides(ov?: StylePackOverrides): number {
+  if (!ov) return 0
+  let total = 0
+  if (ov.fusion) total += Object.keys(ov.fusion).length
+  if (ov.techSpecs) total += Object.keys(ov.techSpecs).length
+  if (ov.bible) total += Object.keys(ov.bible).length
+  if (ov.capabilities) total += Object.keys(ov.capabilities).length
+  return total
 }
 
 type LineupBgMode = 'darkgrid' | 'meadow' | 'dungeon' | 'neutral_gray' | 'style_tile'
@@ -131,10 +156,14 @@ export function StyleLabStage({
   onUpdatePackLocal,
   onPersistPack,
   onDeletePack,
+  onDerivePack,
+  onClonePack,
+  onDetachPack,
+  onSelectStylePack,
   onExtractStyle,
   onRefineStyle,
   onRunBenchmark,
-  onCreateCharacterWithPack,
+  onCreateGameWithPack,
   savedProjects,
   demoMode,
   busy,
@@ -155,6 +184,24 @@ export function StyleLabStage({
   const [bibleExpanded, setBibleExpanded] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  const isDerived = Boolean(pack.parentStylePackId)
+  const referencedGames = pack.referencedGames || []
+  const childStylePacks = pack.childStylePacks || []
+  const isReferenced = referencedGames.length > 0 || childStylePacks.length > 0
+  const isChassisLocked = isDerived || isReferenced
+  const overrideCount = useMemo(() => countPackOverrides(pack.overrides), [pack.overrides])
+  const resolvedCapabilities = useMemo(
+    () =>
+      normalizeStyleCapabilities(
+        pack.fusion.artRoute,
+        pack.capabilities,
+        pack.techSpecs.defaultSpriteSize
+      ),
+    [pack.fusion.artRoute, pack.capabilities, pack.techSpecs.defaultSpriteSize]
+  )
+  const routeAllowedSizes: readonly SpriteSize[] =
+    pack.fusion.artRoute === 'pixel' ? PIXEL_ALLOWED_SPRITE_SIZES : HD_ALLOWED_SPRITE_SIZES
+
   const hasNeutralAnchor = Boolean(pack.benchmarks.neutral_char?.imageUrl)
   const hasSceneTile = Boolean(pack.benchmarks.scene_tile?.imageUrl)
 
@@ -168,8 +215,7 @@ export function StyleLabStage({
     () => STYLE_MEDIUM_OPTIONS.filter((m) => m.route === pack.fusion.artRoute),
     [pack.fusion.artRoute]
   )
-  const sizeOptions: SpriteSize[] =
-    pack.fusion.artRoute === 'pixel' ? [48, 64, 96, 128] : [128, 256, 512]
+  const sizeOptions: SpriteSize[] = resolvedCapabilities.allowedSpriteSizes
   const tileUnitOptions = pack.fusion.artRoute === 'pixel' ? [16, 32, 48, 64] : [32, 64, 128]
 
   const unit1k = estimateImageUnitUsd('1K')
@@ -232,31 +278,249 @@ export function StyleLabStage({
 
   const patchFusionAndCompile = (
     fusionPatch: Partial<StyleFusionSpec>,
-    techPatch?: Partial<StyleTechSpecs>
+    techPatch?: Partial<StyleTechSpecs>,
+    forceRecompileAllBible = false
   ) => {
     onUpdatePackLocal((prev) => {
-      const nextFusion: StyleFusionSpec = { ...prev.fusion, ...fusionPatch }
-      if (fusionPatch.artRoute && getStyleMediumMeta(nextFusion.primaryMedium).route !== fusionPatch.artRoute) {
-        nextFusion.primaryMedium = fusionPatch.artRoute === 'pixel' ? 'pixel_hd2d' : 'anime_cel'
+      const derived = Boolean(prev.parentStylePackId)
+      const locked =
+        derived ||
+        (prev.referencedGames?.length || 0) > 0 ||
+        (prev.childStylePacks?.length || 0) > 0
+      const safeFusionPatch: Partial<StyleFusionSpec> = { ...fusionPatch }
+      const safeTechPatch: Partial<StyleTechSpecs> = { ...(techPatch || {}) }
+      if (locked) {
+        delete safeFusionPatch.artRoute
+        delete safeTechPatch.perspective
+      }
+
+      const nextFusion: StyleFusionSpec = { ...prev.fusion, ...safeFusionPatch }
+      if (
+        safeFusionPatch.artRoute &&
+        getStyleMediumMeta(nextFusion.primaryMedium).route !== safeFusionPatch.artRoute
+      ) {
+        nextFusion.primaryMedium = safeFusionPatch.artRoute === 'pixel' ? 'pixel_hd2d' : 'anime_cel'
       }
       const nextTech: StyleTechSpecs = {
         ...prev.techSpecs,
-        ...(fusionPatch.artRoute
+        ...(safeFusionPatch.artRoute
           ? {
-              sourceRenderMode: fusionPatch.artRoute === 'pixel' ? 'native_pixel' : 'hd_2d_art',
-              defaultSpriteSize: fusionPatch.artRoute === 'pixel' ? 96 : 256,
-              tileUnitPx: fusionPatch.artRoute === 'pixel' ? 32 : 64,
+              sourceRenderMode: safeFusionPatch.artRoute === 'pixel' ? 'native_pixel' : 'hd_2d_art',
+              defaultSpriteSize: safeFusionPatch.artRoute === 'pixel' ? 96 : 256,
+              tileUnitPx: safeFusionPatch.artRoute === 'pixel' ? 32 : 64,
             }
           : {}),
-        ...(techPatch || {}),
+        ...safeTechPatch,
       }
+      const nextCaps = normalizeStyleCapabilities(
+        nextFusion.artRoute,
+        safeFusionPatch.artRoute ? undefined : prev.capabilities,
+        nextTech.defaultSpriteSize
+      )
+      if (!nextCaps.allowedSpriteSizes.includes(nextTech.defaultSpriteSize)) {
+        nextTech.defaultSpriteSize = nextCaps.allowedSpriteSizes[0]
+      }
+      const compiledBible = buildStyleBibleFromFusion(
+        nextFusion,
+        nextTech,
+        prev.bible.excludedContentTags
+      )
+
+      if (!derived) {
+        return {
+          ...prev,
+          fusion: nextFusion,
+          techSpecs: nextTech,
+          capabilities: nextCaps,
+          bible: compiledBible,
+        }
+      }
+
+      // On derived child styles, record ONLY the sparse diff in `overrides` so non-edited fields stay live-inherited!
+      const prevOv = prev.overrides || {}
+      const nextFusionOv: Partial<Omit<StyleFusionSpec, 'artRoute'>> = { ...(prevOv.fusion || {}) }
+      for (const [k, v] of Object.entries(safeFusionPatch)) {
+        if (k !== 'artRoute' && v !== undefined) {
+          ;(nextFusionOv as Record<string, unknown>)[k] = v
+        }
+      }
+      const nextTechOv: StylePackOverrides['techSpecs'] = { ...(prevOv.techSpecs || {}) }
+      for (const [k, v] of Object.entries(safeTechPatch)) {
+        if (k === 'perspective' || k === 'sourceRenderMode' || v === undefined) continue
+        if (k === 'worldMetrics' && v && typeof v === 'object') {
+          nextTechOv.worldMetrics = { ...(nextTechOv.worldMetrics || {}), ...(v as Partial<WorldMetricsSpec>) }
+        } else {
+          ;(nextTechOv as Record<string, unknown>)[k] = v
+        }
+      }
+      const nextBible: StyleBible = forceRecompileAllBible ? compiledBible : { ...prev.bible }
+      const nextBibleOv: Partial<StyleBible> = { ...(prevOv.bible || {}) }
+      if (forceRecompileAllBible) {
+        for (const k of Object.keys(compiledBible) as (keyof StyleBible)[]) {
+          if (k === 'excludedContentTags') continue
+          ;(nextBibleOv as Record<string, unknown>)[k] = compiledBible[k]
+        }
+      } else {
+        const affectedBibleKeys = new Set<keyof StyleBible>()
+        if (
+          'primaryMedium' in safeFusionPatch ||
+          'secondaryAccent' in safeFusionPatch ||
+          'mediumPrimaryWeight' in safeFusionPatch
+        ) {
+          affectedBibleKeys.add('renderingCraft')
+          affectedBibleKeys.add('lineworkRules')
+          affectedBibleKeys.add('materialLanguage')
+          affectedBibleKeys.add('negativeStyleRules')
+        }
+        if (
+          'primaryGenre' in safeFusionPatch ||
+          'secondaryGenre' in safeFusionPatch ||
+          'genrePrimaryWeight' in safeFusionPatch
+        ) {
+          affectedBibleKeys.add('worldMotifs')
+        }
+        if ('lightingAngle' in safeFusionPatch) affectedBibleKeys.add('lightingAndShading')
+        if ('mood' in safeFusionPatch) affectedBibleKeys.add('colorDiscipline')
+        if (
+          'defaultSpriteSize' in safeTechPatch ||
+          'tileUnitPx' in safeTechPatch ||
+          'worldMetrics' in safeTechPatch
+        ) {
+          affectedBibleKeys.add('proportionAndScale')
+        }
+        for (const bk of affectedBibleKeys) {
+          ;(nextBible as unknown as Record<string, unknown>)[bk] = compiledBible[bk]
+          ;(nextBibleOv as unknown as Record<string, unknown>)[bk] = compiledBible[bk]
+        }
+      }
+
+      const nextOverrides: StylePackOverrides = {
+        ...prevOv,
+        ...(Object.keys(nextFusionOv).length > 0 ? { fusion: nextFusionOv } : {}),
+        ...(Object.keys(nextTechOv).length > 0 ? { techSpecs: nextTechOv } : {}),
+        ...(Object.keys(nextBibleOv).length > 0 ? { bible: nextBibleOv } : {}),
+      }
+
       return {
         ...prev,
         fusion: nextFusion,
         techSpecs: nextTech,
-        bible: buildStyleBibleFromFusion(nextFusion, nextTech, prev.bible.excludedContentTags),
+        capabilities: nextCaps,
+        bible: nextBible,
+        overrides: nextOverrides,
       }
     })
+  }
+
+  const patchCapabilities = (
+    capPatch: Partial<Omit<StyleCapabilities, 'outputMode' | 'upscaleMode'>>
+  ) => {
+    onUpdatePackLocal((prev) => {
+      const curCaps = normalizeStyleCapabilities(
+        prev.fusion.artRoute,
+        prev.capabilities,
+        prev.techSpecs.defaultSpriteSize
+      )
+      const nextCaps = normalizeStyleCapabilities(
+        prev.fusion.artRoute,
+        { ...curCaps, ...capPatch },
+        prev.techSpecs.defaultSpriteSize
+      )
+      const nextDefaultSize = nextCaps.allowedSpriteSizes.includes(prev.techSpecs.defaultSpriteSize)
+        ? prev.techSpecs.defaultSpriteSize
+        : nextCaps.allowedSpriteSizes[0]
+      const nextTech: StyleTechSpecs =
+        nextDefaultSize === prev.techSpecs.defaultSpriteSize
+          ? prev.techSpecs
+          : { ...prev.techSpecs, defaultSpriteSize: nextDefaultSize }
+
+      if (!prev.parentStylePackId) {
+        return {
+          ...prev,
+          techSpecs: nextTech,
+          capabilities: nextCaps,
+        }
+      }
+      const prevOv = prev.overrides || {}
+      const nextCapOv = { ...(prevOv.capabilities || {}), ...capPatch }
+      const nextTechOv =
+        nextDefaultSize !== prev.techSpecs.defaultSpriteSize
+          ? { ...(prevOv.techSpecs || {}), defaultSpriteSize: nextDefaultSize }
+          : prevOv.techSpecs
+      return {
+        ...prev,
+        techSpecs: nextTech,
+        capabilities: nextCaps,
+        overrides: {
+          ...prevOv,
+          capabilities: nextCapOv,
+          ...(nextTechOv ? { techSpecs: nextTechOv } : {}),
+        },
+      }
+    })
+  }
+
+  const resetCapabilitiesToRouteDefault = () => {
+    const defaults =
+      pack.fusion.artRoute === 'pixel'
+        ? DEFAULT_PIXEL_STYLE_CAPABILITIES
+        : DEFAULT_HD_STYLE_CAPABILITIES
+    const { outputMode: _om, upscaleMode: _um, ...editableDefaults } = defaults
+    patchCapabilities(editableDefaults)
+  }
+
+  const revertOverrideSection = async (
+    section: 'medium' | 'genre' | 'mood_lighting' | 'techSpecs' | 'bible' | 'capabilities' | 'blacklist'
+  ) => {
+    if (!pack.parentStylePackId) return
+    const prevOv = pack.overrides || {}
+    const nextOv: StylePackOverrides = {
+      fusion: prevOv.fusion ? { ...prevOv.fusion } : undefined,
+      techSpecs: prevOv.techSpecs ? { ...prevOv.techSpecs } : undefined,
+      bible: prevOv.bible ? { ...prevOv.bible } : undefined,
+      capabilities: prevOv.capabilities ? { ...prevOv.capabilities } : undefined,
+    }
+    if (section === 'medium' && nextOv.fusion) {
+      delete nextOv.fusion.primaryMedium
+      delete nextOv.fusion.secondaryAccent
+      delete nextOv.fusion.mediumPrimaryWeight
+      if (nextOv.bible) {
+        delete nextOv.bible.renderingCraft
+        delete nextOv.bible.lineworkRules
+        delete nextOv.bible.materialLanguage
+        delete nextOv.bible.negativeStyleRules
+      }
+    } else if (section === 'genre' && nextOv.fusion) {
+      delete nextOv.fusion.primaryGenre
+      delete nextOv.fusion.secondaryGenre
+      delete nextOv.fusion.genrePrimaryWeight
+      if (nextOv.bible) delete nextOv.bible.worldMotifs
+    } else if (section === 'mood_lighting' && nextOv.fusion) {
+      delete nextOv.fusion.lightingAngle
+      delete nextOv.fusion.mood
+      if (nextOv.bible) {
+        delete nextOv.bible.lightingAndShading
+        delete nextOv.bible.colorDiscipline
+      }
+    } else if (section === 'techSpecs') {
+      delete nextOv.techSpecs
+      if (nextOv.bible) delete nextOv.bible.proportionAndScale
+    } else if (section === 'bible') {
+      if (nextOv.bible?.excludedContentTags) {
+        nextOv.bible = { excludedContentTags: nextOv.bible.excludedContentTags }
+      } else {
+        delete nextOv.bible
+      }
+    } else if (section === 'blacklist' && nextOv.bible) {
+      delete nextOv.bible.excludedContentTags
+    } else if (section === 'capabilities') {
+      delete nextOv.capabilities
+    }
+    if (nextOv.fusion && Object.keys(nextOv.fusion).length === 0) delete nextOv.fusion
+    if (nextOv.techSpecs && Object.keys(nextOv.techSpecs).length === 0) delete nextOv.techSpecs
+    if (nextOv.bible && Object.keys(nextOv.bible).length === 0) delete nextOv.bible
+    if (nextOv.capabilities && Object.keys(nextOv.capabilities).length === 0) delete nextOv.capabilities
+    await onPersistPack({ ...pack, overrides: nextOv })
   }
 
   const patchBibleField = <K extends keyof StyleBible>(key: K, value: StyleBible[K]) => {
@@ -266,6 +530,17 @@ export function StyleLabStage({
         ...prev.bible,
         [key]: value,
       },
+      ...(prev.parentStylePackId
+        ? {
+            overrides: {
+              ...(prev.overrides || {}),
+              bible: {
+                ...(prev.overrides?.bible || {}),
+                [key]: value,
+              },
+            },
+          }
+        : {}),
     }))
   }
 
@@ -274,25 +549,51 @@ export function StyleLabStage({
     if (!tag) return
     onUpdatePackLocal((prev) => {
       if (prev.bible.excludedContentTags.includes(tag)) return prev
+      const nextTags = [...prev.bible.excludedContentTags, tag]
       return {
         ...prev,
         bible: {
           ...prev.bible,
-          excludedContentTags: [...prev.bible.excludedContentTags, tag],
+          excludedContentTags: nextTags,
         },
+        ...(prev.parentStylePackId
+          ? {
+              overrides: {
+                ...(prev.overrides || {}),
+                bible: {
+                  ...(prev.overrides?.bible || {}),
+                  excludedContentTags: nextTags,
+                },
+              },
+            }
+          : {}),
       }
     })
     setNewBlacklistTag('')
   }
 
   const removeBlacklistTag = (tag: string) => {
-    onUpdatePackLocal((prev) => ({
-      ...prev,
-      bible: {
-        ...prev.bible,
-        excludedContentTags: prev.bible.excludedContentTags.filter((t) => t !== tag),
-      },
-    }))
+    onUpdatePackLocal((prev) => {
+      const nextTags = prev.bible.excludedContentTags.filter((t) => t !== tag)
+      return {
+        ...prev,
+        bible: {
+          ...prev.bible,
+          excludedContentTags: nextTags,
+        },
+        ...(prev.parentStylePackId
+          ? {
+              overrides: {
+                ...(prev.overrides || {}),
+                bible: {
+                  ...(prev.overrides?.bible || {}),
+                  excludedContentTags: nextTags,
+                },
+              },
+            }
+          : {}),
+      }
+    })
   }
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -413,19 +714,127 @@ export function StyleLabStage({
           </button>
 
           {pack.id && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onDeletePack(pack.id)}
-              title="删除此风格包（不会删除已生成的角色资产）"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-400 transition-colors duration-150 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-45"
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">删除</span>
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onDerivePack(pack.id)}
+                title="基于当前风格派生一个子风格（保持实时继承，修改子风格不会影响父风格及已绑定项目）"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/12 px-2.5 py-1.5 text-xs font-medium text-violet-200 transition-colors hover:bg-violet-500/22 disabled:opacity-45"
+              >
+                <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>派生子风格</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onClonePack(pack.id)}
+                title="创建完全独立的副本（切断继承，可自由切换高清 2D / 像素路线与镜头视角）"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-cyan-400/50 hover:text-cyan-200 disabled:opacity-45"
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">独立复制</span>
+              </button>
+
+              {isDerived && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onDetachPack(pack.id)}
+                  title="把当前继承后的完整参数拍平保存为独立风格，以后不再随父风格联动"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/22 disabled:opacity-45"
+                >
+                  <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">脱离继承</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={busy || isReferenced}
+                onClick={() => void onDeletePack(pack.id)}
+                title={
+                  isReferenced
+                    ? `此风格包正被 ${referencedGames.length} 个游戏项目 / ${childStylePacks.length} 个子风格引用，不可删除`
+                    : '删除此风格包'
+                }
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-400 transition-colors duration-150 hover:border-rose-500/40 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">删除</span>
+              </button>
+            </>
           )}
         </div>
       </section>
+
+      {/* Inheritance Chain & Layered Chassis-Lock Banners */}
+      {isDerived && (
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/35 bg-violet-950/20 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-violet-100">
+            <GitBranch className="h-3.5 w-3.5 shrink-0 text-violet-300" aria-hidden="true" />
+            <span className="font-semibold">继承链：</span>
+            {(pack.ancestorChain || []).map((anc) => (
+              <span key={anc.id} className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onSelectStylePack(anc.id)}
+                  className="cursor-pointer rounded border border-violet-400/35 bg-violet-500/15 px-2 py-0.5 text-[11px] font-medium text-violet-100 hover:bg-violet-500/25"
+                >
+                  {anc.name}
+                </button>
+                <span className="text-slate-500">→</span>
+              </span>
+            ))}
+            <span className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+              {pack.name}（当前）
+            </span>
+            <span className="ml-1 text-[11px] text-slate-300">
+              {overrideCount > 0
+                ? `已覆写 ${overrideCount} 项差异，其余字段与父风格保持实时同步`
+                : '尚未覆写任何字段（100% 实时继承父风格与标杆图）'}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+            <Lock className="h-3 w-3 text-violet-300" aria-hidden="true" />
+            <span>底盘（高清2D/像素路线 + 视角）继承自父风格，不可单独切换</span>
+          </span>
+        </section>
+      )}
+
+      {isReferenced && (
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-950/18 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-amber-100">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+            <span className="font-semibold">分层底盘保护已启用：</span>
+            {referencedGames.length > 0 && (
+              <span className="text-[11px] text-slate-200">
+                正被 <strong className="text-amber-200">{referencedGames.length}</strong> 个游戏项目使用（
+                {referencedGames.map((g) => g.name).join('、')}）
+              </span>
+            )}
+            {childStylePacks.length > 0 && (
+              <span className="inline-flex flex-wrap items-center gap-1 text-[11px] text-slate-200">
+                <span>被 {childStylePacks.length} 个子风格继承：</span>
+                {childStylePacks.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => onSelectStylePack(ch.id)}
+                    className="cursor-pointer rounded border border-violet-500/35 bg-violet-500/12 px-1.5 py-0.5 text-[10px] text-violet-200 hover:bg-violet-500/22"
+                  >
+                    {ch.name}
+                  </button>
+                ))}
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] text-slate-400">
+            不可切换底盘路线/视角或删除；同路线画风配方与后期能力开关可随时调整并自动同步。
+          </span>
+        </section>
+      )}
 
       {/* STEP 1: Configure, Extract & 3-Layer Orthogonal Fusion */}
       {activeStep === 'configure' && (
@@ -591,10 +1000,39 @@ export function StyleLabStage({
             {/* Layer 1: Rendering Medium */}
             <div className="space-y-2.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-cyan-200">
-                  ① 表现画法（Medium · 全游戏锁死工艺）
-                </span>
-                <div className="inline-flex rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-cyan-200">
+                    ① 表现画法（Medium · 全游戏锁死工艺）
+                  </span>
+                  {isDerived &&
+                    (pack.overrides?.fusion?.primaryMedium !== undefined ||
+                    pack.overrides?.fusion?.secondaryAccent !== undefined ||
+                    pack.overrides?.fusion?.mediumPrimaryWeight !== undefined ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void revertOverrideSection('medium')}
+                        className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                      >
+                        已覆写 · 恢复继承
+                      </button>
+                    ) : (
+                      <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        继承自父风格
+                      </span>
+                    ))}
+                </div>
+                <div
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]"
+                  title={
+                    isChassisLocked
+                      ? '底盘路线已锁定；如需切换高清 2D / 像素路线请点击顶部「独立复制」或「脱离继承」'
+                      : undefined
+                  }
+                >
+                  {isChassisLocked && (
+                    <Lock className="ml-1 h-3 w-3 text-amber-300" aria-hidden="true" />
+                  )}
                   {(
                     [
                       { id: 'hd_2d', label: '高清 2D' },
@@ -604,12 +1042,17 @@ export function StyleLabStage({
                     <button
                       key={rt.id}
                       type="button"
+                      disabled={isChassisLocked && pack.fusion.artRoute !== rt.id}
                       aria-pressed={pack.fusion.artRoute === rt.id}
-                      onClick={() => patchFusionAndCompile({ artRoute: rt.id })}
-                      className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors ${
+                      onClick={() => {
+                        if (!isChassisLocked) patchFusionAndCompile({ artRoute: rt.id })
+                      }}
+                      className={`rounded px-2.5 py-0.5 font-medium transition-colors ${
                         pack.fusion.artRoute === rt.id
                           ? 'bg-cyan-500/20 text-cyan-200'
-                          : 'text-slate-400 hover:text-slate-200'
+                          : isChassisLocked
+                            ? 'cursor-not-allowed text-slate-600'
+                            : 'cursor-pointer text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       {rt.label}
@@ -691,9 +1134,28 @@ export function StyleLabStage({
             {/* Layer 2: Worldbuilding Genre Fusion */}
             <div className="space-y-2.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-amber-200">
-                  ② 世界观题材（Genre · 支持双题材跨界融合）
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-amber-200">
+                    ② 世界观题材（Genre · 支持双题材跨界融合）
+                  </span>
+                  {isDerived &&
+                    (pack.overrides?.fusion?.primaryGenre !== undefined ||
+                    pack.overrides?.fusion?.secondaryGenre !== undefined ||
+                    pack.overrides?.fusion?.genrePrimaryWeight !== undefined ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void revertOverrideSection('genre')}
+                        className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                      >
+                        已覆写 · 恢复继承
+                      </button>
+                    ) : (
+                      <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        继承自父风格
+                      </span>
+                    ))}
+                </div>
                 {pack.fusion.secondaryGenre !== 'none' && (
                   <span className="font-mono text-[11px] text-amber-300 tabular-nums">
                     主 {pack.fusion.genrePrimaryWeight}% / 混搭{' '}
@@ -770,9 +1232,43 @@ export function StyleLabStage({
 
             {/* Layer 3: Mood & Lighting + Shared Tech Specs */}
             <div className="space-y-3 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3">
-              <span className="block text-xs font-semibold text-emerald-200">
-                ③ 光影基调与全游戏比例尺（Mood & Scale）
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-emerald-200">
+                  ③ 光影基调与全游戏比例尺（Mood & Scale）
+                </span>
+                {isDerived && (
+                  <div className="flex items-center gap-1.5">
+                    {(pack.overrides?.fusion?.lightingAngle !== undefined ||
+                      pack.overrides?.fusion?.mood !== undefined) && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void revertOverrideSection('mood_lighting')}
+                        className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                      >
+                        光影已覆写 · 恢复继承
+                      </button>
+                    )}
+                    {pack.overrides?.techSpecs && Object.keys(pack.overrides.techSpecs).length > 0 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void revertOverrideSection('techSpecs')}
+                        className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                      >
+                        标尺已覆写 · 恢复继承
+                      </button>
+                    )}
+                    {pack.overrides?.fusion?.lightingAngle === undefined &&
+                      pack.overrides?.fusion?.mood === undefined &&
+                      !pack.overrides?.techSpecs && (
+                        <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-400">
+                          继承自父风格
+                        </span>
+                      )}
+                  </div>
+                )}
+              </div>
 
               <div className="space-y-1.5">
                 <span className="text-[11px] text-slate-400">全游戏统一主光方向</span>
@@ -820,16 +1316,25 @@ export function StyleLabStage({
 
               <div className="grid grid-cols-1 gap-2 border-t border-slate-800/70 pt-2.5 sm:grid-cols-3">
                 <div className="space-y-1">
-                  <label htmlFor="style-persp" className="text-[11px] text-slate-400">
-                    全游戏标准视角
+                  <label htmlFor="style-persp" className="flex items-center gap-1 text-[11px] text-slate-400">
+                    <span>全游戏标准视角</span>
+                    {isChassisLocked && <Lock className="h-2.5 w-2.5 text-amber-300" aria-hidden="true" />}
                   </label>
                   <select
                     id="style-persp"
+                    disabled={isChassisLocked}
+                    title={
+                      isChassisLocked
+                        ? '视角属于底盘结构，已锁定；如需切换视角请使用「独立复制」新建风格'
+                        : undefined
+                    }
                     value={pack.techSpecs.perspective}
                     onChange={(e) =>
                       patchFusionAndCompile({}, { perspective: e.target.value as PerspectiveMode })
                     }
-                    className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-cyan-400"
+                    className={`w-full rounded-md border border-slate-800 bg-[#111622] px-2 py-1 text-xs outline-none focus-visible:border-cyan-400 ${
+                      isChassisLocked ? 'cursor-not-allowed text-slate-500' : 'cursor-pointer text-slate-200'
+                    }`}
                   >
                     {PERSPECTIVE_OPTIONS.map((p) => (
                       <option key={p} value={p}>
@@ -1012,15 +1517,29 @@ export function StyleLabStage({
                       保留的「视觉语法」（全游戏统一 · 只管怎么画）
                     </h2>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => patchFusionAndCompile({})}
-                    title="按左侧三层参数重新编译右侧标准画风文案（保留防抄黑名单）"
-                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-[11px] text-slate-300 transition-colors hover:border-cyan-400/50 hover:text-cyan-200"
-                  >
-                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                    <span>按左侧重生成文案 ($0)</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {isDerived &&
+                      pack.overrides?.bible &&
+                      Object.keys(pack.overrides.bible).some((k) => k !== 'excludedContentTags') && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void revertOverrideSection('bible')}
+                          className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                        >
+                          已覆写 · 恢复继承
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => patchFusionAndCompile({}, {}, true)}
+                      title="按左侧三层参数重新编译右侧标准画风文案（保留防抄黑名单）"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-[11px] text-slate-300 transition-colors hover:border-cyan-400/50 hover:text-cyan-200"
+                    >
+                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                      <span>按左侧重生成文案 ($0)</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-2.5">
@@ -1182,6 +1701,242 @@ export function StyleLabStage({
                     <span>加入黑名单</span>
                   </button>
                 </form>
+              </div>
+
+              {/* Layer 4: Downstream Post-Processing & Output Capabilities Matrix */}
+              <div className="space-y-3 rounded-lg border border-indigo-500/30 bg-indigo-950/12 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <SlidersHorizontal className="h-4 w-4 text-indigo-300" aria-hidden="true" />
+                    <h2 className="text-xs font-semibold text-indigo-200">
+                      ④ 开放的后期处理与输出能力（硬控下游所有工坊）
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {isDerived &&
+                      (pack.overrides?.capabilities &&
+                      Object.keys(pack.overrides.capabilities).length > 0 ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void revertOverrideSection('capabilities')}
+                          className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+                        >
+                          已覆写 · 恢复继承
+                        </button>
+                      ) : (
+                        <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-400">
+                          继承自父风格
+                        </span>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={resetCapabilitiesToRouteDefault}
+                      className="cursor-pointer rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-[10px] text-slate-300 hover:border-indigo-400/50 hover:text-indigo-200"
+                    >
+                      恢复路线默认
+                    </button>
+                  </div>
+                </div>
+
+                {/* Route-bound fixed modes */}
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-medium text-cyan-200">
+                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>
+                      角色后期输出：
+                      {resolvedCapabilities.outputMode === 'pixel' ? '硬边像素网格' : '高清柔边真彩 2D'}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-medium text-cyan-200">
+                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>
+                      整包放大能力：
+                      {resolvedCapabilities.upscaleMode === 'pixel_nearest'
+                        ? '本地无损 2× / 4× 像素放大 ($0)'
+                        : 'AI 2K / 4K / 8K 无损超分'}
+                    </span>
+                  </span>
+                </div>
+
+                {/* Allowed Sprite Sizes */}
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-slate-300">
+                    允许的角色输出尺寸（下游工坊只能从中选择）
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {routeAllowedSizes.map((sz) => {
+                      const active = resolvedCapabilities.allowedSpriteSizes.includes(sz)
+                      const isOnlyOne = active && resolvedCapabilities.allowedSpriteSizes.length === 1
+                      return (
+                        <button
+                          key={sz}
+                          type="button"
+                          aria-pressed={active}
+                          disabled={isOnlyOne}
+                          onClick={() => {
+                            const nextSizes = active
+                              ? resolvedCapabilities.allowedSpriteSizes.filter((x) => x !== sz)
+                              : [...resolvedCapabilities.allowedSpriteSizes, sz].sort((a, b) => a - b)
+                            if (nextSizes.length > 0) {
+                              patchCapabilities({ allowedSpriteSizes: nextSizes })
+                            }
+                          }}
+                          className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                            active
+                              ? 'border-indigo-400/65 bg-indigo-500/20 text-indigo-100'
+                              : 'border-slate-800 bg-[#0D111A] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                          } ${isOnlyOne ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                        >
+                          {sz}×{sz}px
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* Character Post-Processing Toggles */}
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={resolvedCapabilities.allowChromaKey}
+                      onChange={(e) => patchCapabilities({ allowChromaKey: e.target.checked })}
+                      className="cursor-pointer accent-indigo-400"
+                    />
+                    <span>纯色抠图与溢色清洗</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={resolvedCapabilities.allowAnchorLuminanceMatch}
+                      onChange={(e) =>
+                        patchCapabilities({ allowAnchorLuminanceMatch: e.target.checked })
+                      }
+                      className="cursor-pointer accent-indigo-400"
+                    />
+                    <span>8 向各自明暗对齐</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={resolvedCapabilities.allowFeetAlign}
+                      onChange={(e) => patchCapabilities({ allowFeetAlign: e.target.checked })}
+                      className="cursor-pointer accent-indigo-400"
+                    />
+                    <span>脚底基线与水平居中对齐</span>
+                  </label>
+
+                  {pack.fusion.artRoute === 'pixel' && (
+                    <>
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resolvedCapabilities.allowPixelSampleMethod}
+                          onChange={(e) =>
+                            patchCapabilities({ allowPixelSampleMethod: e.target.checked })
+                          }
+                          className="cursor-pointer accent-indigo-400"
+                        />
+                        <span>像素采样算法切换</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resolvedCapabilities.allowGlobalPaletteLock}
+                          onChange={(e) =>
+                            patchCapabilities({ allowGlobalPaletteLock: e.target.checked })
+                          }
+                          className="cursor-pointer accent-indigo-400"
+                        />
+                        <span>全局锁色板量化</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resolvedCapabilities.allowAutoOutline}
+                          onChange={(e) =>
+                            patchCapabilities({ allowAutoOutline: e.target.checked })
+                          }
+                          className="cursor-pointer accent-indigo-400"
+                        />
+                        <span>1px 像素外描边</span>
+                      </label>
+                    </>
+                  )}
+                </div>
+
+                {pack.fusion.artRoute === 'pixel' && resolvedCapabilities.allowGlobalPaletteLock && (
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-[#0D111A] px-2.5 py-1.5 text-[11px]">
+                    <label htmlFor="cap-max-colors" className="text-slate-300">
+                      色板色数上限
+                    </label>
+                    <select
+                      id="cap-max-colors"
+                      value={resolvedCapabilities.maxPaletteColorsCap}
+                      onChange={(e) =>
+                        patchCapabilities({ maxPaletteColorsCap: Number(e.target.value) })
+                      }
+                      className="cursor-pointer rounded border border-slate-700 bg-[#111622] px-2 py-0.5 font-mono text-[11px] text-indigo-200"
+                    >
+                      {[8, 12, 16, 24, 32, 48, 64].map((n) => (
+                        <option key={n} value={n}>
+                          最多 {n} 色
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {/* Cross-Workshop Capabilities */}
+                <div className="space-y-1.5 border-t border-slate-800/70 pt-2">
+                  <span className="text-[11px] font-medium text-slate-400">
+                    跨工坊高阶能力开关（UI / 场景 / 整包）
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                    <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800/80 bg-[#0D111A] px-2 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={resolvedCapabilities.allowUiSvgLayering}
+                        onChange={(e) =>
+                          patchCapabilities({ allowUiSvgLayering: e.target.checked })
+                        }
+                        className="cursor-pointer accent-indigo-400"
+                      />
+                      <span>UI 矢量 SVG 分层</span>
+                    </label>
+
+                    <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800/80 bg-[#0D111A] px-2 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={resolvedCapabilities.allowSceneRelight}
+                        onChange={(e) =>
+                          patchCapabilities({ allowSceneRelight: e.target.checked })
+                        }
+                        className="cursor-pointer accent-indigo-400"
+                      />
+                      <span>场景 2.5D 实时打光</span>
+                    </label>
+
+                    <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800/80 bg-[#0D111A] px-2 py-1.5 text-[11px] text-slate-200 hover:border-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={resolvedCapabilities.allowGlobalLut}
+                        onChange={(e) => patchCapabilities({ allowGlobalLut: e.target.checked })}
+                        className="cursor-pointer accent-indigo-400"
+                      />
+                      <span>整包全局 LUT 调色</span>
+                    </label>
+                  </div>
+                </div>
+
+                <p className="text-[10px] leading-relaxed text-slate-400">
+                  保存后自动同步到所有使用该风格（及其未覆写子风格）的游戏项目；原图无损保留，仅实时收缩或开放下游工坊控件。
+                </p>
               </div>
             </div>
 
@@ -1433,6 +2188,9 @@ export function StyleLabStage({
                   .filter((entry) => Boolean(pack.benchmarks[entry.slot]?.imageUrl))
                   .map((entry) => {
                     const sample = pack.benchmarks[entry.slot]!
+                    const isInheritedSlot = Boolean(
+                      pack.inheritedBenchmarkSlots?.includes(entry.slot)
+                    )
                     return (
                       <div
                         key={entry.slot}
@@ -1442,11 +2200,18 @@ export function StyleLabStage({
                           <span className="text-xs font-semibold text-slate-100">
                             {sample.labelZh}
                           </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${entry.badgeCls}`}
-                          >
-                            {entry.badge}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            {isInheritedSlot && (
+                              <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-medium text-violet-200">
+                                继承父风格
+                              </span>
+                            )}
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${entry.badgeCls}`}
+                            >
+                              {entry.badge}
+                            </span>
+                          </div>
                         </div>
                         <div className="flex aspect-square items-center justify-center p-3 pixel-checker">
                           <img
@@ -1592,11 +2357,11 @@ export function StyleLabStage({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => onCreateCharacterWithPack(pack)}
+                onClick={() => onCreateGameWithPack(pack)}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300 disabled:opacity-50"
               >
-                <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>用此风格新建角色 →</span>
+                <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>用此风格新建游戏项目 →</span>
               </button>
             </div>
           </section>

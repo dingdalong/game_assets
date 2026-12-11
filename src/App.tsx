@@ -1,14 +1,17 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, X } from 'lucide-react'
+import { AlertCircle, FolderPlus, Palette, Sparkles, X } from 'lucide-react'
 import {
   ACTION_LABELS_ZH,
   buildStyleBibleFromFusion,
   CANONICAL_5,
+  clampProcessConfigToCapabilities,
   computeBakedProcessHash,
   computeCanonicalBodyPx,
   CORE_STUDIO_ACTION_FPS,
   CORE_STUDIO_ACTIONS,
   createEmptyCalibrationMap,
+  DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_PIXEL_STYLE_CAPABILITIES,
   DEFAULT_STUDIO_ACTIONS,
   DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
@@ -18,6 +21,7 @@ import {
   MIRROR_SOURCE,
   normalizeHexColor,
   normalizePinnedActions,
+  normalizeStyleCapabilities,
   pickHydratedProjectView,
   resolveActionCanvasScale,
   resolveImmediateProcessConfig,
@@ -34,6 +38,8 @@ import {
   type CostMetrics,
   type Direction8,
   type FrameOffset,
+  type GameProject,
+  type GameProjectSummary,
   type GeminiImageSize,
   type MasterEntryAuditReport,
   type ModelSettings,
@@ -59,6 +65,7 @@ import {
   type StyleArtRoute,
   type StyleBenchmarkMode,
   type StyleBenchmarkSlot,
+  type StyleCapabilities,
   type StylePack,
   type StylePackSummary,
   type SyncExportConfig,
@@ -69,19 +76,24 @@ import {
 import {
   apiAuditMasterEntry,
   apiCalibrateSprites,
+  apiCloneStylePack,
   apiComposeModularCharacter,
   apiCreateActionBatchSnapshot,
+  apiCreateGame,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
   apiCreateStylePack,
   apiCreateTurnaroundBatchSnapshot,
+  apiDeleteCharacterVariant,
+  apiDeleteGame,
   apiDeleteModularBody,
   apiDeleteModularComposite,
   apiDeleteModularPart,
-  apiDeleteCharacterVariant,
   apiDeleteProject,
   apiDeleteProjectHistory,
   apiDeleteStylePack,
+  apiDeriveStylePack,
+  apiDetachStylePack,
   apiDuplicateProject,
   apiEditMaster,
   apiEditSingleAnchor,
@@ -96,6 +108,7 @@ import {
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
+  apiListGames,
   apiListModularBodies,
   apiListModularComposites,
   apiListModularParts,
@@ -103,6 +116,7 @@ import {
   apiListScenes,
   apiListStylePacks,
   apiListUiAssets,
+  apiLoadGame,
   apiLoadProject,
   apiLoadScene,
   apiLoadStylePack,
@@ -119,17 +133,20 @@ import {
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
   apiToggleProjectHistoryStar,
+  apiUpdateGame,
   apiUpdateModularBody,
   apiUpdateModularComposite,
   apiUpdateModularPart,
   apiUpdateProjectMeta,
   apiUpdateStylePack,
+  buildProjectAssetUrl,
   fetchMotionLibrary,
   fetchSavedProjects,
   fetchStudioStatus,
   fetchStudioWorkspaceConfig,
   saveStudioSettings,
   saveStudioWorkspaceConfig,
+  setActiveApiGameId,
 } from '@/lib/api'
 import { buildSyncExportFiles, type ExportActionPayload } from '@/lib/exporters'
 import { DEMO_PRESETS, generateDemoPack, type DemoPreset } from '@/lib/demoSprites'
@@ -207,6 +224,7 @@ const BundleHubStage = lazy(() =>
   import('@/components/BundleHubStage').then((m) => ({ default: m.BundleHubStage }))
 )
 import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
+import { GameProjectModal } from '@/components/GameProjectModal'
 import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
 import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
@@ -282,9 +300,55 @@ function createDraftStylePack(name = '新建游戏风格包'): StylePack {
     fusion: { ...DEFAULT_STYLE_FUSION },
     techSpecs: { ...DEFAULT_STYLE_TECH_SPECS },
     bible: buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
+    capabilities: { ...DEFAULT_HD_STYLE_CAPABILITIES },
     benchmarks: {},
     lastAudit: null,
   }
+}
+
+function buildDefaultsForStylePack(pack: StylePack | null): {
+  config: CharacterConfig
+  processConfig: PixelProcessConfig
+} {
+  if (!pack) {
+    return {
+      config: { ...DEFAULT_CONFIG, prompt: '', referenceImageDataUrl: null },
+      processConfig: { ...DEFAULT_PROCESS_CONFIG },
+    }
+  }
+  const caps = normalizeStyleCapabilities(
+    pack.fusion.artRoute,
+    pack.capabilities,
+    pack.techSpecs.defaultSpriteSize
+  )
+  const isHd2d = pack.fusion.artRoute === 'hd_2d'
+  const cfg: CharacterConfig = {
+    ...DEFAULT_CONFIG,
+    prompt: '',
+    stylePackId: pack.id,
+    style: stylePackToLegacyCharacterStyle(pack),
+    perspective: pack.techSpecs.perspective,
+    sourceRenderMode: pack.techSpecs.sourceRenderMode,
+    spriteSize: pack.techSpecs.defaultSpriteSize,
+    directionMode: 'full_8',
+    videoResolution: isHd2d ? '720p' : DEFAULT_CONFIG.videoResolution,
+    palettePreference: '',
+    referenceImageDataUrl: null,
+  }
+  const proc = clampProcessConfigToCapabilities(
+    {
+      ...DEFAULT_PROCESS_CONFIG,
+      outputMode: caps.outputMode,
+      targetSize: pack.techSpecs.defaultSpriteSize,
+      quantizeToGrid: !isHd2d,
+      lockGlobalPalette: !isHd2d && caps.allowGlobalPaletteLock,
+      addOutline: false,
+      footMarginPx: isHd2d ? 4 : 2,
+    },
+    caps,
+    pack.techSpecs.defaultSpriteSize
+  )
+  return { config: cfg, processConfig: proc }
 }
 
 export default function App() {
@@ -296,6 +360,7 @@ export default function App() {
     }
   })
   const [activeModule, setActiveModule] = useState<StudioModule>('character')
+  const [lastProjectModule, setLastProjectModule] = useState<StudioModule>('character')
   const [activeStep, setActiveStep] = useState<StudioStep>('concept')
   const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>('configure')
   const [activeModularStep, setActiveModularStep] = useState<ModularStep>('bodies')
@@ -303,10 +368,15 @@ export default function App() {
   const [activePropStep, setActivePropStep] = useState<PropStep>('create')
   const [activeUiStep, setActiveUiStep] = useState<UiStep>('create')
   const [activeBundleStep, setActiveBundleStep] = useState<BundleStep>('audit')
+  const [games, setGames] = useState<GameProjectSummary[]>([])
+  const [activeGame, setActiveGame] = useState<GameProject | null>(null)
+  const [activeGameStylePack, setActiveGameStylePack] = useState<StylePack | null>(null)
+  const [gameModalOpen, setGameModalOpen] = useState(false)
+  const [gameModalTab, setGameModalTab] = useState<'create' | 'manage'>('create')
+  const [gameModalPreselectStyleId, setGameModalPreselectStyleId] = useState<string | null>(null)
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
-  const [globalStylePackId, setGlobalStylePackId] = useState<string>('')
   const [modularBodies, setModularBodies] = useState<ModularBaseBody[]>([])
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
   const [modularComposites, setModularComposites] = useState<ModularCompositeRecord[]>([])
@@ -514,6 +584,8 @@ export default function App() {
     }))
   }, [])
 
+  const activeGameStylePackId = activeGameStylePack?.id || activeGame?.stylePackId || null
+
   const {
     scenes,
     setScenes,
@@ -563,7 +635,7 @@ export default function App() {
   } = useScenePropUiWorkshops({
     config,
     models,
-    activeStylePackId: activeStylePack.id || globalStylePackId || null,
+    activeStylePackId: activeGameStylePackId,
     modularParts,
     syncExportConfig,
     setActiveModule,
@@ -592,14 +664,13 @@ export default function App() {
     refreshBundleInventory,
     bundleAudit,
     upscalingKey,
-    hydrateFromWorkspaceConfig,
     handleRunBundleAudit,
     handleUpscaleAsset,
     handleManageAsset,
     handleSyncExportFullBundle,
   } = useBundleStudio({
     activeModule,
-    globalStylePackId,
+    activeGame,
     models,
     modularBodies,
     modularParts,
@@ -612,16 +683,20 @@ export default function App() {
     onAfterAssetMutationRefresh: (kind, id) => afterAssetMutationRefreshRef.current(kind, id),
   })
 
-  const handleGlobalStylePackChange = useCallback(
-    (nextStylePackId: string) => {
-      setGlobalStylePackId(nextStylePackId)
-      if (nextStylePackId && nextStylePackId !== activeStylePack.id) {
-        void apiLoadStylePack(nextStylePackId)
-          .then((loaded) => setActiveStylePack(loaded))
-          .catch(() => {})
-      }
+  const handleModuleChange = useCallback((nextMod: StudioModule) => {
+    setActiveModule(nextMod)
+    if (nextMod !== 'style') {
+      setLastProjectModule(nextMod)
+    }
+  }, [])
+
+  const openGameModal = useCallback(
+    (tab: 'create' | 'manage' = 'create', preselectStyleId?: string | null) => {
+      setGameModalTab(tab)
+      setGameModalPreselectStyleId(preselectStyleId ?? null)
+      setGameModalOpen(true)
     },
-    [activeStylePack.id]
+    []
   )
 
   const dismissToast = (id: string) => {
@@ -704,13 +779,12 @@ export default function App() {
       ][]
       if (entries.length === 0) return
 
-      const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
-      const ver = encodeURIComponent(manifest.updatedAt)
+      const assetUrl = (rel: string) => buildProjectAssetUrl(manifest.id, rel, manifest.updatedAt)
       const bodyPx =
         options?.canonicalBodyPxHint ??
         computeManifestCanonicalBodyPx(
           manifest,
-          boundStylePack?.id === manifest.config.stylePackId ? boundStylePack : null
+          activeGameStylePack || (boundStylePack?.id === manifest.config.stylePackId ? boundStylePack : null)
         )
       const actMeta = motionCatalog.find((m) => m.id === act)
       const actScale = resolveActionCanvasScale(
@@ -739,7 +813,7 @@ export default function App() {
         })
         if (!forceRaw && ref.bakedFile && ref.bakedProcessHash === expectedHash) {
           tasks.push(
-            loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+            loadAndSliceUrlToBuffers(assetUrl(ref.bakedFile), ref.cols, ref.rows)
               .then((tiles) => {
                 const sliced = tiles.slice(0, ref.frameCount)
                 if (sliced.length > 0) {
@@ -749,7 +823,7 @@ export default function App() {
               })
               .catch(async () => {
                 const rawTiles = await loadAndSliceUrlToBuffers(
-                  `${assetBase}/${ref.file}?v=${ver}`,
+                  assetUrl(ref.file),
                   ref.cols,
                   ref.rows
                 ).catch(() => [])
@@ -758,7 +832,7 @@ export default function App() {
           )
         } else {
           tasks.push(
-            loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+            loadAndSliceUrlToBuffers(assetUrl(ref.file), ref.cols, ref.rows)
               .then((tiles) => {
                 dirFrames[dir] = tiles.slice(0, ref.frameCount)
               })
@@ -777,7 +851,7 @@ export default function App() {
           for (const [idxStr, rel] of Object.entries(frameMap || {})) {
             const fIdx = Number(idxStr)
             tasks.push(
-              loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+              loadUrlToPixelBuffer(assetUrl(rel))
                 .then((buf) => {
                   dirOverrides[dir]![fIdx] = buf
                 })
@@ -844,8 +918,7 @@ export default function App() {
     actionHydratePromisesRef.current.clear()
     hydratingRef.current = true
     try {
-      const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
-      const ver = encodeURIComponent(manifest.updatedAt)
+      const assetUrl = (rel: string) => buildProjectAssetUrl(manifest.id, rel, manifest.updatedAt)
       const hydratedView = pickHydratedProjectView(manifest)
       const preferredAct = opts?.preferredAction
       const primaryAction =
@@ -858,11 +931,13 @@ export default function App() {
       // Load bound StylePack + Master + Turnaround + Anchors + ONLY Primary Action in ONE parallel pass!
       // Secondary actions (e.g. idle / heavy 512px attack) trickle-load in the background after first paint
       // so cold refresh paints in <1s instead of freezing the browser for 7+ seconds!
-      const boundPackPromise: Promise<StylePack | null> = manifest.config.stylePackId
-        ? activeStylePack.id === manifest.config.stylePackId
-          ? Promise.resolve(activeStylePack)
-          : apiLoadStylePack(manifest.config.stylePackId).catch(() => null)
-        : Promise.resolve(null)
+      const boundPackPromise: Promise<StylePack | null> = activeGameStylePack
+        ? Promise.resolve(activeGameStylePack)
+        : manifest.config.stylePackId
+          ? activeStylePack.id === manifest.config.stylePackId
+            ? Promise.resolve(activeStylePack)
+            : apiLoadStylePack(manifest.config.stylePackId).catch(() => null)
+          : Promise.resolve(null)
 
       const loadedBoundPack = await boundPackPromise
       if (hydrateSeqRef.current !== seq) return
@@ -949,7 +1024,7 @@ export default function App() {
           }
           if (ref.videoFile) {
             loadedVideos[act][dir] = {
-              videoUrl: `${assetBase}/${ref.videoFile}?v=${ver}`,
+              videoUrl: assetUrl(ref.videoFile),
               startNorm: ref.startNorm,
               periodNorm: ref.periodNorm,
             }
@@ -973,7 +1048,7 @@ export default function App() {
         ) {
           bakedWrittenHashRef.current.set('master', expectedMasterHash)
           phase1Tasks.push(
-            loadUrlToPixelBuffer(`${assetBase}/${manifest.assets.bakedMaster.file}?v=${ver}`)
+            loadUrlToPixelBuffer(assetUrl(manifest.assets.bakedMaster.file))
               .then((buf) => {
                 loadedBakedMaster = { hash: expectedMasterHash, buf }
               })
@@ -982,7 +1057,7 @@ export default function App() {
         }
         phase1Tasks.push(
           (async () => {
-            const url = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
+            const url = await fetchUrlAsDataUrl(assetUrl('master.png'))
             const buf = await dataUrlToPixelBuffer(url)
             masterUrl = url
             masterBuf = buf
@@ -994,7 +1069,7 @@ export default function App() {
 
       if (manifest.assets.hasTurnaround) {
         phase1Tasks.push(
-          fetchUrlAsDataUrl(`${assetBase}/turnaround.png?v=${ver}`)
+          fetchUrlAsDataUrl(assetUrl('turnaround.png'))
             .then((url) => {
               turnaroundUrl = url
             })
@@ -1017,7 +1092,7 @@ export default function App() {
         if (bakedAnchorRef?.file && bakedAnchorRef.processHash === expectedAnchorHash) {
           bakedWrittenHashRef.current.set(`anchor:${dir}`, expectedAnchorHash)
           phase1Tasks.push(
-            loadUrlToPixelBuffer(`${assetBase}/${bakedAnchorRef.file}?v=${ver}`)
+            loadUrlToPixelBuffer(assetUrl(bakedAnchorRef.file))
               .then((buf) => {
                 loadedBakedAnchors[dir] = { hash: expectedAnchorHash, buf }
               })
@@ -1029,7 +1104,7 @@ export default function App() {
         phase1Tasks.push(
           (async () => {
             try {
-              const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
+              const url = await fetchUrlAsDataUrl(assetUrl(rel))
               loadedAnchorUrls[dir] = url
               loadedAnchors[dir] = await dataUrlToPixelBuffer(url)
             } catch {
@@ -1070,7 +1145,7 @@ export default function App() {
           })
           if (ref.bakedFile && ref.bakedProcessHash === expectedHash) {
             phase1Tasks.push(
-              loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+              loadAndSliceUrlToBuffers(assetUrl(ref.bakedFile), ref.cols, ref.rows)
                 .then((tiles) => {
                   const sliced = tiles.slice(0, ref.frameCount)
                   if (sliced.length > 0) {
@@ -1079,7 +1154,7 @@ export default function App() {
                 })
                 .catch(async () => {
                   const rawTiles = await loadAndSliceUrlToBuffers(
-                    `${assetBase}/${ref.file}?v=${ver}`,
+                    assetUrl(ref.file),
                     ref.cols,
                     ref.rows
                   ).catch(() => [])
@@ -1091,7 +1166,7 @@ export default function App() {
           } else {
             primaryUsedRaw = true
             phase1Tasks.push(
-              loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+              loadAndSliceUrlToBuffers(assetUrl(ref.file), ref.cols, ref.rows)
                 .then((tiles) => {
                   loadedFrames[primaryAction][dir] = tiles.slice(0, ref.frameCount)
                 })
@@ -1116,7 +1191,7 @@ export default function App() {
           for (const [idxStr, rel] of Object.entries(frameMap || {})) {
             const fIdx = Number(idxStr)
             phase1Tasks.push(
-              loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+              loadUrlToPixelBuffer(assetUrl(rel))
                 .then((buf) => {
                   loadedOverrides[primaryAction][dir]![fIdx] = buf
                 })
@@ -1154,12 +1229,27 @@ export default function App() {
       setBakedAnchorsCache(loadedBakedAnchors)
       bakedActionsCacheRef.current = loadedBakedActions
       setBakedActionsCache(loadedBakedActions)
-      setBoundStylePack(loadedBoundPack)
+      const effectivePackForClamp = activeGameStylePack || loadedBoundPack
+      const effectiveCapsForClamp = effectivePackForClamp
+        ? normalizeStyleCapabilities(
+            effectivePackForClamp.fusion.artRoute,
+            effectivePackForClamp.capabilities,
+            effectivePackForClamp.techSpecs.defaultSpriteSize
+          )
+        : null
+      const clampedManifestProcess = effectiveCapsForClamp
+        ? clampProcessConfigToCapabilities(
+            manifest.processConfig,
+            effectiveCapsForClamp,
+            effectivePackForClamp?.techSpecs.defaultSpriteSize
+          )
+        : manifest.processConfig
+      setBoundStylePack(effectivePackForClamp)
       setConfig(manifest.config)
       setBible(normalizedBible)
       setChromaHex(manifest.chromaHex)
       setMasterInteractionId(manifest.masterInteractionId)
-      setProcessConfig(manifest.processConfig)
+      setProcessConfig(clampedManifestProcess)
       setPinnedActions(hydratedView.pinnedActions)
       setActiveAction(primaryAction)
       if (opts?.autoSelectStep) {
@@ -1218,10 +1308,181 @@ export default function App() {
     }
   }
 
-  // Load initial backend status, 3D motion catalog, workspace config, saved projects & restore last character
-  // Guarded with `cancelled` so React <StrictMode> dev double-mount NEVER triggers duplicate 40MB hydrations!
-  // Retries transient startup/hot-restart errors (~2.5s) before ever falling back to Demo mode so a 1s dev
-  // API restart never kicks the user out of their saved character!
+  const resetCharacterWorkspaceForStylePack = (pack: StylePack | null) => {
+    hydrateSeqRef.current++
+    activeManifestRef.current = null
+    actionHydratePromisesRef.current.clear()
+    bakedWrittenHashRef.current.clear()
+    activeProjectIdRef.current = null
+    setActiveProjectId(null)
+    setActiveProjectName(pack ? `${pack.name} · 新角色` : '未命名角色')
+    setActiveHistory([])
+    setActiveVersions({})
+    setActiveVariants([])
+    setLastSavedAt(null)
+    setSaveState('saved')
+    setLastSyncResult(null)
+    setActivePresetId('')
+    setPersistedActionDirMap({})
+    setPersistedOverrideKeysMap({})
+    setAnchorChromaMap({})
+    setActionChromaMap({ walk: {}, idle: {}, attack: {} })
+    setBakedMasterCache(null)
+    setBakedAnchorsCache({})
+    bakedActionsCacheRef.current = { walk: {}, idle: {}, attack: {} }
+    setBakedActionsCache({ walk: {}, idle: {}, attack: {} })
+    setBible(null)
+    setChromaHex('#00FF00')
+    setMasterInteractionId(undefined)
+    setRawMasterDataUrl(null)
+    setRawMasterBuf(null)
+    setRawTurnaroundSheetUrl(null)
+    setRawAnchors({})
+    setRawAnchorsDataUrl({})
+    rawActionFramesRef.current = { walk: {}, idle: {}, attack: {} }
+    setRawActionFrames({ walk: {}, idle: {}, attack: {} })
+    setActionCachedVideos({ walk: {}, idle: {}, attack: {} })
+    setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
+    setActionOffsets({ walk: {}, idle: {}, attack: {} })
+    setCalibrations(createEmptyCalibrationMap())
+    setQaReport(null)
+    setMasterEntryAudit(null)
+    const defaults = buildDefaultsForStylePack(pack)
+    setConfig(defaults.config)
+    setProcessConfig(defaults.processConfig)
+    setBoundStylePack(pack)
+    setActiveStep('concept')
+  }
+
+  const refreshGames = async (): Promise<GameProjectSummary[]> => {
+    try {
+      const list = await apiListGames()
+      setGames(list)
+      return list
+    } catch {
+      return []
+    }
+  }
+
+  const loadGameWorkspace = async (gameId: string, opts?: { switchToProjectModule?: boolean }) => {
+    setActiveApiGameId(gameId)
+    const loadedGame = await apiLoadGame(gameId)
+    const loadedStyle = await apiLoadStylePack(loadedGame.stylePackId).catch(() => null)
+    setActiveGame(loadedGame)
+    setActiveGameStylePack(loadedStyle)
+    setBoundStylePack(loadedStyle)
+    setDemoMode(false)
+
+    const [projects, bodies, parts, composites, sceneList, propsList, uiList] = await Promise.all([
+      refreshSavedProjects(),
+      apiListModularBodies().catch(() => [] as ModularBaseBody[]),
+      apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
+      apiListModularComposites().catch(() => [] as ModularCompositeRecord[]),
+      apiListScenes().catch(() => [] as SceneProjectSummary[]),
+      apiListProps().catch(() => [] as PropIconAsset[]),
+      apiListUiAssets().catch(() => [] as UiAsset[]),
+    ])
+
+    setModularBodies(bodies)
+    setModularParts(parts)
+    setModularComposites(composites)
+    setScenes(sceneList)
+    setPropAssets(propsList)
+    setUiAssets(uiList)
+
+    if (sceneList.length > 0) {
+      const targetSceneId =
+        loadedGame.lastOpenedSceneId && sceneList.some((sc) => sc.id === loadedGame.lastOpenedSceneId)
+          ? loadedGame.lastOpenedSceneId
+          : sceneList[0].id
+      void apiLoadScene(targetSceneId)
+        .then((sc) => setActiveScene(sc))
+        .catch(() => {})
+    } else {
+      const draftScene = createDraftScene('新建场景包', loadedStyle?.id || loadedGame.stylePackId)
+      if (loadedStyle) draftScene.perspective = loadedStyle.techSpecs.perspective
+      setActiveScene(draftScene)
+    }
+
+    if (projects.length > 0) {
+      const targetProjId =
+        loadedGame.lastOpenedCharacterId &&
+        projects.some((p) => p.id === loadedGame.lastOpenedCharacterId)
+          ? loadedGame.lastOpenedCharacterId
+          : projects[0].id
+      const manifest = await apiLoadProject(targetProjId)
+      await hydrateProjectFromManifest(manifest, { autoSelectStep: true })
+    } else {
+      resetCharacterWorkspaceForStylePack(loadedStyle)
+    }
+
+    if (opts?.switchToProjectModule && activeModuleRef.current === 'style') {
+      setActiveModule(lastProjectModule === 'style' ? 'character' : lastProjectModule)
+    }
+    void saveStudioWorkspaceConfig({ lastOpenedGameId: loadedGame.id }).catch(() => {})
+  }
+
+  const handleCreateGame = async (params: {
+    name: string
+    description?: string
+    stylePackId: string
+  }) => {
+    setErrorBanner(null)
+    const created = await apiCreateGame(params)
+    await Promise.all([refreshGames(), refreshStylePacks()])
+    await loadGameWorkspace(created.id, { switchToProjectModule: true })
+    setActiveModule('character')
+    setLastProjectModule('character')
+    notify({
+      level: 'success',
+      title: `已创建游戏项目「${created.name}」`,
+      detail: '已锁定所选风格包并初始化独立资产目录，可直接开始创作。',
+    })
+  }
+
+  const handleSelectGame = async (id: string) => {
+    setErrorBanner(null)
+    await loadGameWorkspace(id, { switchToProjectModule: true })
+    const g = games.find((x) => x.id === id)
+    notify({
+      level: 'info',
+      title: `已切换到项目「${g?.name || id}」`,
+    })
+  }
+
+  const handleRenameGame = async (id: string, name: string) => {
+    const updated = await apiUpdateGame(id, { name })
+    if (activeGame?.id === id) setActiveGame(updated)
+    await Promise.all([refreshGames(), refreshStylePacks()])
+    notify({ level: 'success', title: `项目已重命名为「${updated.name}」` })
+  }
+
+  const handleDeleteGame = async (id: string) => {
+    await apiDeleteGame(id)
+    const remaining = await refreshGames()
+    await refreshStylePacks()
+    if (activeGame?.id === id) {
+      if (remaining.length > 0) {
+        await loadGameWorkspace(remaining[0].id)
+      } else {
+        setActiveApiGameId(null)
+        setActiveGame(null)
+        setActiveGameStylePack(null)
+        setBoundStylePack(null)
+        setSavedProjects([])
+        setModularBodies([])
+        setModularParts([])
+        setModularComposites([])
+        setScenes([])
+        setPropAssets([])
+        setUiAssets([])
+        resetCharacterWorkspaceForStylePack(null)
+      }
+    }
+    notify({ level: 'info', title: '已删除游戏项目', detail: '对应风格包仍完好保留在风格实验室中。' })
+  }
+
+  // Load initial backend status, 3D motion catalog, global StylePacks & Game Projects
   useEffect(() => {
     let cancelled = false
 
@@ -1241,85 +1502,62 @@ export default function App() {
       throw lastErr
     }
 
+    void retryStartup(() => refreshMotionLibrary(), 3, 600).catch(() => {})
+
     void (async () => {
+      let apiConfigured = false
       try {
         const s = await retryStartup(() => fetchStudioStatus())
         if (cancelled) return
         setStatus(s)
         setModels({ batchImageSize: '1K', ...s.models })
-        if (s.configured) {
+        apiConfigured = Boolean(s.configured)
+        if (apiConfigured) {
           setDemoMode(false)
         }
       } catch {
-        // Keep demo mode smoothly even if API server hasn't booted yet
+        // Keep demo mode smoothly if API server hasn't booted yet
       }
-    })()
 
-    void retryStartup(() => refreshMotionLibrary(), 3, 600).catch(() => {})
-
-    void (async () => {
       try {
-        const wsCfg = await retryStartup(() => fetchStudioWorkspaceConfig())
-        if (cancelled) return
-        const [projects, packs, bodies, parts, composites, sceneList, propsList, uiList] =
-          await Promise.all([
-            refreshSavedProjects(),
-            apiListStylePacks().catch(() => [] as StylePackSummary[]),
-            apiListModularBodies().catch(() => [] as ModularBaseBody[]),
-            apiListModularParts().catch(() => [] as ModularEquipmentPart[]),
-            apiListModularComposites().catch(() => [] as ModularCompositeRecord[]),
-            apiListScenes().catch(() => [] as SceneProjectSummary[]),
-            apiListProps().catch(() => [] as PropIconAsset[]),
-            apiListUiAssets().catch(() => [] as UiAsset[]),
-          ])
+        const [wsCfg, packs, gameList] = await Promise.all([
+          retryStartup(() => fetchStudioWorkspaceConfig()),
+          apiListStylePacks().catch(() => [] as StylePackSummary[]),
+          apiListGames().catch(() => [] as GameProjectSummary[]),
+        ])
         if (cancelled) return
         setStylePacks(packs)
-        setModularBodies(bodies)
-        setModularParts(parts)
-        setModularComposites(composites)
-        setScenes(sceneList)
-        setPropAssets(propsList)
-        setUiAssets(uiList)
-        let defaultStyleId: string | null = null
+        setGames(gameList)
+
+        if (wsCfg.qualityTier === 'production_2k' || wsCfg.qualityTier === 'preview_1k') {
+          setQualityTier(wsCfg.qualityTier)
+        }
+        setAutoCalibrateOnGenerate(wsCfg.autoCalibrateOnGenerate !== false)
+        setSyncExportConfig(wsCfg.defaultSyncExport)
+
         if (packs.length > 0) {
           const targetStyleId =
             wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
               ? wsCfg.lastOpenedStylePackId
               : packs[0].id
-          defaultStyleId = targetStyleId
-          setGlobalStylePackId(targetStyleId)
-          apiLoadStylePack(targetStyleId)
+          void apiLoadStylePack(targetStyleId)
             .then((loadedPack) => {
               if (!cancelled) setActiveStylePack(loadedPack)
             })
             .catch(() => {})
         }
-        hydrateFromWorkspaceConfig(wsCfg)
-        if (wsCfg.qualityTier === 'production_2k' || wsCfg.qualityTier === 'preview_1k') {
-          setQualityTier(wsCfg.qualityTier)
+
+        if (gameList.length > 0) {
+          const targetGameId =
+            wsCfg.lastOpenedGameId && gameList.some((g) => g.id === wsCfg.lastOpenedGameId)
+              ? wsCfg.lastOpenedGameId
+              : gameList[0].id
+          await loadGameWorkspace(targetGameId)
+          return
         }
-        setAutoCalibrateOnGenerate(wsCfg.autoCalibrateOnGenerate !== false)
-        if (sceneList.length > 0) {
-          const targetSceneId =
-            wsCfg.lastOpenedSceneId && sceneList.some((sc) => sc.id === wsCfg.lastOpenedSceneId)
-              ? wsCfg.lastOpenedSceneId
-              : sceneList[0].id
-          apiLoadScene(targetSceneId)
-            .then((loadedScene) => {
-              if (!cancelled) setActiveScene(loadedScene)
-            })
-            .catch(() => {})
-        } else if (defaultStyleId) {
-          setActiveScene(createDraftScene('新建场景包', defaultStyleId))
-        }
-        setSyncExportConfig(wsCfg.defaultSyncExport)
-        if (
-          wsCfg.lastOpenedProjectId &&
-          projects.some((p) => p.id === wsCfg.lastOpenedProjectId)
-        ) {
-          const loaded = await apiLoadProject(wsCfg.lastOpenedProjectId)
-          if (cancelled) return
-          await hydrateProjectFromManifest(loaded, { autoSelectStep: true })
+
+        // No games created yet: if API key is configured, show clean onboarding screen instead of legacy demo fallback
+        if (apiConfigured) {
           return
         }
       } catch {
@@ -1347,30 +1585,14 @@ export default function App() {
     }
   }, [activeModule, activeSceneStep])
 
-  // Keep boundStylePack hydrated whenever current character's `config.stylePackId` changes
+  // Keep boundStylePack synced with the active Game Project's StylePack
   useEffect(() => {
-    const id = config.stylePackId
-    if (!id) {
+    if (activeGameStylePack) {
+      setBoundStylePack(activeGameStylePack)
+    } else if (demoMode) {
       setBoundStylePack(null)
-      return
     }
-    if (boundStylePack?.id === id) return
-    if (activeStylePack.id === id) {
-      setBoundStylePack(activeStylePack)
-      return
-    }
-    let cancelled = false
-    void apiLoadStylePack(id)
-      .then((loaded) => {
-        if (!cancelled) setBoundStylePack(loaded)
-      })
-      .catch(() => {
-        if (!cancelled) setBoundStylePack(null)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [config.stylePackId, activeStylePack])
+  }, [activeGameStylePack, demoMode])
 
   // Debounced lightweight metadata auto-save (600ms) whenever editing a saved character folder.
   // Paused during active AI generation or binary asset writes so PATCH never races with history snapshots.
@@ -1633,14 +1855,28 @@ export default function App() {
   // an older green-screen Take!
   const resolvedProcessConfig = effectiveProcessConfig
 
+  // Active StyleCapabilities driving every downstream workshop (or route defaults in keyless Demo Mode)
+  const activeCapabilities: StyleCapabilities = useMemo(() => {
+    if (activeGameStylePack) {
+      return normalizeStyleCapabilities(
+        activeGameStylePack.fusion.artRoute,
+        activeGameStylePack.capabilities,
+        activeGameStylePack.techSpecs.defaultSpriteSize
+      )
+    }
+    return config.sourceRenderMode === 'hd_2d_art'
+      ? DEFAULT_HD_STYLE_CAPABILITIES
+      : DEFAULT_PIXEL_STYLE_CAPABILITIES
+  }, [activeGameStylePack, config.sourceRenderMode])
+
   // Unified World Metric Ruler (Single Source of Truth across Master, 8-Dir Anchors, Walk, Idle, Attack, Scene & Bundle)
   const activeWorldMetrics = useMemo(
     () =>
       resolveWorldMetrics(
-        boundStylePack || (activeStylePack.id ? activeStylePack : null),
+        activeGameStylePack || boundStylePack || (activeStylePack.id ? activeStylePack : null),
         resolvedProcessConfig.outputMode !== 'hd_smooth'
       ),
-    [boundStylePack, activeStylePack, resolvedProcessConfig.outputMode]
+    [activeGameStylePack, boundStylePack, activeStylePack, resolvedProcessConfig.outputMode]
   )
   const standardBodyPx = useMemo(
     () => computeCanonicalBodyPx(resolvedProcessConfig.targetSize, activeWorldMetrics, 1.0),
@@ -2754,29 +2990,30 @@ export default function App() {
 
   // --- Character Library Actions ---
   const handleCreateBlankProject = async () => {
+    if (!activeGame) {
+      openGameModal('create')
+      return
+    }
     setErrorBanner(null)
     try {
-      const blankConfig: CharacterConfig = {
-        ...DEFAULT_CONFIG,
-        prompt: '',
-        referenceImageDataUrl: null,
-      }
+      const defaults = buildDefaultsForStylePack(activeGameStylePack)
       const created = await apiCreateProject({
         name: `新角色 ${savedProjects.length + 1}`,
-        config: blankConfig,
+        config: defaults.config,
         bible: null,
         chromaHex: '#00FF00',
-        processConfig: DEFAULT_PROCESS_CONFIG,
+        processConfig: defaults.processConfig,
         pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
         actionFps: { ...CORE_STUDIO_ACTION_FPS },
       })
       await hydrateProjectFromManifest(created)
       setActiveStep('concept')
       void refreshSavedProjects()
+      void refreshGames()
       notify({
         level: 'success',
         title: `已新建角色「${created.name}」`,
-        detail: '已创建本地资产目录，可直接填写描述并生成正面定妆。',
+        detail: `已锁定项目画风「${activeGameStylePack?.name || activeGame.stylePackId}」，直接填写外貌描述即可生成定妆。`,
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -5108,7 +5345,7 @@ export default function App() {
     }
   }
 
-  // --- Style Lab Handlers (Phase 1: Game-Wide Style Pack & Multi-Character Consistency) ---
+  // --- Style Lab Handlers (Global Independent Style Lab with Inheritance & Live Sync) ---
   const refreshStylePacks = async (): Promise<StylePackSummary[]> => {
     try {
       const list = await apiListStylePacks()
@@ -5119,11 +5356,45 @@ export default function App() {
     }
   }
 
+  /**
+   * Whenever ANY StylePack is updated/refined/detached in Style Lab, check if the active
+   * Game Project's StylePack (or one of its ancestors!) was affected. If so, reload the
+   * resolved effective StylePack and re-clamp `processConfig` immediately (preserving raw assets).
+   */
+  const syncStylePackChangeToActiveGame = async (mutatedPackId: string) => {
+    if (!activeGame) return
+    const affected =
+      activeGame.stylePackId === mutatedPackId ||
+      Boolean(activeGameStylePack?.ancestorChain?.some((a) => a.id === mutatedPackId))
+    if (!affected) return
+    const reloaded = await apiLoadStylePack(activeGame.stylePackId).catch(() => null)
+    if (!reloaded) return
+    setActiveGameStylePack(reloaded)
+    setBoundStylePack(reloaded)
+    const nextCaps = normalizeStyleCapabilities(
+      reloaded.fusion.artRoute,
+      reloaded.capabilities,
+      reloaded.techSpecs.defaultSpriteSize
+    )
+    setConfig((prev) => ({
+      ...prev,
+      stylePackId: reloaded.id,
+      style: stylePackToLegacyCharacterStyle(reloaded),
+      perspective: reloaded.techSpecs.perspective,
+      sourceRenderMode: reloaded.techSpecs.sourceRenderMode,
+      spriteSize: nextCaps.allowedSpriteSizes.includes(prev.spriteSize)
+        ? prev.spriteSize
+        : reloaded.techSpecs.defaultSpriteSize,
+    }))
+    setProcessConfig((prev) =>
+      clampProcessConfigToCapabilities(prev, nextCaps, reloaded.techSpecs.defaultSpriteSize)
+    )
+  }
+
   const handleSelectStylePack = async (id: string) => {
     try {
       const loaded = await apiLoadStylePack(id)
       setActiveStylePack(loaded)
-      setGlobalStylePackId(loaded.id)
       if (loaded.benchmarks.neutral_char) {
         setActiveStyleStep(loaded.status === 'locked' ? 'lock' : 'benchmark')
       } else {
@@ -5144,29 +5415,44 @@ export default function App() {
   const handlePersistStylePack = async (packToSave: StylePack): Promise<StylePack | null> => {
     try {
       const saved = packToSave.id
-        ? await apiUpdateStylePack(packToSave.id, {
-            name: packToSave.name,
-            status: packToSave.status,
-            fusion: packToSave.fusion,
-            techSpecs: packToSave.techSpecs,
-            bible: packToSave.bible,
-            sourceSummary: packToSave.sourceSummary,
-          })
+        ? packToSave.parentStylePackId
+          ? await apiUpdateStylePack(packToSave.id, {
+              name: packToSave.name,
+              status: packToSave.status,
+              sourceSummary: packToSave.sourceSummary,
+              overrides: packToSave.overrides || {},
+            })
+          : await apiUpdateStylePack(packToSave.id, {
+              name: packToSave.name,
+              status: packToSave.status,
+              fusion: packToSave.fusion,
+              techSpecs: packToSave.techSpecs,
+              bible: packToSave.bible,
+              capabilities: packToSave.capabilities,
+              sourceSummary: packToSave.sourceSummary,
+            })
         : await apiCreateStylePack({
             name: packToSave.name || `游戏风格包 ${stylePacks.length + 1}`,
             status: packToSave.status,
             fusion: packToSave.fusion,
             techSpecs: packToSave.techSpecs,
             bible: packToSave.bible,
+            capabilities: packToSave.capabilities,
             sourceSummary: packToSave.sourceSummary,
           })
       setActiveStylePack(saved)
-      if (config.stylePackId === saved.id) setBoundStylePack(saved)
-      await refreshStylePacks()
+      await Promise.all([
+        refreshStylePacks(),
+        refreshGames(),
+        syncStylePackChangeToActiveGame(saved.id),
+      ])
       notify({
         level: 'success',
         title: `风格包「${saved.name}」已保存`,
-        detail: saved.status === 'locked' ? '状态已锁定，可供角色工坊统一挂载。' : '本地保存完成（$0）。',
+        detail:
+          (saved.referencedGames?.length || 0) > 0 || (saved.childStylePacks?.length || 0) > 0
+            ? '已自动同步到关联项目与未覆写的派生子风格（$0）。'
+            : '本地保存完成（$0）。',
       })
       return saved
     } catch (err) {
@@ -5177,13 +5463,65 @@ export default function App() {
     }
   }
 
+  const handleDeriveStylePack = async (parentId: string) => {
+    setErrorBanner(null)
+    try {
+      const derived = await apiDeriveStylePack(parentId)
+      setActiveStylePack(derived)
+      setActiveStyleStep('configure')
+      await refreshStylePacks()
+      notify({
+        level: 'success',
+        title: `已派生子风格「${derived.name}」`,
+        detail: '当前 100% 继承父风格与中立标杆图；只修改差异项即可，不会影响父风格及已有项目。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '派生子风格失败', detail: msg })
+    }
+  }
+
+  const handleCloneStylePack = async (sourceId: string) => {
+    setErrorBanner(null)
+    try {
+      const cloned = await apiCloneStylePack(sourceId)
+      setActiveStylePack(cloned)
+      setActiveStyleStep('configure')
+      await refreshStylePacks()
+      notify({
+        level: 'success',
+        title: `已独立复制「${cloned.name}」`,
+        detail: '已切断继承关系，可自由切换高清 2D / 像素路线与镜头视角。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '独立复制风格包失败', detail: msg })
+    }
+  }
+
+  const handleDetachStylePack = async (id: string) => {
+    setErrorBanner(null)
+    try {
+      const detached = await apiDetachStylePack(id)
+      setActiveStylePack(detached)
+      await Promise.all([refreshStylePacks(), syncStylePackChangeToActiveGame(detached.id)])
+      notify({
+        level: 'success',
+        title: `「${detached.name}」已脱离继承`,
+        detail: '已将完整参数与继承标杆图固化到本风格包，后续不再随父风格变动。',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
+      notify({ level: 'error', title: '脱离继承失败', detail: msg })
+    }
+  }
+
   const handleDeleteStylePack = async (id: string) => {
     try {
       await apiDeleteStylePack(id)
-      if (config.stylePackId === id) {
-        setConfig((prev) => ({ ...prev, stylePackId: null }))
-        setBoundStylePack(null)
-      }
       const nextList = await refreshStylePacks()
       if (nextList.length > 0) {
         const loaded = await apiLoadStylePack(nextList[0].id)
@@ -5192,9 +5530,10 @@ export default function App() {
         setActiveStylePack(createDraftStylePack())
       }
       setActiveStyleStep('configure')
-      notify({ level: 'info', title: '已删除风格包', detail: '原有角色资产不会受到影响。' })
+      notify({ level: 'info', title: '已删除风格包' })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      setErrorBanner(msg)
       notify({ level: 'error', title: '删除风格包失败', detail: msg })
     }
   }
@@ -5268,8 +5607,7 @@ export default function App() {
       }
       const res = await apiRefineStylePack(targetPack.id, { instruction, models })
       setActiveStylePack(res.pack)
-      if (config.stylePackId === res.pack.id) setBoundStylePack(res.pack)
-      await refreshStylePacks()
+      await Promise.all([refreshStylePacks(), syncStylePackChangeToActiveGame(res.pack.id)])
       addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       notify({
         level: 'success',
@@ -5314,18 +5652,23 @@ export default function App() {
         if (!created) return
         targetPack = created
       } else {
-        const saved = await apiUpdateStylePack(targetPack.id, {
-          name: targetPack.name,
-          fusion: targetPack.fusion,
-          techSpecs: targetPack.techSpecs,
-          bible: targetPack.bible,
-        })
+        const saved = targetPack.parentStylePackId
+          ? await apiUpdateStylePack(targetPack.id, {
+              name: targetPack.name,
+              overrides: targetPack.overrides || {},
+            })
+          : await apiUpdateStylePack(targetPack.id, {
+              name: targetPack.name,
+              fusion: targetPack.fusion,
+              techSpecs: targetPack.techSpecs,
+              bible: targetPack.bible,
+              capabilities: targetPack.capabilities,
+            })
         targetPack = saved
       }
       const res = await apiRunStyleBenchmark(targetPack.id, { ...params, models })
       setActiveStylePack(res.pack)
-      if (config.stylePackId === res.pack.id) setBoundStylePack(res.pack)
-      await refreshStylePacks()
+      await Promise.all([refreshStylePacks(), syncStylePackChangeToActiveGame(res.pack.id)])
       addCost({
         imageCalls: res.generatedSlots.length,
         textCalls: res.audit ? 1 : 0,
@@ -5427,70 +5770,15 @@ export default function App() {
     }
   }
 
-  const handleCreateCharacterWithStylePack = async (pack: StylePack) => {
+  const handleCreateGameWithStylePack = async (pack: StylePack) => {
     setErrorBanner(null)
-    try {
-      let persisted = pack
-      if (!persisted.id) {
-        const saved = await handlePersistStylePack(persisted)
-        if (!saved) return
-        persisted = saved
-      }
-      const isHd2d = persisted.techSpecs.sourceRenderMode === 'hd_2d_art'
-      const blankConfig: CharacterConfig = {
-        ...DEFAULT_CONFIG,
-        prompt: '',
-        style: stylePackToLegacyCharacterStyle(persisted),
-        perspective: persisted.techSpecs.perspective,
-        sourceRenderMode: persisted.techSpecs.sourceRenderMode,
-        spriteSize: persisted.techSpecs.defaultSpriteSize,
-        directionMode: 'full_8',
-        stylePackId: persisted.id,
-        palettePreference: '',
-        referenceImageDataUrl: null,
-      }
-      const nextProcess: PixelProcessConfig = isHd2d
-        ? {
-            ...DEFAULT_PROCESS_CONFIG,
-            outputMode: 'hd_smooth',
-            quantizeToGrid: false,
-            lockGlobalPalette: false,
-            addOutline: false,
-            targetSize: persisted.techSpecs.defaultSpriteSize,
-            footMarginPx: 4,
-          }
-        : {
-            ...DEFAULT_PROCESS_CONFIG,
-            outputMode: 'pixel',
-            quantizeToGrid: true,
-            lockGlobalPalette: true,
-            targetSize: persisted.techSpecs.defaultSpriteSize,
-            footMarginPx: 2,
-          }
-      const created = await apiCreateProject({
-        name: `${persisted.name} · 新角色 ${savedProjects.length + 1}`,
-        config: blankConfig,
-        bible: null,
-        chromaHex: '#00FF00',
-        processConfig: nextProcess,
-        pinnedActions: [...DEFAULT_STUDIO_ACTIONS],
-        actionFps: { ...CORE_STUDIO_ACTION_FPS },
-      })
-      await hydrateProjectFromManifest(created)
-      setBoundStylePack(persisted)
-      setActiveModule('character')
-      setActiveStep('concept')
-      void refreshSavedProjects()
-      notify({
-        level: 'success',
-        title: `已用风格包「${persisted.name}」新建角色`,
-        detail: '直接填写这个新角色的外貌、职业与配色倾向，即可生成同画风定妆图。',
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setErrorBanner(msg)
-      notify({ level: 'error', title: '新建角色失败', detail: msg })
+    let persisted = pack
+    if (!persisted.id) {
+      const saved = await handlePersistStylePack(persisted)
+      if (!saved) return
+      persisted = saved
     }
+    openGameModal('create', persisted.id)
   }
 
   const handleExtractStyleFromCurrentMaster = () => {
@@ -5917,7 +6205,6 @@ export default function App() {
   }
 
   const handleOpenModularFromCharacter = (preferSwap = false) => {
-    if (config.stylePackId) setGlobalStylePackId(config.stylePackId)
     if (preferSwap && config.modularRecipe?.baseBodyId) {
       setModularComposeSeed({
         recipe: config.modularRecipe,
@@ -6157,10 +6444,24 @@ export default function App() {
     )
   }, [activeHistory, activeAction])
 
-  const boundCharacterStyleSummary = useMemo(
-    () => (config.stylePackId ? stylePacks.find((s) => s.id === config.stylePackId) || null : null),
-    [config.stylePackId, stylePacks]
+  const handleProcessConfigChange = useCallback(
+    (next: PixelProcessConfig) => {
+      if (activeGameStylePack) {
+        setProcessConfig(
+          clampProcessConfigToCapabilities(
+            next,
+            activeCapabilities,
+            activeGameStylePack.techSpecs.defaultSpriteSize
+          )
+        )
+      } else {
+        setProcessConfig(next)
+      }
+    },
+    [activeGameStylePack, activeCapabilities]
   )
+
+  const needsGameOnboarding = !demoMode && !activeGame && activeModule !== 'style'
 
   return (
     <div className="flex min-h-dvh bg-[#0B0E14] text-slate-100">
@@ -6171,12 +6472,16 @@ export default function App() {
         跳到主工作区
       </a>
 
-      {/* Left Collapsible Studio Sidebar Rail (Spacious multi-module navigation + docked utilities) */}
+      {/* Left Collapsible Studio Sidebar Rail (Layout 2.A: Top Game Switcher + Middle 6 Workshops + Bottom Independent Style Lab) */}
       <StudioSidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={handleToggleSidebar}
         activeModule={activeModule}
-        onModuleChange={setActiveModule}
+        onModuleChange={handleModuleChange}
+        activeGame={activeGame}
+        activeGameStylePack={activeGameStylePack}
+        gameCount={games.length}
+        onOpenGameModal={(tab) => openGameModal(tab)}
         stylePackCount={stylePacks.length}
         modularAssetCount={modularBodies.length + modularParts.length}
         savedProjectCount={savedProjects.length}
@@ -6188,7 +6493,13 @@ export default function App() {
         demoMode={demoMode}
         onToggleDemoMode={(isDemo) => {
           setDemoMode(isDemo)
-          if (!isDemo && !status?.configured) {
+          if (isDemo && !activeProjectId && !rawMasterDataUrl) {
+            void loadDemoCharacter(
+              DEMO_PRESETS[0].id,
+              DEFAULT_CONFIG.walkFrameCount,
+              DEFAULT_CONFIG.spriteSize
+            )
+          } else if (!isDemo && !status?.configured) {
             setSettingsOpen(true)
           }
         }}
@@ -6206,10 +6517,15 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         <StudioTopBar
           activeModule={activeModule}
-          onModuleChange={setActiveModule}
+          onModuleChange={handleModuleChange}
+          activeGame={activeGame}
+          activeGameStylePack={activeGameStylePack}
+          onReturnToProject={() =>
+            handleModuleChange(lastProjectModule === 'style' ? 'character' : lastProjectModule)
+          }
           activeStep={activeStep}
           onStepChange={(s) => {
-            setActiveModule('character')
+            handleModuleChange('character')
             setActiveStep(s)
           }}
           completedSteps={completedSteps}
@@ -6226,7 +6542,6 @@ export default function App() {
             setLibraryInitialTab(tab)
             setLibraryOpen(true)
           }}
-          boundCharacterStylePack={boundCharacterStyleSummary}
           activeStyleStep={activeStyleStep}
           onStyleStepChange={(s) => {
             setActiveModule('style')
@@ -6240,17 +6555,15 @@ export default function App() {
           onCreateNewStylePack={handleCreateNewStylePack}
           activeModularStep={activeModularStep}
           onModularStepChange={(s) => {
-            setActiveModule('modular')
+            handleModuleChange('modular')
             setActiveModularStep(s)
           }}
           completedModularSteps={completedModularSteps}
           modularBodyCount={modularBodies.length}
           modularPartCount={modularParts.length}
-          modularFilterStylePackId={globalStylePackId}
-          onModularFilterStylePackChange={handleGlobalStylePackChange}
           activeSceneStep={activeSceneStep}
           onSceneStepChange={(s) => {
-            setActiveModule('scene')
+            handleModuleChange('scene')
             setActiveSceneStep(s)
           }}
           completedSceneSteps={completedSceneSteps}
@@ -6260,31 +6573,25 @@ export default function App() {
           onCreateNewScene={handleCreateNewScene}
           activePropStep={activePropStep}
           onPropStepChange={(s) => {
-            setActiveModule('prop')
+            handleModuleChange('prop')
             setActivePropStep(s)
           }}
           completedPropSteps={completedPropSteps}
           propCount={propAssets.length}
-          propFilterStylePackId={globalStylePackId}
-          onPropFilterStylePackChange={handleGlobalStylePackChange}
           activeUiStep={activeUiStep}
           onUiStepChange={(s) => {
-            setActiveModule('ui')
+            handleModuleChange('ui')
             setActiveUiStep(s)
           }}
           completedUiSteps={completedUiSteps}
           uiAssetCount={uiAssets.length}
-          uiFilterStylePackId={globalStylePackId}
-          onUiFilterStylePackChange={handleGlobalStylePackChange}
           activeBundleStep={activeBundleStep}
           onBundleStepChange={(s) => {
-            setActiveModule('bundle')
+            handleModuleChange('bundle')
             setActiveBundleStep(s)
           }}
           completedBundleSteps={completedBundleSteps}
           bundleTotalAssets={bundleInventory?.counts.total ?? totalStudioAssetsCount}
-          bundleFilterStylePackId={globalStylePackId}
-          onBundleFilterStylePackChange={handleGlobalStylePackChange}
           colorGradeEnabled={globalColorGrade.enabled}
           qualityTier={qualityTier}
           onQualityTierChange={handleQualityTierChange}
@@ -6331,10 +6638,14 @@ export default function App() {
               onUpdatePackLocal={setActiveStylePack}
               onPersistPack={handlePersistStylePack}
               onDeletePack={handleDeleteStylePack}
+              onDerivePack={handleDeriveStylePack}
+              onClonePack={handleCloneStylePack}
+              onDetachPack={handleDetachStylePack}
+              onSelectStylePack={(id) => void handleSelectStylePack(id)}
               onExtractStyle={handleExtractStyle}
               onRefineStyle={handleRefineStyle}
               onRunBenchmark={handleRunStyleBenchmark}
-              onCreateCharacterWithPack={(p) => void handleCreateCharacterWithStylePack(p)}
+              onCreateGameWithPack={(p) => void handleCreateGameWithStylePack(p)}
               savedProjects={savedProjects}
               demoMode={demoMode}
               busy={busy}
@@ -6342,12 +6653,60 @@ export default function App() {
             />
           )}
 
-          {activeModule === 'modular' && (
+          {needsGameOnboarding && (
+            <section className="mx-auto my-8 max-w-2xl rounded-2xl border border-slate-800/90 bg-[#111622] p-8 text-center shadow-xl">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-500/35 bg-cyan-500/12">
+                <Sparkles className="h-6 w-6 text-cyan-300" aria-hidden="true" />
+              </div>
+              <h1 className="mt-4 text-lg font-semibold text-white">
+                先创建一个游戏项目，并锁定它的画风基准
+              </h1>
+              <p className="mx-auto mt-2 max-w-lg text-xs leading-relaxed text-slate-400">
+                PixelForge 采用「全局风格实验室 + 独立游戏项目」双层架构：创建项目时选定一套风格包，后续角色、体模、场景、道具、UI 与后期能力都会自动保持 100% 统一；需要微调时随时去左下角风格实验室调整或派生子风格。
+              </p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => openGameModal('create')}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300"
+                >
+                  <FolderPlus className="h-4 w-4" aria-hidden="true" />
+                  <span>新建游戏项目（内置 {stylePacks.length} 套风格可选）</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('style')}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-2.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/20"
+                >
+                  <Palette className="h-4 w-4" aria-hidden="true" />
+                  <span>先去风格实验室自定义 / 派生画风</span>
+                </button>
+              </div>
+              <div className="mt-5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDemoMode(true)
+                    void loadDemoCharacter(
+                      DEMO_PRESETS[0].id,
+                      DEFAULT_CONFIG.walkFrameCount,
+                      DEFAULT_CONFIG.spriteSize
+                    )
+                  }}
+                  className="cursor-pointer text-[11px] text-slate-500 underline-offset-4 hover:text-slate-300 hover:underline"
+                >
+                  或先进入无 Key 演示模式体验功能
+                </button>
+              </div>
+            </section>
+          )}
+
+          {!needsGameOnboarding && activeModule === 'modular' && (
             <ModularWorkshopStage
               activeStep={activeModularStep}
               onStepChange={setActiveModularStep}
               stylePacks={stylePacks}
-              filterStylePackId={globalStylePackId}
+              filterStylePackId={activeGameStylePackId || ''}
               bodies={modularBodies}
               parts={modularParts}
               composites={modularComposites}
@@ -6375,7 +6734,7 @@ export default function App() {
             />
           )}
 
-          {activeModule === 'scene' && (
+          {!needsGameOnboarding && activeModule === 'scene' && (
             <SceneWorkshopStage
               scene={activeScene}
               activeStep={activeSceneStep}
@@ -6408,12 +6767,12 @@ export default function App() {
             />
           )}
 
-          {activeModule === 'prop' && (
+          {!needsGameOnboarding && activeModule === 'prop' && (
             <PropIconWorkshopStage
               activeStep={activePropStep}
               onStepChange={setActivePropStep}
               stylePacks={stylePacks}
-              filterStylePackId={globalStylePackId}
+              filterStylePackId={activeGameStylePackId || ''}
               propsList={propAssets}
               modularParts={modularParts}
               scenes={scenes}
@@ -6435,12 +6794,12 @@ export default function App() {
             />
           )}
 
-          {activeModule === 'ui' && (
+          {!needsGameOnboarding && activeModule === 'ui' && (
             <UiWorkshopStage
               activeStep={activeUiStep}
               onStepChange={setActiveUiStep}
               stylePacks={stylePacks}
-              filterStylePackId={globalStylePackId}
+              filterStylePackId={activeGameStylePackId || ''}
               uiAssets={uiAssets}
               propAssets={propAssets}
               modularParts={modularParts}
@@ -6467,16 +6826,16 @@ export default function App() {
             />
           )}
 
-          {activeModule === 'bundle' && (
+          {!needsGameOnboarding && activeModule === 'bundle' && (
             <BundleHubStage
               activeStep={activeBundleStep}
               onStepChange={setActiveBundleStep}
               stylePacks={stylePacks}
-              activeStylePack={activeStylePack.id ? activeStylePack : null}
-              globalStylePackId={globalStylePackId}
+              activeStylePack={activeGameStylePack}
+              globalStylePackId={activeGameStylePackId || ''}
               inventory={bundleInventory}
               inventoryLoading={inventoryLoading}
-              onRefreshInventory={() => refreshBundleInventory(globalStylePackId || null)}
+              onRefreshInventory={() => refreshBundleInventory()}
               bundleAudit={bundleAudit}
               onRunBundleAudit={handleRunBundleAudit}
               upscalingKey={upscalingKey}
@@ -6511,7 +6870,7 @@ export default function App() {
             />
           )}
 
-        {activeModule === 'character' && activeStep === 'concept' && (
+        {!needsGameOnboarding && activeModule === 'character' && activeStep === 'concept' && (
           <ConceptStage
             config={config}
             onConfigChange={handleConfigChange}
@@ -6526,7 +6885,7 @@ export default function App() {
             rawMasterHasAlpha={Boolean(rawMasterBuf && hasNativeTransparentBorder(rawMasterBuf))}
             processedMaster={processedMaster}
             processConfig={processConfig}
-            onProcessConfigChange={setProcessConfig}
+            onProcessConfigChange={handleProcessConfigChange}
             stylePacks={stylePacks}
             boundStylePack={boundStylePack}
             onBindStylePack={(id) => void handleBindStylePackToCharacter(id)}
@@ -6569,7 +6928,7 @@ export default function App() {
           />
         )}
 
-        {activeModule === 'character' && activeStep === 'turnaround' && (
+        {!needsGameOnboarding && activeModule === 'character' && activeStep === 'turnaround' && (
           <TurnaroundStage
             directionMode={config.directionMode}
             onDirectionModeChange={(mode) => setConfig((c) => ({ ...c, directionMode: mode }))}
@@ -6591,7 +6950,7 @@ export default function App() {
             })()}
             processedAnchors={processedAnchors}
             processConfig={processConfig}
-            onProcessConfigChange={setProcessConfig}
+            onProcessConfigChange={handleProcessConfigChange}
             smooth={processConfig.outputMode === 'hd_smooth'}
             demoMode={demoMode}
             busy={busy}
@@ -6617,7 +6976,7 @@ export default function App() {
           />
         )}
 
-        {activeModule === 'character' && activeStep === 'studio' && (
+        {!needsGameOnboarding && activeModule === 'character' && activeStep === 'studio' && (
           <AnimationStudioStage
             config={config}
             onConfigChange={handleConfigChange}
@@ -6651,7 +7010,7 @@ export default function App() {
             masterSheet={activeProcessed.masterSheet}
             palette={activeProcessed.palette}
             processConfig={processConfig}
-            onProcessConfigChange={setProcessConfig}
+            onProcessConfigChange={handleProcessConfigChange}
             offsets={activeActionOffsets}
             fps={actionFps[activeAction] ?? 10}
             onFpsChange={(nextFps) =>
@@ -6844,6 +7203,26 @@ export default function App() {
           />
         )
       })()}
+
+      {/* Game Project Container Create / Switch Modal (Native Modal <dialog>) */}
+      <GameProjectModal
+        open={gameModalOpen}
+        initialTab={gameModalTab}
+        games={games}
+        activeGameId={activeGame?.id ?? null}
+        stylePacks={stylePacks}
+        preselectedStylePackId={gameModalPreselectStyleId}
+        busy={busy}
+        onClose={() => setGameModalOpen(false)}
+        onCreateGame={handleCreateGame}
+        onSelectGame={handleSelectGame}
+        onRenameGame={handleRenameGame}
+        onDeleteGame={handleDeleteGame}
+        onOpenStyleLab={(styleId) => {
+          if (styleId) void handleSelectStylePack(styleId)
+          setActiveModule('style')
+        }}
+      />
 
       {/* Floating Toast Tips (Top-Layer popover="manual") */}
       <ToastStack

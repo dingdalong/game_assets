@@ -3,8 +3,8 @@ import {
   apiAuditCrossAssetBundle,
   apiFetchBundleInventory,
   apiManageAsset,
+  apiUpdateGame,
   apiUpscaleAsset,
-  saveStudioWorkspaceConfig,
 } from '@/lib/api'
 import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
 import type { NotifyInput } from '@/lib/notifications'
@@ -18,11 +18,11 @@ import {
   type BundleInventoryResponse,
   type ColorGradeConfig,
   type CrossAssetStyleAudit,
+  type GameProject,
   type ModelSettings,
   type ModularBaseBody,
   type ModularEquipmentPart,
   type PaperDollRigConfig,
-  type StylePackWorkspaceProfile,
   type SyncExportFilePayload,
   type UiHudThemeBinding,
   type UpscalableAssetKind,
@@ -30,7 +30,7 @@ import {
 
 export interface UseBundleStudioParams {
   activeModule: string
-  globalStylePackId: string
+  activeGame: GameProject | null
   models: ModelSettings
   modularBodies: ModularBaseBody[]
   modularParts: ModularEquipmentPart[]
@@ -54,9 +54,16 @@ export interface UseBundleStudioParams {
   onAfterAssetMutationRefresh: (kind?: UpscalableAssetKind, id?: string) => Promise<void>
 }
 
+const EMPTY_HUD_BINDING: UiHudThemeBinding = {
+  panelId: null,
+  buttonId: null,
+  barFrameId: null,
+  slotFrameId: null,
+}
+
 export function useBundleStudio({
   activeModule,
-  globalStylePackId,
+  activeGame,
   models,
   modularBodies,
   modularParts,
@@ -68,117 +75,73 @@ export function useBundleStudio({
   syncFilesToEngineDir,
   onAfterAssetMutationRefresh,
 }: UseBundleStudioParams) {
-  const scopeKey = globalStylePackId || '__all__'
+  const activeGameId = activeGame?.id ?? null
 
-  const [styleProfiles, setStyleProfiles] = useState<Record<string, StylePackWorkspaceProfile>>({})
-  const [legacyFallback, setLegacyFallback] = useState<StylePackWorkspaceProfile>({})
+  const [colorGradeState, setColorGradeState] = useState<ColorGradeConfig>({
+    ...DEFAULT_COLOR_GRADE_CONFIG,
+  })
+  const [paperDollRigState, setPaperDollRigState] = useState<PaperDollRigConfig | null>(null)
+  const [uiHudBindingState, setUiHudBindingState] = useState<UiHudThemeBinding>({
+    ...EMPTY_HUD_BINDING,
+  })
+  const [bundleAudit, setBundleAudit] = useState<CrossAssetStyleAudit | null>(null)
   const [bundleInventory, setBundleInventory] = useState<BundleInventoryResponse | null>(null)
   const [inventoryLoading, setInventoryLoading] = useState(false)
   const [upscalingKey, setUpscalingKey] = useState<string | null>(null)
 
-  const hydratedRef = useRef(false)
   const saveTimerRef = useRef<number | null>(null)
+  const activeGameIdRef = useRef<string | null>(activeGameId)
+  activeGameIdRef.current = activeGameId
 
-  const activeProfile = styleProfiles[scopeKey]
+  // Hydrate bundle settings whenever user switches Game Project
+  useEffect(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    setColorGradeState(
+      activeGame?.colorGrade
+        ? { ...DEFAULT_COLOR_GRADE_CONFIG, ...activeGame.colorGrade }
+        : { ...DEFAULT_COLOR_GRADE_CONFIG }
+    )
+    setPaperDollRigState(activeGame?.paperDollRig ?? null)
+    setUiHudBindingState(activeGame?.uiHudBinding ?? { ...EMPTY_HUD_BINDING })
+    setBundleAudit(activeGame?.lastBundleAudit ?? null)
+    setBundleInventory(null)
+  }, [activeGame?.id])
 
-  const globalColorGrade: ColorGradeConfig = useMemo(() => {
-    const src = activeProfile?.colorGrade ?? legacyFallback.colorGrade
-    return src ? { ...DEFAULT_COLOR_GRADE_CONFIG, ...src } : { ...DEFAULT_COLOR_GRADE_CONFIG }
-  }, [activeProfile?.colorGrade, legacyFallback.colorGrade])
+  const globalColorGrade: ColorGradeConfig = colorGradeState
 
   const paperDollRig: PaperDollRigConfig = useMemo(() => {
-    const src = activeProfile?.paperDollRig ?? legacyFallback.paperDollRig
-    const scopedBodies = globalStylePackId
-      ? modularBodies.filter((b) => b.stylePackId === globalStylePackId || !b.stylePackId)
-      : modularBodies
-    const scopedParts = globalStylePackId
-      ? modularParts.filter((p) => p.stylePackId === globalStylePackId || !p.stylePackId)
-      : modularParts
-    const seeded = createDefaultPaperDollRig(
-      scopedBodies.length > 0 ? scopedBodies : modularBodies,
-      scopedParts.length > 0 ? scopedParts : modularParts
-    )
-    if (!src) return seeded
-    const validBody = src.baseBodyId && modularBodies.some((b) => b.id === src.baseBodyId)
-    const hasEquipped = Object.values(src.equippedPartIds || {}).some((pid) =>
+    const seeded = createDefaultPaperDollRig(modularBodies, modularParts)
+    if (!paperDollRigState) return seeded
+    const validBody =
+      paperDollRigState.baseBodyId &&
+      modularBodies.some((b) => b.id === paperDollRigState.baseBodyId)
+    const hasEquipped = Object.values(paperDollRigState.equippedPartIds || {}).some((pid) =>
       modularParts.some((p) => p.id === pid)
     )
     return {
-      baseBodyId: validBody ? src.baseBodyId : seeded.baseBodyId,
-      equippedPartIds: hasEquipped ? src.equippedPartIds : seeded.equippedPartIds,
-      sockets: { ...DEFAULT_PAPER_DOLL_SOCKETS, ...(src.sockets || {}) },
+      baseBodyId: validBody ? paperDollRigState.baseBodyId : seeded.baseBodyId,
+      equippedPartIds: hasEquipped ? paperDollRigState.equippedPartIds : seeded.equippedPartIds,
+      sockets: { ...DEFAULT_PAPER_DOLL_SOCKETS, ...(paperDollRigState.sockets || {}) },
     }
-  }, [
-    activeProfile?.paperDollRig,
-    legacyFallback.paperDollRig,
-    globalStylePackId,
-    modularBodies,
-    modularParts,
-  ])
+  }, [paperDollRigState, modularBodies, modularParts])
 
-  const uiHudBinding: UiHudThemeBinding = useMemo(
-    () =>
-      activeProfile?.uiHudBinding ??
-      legacyFallback.uiHudBinding ?? {
-        panelId: null,
-        buttonId: null,
-        barFrameId: null,
-        slotFrameId: null,
-      },
-    [activeProfile?.uiHudBinding, legacyFallback.uiHudBinding]
-  )
+  const uiHudBinding: UiHudThemeBinding = uiHudBindingState
 
-  const bundleAudit: CrossAssetStyleAudit | null = useMemo(() => {
-    if (activeProfile?.lastBundleAudit !== undefined) {
-      return activeProfile.lastBundleAudit ?? null
-    }
-    if (
-      legacyFallback.lastBundleAudit &&
-      (legacyFallback.lastBundleAudit.stylePackId || '__all__') === scopeKey
-    ) {
-      return legacyFallback.lastBundleAudit
-    }
-    return null
-  }, [activeProfile?.lastBundleAudit, legacyFallback.lastBundleAudit, scopeKey])
-
-  const hydrateFromWorkspaceConfig = useCallback(
-    (wsCfg: {
-      globalColorGrade?: ColorGradeConfig
-      paperDollRig?: PaperDollRigConfig
-      uiHudBinding?: UiHudThemeBinding
-      lastBundleAudit?: CrossAssetStyleAudit | null
-      styleProfiles?: Record<string, StylePackWorkspaceProfile>
-    }) => {
-      setLegacyFallback({
-        colorGrade: wsCfg.globalColorGrade,
-        paperDollRig: wsCfg.paperDollRig,
-        uiHudBinding: wsCfg.uiHudBinding,
-        lastBundleAudit: wsCfg.lastBundleAudit ?? null,
-      })
-      setStyleProfiles(wsCfg.styleProfiles || {})
-      hydratedRef.current = true
-    },
-    []
-  )
-
-  const persistProfilePatch = useCallback(
-    (targetScope: string, profilePatch: Partial<StylePackWorkspaceProfile>) => {
-      setStyleProfiles((prev) => ({
-        ...prev,
-        [targetScope]: {
-          ...(prev[targetScope] || {}),
-          ...profilePatch,
-        },
-      }))
-      if (!hydratedRef.current) return
+  const schedulePersistGamePatch = useCallback(
+    (
+      patch: Partial<
+        Pick<GameProject, 'colorGrade' | 'paperDollRig' | 'uiHudBinding' | 'lastBundleAudit'>
+      >
+    ) => {
+      const targetId = activeGameIdRef.current
+      if (!targetId) return
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        void saveStudioWorkspaceConfig({
-          styleProfiles: { [targetScope]: profilePatch },
-          ...(profilePatch.colorGrade ? { globalColorGrade: profilePatch.colorGrade } : {}),
-          ...(profilePatch.paperDollRig ? { paperDollRig: profilePatch.paperDollRig } : {}),
-          ...(profilePatch.uiHudBinding ? { uiHudBinding: profilePatch.uiHudBinding } : {}),
-        }).catch(() => {})
+        if (activeGameIdRef.current !== targetId) return
+        void apiUpdateGame(targetId, patch).catch(() => {})
       }, 380)
     },
     []
@@ -186,67 +149,61 @@ export function useBundleStudio({
 
   const handleUpdateColorGrade = useCallback(
     (next: ColorGradeConfig) => {
-      persistProfilePatch(scopeKey, { colorGrade: next })
+      setColorGradeState(next)
+      schedulePersistGamePatch({ colorGrade: next })
     },
-    [persistProfilePatch, scopeKey]
+    [schedulePersistGamePatch]
   )
 
   const handleUpdatePaperDollRig = useCallback(
     (next: PaperDollRigConfig) => {
-      persistProfilePatch(scopeKey, { paperDollRig: next })
+      setPaperDollRigState(next)
+      schedulePersistGamePatch({ paperDollRig: next })
     },
-    [persistProfilePatch, scopeKey]
+    [schedulePersistGamePatch]
   )
 
   const handleUpdateUiHudBinding = useCallback(
     (next: UiHudThemeBinding) => {
-      persistProfilePatch(scopeKey, { uiHudBinding: next })
+      setUiHudBindingState(next)
+      schedulePersistGamePatch({ uiHudBinding: next })
     },
-    [persistProfilePatch, scopeKey]
+    [schedulePersistGamePatch]
   )
 
-  const refreshBundleInventory = useCallback(
-    async (overrideStylePackId?: string | null) => {
-      const targetStyle =
-        overrideStylePackId !== undefined ? overrideStylePackId : globalStylePackId || null
-      setInventoryLoading(true)
-      try {
-        const inv = await apiFetchBundleInventory(targetStyle)
-        setBundleInventory(inv)
-        return inv
-      } catch {
-        return null
-      } finally {
-        setInventoryLoading(false)
-      }
-    },
-    [globalStylePackId]
-  )
-
-  // Keep inventory fresh whenever user opens Global Bundle Hub or switches Global StylePack
-  useEffect(() => {
-    if (activeModule === 'bundle') {
-      void refreshBundleInventory(globalStylePackId || null)
+  const refreshBundleInventory = useCallback(async () => {
+    if (!activeGameIdRef.current) {
+      setBundleInventory(null)
+      return null
     }
-  }, [activeModule, globalStylePackId, refreshBundleInventory])
+    setInventoryLoading(true)
+    try {
+      const inv = await apiFetchBundleInventory()
+      setBundleInventory(inv)
+      return inv
+    } catch {
+      return null
+    } finally {
+      setInventoryLoading(false)
+    }
+  }, [])
+
+  // Keep inventory fresh whenever user opens Global Bundle Hub or switches Game Project
+  useEffect(() => {
+    if (activeModule === 'bundle' && activeGameId) {
+      void refreshBundleInventory()
+    }
+  }, [activeModule, activeGameId, refreshBundleInventory])
 
   const handleRunBundleAudit = useCallback(async (): Promise<CrossAssetStyleAudit | null> => {
+    if (!activeGameIdRef.current) return null
     setErrorBanner(null)
     setBusy(true)
     setBusyLabel('Gemini 4 正在拼合全品类巡检样板并执行跨资产画风与对比度体检…')
     const started = Date.now()
     try {
-      const res = await apiAuditCrossAssetBundle({
-        stylePackId: globalStylePackId || null,
-        models,
-      })
-      setStyleProfiles((prev) => ({
-        ...prev,
-        [scopeKey]: {
-          ...(prev[scopeKey] || {}),
-          lastBundleAudit: res.audit,
-        },
-      }))
+      const res = await apiAuditCrossAssetBundle({ models })
+      setBundleAudit(res.audit)
       addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       notify({
         level:
@@ -270,16 +227,7 @@ export function useBundleStudio({
       setBusy(false)
       setBusyLabel('')
     }
-  }, [
-    globalStylePackId,
-    scopeKey,
-    models,
-    addCost,
-    notify,
-    setErrorBanner,
-    setBusy,
-    setBusyLabel,
-  ])
+  }, [models, addCost, notify, setErrorBanner, setBusy, setBusyLabel])
 
   const handleUpscaleAsset = useCallback(
     async (params: {
@@ -314,7 +262,7 @@ export function useBundleStudio({
           addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         }
         await onAfterAssetMutationRefresh(params.assetKind, params.parentId || params.assetId)
-        await refreshBundleInventory(globalStylePackId || null)
+        await refreshBundleInventory()
         notify({
           level: 'success',
           title:
@@ -339,7 +287,6 @@ export function useBundleStudio({
     },
     [
       addCost,
-      globalStylePackId,
       notify,
       onAfterAssetMutationRefresh,
       refreshBundleInventory,
@@ -371,19 +318,17 @@ export function useBundleStudio({
           return res
         }
         await onAfterAssetMutationRefresh(params.assetKind, params.parentId || params.assetId)
-        await refreshBundleInventory(globalStylePackId || null)
+        await refreshBundleInventory()
         notify({
           level: 'success',
           title:
             params.action === 'rename'
               ? '资产已重命名'
-              : params.action === 'rebind_style'
-                ? '已更新画风包归属'
-                : params.action === 'restore_latest_snapshot'
-                  ? '已撤回到上一版快照'
-                  : params.action === 'cleanup_orphans'
-                    ? '空壳草稿已清理'
-                    : '资产已删除',
+              : params.action === 'restore_latest_snapshot'
+                ? '已撤回到上一版快照'
+                : params.action === 'cleanup_orphans'
+                  ? '空壳草稿已清理'
+                  : '资产已删除',
           detail: res.message,
         })
         return res
@@ -394,7 +339,7 @@ export function useBundleStudio({
         return null
       }
     },
-    [globalStylePackId, notify, onAfterAssetMutationRefresh, refreshBundleInventory, setErrorBanner]
+    [notify, onAfterAssetMutationRefresh, refreshBundleInventory, setErrorBanner]
   )
 
   const handleSyncExportFullBundle = useCallback(
@@ -411,7 +356,6 @@ export function useBundleStudio({
   )
 
   return {
-    scopeKey,
     globalColorGrade,
     handleUpdateColorGrade,
     paperDollRig,
@@ -423,7 +367,6 @@ export function useBundleStudio({
     refreshBundleInventory,
     bundleAudit,
     upscalingKey,
-    hydrateFromWorkspaceConfig,
     handleRunBundleAudit,
     handleUpscaleAsset,
     handleManageAsset,

@@ -1,6 +1,7 @@
 import { memo, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import {
   Archive,
+  ArrowLeft,
   Bell,
   Check,
   ChevronDown,
@@ -36,9 +37,11 @@ import {
 } from 'lucide-react'
 import type {
   CostMetrics,
+  GameProject,
   SceneProjectSummary,
   StudioQualityTier,
   StudioStatusResponse,
+  StylePack,
   StylePackSummary,
 } from '@shared/types'
 
@@ -52,8 +55,7 @@ export type UiStep = 'create' | 'preview' | 'export'
 export type BundleStep = 'audit' | 'grade' | 'export'
 export type SaveIndicatorState = 'demo' | 'saving' | 'saved' | 'error'
 
-const MODULE_ORDER: readonly StudioModule[] = [
-  'style',
+const PROJECT_MODULE_ORDER: readonly StudioModule[] = [
   'modular',
   'character',
   'scene',
@@ -164,6 +166,11 @@ export interface StudioSidebarProps {
   onToggleCollapse: () => void
   activeModule: StudioModule
   onModuleChange: (mod: StudioModule) => void
+  /** Active Game Project container (null in keyless Demo Mode or before first project created) */
+  activeGame: GameProject | null
+  activeGameStylePack: StylePack | null
+  gameCount: number
+  onOpenGameModal: (tab?: 'create' | 'manage') => void
   stylePackCount: number
   modularAssetCount: number
   savedProjectCount: number
@@ -185,14 +192,20 @@ export interface StudioSidebarProps {
 }
 
 /**
- * Spacious, collapsible Left Studio Navigation Rail.
- * Replaces cramped multi-widget horizontal top bars and scales effortlessly across 4–8 studio modules.
+ * Spacious, collapsible Left Studio Navigation Rail (Layout 2.A):
+ * Top = Game Project Switcher (+ locked Style badge);
+ * Middle = 6 project asset workshops scoped to the active Game Project;
+ * Bottom = Separated independent Global Style Lab + runtime utilities.
  */
 export const StudioSidebar = memo(function StudioSidebar({
   collapsed,
   onToggleCollapse,
   activeModule,
   onModuleChange,
+  activeGame,
+  activeGameStylePack,
+  gameCount,
+  onOpenGameModal,
   stylePackCount,
   modularAssetCount,
   savedProjectCount,
@@ -215,24 +228,25 @@ export const StudioSidebar = memo(function StudioSidebar({
   const tablistRef = useRef<HTMLDivElement>(null)
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    const idx = MODULE_ORDER.indexOf(activeModule)
+    const idx = Math.max(0, PROJECT_MODULE_ORDER.indexOf(activeModule))
     let nextIdx = idx
-    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % MODULE_ORDER.length
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight')
+      nextIdx = (idx + 1) % PROJECT_MODULE_ORDER.length
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft')
-      nextIdx = (idx - 1 + MODULE_ORDER.length) % MODULE_ORDER.length
+      nextIdx = (idx - 1 + PROJECT_MODULE_ORDER.length) % PROJECT_MODULE_ORDER.length
     else if (e.key === 'Home') nextIdx = 0
-    else if (e.key === 'End') nextIdx = MODULE_ORDER.length - 1
+    else if (e.key === 'End') nextIdx = PROJECT_MODULE_ORDER.length - 1
     else return
 
     e.preventDefault()
-    const nextMod = MODULE_ORDER[nextIdx]
+    const nextMod = PROJECT_MODULE_ORDER[nextIdx]
     onModuleChange(nextMod)
     tablistRef.current
       ?.querySelector<HTMLButtonElement>(`[role="tab"][data-tab-key="${nextMod}"]`)
       ?.focus()
   }
 
-  const navItems: {
+  const projectNavItems: {
     id: StudioModule
     label: string
     subtitle: string
@@ -242,16 +256,6 @@ export const StudioSidebar = memo(function StudioSidebar({
     indicatorClass: string
     iconClass: string
   }[] = [
-    {
-      id: 'style',
-      label: '风格实验室',
-      subtitle: '画风定调 · 防抄',
-      count: stylePackCount,
-      icon: Palette,
-      activeClass: 'aria-[selected=true]:bg-amber-500/14 aria-[selected=true]:text-amber-100',
-      indicatorClass: 'aria-[selected=true]:before:border-amber-400',
-      iconClass: 'text-amber-300',
-    },
     {
       id: 'modular',
       label: '体模与装扮',
@@ -314,17 +318,19 @@ export const StudioSidebar = memo(function StudioSidebar({
     },
   ]
 
+  const isStyleLabActive = activeModule === 'style'
+
   return (
     <aside
       aria-label="工坊主导航栏"
       className={`sticky top-0 z-40 flex h-dvh shrink-0 flex-col justify-between border-r border-slate-800/90 bg-[#0A0E17] transition-[width] duration-150 ${
-        collapsed ? 'w-[64px]' : 'w-[208px]'
+        collapsed ? 'w-[64px]' : 'w-[216px]'
       }`}
     >
-      {/* Top Brand + Collapse Button */}
-      <div className="flex flex-col">
+      {/* Top Brand + Game Project Switcher + 6 Project Workshops */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto studio-scroll">
         <div
-          className={`flex h-14 items-center border-b border-slate-800/80 ${
+          className={`flex h-14 shrink-0 items-center border-b border-slate-800/80 ${
             collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
           }`}
         >
@@ -371,22 +377,106 @@ export const StudioSidebar = memo(function StudioSidebar({
           </div>
         )}
 
-        {/* Vertical Module Tablist (Roving tabindex + forced-colors-safe left border pseudo-element) */}
-        <div className={collapsed ? 'px-1.5 pt-3' : 'px-2.5 pt-3.5'}>
+        {/* Top Game Project Switcher Card */}
+        <div className={collapsed ? 'border-b border-slate-800/70 px-1.5 py-2.5' : 'border-b border-slate-800/70 px-2.5 py-2.5'}>
+          {collapsed ? (
+            <button
+              type="button"
+              onClick={() => onOpenGameModal(gameCount > 0 ? 'manage' : 'create')}
+              aria-label={
+                activeGame
+                  ? `当前项目：${activeGame.name}（点击切换或新建项目）`
+                  : demoMode
+                    ? '演示模式（点击新建真实游戏项目）'
+                    : '新建游戏项目'
+              }
+              title={
+                activeGame
+                  ? `项目：${activeGame.name}${activeGameStylePack ? ` · 风格：${activeGameStylePack.name}` : ''}`
+                  : demoMode
+                    ? '演示模式沙盒 · 点击新建项目'
+                    : '点击新建游戏项目'
+              }
+              className="flex w-full cursor-pointer items-center justify-center rounded-lg border border-cyan-500/35 bg-cyan-500/10 py-2 text-cyan-200 transition-colors hover:bg-cyan-500/18"
+            >
+              <FolderKanban className="h-4 w-4" aria-hidden="true" />
+            </button>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                  当前游戏项目
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenGameModal('create')}
+                  title="新建一个游戏项目并锁死所选风格包"
+                  className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-cyan-300 transition-colors hover:bg-cyan-500/15 hover:text-cyan-100"
+                >
+                  <Plus className="h-2.5 w-2.5" aria-hidden="true" />
+                  <span>新建</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenGameModal(gameCount > 0 ? 'manage' : 'create')}
+                className={`group flex w-full cursor-pointer flex-col gap-1 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  activeGame
+                    ? 'border-slate-700/90 bg-[#111622] hover:border-cyan-400/50'
+                    : 'border-dashed border-amber-500/45 bg-amber-500/8 hover:border-amber-400/70'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <FolderKanban
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        activeGame ? 'text-cyan-300' : 'text-amber-300'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate text-xs font-semibold text-white">
+                      {activeGame
+                        ? activeGame.name
+                        : demoMode
+                          ? '演示沙盒（无 Key）'
+                          : '尚未创建项目'}
+                    </span>
+                  </div>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-slate-200" aria-hidden="true" />
+                </div>
+                <div className="flex items-center gap-1 text-[10px] text-amber-200/90">
+                  <Lock className="h-2.5 w-2.5 shrink-0 text-amber-300/85" aria-hidden="true" />
+                  <span className="truncate">
+                    {activeGameStylePack
+                      ? `${activeGameStylePack.name} · ${
+                          activeGameStylePack.fusion.artRoute === 'pixel' ? '像素' : '高清2D'
+                        }`
+                      : demoMode
+                        ? '内置演示风格'
+                        : '点此选风格并建项目'}
+                  </span>
+                </div>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Middle: 6 Project Workshops (strictly scoped to the active Game Project) */}
+        <div className={collapsed ? 'px-1.5 pt-2.5 pb-2' : 'px-2.5 pt-3 pb-2'}>
           {!collapsed && (
-            <div className="mb-2 px-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-              创作模块
+            <div className="mb-1.5 px-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+              项目工坊
             </div>
           )}
           <div
             ref={tablistRef}
             role="tablist"
-            aria-label="工坊模块切换"
+            aria-label="项目工坊模块切换"
             aria-orientation="vertical"
             onKeyDown={handleKeyDown}
-            className="flex flex-col gap-1"
+            className="flex flex-col gap-0.5"
           >
-            {navItems.map((item) => {
+            {projectNavItems.map((item) => {
               const Icon = item.icon
               const selected = activeModule === item.id
               return (
@@ -398,7 +488,7 @@ export const StudioSidebar = memo(function StudioSidebar({
                   aria-selected={selected}
                   aria-label={collapsed ? `${item.label}（${item.count}）` : undefined}
                   title={collapsed ? `${item.label} · ${item.subtitle}` : undefined}
-                  tabIndex={selected ? 0 : -1}
+                  tabIndex={selected || (isStyleLabActive && item.id === 'character') ? 0 : -1}
                   onClick={() => onModuleChange(item.id)}
                   className={`relative flex cursor-pointer items-center rounded-lg text-left transition-colors duration-150 before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:border-l-2 before:border-transparent ${
                     collapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-2.5 py-2'
@@ -432,8 +522,47 @@ export const StudioSidebar = memo(function StudioSidebar({
         </div>
       </div>
 
-      {/* Bottom Docked Studio Utilities (Mode, Notifications, Settings & Session Cost) */}
-      <div className={`space-y-2 border-t border-slate-800/80 ${collapsed ? 'p-2' : 'p-3'}`}>
+      {/* Bottom Docked Global Area: Independent Style Lab + Runtime Utilities */}
+      <div className={`space-y-2 border-t border-slate-800/90 bg-[#080B12] ${collapsed ? 'p-2' : 'p-2.5'}`}>
+        {!collapsed && (
+          <div className="px-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+            全局风格与工具
+          </div>
+        )}
+
+        {/* Independent Global Style Lab Entry */}
+        <button
+          type="button"
+          aria-current={isStyleLabActive ? 'page' : undefined}
+          aria-label={collapsed ? `风格实验室（${stylePackCount} 套风格包）` : undefined}
+          title={collapsed ? '风格实验室 · 跨项目全局管理、继承与能力开放' : undefined}
+          onClick={() => onModuleChange('style')}
+          className={`relative flex w-full cursor-pointer items-center rounded-xl border text-left transition-colors ${
+            collapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-2.5 py-2'
+          } ${
+            isStyleLabActive
+              ? 'border-amber-400/55 bg-amber-500/16 text-amber-100 ring-1 ring-amber-400/25'
+              : 'border-slate-800/90 bg-[#111622] text-slate-200 hover:border-amber-500/40 hover:text-amber-100'
+          }`}
+        >
+          <Palette
+            className={`h-4 w-4 shrink-0 ${isStyleLabActive ? 'text-amber-300' : 'text-amber-400/85'}`}
+            aria-hidden="true"
+          />
+          {!collapsed && (
+            <>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-semibold leading-tight">风格实验室</div>
+                <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                  独立管理 · 继承 · 能力
+                </div>
+              </div>
+              <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-200 tabular-nums">
+                {stylePackCount}
+              </span>
+            </>
+          )}
+        </button>
         {collapsed ? (
           <button
             type="button"
@@ -560,6 +689,10 @@ export const StudioSidebar = memo(function StudioSidebar({
 export interface StudioTopBarProps {
   activeModule: StudioModule
   onModuleChange: (mod: StudioModule) => void
+  /** Active Game Project & its permanently bound StylePack */
+  activeGame: GameProject | null
+  activeGameStylePack: StylePack | null
+  onReturnToProject?: () => void
   // Character module
   activeStep: StudioStep
   onStepChange: (step: StudioStep) => void
@@ -570,7 +703,6 @@ export interface StudioTopBarProps {
   saveState: SaveIndicatorState
   lastSavedAt?: string | null
   onOpenLibrary: (initialTab?: 'library' | 'history') => void
-  boundCharacterStylePack: StylePackSummary | null
   // Style Lab module
   activeStyleStep: StyleLabStep
   onStyleStepChange: (step: StyleLabStep) => void
@@ -586,8 +718,6 @@ export interface StudioTopBarProps {
   completedModularSteps: Record<ModularStep, boolean>
   modularBodyCount: number
   modularPartCount: number
-  modularFilterStylePackId: string
-  onModularFilterStylePackChange: (stylePackId: string) => void
   // Scene module
   activeSceneStep: SceneStep
   onSceneStepChange: (step: SceneStep) => void
@@ -601,22 +731,16 @@ export interface StudioTopBarProps {
   onPropStepChange: (step: PropStep) => void
   completedPropSteps: Record<PropStep, boolean>
   propCount: number
-  propFilterStylePackId: string
-  onPropFilterStylePackChange: (stylePackId: string) => void
   // UI Workshop module
   activeUiStep: UiStep
   onUiStepChange: (step: UiStep) => void
   completedUiSteps: Record<UiStep, boolean>
   uiAssetCount: number
-  uiFilterStylePackId: string
-  onUiFilterStylePackChange: (stylePackId: string) => void
   // Global Bundle Hub module (Phase 6)
   activeBundleStep: BundleStep
   onBundleStepChange: (step: BundleStep) => void
   completedBundleSteps: Record<BundleStep, boolean>
   bundleTotalAssets: number
-  bundleFilterStylePackId: string
-  onBundleFilterStylePackChange: (stylePackId: string) => void
   colorGradeEnabled: boolean
   /** Global two-tier quality preset: 1K Preview vs 2K Production */
   qualityTier?: StudioQualityTier
@@ -625,11 +749,14 @@ export interface StudioTopBarProps {
 
 /**
  * Slim, uncluttered single-row Top Context Bar (`h-14`).
- * Left = Active asset switcher & context; Right = Active module's 3-step pipeline stepper.
+ * Left = Active asset switcher & read-only locked style pill; Right = Active module's 3-step pipeline stepper.
  */
 export const StudioTopBar = memo(function StudioTopBar({
   activeModule,
   onModuleChange,
+  activeGame,
+  activeGameStylePack,
+  onReturnToProject,
   activeStep,
   onStepChange,
   completedSteps,
@@ -639,7 +766,6 @@ export const StudioTopBar = memo(function StudioTopBar({
   saveState,
   lastSavedAt,
   onOpenLibrary,
-  boundCharacterStylePack,
   activeStyleStep,
   onStyleStepChange,
   completedStyleSteps,
@@ -653,8 +779,6 @@ export const StudioTopBar = memo(function StudioTopBar({
   completedModularSteps,
   modularBodyCount,
   modularPartCount,
-  modularFilterStylePackId,
-  onModularFilterStylePackChange,
   activeSceneStep,
   onSceneStepChange,
   completedSceneSteps,
@@ -666,24 +790,36 @@ export const StudioTopBar = memo(function StudioTopBar({
   onPropStepChange,
   completedPropSteps,
   propCount,
-  propFilterStylePackId,
-  onPropFilterStylePackChange,
   activeUiStep,
   onUiStepChange,
   completedUiSteps,
   uiAssetCount,
-  uiFilterStylePackId,
-  onUiFilterStylePackChange,
   activeBundleStep,
   onBundleStepChange,
   completedBundleSteps,
   bundleTotalAssets,
-  bundleFilterStylePackId,
-  onBundleFilterStylePackChange,
   colorGradeEnabled,
   qualityTier = 'preview_1k',
   onQualityTierChange,
 }: StudioTopBarProps) {
+  const lockedStylePill = activeGameStylePack ? (
+    <button
+      type="button"
+      onClick={() => {
+        onSelectStylePack(activeGameStylePack.id)
+        onModuleChange('style')
+      }}
+      title={`本项目已锁定风格「${activeGameStylePack.name}」，点击去风格实验室查看或微调`}
+      className="hidden cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/18 xl:inline-flex"
+    >
+      <Lock className="h-2.5 w-2.5 text-amber-300" aria-hidden="true" />
+      <span className="max-w-[150px] truncate">{activeGameStylePack.name}</span>
+      <span className="text-[10px] text-amber-300/75">
+        · {activeGameStylePack.fusion.artRoute === 'pixel' ? '像素' : '高清2D'}
+      </span>
+    </button>
+  ) : null
+
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0D111A]/95 backdrop-blur-md">
       <div className="mx-auto flex min-h-14 max-w-[1560px] flex-wrap items-center justify-between gap-3 px-4 py-2 lg:flex-nowrap lg:px-6 lg:py-0">
@@ -691,8 +827,18 @@ export const StudioTopBar = memo(function StudioTopBar({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {activeModule === 'style' && (
             <>
+              {activeGame && onReturnToProject && (
+                <button
+                  type="button"
+                  onClick={onReturnToProject}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/12 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/20"
+                >
+                  <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                  <span className="max-w-[140px] truncate">返回项目「{activeGame.name}」</span>
+                </button>
+              )}
               <label htmlFor="header-style-pack-select" className="text-[11px] font-medium text-slate-400">
-                风格包
+                全局风格包
               </label>
               <select
                 id="header-style-pack-select"
@@ -700,14 +846,17 @@ export const StudioTopBar = memo(function StudioTopBar({
                 onChange={(e) => {
                   if (e.target.value) onSelectStylePack(e.target.value)
                 }}
-                className="max-w-[220px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-amber-400"
+                className="max-w-[260px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-amber-400"
               >
                 {stylePacks.length === 0 ? (
                   <option value="">（新建风格草稿）</option>
                 ) : (
                   stylePacks.map((sp) => (
                     <option key={sp.id} value={sp.id}>
-                      {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
+                      {sp.parentStylePackId ? '↳ ' : ''}
+                      {sp.name}
+                      {sp.parentStylePackName ? `（继承自 ${sp.parentStylePackName}）` : ''}
+                      {sp.status === 'locked' ? ' · 正式' : ' · 草稿'}
                     </option>
                   ))
                 )}
@@ -720,7 +869,7 @@ export const StudioTopBar = memo(function StudioTopBar({
                       : 'border border-amber-500/35 bg-amber-500/12 text-amber-200'
                   }`}
                 >
-                  {activeStylePackStatus === 'locked' ? '已锁定' : '草稿'}
+                  {activeStylePackStatus === 'locked' ? '正式基准' : '草稿'}
                 </span>
               )}
               <button
@@ -729,32 +878,17 @@ export const StudioTopBar = memo(function StudioTopBar({
                 className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700/80 bg-[#111622] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-amber-400/50 hover:text-amber-200"
               >
                 <Plus className="h-3 w-3" aria-hidden="true" />
-                <span>新建风格包</span>
+                <span>新建独立风格</span>
               </button>
             </>
           )}
 
           {activeModule === 'modular' && (
             <>
-              <label htmlFor="header-modular-style-filter" className="text-[11px] font-medium text-slate-400">
-                绑定画风包
-              </label>
-              <select
-                id="header-modular-style-filter"
-                value={modularFilterStylePackId}
-                onChange={(e) => onModularFilterStylePackChange(e.target.value)}
-                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-violet-400"
-              >
-                <option value="">全部风格（含自由画风资产）</option>
-                {stylePacks.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
-                  </option>
-                ))}
-              </select>
-              <span className="inline-flex items-center rounded border border-violet-500/30 bg-violet-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-violet-200 tabular-nums">
+              <span className="inline-flex items-center rounded border border-violet-500/30 bg-violet-500/10 px-2.5 py-1 font-mono text-[11px] font-semibold text-violet-200 tabular-nums">
                 {modularBodyCount} 个体模 · {modularPartCount} 件装备
               </span>
+              {lockedStylePill}
             </>
           )}
 
@@ -813,26 +947,7 @@ export const StudioTopBar = memo(function StudioTopBar({
                 </button>
               )}
 
-              {boundCharacterStylePack ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectStylePack(boundCharacterStylePack.id)
-                    onModuleChange('style')
-                  }}
-                  className="hidden cursor-pointer items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/18 xl:inline-flex"
-                >
-                  <Palette className="h-3 w-3 text-amber-300" aria-hidden="true" />
-                  <span className="max-w-[140px] truncate">{boundCharacterStylePack.name}</span>
-                  {boundCharacterStylePack.status === 'locked' && (
-                    <Lock className="h-2.5 w-2.5 text-emerald-300" aria-hidden="true" />
-                  )}
-                </button>
-              ) : (
-                <span className="hidden rounded border border-slate-800 bg-[#111622] px-2 py-1 text-[10px] text-slate-400 xl:inline-block">
-                  自由风格模式
-                </span>
-              )}
+              {lockedStylePill}
             </>
           )}
 
@@ -867,79 +982,31 @@ export const StudioTopBar = memo(function StudioTopBar({
                 <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>新建场景</span>
               </button>
+              {lockedStylePill}
             </>
           )}
 
           {activeModule === 'prop' && (
             <>
-              <label htmlFor="header-prop-style-filter" className="text-[11px] font-medium text-slate-400">
-                绑定画风包
-              </label>
-              <select
-                id="header-prop-style-filter"
-                value={propFilterStylePackId}
-                onChange={(e) => onPropFilterStylePackChange(e.target.value)}
-                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-rose-400"
-              >
-                <option value="">全部风格（含自由画风道具）</option>
-                {stylePacks.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
-                  </option>
-                ))}
-              </select>
-              <span className="inline-flex items-center rounded border border-rose-500/35 bg-rose-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-rose-200 tabular-nums">
+              <span className="inline-flex items-center rounded border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 font-mono text-[11px] font-semibold text-rose-200 tabular-nums">
                 {propCount} 个自建道具 · 打通 {modularPartCount} 件装备图标
               </span>
+              {lockedStylePill}
             </>
           )}
 
           {activeModule === 'ui' && (
             <>
-              <label htmlFor="header-ui-style-filter" className="text-[11px] font-medium text-slate-400">
-                全局画风上下文
-              </label>
-              <select
-                id="header-ui-style-filter"
-                value={uiFilterStylePackId}
-                onChange={(e) => onUiFilterStylePackChange(e.target.value)}
-                className="max-w-[230px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-sky-400"
-              >
-                <option value="">全部风格（含自由画风 UI）</option>
-                {stylePacks.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
-                  </option>
-                ))}
-              </select>
-              <span className="inline-flex items-center rounded border border-sky-500/35 bg-sky-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-sky-200 tabular-nums">
+              <span className="inline-flex items-center rounded border border-sky-500/35 bg-sky-500/12 px-2.5 py-1 font-mono text-[11px] font-semibold text-sky-200 tabular-nums">
                 {uiAssetCount} 个 UI 组件 · 9-Slice 就绪
               </span>
+              {lockedStylePill}
             </>
           )}
 
           {activeModule === 'bundle' && (
             <>
-              <label
-                htmlFor="header-bundle-style-filter"
-                className="text-[11px] font-medium text-slate-400"
-              >
-                全局项目画风
-              </label>
-              <select
-                id="header-bundle-style-filter"
-                value={bundleFilterStylePackId}
-                onChange={(e) => onBundleFilterStylePackChange(e.target.value)}
-                className="max-w-[240px] cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none hover:border-slate-700 focus-visible:border-teal-400"
-              >
-                <option value="">全部本地资产（跨风格整包）</option>
-                {stylePacks.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name} {sp.status === 'locked' ? '· 已锁定' : '· 草稿'}
-                  </option>
-                ))}
-              </select>
-              <span className="inline-flex items-center rounded border border-teal-500/35 bg-teal-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-teal-200 tabular-nums">
+              <span className="inline-flex items-center rounded border border-teal-500/35 bg-teal-500/12 px-2.5 py-1 font-mono text-[11px] font-semibold text-teal-200 tabular-nums">
                 {bundleTotalAssets} 项跨品类资产
               </span>
               {colorGradeEnabled && (
@@ -947,6 +1014,7 @@ export const StudioTopBar = memo(function StudioTopBar({
                   LUT 统一调色已启
                 </span>
               )}
+              {lockedStylePill}
             </>
           )}
         </div>

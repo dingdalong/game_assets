@@ -17,6 +17,8 @@ import type {
   CrossAssetStyleAudit,
   Direction8,
   FrameOffset,
+  GameProject,
+  GameProjectSummary,
   GeminiImageSize,
   MasterConceptResult,
   MasterEntryAuditReport,
@@ -57,9 +59,11 @@ import type {
   StyleBenchmarkResult,
   StyleBenchmarkSlot,
   StyleBible,
+  StyleCapabilities,
   StyleExtractResult,
   StyleFusionSpec,
   StylePack,
+  StylePackOverrides,
   StylePackStatus,
   StylePackSummary,
   StyleTechSpecs,
@@ -76,10 +80,48 @@ import type {
   WalkStripResult,
 } from '@shared/types'
 
+let activeApiGameId: string | null = null
+
+export function setActiveApiGameId(gameId: string | null): void {
+  activeApiGameId = gameId && gameId.trim() ? gameId.trim() : null
+}
+
+export function getActiveApiGameId(): string | null {
+  return activeApiGameId
+}
+
+/**
+ * Build a character asset URL scoped to the active Game Project (`?gameId=...&v=...`)
+ * so `<img>` tags and offscreen canvas loaders always hit the right isolated game folder.
+ */
+export function buildProjectAssetUrl(
+  projectId: string,
+  relPath: string,
+  version?: string | number | null,
+  gameIdOverride?: string | null
+): string {
+  const cleanRel = relPath.replace(/^\/+/, '')
+  const params = new URLSearchParams()
+  const gid = gameIdOverride !== undefined ? gameIdOverride : activeApiGameId
+  if (gid) params.set('gameId', gid)
+  if (version !== undefined && version !== null && String(version)) {
+    params.set('v', String(version))
+  }
+  const qs = params.toString()
+  return `/api/projects/${encodeURIComponent(projectId)}/asset/${cleanRel}${qs ? `?${qs}` : ''}`
+}
+
 async function requestJson<T>(url: string, method: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (activeApiGameId) {
+    headers['X-Game-Id'] = activeApiGameId
+  }
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+  }
   const resp = await fetch(url, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   const data = (await resp.json().catch(() => ({}))) as { error?: string } & T
@@ -618,6 +660,59 @@ export async function apiSyncExportToDisk(params: {
   return postJson<SyncExportResult>('/api/sync-export', params)
 }
 
+// --- Top-Level Game Project Container APIs (`games/<gameId>/`) ---
+
+export async function apiListGames(): Promise<GameProjectSummary[]> {
+  const data = await requestJson<{ games: GameProjectSummary[] }>('/api/games', 'GET')
+  return Array.isArray(data.games) ? data.games : []
+}
+
+export async function apiLoadGame(id: string): Promise<GameProject> {
+  const data = await requestJson<{ game: GameProject }>(
+    `/api/games/${encodeURIComponent(id)}`,
+    'GET'
+  )
+  return data.game
+}
+
+export async function apiCreateGame(params: {
+  id?: string
+  name: string
+  description?: string
+  stylePackId: string
+}): Promise<GameProject> {
+  const data = await postJson<{ game: GameProject }>('/api/games', params)
+  return data.game
+}
+
+export async function apiUpdateGame(
+  id: string,
+  patch: Partial<
+    Pick<
+      GameProject,
+      | 'name'
+      | 'description'
+      | 'lastOpenedCharacterId'
+      | 'lastOpenedSceneId'
+      | 'colorGrade'
+      | 'paperDollRig'
+      | 'uiHudBinding'
+      | 'lastBundleAudit'
+    >
+  >
+): Promise<GameProject> {
+  const data = await requestJson<{ game: GameProject }>(
+    `/api/games/${encodeURIComponent(id)}`,
+    'PATCH',
+    patch
+  )
+  return data.game
+}
+
+export async function apiDeleteGame(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/games/${encodeURIComponent(id)}`, 'DELETE')
+}
+
 // --- Game-Wide Art Style Pack APIs ---
 export async function apiListStylePacks(): Promise<StylePackSummary[]> {
   const data = await requestJson<{ stylePacks: StylePackSummary[] }>('/api/style-packs', 'GET')
@@ -639,6 +734,7 @@ export async function apiCreateStylePack(params: {
   fusion?: StyleFusionSpec
   techSpecs?: StyleTechSpecs
   bible?: StyleBible
+  capabilities?: Partial<StyleCapabilities>
   sourceSummary?: string
 }): Promise<StylePack> {
   const data = await postJson<{ pack: StylePack }>('/api/style-packs', params)
@@ -653,6 +749,8 @@ export async function apiUpdateStylePack(
     fusion: StyleFusionSpec
     techSpecs: StyleTechSpecs
     bible: StyleBible
+    capabilities: Partial<StyleCapabilities>
+    overrides: StylePackOverrides
     sourceSummary: string
   }>
 ): Promise<StylePack> {
@@ -660,6 +758,36 @@ export async function apiUpdateStylePack(
     `/api/style-packs/${encodeURIComponent(id)}`,
     'PATCH',
     patch
+  )
+  return data.pack
+}
+
+export async function apiDeriveStylePack(
+  parentId: string,
+  params?: { name?: string; overrides?: StylePackOverrides }
+): Promise<StylePack> {
+  const data = await postJson<{ pack: StylePack }>(
+    `/api/style-packs/${encodeURIComponent(parentId)}/derive`,
+    params || {}
+  )
+  return data.pack
+}
+
+export async function apiCloneStylePack(
+  sourceId: string,
+  params?: { name?: string }
+): Promise<StylePack> {
+  const data = await postJson<{ pack: StylePack }>(
+    `/api/style-packs/${encodeURIComponent(sourceId)}/clone`,
+    params || {}
+  )
+  return data.pack
+}
+
+export async function apiDetachStylePack(id: string): Promise<StylePack> {
+  const data = await postJson<{ pack: StylePack }>(
+    `/api/style-packs/${encodeURIComponent(id)}/detach`,
+    {}
   )
   return data.pack
 }

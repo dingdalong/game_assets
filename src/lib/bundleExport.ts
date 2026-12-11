@@ -5,7 +5,7 @@
  */
 
 import JSZip from 'jszip'
-import { apiLoadProject } from './api'
+import { apiLoadProject, buildProjectAssetUrl } from './api'
 import {
   buildColorGradeCubeLutText,
   buildGodot4ColorGradeShader,
@@ -398,8 +398,8 @@ export async function buildFullGameBundleFiles(params: {
       // Hydrate full manifest so anchors & actions are never omitted from full-game bundle!
       const fullManifest = await apiLoadProject(ch.id).catch(() => null)
       if (fullManifest) {
-        const assetBase = `/api/projects/${encodeURIComponent(fullManifest.id)}/asset`
-        const ver = encodeURIComponent(fullManifest.updatedAt)
+        const assetUrl = (rel: string) =>
+          buildProjectAssetUrl(fullManifest.id, rel, fullManifest.updatedAt)
         const exportedAnchors: Partial<Record<Direction8, string>> = {}
 
         for (const [dir, rel] of Object.entries(fullManifest.assets.anchors || {}) as [
@@ -407,7 +407,7 @@ export async function buildFullGameBundleFiles(params: {
           string | undefined,
         ][]) {
           if (!rel) continue
-          const ab64 = await fetchImageUrlToPngBase64(`${assetBase}/${rel}?v=${ver}`, {
+          const ab64 = await fetchImageUrlToPngBase64(assetUrl(rel), {
             colorGrade: bakeGrade,
           })
           if (!ab64) continue
@@ -435,7 +435,7 @@ export async function buildFullGameBundleFiles(params: {
             NonNullable<typeof dirMap>[Direction8],
           ][]) {
             if (!ref?.file) continue
-            const sb64 = await fetchImageUrlToPngBase64(`${assetBase}/${ref.file}?v=${ver}`, {
+            const sb64 = await fetchImageUrlToPngBase64(assetUrl(ref.file), {
               colorGrade: bakeGrade,
             })
             if (!sb64) continue

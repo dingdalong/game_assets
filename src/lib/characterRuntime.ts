@@ -25,7 +25,7 @@ import {
   type PixelProcessConfig,
   type WorldMetricsSpec,
 } from '@shared/types'
-import { apiLoadProject } from './api'
+import { apiLoadProject, buildProjectAssetUrl, getActiveApiGameId } from './api'
 import {
   createPixelBuffer,
   getOpaqueBBox,
@@ -448,22 +448,22 @@ export async function loadSavedCharacterRuntime(
   updatedAtHint?: string,
   worldMetrics?: WorldMetricsSpec
 ): Promise<PlayableCharacterRuntime> {
+  const gid = getActiveApiGameId() || 'default'
   const wmKey = worldMetrics
     ? `${worldMetrics.tileUnitPx}_${worldMetrics.heroHeightTiles}_${worldMetrics.heroBodyFillRatio}`
     : 'default'
-  const hintKey = updatedAtHint ? `${projectId}:${updatedAtHint}:${wmKey}` : null
+  const hintKey = updatedAtHint ? `${gid}:${projectId}:${updatedAtHint}:${wmKey}` : null
   if (hintKey && runtimeCache.has(hintKey)) {
     return runtimeCache.get(hintKey)!
   }
 
   const manifest = await apiLoadProject(projectId)
-  const exactKey = `${manifest.id}:${manifest.updatedAt}:${wmKey}`
+  const exactKey = `${gid}:${manifest.id}:${manifest.updatedAt}:${wmKey}`
   if (runtimeCache.has(exactKey)) {
     return runtimeCache.get(exactKey)!
   }
 
-  const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
-  const ver = encodeURIComponent(manifest.updatedAt)
+  const assetUrl = (rel: string) => buildProjectAssetUrl(manifest.id, rel, manifest.updatedAt)
 
   let rawMasterBuf: PixelBuffer | null = null
   const rawAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
@@ -481,7 +481,7 @@ export async function loadSavedCharacterRuntime(
 
   if (manifest.assets.hasMaster) {
     allTasks.push(
-      loadUrlToPixelBuffer(`${assetBase}/master.png?v=${ver}`)
+      loadUrlToPixelBuffer(assetUrl('master.png'))
         .then((buf) => {
           rawMasterBuf = buf
         })
@@ -495,7 +495,7 @@ export async function loadSavedCharacterRuntime(
   ][]) {
     if (!rel) continue
     allTasks.push(
-      loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+      loadUrlToPixelBuffer(assetUrl(rel))
         .then((buf) => {
           rawAnchors[dir] = buf
         })
@@ -545,7 +545,7 @@ export async function loadSavedCharacterRuntime(
       })
       if (ref.bakedFile && ref.bakedProcessHash === expectedHash) {
         allTasks.push(
-          loadAndSliceUrlToBuffers(`${assetBase}/${ref.bakedFile}?v=${ver}`, ref.cols, ref.rows)
+          loadAndSliceUrlToBuffers(assetUrl(ref.bakedFile), ref.cols, ref.rows)
             .then((tiles) => {
               preBakedActions[act]![dir] = tiles.slice(0, ref.frameCount)
             })
@@ -553,7 +553,7 @@ export async function loadSavedCharacterRuntime(
         )
       } else {
         allTasks.push(
-          loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+          loadAndSliceUrlToBuffers(assetUrl(ref.file), ref.cols, ref.rows)
             .then((tiles) => {
               rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
             })
@@ -573,7 +573,7 @@ export async function loadSavedCharacterRuntime(
       for (const [idxStr, rel] of Object.entries(frameMap || {})) {
         const fIdx = Number(idxStr)
         allTasks.push(
-          loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+          loadUrlToPixelBuffer(assetUrl(rel))
             .then((buf) => {
               rawOverrides[act]![dir]![fIdx] = buf
             })
