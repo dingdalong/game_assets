@@ -1,4 +1,5 @@
 import { createCallerFactory, router } from './trpc.js'
+import { bundleRouter } from './routers/bundle.js'
 import { characterRouter } from './routers/character.js'
 import { gamesRouter } from './routers/games.js'
 import { jobsRouter } from './routers/jobs.js'
@@ -21,6 +22,7 @@ export const appRouter = router({
   scene: sceneRouter,
   prop: propRouter,
   ui: uiRouter,
+  bundle: bundleRouter,
 })
 
 export type AppRouter = typeof appRouter

@@ -1122,7 +1122,7 @@ export class JobEngine {
   }
 
   /**
-   * Begin an externally driven job (used by `legacyJobAdapter` for existing Express routes).
+   * Begin an externally driven job managed outside `defineJobKind`.
    * Registers the job, persists it to disk, exposes its AbortController and ALS JobContextInit,
    * and integrates seamlessly with `list`, `cancel`, `costSummary`, SSE, and startup recovery.
    */

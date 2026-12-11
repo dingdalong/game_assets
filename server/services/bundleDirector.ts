@@ -1,5 +1,5 @@
 /**
- * Phase 6: Global Bundle Director
+ * Global Bundle Director
  * Unified Cross-Asset Intelligence & Post-Production Engine powered by Gemini `v1beta`:
  *
  * 1. PNG Dimension & Native Transparency Inspector (`inspectPngMetrics`)
@@ -7,12 +7,12 @@
  *    - Composites Style Anchor + Characters + Modular Parts + Scenes + Props/Icons + UI Frames
  *      onto one labeled neutral-slate board so Gemini 4 Vision can audit real visual harmony side-by-side.
  * 3. Gemini 4 Vision Holistic Cross-Asset Style & Contrast Auditor (`auditCrossAssetBundle`)
- *    - Returns per-category cohesion scores, flagged outlier issues linked to exact `assetKind`/`assetId`,
+ *    - Returns per-category cohesion scores, flagged outlier issues linked to exact `AssetRef`,
  *      and a recommended unified Color Grading LUT preset.
  * 4. Nano Banana 3 Native Direct Upscaler (`upscaleImageWithNanoBanana3`)
- *    - Uses official `v1beta` `generation_config: { image_config: { task: 'upscale' } }`
- *      with image-only input, omitted `aspect_ratio`, `timeoutMs: 300_000`, and automatic
- *      alpha transparency preservation via `peelOpaqueOuterBackdropPng`.
+ *    - Uses `v1beta` `generation_config: { image_config: { task: 'upscale' } }` via `callGemini(background: true)`
+ *      with strict L-024 1200px / <=4x validation, `$0` resume, remote `interactions.cancel`,
+ *      and automatic alpha transparency preservation via `peelOpaqueOuterBackdropPng`.
  */
 
 import fs from 'node:fs'
@@ -20,28 +20,31 @@ import { PNG } from 'pngjs'
 import {
   COLOR_GRADE_PRESETS,
   estimateUpscaleUnitUsd,
+  type AssetRef,
   type AssetUpscaleTargetSize,
-  type BundleAssetInventoryItem,
+  type BundleWorkshopKind,
   type ColorGradePresetId,
   type CrossAssetAuditIssue,
   type CrossAssetStyleAudit,
   type ModelSettings,
   type StylePack,
-  type UpscalableAssetKind,
 } from '../../shared/types.js'
 import { estimateTextCostUsd, IMAGE_MODEL } from '../config.js'
 import {
-  createGeminiClient,
+  callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
-  runBackgroundInteraction,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import { buildStyleGrammarPromptBlock } from './promptBlocks.js'
 import { peelOpaqueOuterBackdropPng } from './uiDirector.js'
+
+/** L-024: Nano Banana 3 `task: 'upscale'` caps single-pass magnification at 4x; 8K requires >=1200px long edge. */
+export const UPSCALE_8K_MIN_LONG_EDGE_PX = 1200
+export const UPSCALE_MAX_FACTOR = 4
+const MAX_PIXEL_NEAREST_DIM = 8192
 
 export interface PngMetrics {
   width: number
@@ -79,6 +82,44 @@ export function inspectPngFileMetrics(filePath: string | null | undefined): PngM
     return inspectPngMetrics(fs.readFileSync(filePath))
   } catch {
     return { width: 0, height: 0, hasAlphaBorder: false }
+  }
+}
+
+/**
+ * Validate source image dimensions and style route against L-024 upscale guardrails
+ * before enqueueing or calling Gemini.
+ */
+export function assertUpscaleResolutionAllowed(params: {
+  width: number
+  height: number
+  targetSize: AssetUpscaleTargetSize
+  isPixelStyle?: boolean
+}): void {
+  const { width, height, targetSize, isPixelStyle } = params
+  if (width <= 0 || height <= 0) {
+    throw new Error('源 PNG 无法解析或尺寸异常，请确认该资产文件完整。')
+  }
+
+  if (targetSize === 'pixel_2x' || targetSize === 'pixel_4x') {
+    const factor = targetSize === 'pixel_4x' ? 4 : 2
+    if (width * factor > MAX_PIXEL_NEAREST_DIM || height * factor > MAX_PIXEL_NEAREST_DIM) {
+      throw new Error(
+        `当前像素图尺寸已达 ${width}×${height}，执行 ${factor}× 整数放大将超过 ${MAX_PIXEL_NEAREST_DIM}px 安全上限。`
+      )
+    }
+    return
+  }
+
+  if (isPixelStyle) {
+    throw new Error(
+      '像素风资产禁止使用 Nano Banana 3 AI 超分（AI 超分会把清晰像素块糊成噪点色块）。请改用免费的「2× / 4× 整数无损放大 ($0)」。'
+    )
+  }
+
+  if (targetSize === '8K' && Math.max(width, height) < UPSCALE_8K_MIN_LONG_EDGE_PX) {
+    throw new Error(
+      `8K 原生超分单次最大放大倍率为 ${UPSCALE_MAX_FACTOR}×，要求源图长边 ≥ ${UPSCALE_8K_MIN_LONG_EDGE_PX}px（当前 ${width}×${height}）。请先超分至 2K 或 4K 后再执行 8K 超分。`
+    )
   }
 }
 
@@ -157,7 +198,7 @@ export function composeCrossAssetContactSheetPng(
     const offX = bx + innerPad + Math.floor((availW - dstW) / 2)
     const offY = by + accentH + innerPad + Math.floor((availH - dstH) / 2)
 
-    // Bilinear-blended alpha composite onto the dark audit card
+    // Alpha composite onto the dark audit card
     for (let dy = 0; dy < dstH; dy++) {
       const sy = Math.min(src.height - 1, Math.floor((dy / dstH) * src.height))
       for (let dx = 0; dx < dstW; dx++) {
@@ -177,8 +218,6 @@ export function composeCrossAssetContactSheetPng(
   return PNG.sync.write(sheet)
 }
 
-const MAX_PIXEL_NEAREST_DIM = 8192
-
 /**
  * Pure-Node ($0) exact integer nearest-neighbor upscaler for pixel-art assets.
  * Preserves crisp square pixel clusters and full RGBA transparency with zero AI smearing.
@@ -188,6 +227,7 @@ export function upscalePixelArtIntegerNearest(params: {
   scaleFactor: 2 | 4
 }): {
   imageDataUrl: string
+  pngBuffer: Buffer
   beforeWidth: number
   beforeHeight: number
   afterWidth: number
@@ -204,17 +244,15 @@ export function upscalePixelArtIntegerNearest(params: {
   } catch {
     throw new Error('源 PNG 无法解析，请确认该资产文件完整。')
   }
-  if (src.width <= 0 || src.height <= 0) {
-    throw new Error('源 PNG 尺寸异常，无法执行整数倍放大。')
-  }
+  assertUpscaleResolutionAllowed({
+    width: src.width,
+    height: src.height,
+    targetSize: factor === 4 ? 'pixel_4x' : 'pixel_2x',
+    isPixelStyle: true,
+  })
+
   const afterWidth = src.width * factor
   const afterHeight = src.height * factor
-  if (afterWidth > MAX_PIXEL_NEAREST_DIM || afterHeight > MAX_PIXEL_NEAREST_DIM) {
-    throw new Error(
-      `当前像素图尺寸已达 ${src.width}×${src.height}，执行 ${factor}× 整数放大将超过 ${MAX_PIXEL_NEAREST_DIM}px 安全上限。`
-    )
-  }
-
   const out = new PNG({ width: afterWidth, height: afterHeight })
   for (let y = 0; y < src.height; y++) {
     const srcRow = y * src.width
@@ -239,9 +277,10 @@ export function upscalePixelArtIntegerNearest(params: {
     }
   }
 
-  const outBase64 = PNG.sync.write(out).toString('base64')
+  const pngBuffer = PNG.sync.write(out)
   return {
-    imageDataUrl: toDataUrl(outBase64, 'image/png'),
+    imageDataUrl: toDataUrl(pngBuffer.toString('base64'), 'image/png'),
+    pngBuffer,
     beforeWidth: src.width,
     beforeHeight: src.height,
     afterWidth,
@@ -249,6 +288,18 @@ export function upscalePixelArtIntegerNearest(params: {
     mode: 'pixel_nearest',
     estimatedCostUsd: 0,
   }
+}
+
+export interface UpscaleImageOutput {
+  imageDataUrl: string
+  pngBuffer: Buffer
+  beforeWidth: number
+  beforeHeight: number
+  afterWidth: number
+  afterHeight: number
+  mode: 'ai_nb3' | 'pixel_nearest'
+  interactionId?: string
+  estimatedCostUsd: number
 }
 
 /**
@@ -260,15 +311,10 @@ export async function upscaleImageWithNanoBanana3(params: {
   imageDataUrl: string
   targetSize: AssetUpscaleTargetSize
   isPixelStyle?: boolean
-}): Promise<{
-  imageDataUrl: string
-  beforeWidth: number
-  beforeHeight: number
-  afterWidth: number
-  afterHeight: number
-  mode: 'ai_nb3' | 'pixel_nearest'
-  estimatedCostUsd: number
-}> {
+  signal?: AbortSignal
+  callLabel?: string
+  models?: Partial<ModelSettings>
+}): Promise<UpscaleImageOutput> {
   if (params.targetSize === 'pixel_2x' || params.targetSize === 'pixel_4x') {
     return upscalePixelArtIntegerNearest({
       imageDataUrl: params.imageDataUrl,
@@ -276,30 +322,18 @@ export async function upscaleImageWithNanoBanana3(params: {
     })
   }
 
-  if (params.isPixelStyle) {
-    throw new Error(
-      '像素风资产禁止使用 Nano Banana 3 AI 超分（AI 超分会把清晰像素块糊成噪点色块）。请改用免费的「2× / 4× 整数无损放大 ($0)」。'
-    )
-  }
-
   const raw = parseDataUrl(params.imageDataUrl)
   const srcBuf = Buffer.from(raw.data, 'base64')
   const before = inspectPngMetrics(srcBuf)
-  if (before.width <= 0 || before.height <= 0) {
-    throw new Error('源 PNG 无法解析，请确认该资产文件完整。')
-  }
-  if (params.targetSize === '8K' && Math.max(before.width, before.height) < 1200) {
-    throw new Error(
-      `8K 原生超分单次最大放大倍率为 4×，要求源图长边 ≥ 1200px（当前 ${before.width}×${before.height}）。请先超分至 2K 或 4K 后再执行 8K 超分。`
-    )
-  }
-
-  const ai = createGeminiClient(undefined, {
-    timeoutMs: params.targetSize === '8K' ? 360_000 : 300_000,
-    maxRetries: 0,
+  assertUpscaleResolutionAllowed({
+    width: before.width,
+    height: before.height,
+    targetSize: params.targetSize,
+    isPixelStyle: params.isPixelStyle,
   })
+
   const createPayload = {
-    model: IMAGE_MODEL,
+    model: params.models?.imageModel || IMAGE_MODEL,
     input: toUserInput([
       {
         type: 'image',
@@ -318,17 +352,20 @@ export async function upscaleImageWithNanoBanana3(params: {
     },
   }
 
-  const interaction =
-    params.targetSize === '8K' || params.targetSize === '4K'
-      ? await runBackgroundInteraction(ai as never, createPayload, {
-          label: `bundle:upscale:${params.targetSize}`,
-        })
-      : await withGeminiRetry(() =>
-          ai.interactions.create({
-            ...createPayload,
-            store: false,
-          } as never)
-        )
+  const interaction = await callGemini(createPayload, {
+    lane: 'image',
+    background: true,
+    label: `bundle:upscale:${params.targetSize}`,
+    callLabel: params.callLabel ?? `upscale-${params.targetSize.toLowerCase()}`,
+    signal: params.signal,
+    timeoutMs: params.targetSize === '8K' ? 360_000 : 300_000,
+    maxRetries: 0,
+  })
+
+  const interactionId =
+    typeof (interaction as { id?: unknown } | null)?.id === 'string'
+      ? ((interaction as { id: string }).id)
+      : undefined
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
@@ -345,17 +382,18 @@ export async function upscaleImageWithNanoBanana3(params: {
     !rawAfter.hasAlphaBorder &&
     img.mimeType.toLowerCase().includes('png')
   const finalBase64 = shouldPeel ? peelOpaqueOuterBackdropPng(img.data) : img.data
-  const after = shouldPeel
-    ? inspectPngMetrics(Buffer.from(finalBase64, 'base64'))
-    : rawAfter
+  const finalBuf = shouldPeel ? Buffer.from(finalBase64, 'base64') : rawOutBuf
+  const after = shouldPeel ? inspectPngMetrics(finalBuf) : rawAfter
 
   return {
     imageDataUrl: toDataUrl(finalBase64, img.mimeType || 'image/png'),
+    pngBuffer: finalBuf,
     beforeWidth: before.width,
     beforeHeight: before.height,
     afterWidth: after.width || before.width * 2,
     afterHeight: after.height || before.height * 2,
     mode: 'ai_nb3',
+    interactionId,
     estimatedCostUsd: estimateUpscaleUnitUsd(params.targetSize),
   }
 }
@@ -413,13 +451,60 @@ const CROSS_ASSET_AUDIT_SCHEMA = {
   ],
 }
 
+function parseJsonObjectSafe(rawText: string, contextLabel: string): Record<string, unknown> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim()
+  if (!cleaned) {
+    throw new Error(`${contextLabel}失败：模型未返回 JSON 内容。`)
+  }
+  const tryParse = (text: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+  const direct = tryParse(cleaned)
+  if (direct) return direct
+
+  const firstBrace = cleaned.indexOf('{')
+  const lastBrace = cleaned.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const extracted = tryParse(cleaned.slice(firstBrace, lastBrace + 1))
+    if (extracted) return extracted
+  }
+
+  throw new Error(`${contextLabel}失败：模型返回内容不是合法 JSON。`)
+}
+
+export interface BundleAuditSampleAsset {
+  ref: AssetRef
+  workshop: BundleWorkshopKind
+  name: string
+  categoryLabel: string
+  width: number
+  height: number
+  pngBuffer: Buffer
+}
+
 export async function auditCrossAssetBundle(params: {
   stylePack?: StylePack | null
   styleAnchorBuffer?: Buffer | null
-  assets: Array<{ item: BundleAssetInventoryItem; pngBuffer: Buffer }>
+  assets: BundleAuditSampleAsset[]
+  /** Optional pre-composited contact sheet PNG buffer (e.g. from `sheetUploadId`) */
+  sheetBuffer?: Buffer | null
   settings: ModelSettings
-}): Promise<{ audit: CrossAssetStyleAudit; estimatedCostUsd: number }> {
-  const CATEGORY_COLORS: Record<BundleAssetInventoryItem['module'], [number, number, number]> = {
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ audit: CrossAssetStyleAudit; sheetBuffer: Buffer; estimatedCostUsd: number }> {
+  const CATEGORY_COLORS: Record<BundleWorkshopKind, [number, number, number]> = {
     character: [16, 185, 129],
     modular: [139, 92, 246],
     scene: [20, 184, 166],
@@ -429,9 +514,10 @@ export async function auditCrossAssetBundle(params: {
 
   const sampled = params.assets.slice(0, 15)
   const tiles: ContactSheetTileInput[] = []
-  const indexedItems: Array<{ tileIndex: number; item: BundleAssetInventoryItem }> = []
+  const indexedItems: Array<{ tileIndex: number; item: BundleAuditSampleAsset }> = []
 
-  if (params.styleAnchorBuffer) {
+  const hasCustomSheet = Boolean(params.sheetBuffer && params.sheetBuffer.length > 0)
+  if (!hasCustomSheet && params.styleAnchorBuffer) {
     tiles.push({
       label: 'STYLE_ANCHOR',
       categoryColor: [251, 191, 36],
@@ -440,24 +526,30 @@ export async function auditCrossAssetBundle(params: {
   }
 
   for (const entry of sampled) {
-    const tileIndex = tiles.length + 1
-    tiles.push({
-      label: entry.item.name,
-      categoryColor: CATEGORY_COLORS[entry.item.module],
-      pngBuffer: entry.pngBuffer,
-    })
-    indexedItems.push({ tileIndex, item: entry.item })
+    const tileIndex = hasCustomSheet ? indexedItems.length + 1 : tiles.length + 1
+    if (!hasCustomSheet) {
+      tiles.push({
+        label: entry.name,
+        categoryColor: CATEGORY_COLORS[entry.workshop],
+        pngBuffer: entry.pngBuffer,
+      })
+    }
+    indexedItems.push({ tileIndex, item: entry })
   }
 
-  const sheetBuf = composeCrossAssetContactSheetPng(tiles, { cellSize: 224, columns: 4 })
+  const sheetBuf = hasCustomSheet
+    ? params.sheetBuffer!
+    : composeCrossAssetContactSheetPng(tiles, { cellSize: 224, columns: 4 })
   const sheetB64 = sheetBuf.toString('base64')
   const contactSheetDataUrl = toDataUrl(sheetB64, 'image/png')
 
   const legendLines = [
-    ...(params.styleAnchorBuffer ? ['Tile #1: [Style Anchor Benchmark] Official StylePack Anchor'] : []),
+    ...(!hasCustomSheet && params.styleAnchorBuffer
+      ? ['Tile #1: [Style Anchor Benchmark] Official StylePack Anchor']
+      : []),
     ...indexedItems.map(
       ({ tileIndex, item }) =>
-        `Tile #${tileIndex}: [${item.module.toUpperCase()} / ${item.categoryLabel}] "${item.name}" (${item.width}x${item.height})`
+        `Tile #${tileIndex}: [${item.workshop.toUpperCase()} / ${item.categoryLabel}] "${item.name}" (${item.width}x${item.height})`
     ),
   ].join('\n')
 
@@ -465,9 +557,8 @@ export async function auditCrossAssetBundle(params: {
     ? buildStyleGrammarPromptBlock(params.stylePack, 'character')
     : 'No locked StylePack — evaluate visual harmony across the tiles directly.'
 
-  const ai = createGeminiClient()
-  const resp = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const resp = await callGemini(
+    {
       model: params.settings.textModel,
       input: toUserInput([
         { type: 'image', data: sheetB64, mime_type: 'image/png' },
@@ -477,7 +568,7 @@ export async function auditCrossAssetBundle(params: {
 Every tile shows an actual game asset from our studio (characters, modular equipment, scenes, world props, icons, and UI frames).
 
 ASSET TILE LEGEND:
-${legendLines}
+${legendLines || '(Custom uploaded contact sheet — inspect all visible assets holistically.)'}
 
 PROJECT STYLE SPECIFICATION:
 ${styleBlock}
@@ -493,17 +584,24 @@ AUDIT CRITERIA:
 
 Return strict JSON matching the schema in clear, practical Chinese.`,
         },
-      ]) as never,
+      ]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: CROSS_ASSET_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      lane: 'text',
+      background: false,
+      label: 'bundle:audit',
+      callLabel: params.callLabel ?? 'bundle-audit',
+      signal: params.signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(resp)) as {
+  const parsed = parseJsonObjectSafe(extractTextFromInteraction(resp), '跨资产风格体检') as {
     overallScore?: number
     characterCohesion?: number
     sceneRecession?: number
@@ -543,9 +641,11 @@ Return strict JSON matching the schema in clear, practical Chinese.`,
         ? rawIssue.severity
         : 'low'
     issues.push({
-      assetKind: matched.kind,
-      module: matched.module,
-      assetId: matched.id,
+      ref: matched.ref,
+      kind: matched.ref.kind,
+      ...(matched.ref.slot ? { slot: matched.ref.slot } : {}),
+      workshop: matched.workshop,
+      assetId: matched.ref.id,
       assetName: matched.name,
       severity,
       problem: String(rawIssue.problem || '').trim() || '局部色调或对比度略有偏差',
@@ -574,8 +674,8 @@ Return strict JSON matching the schema in clear, practical Chinese.`,
     audit: {
       auditedAt: new Date().toISOString(),
       stylePackId: params.stylePack?.id ?? null,
-      stylePackName: params.stylePack?.name ?? '全项目自由画风资产',
-      assetCount: indexedItems.length,
+      stylePackName: params.stylePack?.name ?? '项目风格包',
+      assetCount: indexedItems.length || 1,
       overallScore,
       characterCohesion,
       sceneRecession,
@@ -593,6 +693,7 @@ Return strict JSON matching the schema in clear, practical Chinese.`,
         '推荐启用统一引擎 LUT 进一步拉齐暗部色相与主体高光层次。',
       contactSheetDataUrl,
     },
+    sheetBuffer: sheetBuf,
     estimatedCostUsd: estimateTextCostUsd(2),
   }
 }

@@ -10,7 +10,6 @@ import {
   CORE_STUDIO_ACTION_FPS,
   DIRECTIONS_8,
   MIRROR_SOURCE,
-  computeBakedProcessHash,
   computeCanonicalBodyPx,
   resolveActionCanvasScale,
   resolveWorldMetrics,
@@ -25,8 +24,6 @@ import {
   type PixelProcessConfig,
   type WorldMetricsSpec,
 } from '@shared/types'
-import { trpcClient } from '@/app/trpc'
-import { getActiveApiGameId } from './api'
 import {
   createPixelBuffer,
   getOpaqueBBox,
@@ -36,8 +33,6 @@ import {
 } from '@shared/pixelCore'
 import {
   buildProcessed8DirWalk,
-  loadAndSliceUrlToBuffers,
-  loadUrlToPixelBuffer,
   pixelBufferToCanvas,
 } from './pixelEngine'
 import { resolveAnimatedDirections, type PreviewActionState } from './previewState'
@@ -436,170 +431,4 @@ export function drawCharacterFrameOnCanvas(
     ctx.fillStyle = '#F59E0B'
     ctx.fillRect(x - 2, y - 2, 4, 4)
   }
-}
-
-const runtimeCache = new Map<string, PlayableCharacterRuntime>()
-
-/**
- * Hydrate ANY saved character project from disk into a full 3-state 8-direction
- * `PlayableCharacterRuntime` (cached by `projectId:updatedAt`).
- */
-export async function loadSavedCharacterRuntime(
-  projectId: string,
-  updatedAtHint?: string,
-  worldMetrics?: WorldMetricsSpec
-): Promise<PlayableCharacterRuntime> {
-  const gid = getActiveApiGameId() || 'default'
-  const wmKey = worldMetrics
-    ? `${worldMetrics.tileUnitPx}_${worldMetrics.heroHeightTiles}_${worldMetrics.heroBodyFillRatio}`
-    : 'default'
-  const hintKey = updatedAtHint ? `${gid}:${projectId}:${updatedAtHint}:${wmKey}` : null
-  if (hintKey && runtimeCache.has(hintKey)) {
-    return runtimeCache.get(hintKey)!
-  }
-
-  const view = await trpcClient.character.get.query({
-    gameId: gid,
-    id: projectId,
-    recordLastOpened: false,
-  })
-  const exactKey = `${gid}:${view.id}:${view.updatedAt}:${wmKey}`
-  if (runtimeCache.has(exactKey)) {
-    return runtimeCache.get(exactKey)!
-  }
-
-  let rawMasterBuf: PixelBuffer | null = null
-  const rawAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
-  const anchorChroma: Partial<Record<Direction8, AssetChromaSource>> = {}
-  const coreActions: PreviewActionState[] = ['walk', 'idle', 'attack']
-  const rawActionFrames: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {
-    walk: {},
-    idle: {},
-    attack: {},
-  }
-  const rawOverrides: Partial<
-    Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
-  > = { walk: {}, idle: {}, attack: {} }
-
-  const allTasks: Promise<void>[] = []
-
-  if (view.master?.imageUrl) {
-    allTasks.push(
-      loadUrlToPixelBuffer(view.master.imageUrl)
-        .then((buf) => {
-          rawMasterBuf = buf
-        })
-        .catch(() => {})
-    )
-  }
-
-  for (const dir of DIRECTIONS_8) {
-    const anchor = view.anchors[dir]
-    if (!anchor?.imageUrl) continue
-    if (anchor.chromaSource) anchorChroma[dir] = anchor.chromaSource
-    allTasks.push(
-      loadUrlToPixelBuffer(anchor.imageUrl)
-        .then((buf) => {
-          rawAnchors[dir] = buf
-        })
-        .catch(() => {})
-    )
-  }
-
-  const resolvedMetrics =
-    worldMetrics ?? resolveWorldMetrics(null, view.processConfig.outputMode !== 'hd_smooth')
-  const heightScale =
-    typeof view.config.heightScale === 'number' && Number.isFinite(view.config.heightScale)
-      ? Math.max(0.35, Math.min(2.0, view.config.heightScale))
-      : 1.0
-  const canonicalBodyPx = computeCanonicalBodyPx(
-    view.processConfig.targetSize,
-    resolvedMetrics,
-    heightScale
-  )
-
-  const preBakedActions: Partial<
-    Record<PreviewActionState, Partial<Record<Direction8, PixelBuffer[]>>>
-  > = { walk: {}, idle: {}, attack: {} }
-  const actionChroma: Partial<Record<ActionType, Partial<Record<Direction8, AssetChromaSource>>>> = {
-    walk: {},
-    idle: {},
-    attack: {},
-  }
-
-  for (const act of coreActions) {
-    const dirMap = view.actions[act] || {}
-    const scaleMult = resolveActionCanvasScale(act, view.config.actionCanvasScales)
-    const actTargetSize = Math.round(view.processConfig.targetSize * scaleMult)
-    for (const dir of DIRECTIONS_8) {
-      const ref = dirMap[dir]
-      if (!ref) continue
-      if (ref.chromaSource) actionChroma[act]![dir] = ref.chromaSource
-      const expectedHash = computeBakedProcessHash({
-        processConfig: view.processConfig,
-        canonicalBodyPx,
-        targetSize: actTargetSize,
-        calibration: view.calibrations?.actions?.[act]?.[dir] ?? null,
-        offsets: view.actionOffsets?.[act]?.[dir],
-        overrideKeys: Object.keys(ref.overrideUrls || {}).map(Number),
-        matchAnchorColorDir: Boolean(view.processConfig.matchAnchorColorDirs?.[dir]),
-      })
-      if (ref.bakedUrl && ref.bakedProcessHash === expectedHash) {
-        allTasks.push(
-          loadAndSliceUrlToBuffers(ref.bakedUrl, ref.cols, ref.rows)
-            .then((tiles) => {
-              preBakedActions[act]![dir] = tiles.slice(0, ref.frameCount)
-            })
-            .catch(() => {})
-        )
-      } else {
-        allTasks.push(
-          loadAndSliceUrlToBuffers(ref.stripUrl, ref.cols, ref.rows)
-            .then((tiles) => {
-              rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
-            })
-            .catch(() => {})
-        )
-      }
-
-      if (ref.overrideUrls && Object.keys(ref.overrideUrls).length > 0) {
-        if (!rawOverrides[act]![dir]) rawOverrides[act]![dir] = {}
-        for (const [idxStr, ovUrl] of Object.entries(ref.overrideUrls)) {
-          const fIdx = Number(idxStr)
-          if (!Number.isInteger(fIdx) || typeof ovUrl !== 'string' || !ovUrl) continue
-          allTasks.push(
-            loadUrlToPixelBuffer(ovUrl)
-              .then((buf) => {
-                rawOverrides[act]![dir]![fIdx] = buf
-              })
-              .catch(() => {})
-          )
-        }
-      }
-    }
-  }
-
-  await Promise.all(allTasks)
-
-  const runtime = buildPlayableCharacterRuntime({
-    projectId: view.id,
-    name: view.name,
-    config: view.config,
-    processConfig: view.processConfig,
-    chromaHex: view.chromaHex,
-    worldMetrics,
-    rawMasterBuf,
-    rawAnchors,
-    rawActionFrames,
-    actionFps: view.actionFps,
-    actionOffsets: view.actionOffsets,
-    actionManualOverrides: rawOverrides,
-    calibrations: view.calibrations,
-    anchorChroma,
-    actionChroma,
-    preBakedActions,
-  })
-
-  runtimeCache.set(exactKey, runtime)
-  return runtime
 }

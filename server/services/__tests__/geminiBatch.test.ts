@@ -1,8 +1,5 @@
-import fs from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import os from 'node:os'
-import path from 'node:path'
 import { setDefaultBaseUrls } from '@google/genai'
 import { PNG } from 'pngjs'
 import { describe, expect, it, vi } from 'vitest'
@@ -14,7 +11,6 @@ import { isAbortError, runWithJobContext } from '../../jobs/jobContext.js'
 import {
   buildSdkRetryOptions,
   callGemini,
-  computeInteractionResumeKey,
   createGeminiClient,
   formatGeminiError,
   isGeminiCircuitOpenError,
@@ -297,43 +293,37 @@ describe('runGeminiBatch with GeminiScheduler', () => {
 })
 
 describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP compaction', () => {
-  it('submits background=true interaction, polls past transient errors, and clears disk cache on completion', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-poll-'))
+  it('submits background=true interaction and polls past transient errors to completion', async () => {
     const scheduler = createGeminiScheduler()
-    try {
-      let createCalls = 0
-      let getCalls = 0
-      const mockClient: BackgroundInteractionClient = {
-        interactions: {
-          create: async (params) => {
-            createCalls++
-            expect(params.background).toBe(true)
-            expect(params.store).toBe(true)
-            return { id: 'int_101', status: 'in_progress' }
-          },
-          get: async (id) => {
-            getCalls++
-            expect(id).toBe('int_101')
-            if (getCalls === 1) return { id, status: 'in_progress' }
-            if (getCalls === 2) throw new Error('ECONNRESET transient socket glitch')
-            return { id, status: 'completed', output_text: 'DONE_101' }
-          },
+    let createCalls = 0
+    let getCalls = 0
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async (params) => {
+          createCalls++
+          expect(params.background).toBe(true)
+          expect(params.store).toBe(true)
+          return { id: 'int_101', status: 'in_progress' }
         },
-      }
-
-      const out = (await runBackgroundInteraction(
-        mockClient,
-        { model: 'gemini-nano-banana-3', input: 'hello' },
-        { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, label: 'test-poll', scheduler }
-      )) as { id: string; status: string; output_text: string }
-
-      expect(createCalls).toBe(1)
-      expect(getCalls).toBe(3)
-      expect(out.output_text).toBe('DONE_101')
-      expect(fs.readdirSync(tmpDir)).toHaveLength(0)
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+        get: async (id) => {
+          getCalls++
+          expect(id).toBe('int_101')
+          if (getCalls === 1) return { id, status: 'in_progress' }
+          if (getCalls === 2) throw new Error('ECONNRESET transient socket glitch')
+          return { id, status: 'completed', output_text: 'DONE_101' }
+        },
+      },
     }
+
+    const out = (await runBackgroundInteraction(
+      mockClient,
+      { model: 'gemini-nano-banana-3', input: 'hello' },
+      { pollIntervalMs: 50, maxWaitMs: 5000, label: 'test-poll', scheduler }
+    )) as { id: string; status: string; output_text: string }
+
+    expect(createCalls).toBe(1)
+    expect(getCalls).toBe(3)
+    expect(out.output_text).toBe('DONE_101')
   })
 
   it('calls interactions.cancel(id) immediately when aborted during polling and updates cancellable flag', async () => {
@@ -437,7 +427,6 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
           signal: controller.signal,
           pollIntervalMs: 50,
           scheduler,
-          cacheDir: os.tmpdir(),
         }
       )
     ).rejects.toSatisfy(isAbortError)
@@ -465,7 +454,7 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
       runBackgroundInteraction(
         mockClient,
         { model: 'gemini-nano-banana-3', input: 'race-completed' },
-        { signal: controller.signal, scheduler, cacheDir: os.tmpdir() }
+        { signal: controller.signal, scheduler }
       )
     ).rejects.toSatisfy(isAbortError)
   })
@@ -676,84 +665,32 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     expect(scheduler.getLaneStats().image.calls).toBe(1)
   })
 
-  it('resumes an already-completed persisted interaction from legacy disk cache at $0 without calling create() again', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-resume-'))
-    const scheduler = createGeminiScheduler()
-    try {
-      const payload = { model: 'gemini-nano-banana-3', input: 'resumable-scene-layer-1' }
-      const resumeKey = computeInteractionResumeKey(payload)
-      fs.writeFileSync(
-        path.join(tmpDir, `${resumeKey}.json`),
-        JSON.stringify({
-          key: resumeKey,
-          interactionId: 'int_paid_earlier',
-          model: 'gemini-nano-banana-3',
-          createdAt: Date.now(),
-        })
-      )
-
-      let createCalls = 0
-      let getCalls = 0
-      const mockClient: BackgroundInteractionClient = {
-        interactions: {
-          create: async () => {
-            createCalls++
-            return { id: 'should_not_happen', status: 'completed' }
-          },
-          get: async (id) => {
-            getCalls++
-            expect(id).toBe('int_paid_earlier')
-            return { id, status: 'completed', output_text: 'RECOVERED_FREE' }
-          },
-        },
-      }
-
-      const out = (await runBackgroundInteraction(mockClient, payload, {
-        cacheDir: tmpDir,
-        pollIntervalMs: 50,
-        scheduler,
-      })) as { output_text: string }
-
-      expect(createCalls).toBe(0)
-      expect(getCalls).toBe(1)
-      expect(out.output_text).toBe('RECOVERED_FREE')
-      expect(fs.readdirSync(tmpDir)).toHaveLength(0)
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
-    }
-  })
-
   it('falls back cleanly to synchronous create when background=true is explicitly unsupported', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fallback-'))
     const scheduler = createGeminiScheduler()
-    try {
-      let calls = 0
-      const mockClient: BackgroundInteractionClient = {
-        interactions: {
-          create: async (params) => {
-            calls++
-            if (params.background) {
-              throw new Error('HTTP 400 INVALID_ARGUMENT: background mode is not supported')
-            }
-            return { id: 'int_sync', status: 'completed', output_text: 'SYNC_OK' }
-          },
-          get: async () => {
-            throw new Error('should not poll')
-          },
+    let calls = 0
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async (params) => {
+          calls++
+          if (params.background) {
+            throw new Error('HTTP 400 INVALID_ARGUMENT: background mode is not supported')
+          }
+          return { id: 'int_sync', status: 'completed', output_text: 'SYNC_OK' }
         },
-      }
-
-      const out = (await runBackgroundInteraction(
-        mockClient,
-        { model: 'test-model', input: 'sync' },
-        { cacheDir: tmpDir, pollIntervalMs: 50, scheduler }
-      )) as { output_text: string }
-
-      expect(calls).toBe(2)
-      expect(out.output_text).toBe('SYNC_OK')
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+        get: async () => {
+          throw new Error('should not poll')
+        },
+      },
     }
+
+    const out = (await runBackgroundInteraction(
+      mockClient,
+      { model: 'test-model', input: 'sync' },
+      { pollIntervalMs: 50, scheduler }
+    )) as { output_text: string }
+
+    expect(calls).toBe(2)
+    expect(out.output_text).toBe('SYNC_OK')
   })
 
   it('losslessly compacts reference PNGs to smaller RGBA WebP via bundled ffmpeg-static', async () => {
@@ -791,37 +728,31 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
   })
 
   it('aborts immediately on poll #1 when a background interaction transitions to failed with errors[]', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-bg-fail-'))
     const scheduler = createGeminiScheduler()
-    try {
-      let pollCalls = 0
-      const mockClient: BackgroundInteractionClient = {
-        interactions: {
-          create: async () => ({ id: 'int_will_fail', status: 'in_progress' }),
-          get: async () => {
-            pollCalls++
-            return {
-              id: 'int_will_fail',
-              status: 'failed',
-              errors: [{ code: 'INVALID_ARGUMENT', message: 'Scale exceeds 4x limit' }],
-            }
-          },
+    let pollCalls = 0
+    const mockClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_will_fail', status: 'in_progress' }),
+        get: async () => {
+          pollCalls++
+          return {
+            id: 'int_will_fail',
+            status: 'failed',
+            errors: [{ code: 'INVALID_ARGUMENT', message: 'Scale exceeds 4x limit' }],
+          }
         },
-      }
-
-      await expect(
-        runBackgroundInteraction(
-          mockClient,
-          { model: 'gemini-nano-banana-3', input: 'fail-test' },
-          { cacheDir: tmpDir, pollIntervalMs: 50, maxWaitMs: 5000, scheduler }
-        )
-      ).rejects.toThrow(/\[INVALID_ARGUMENT\] Scale exceeds 4x limit/)
-
-      // Must stop after the very first failed poll (never catch its own terminal error and loop!)
-      expect(pollCalls).toBe(1)
-      expect(fs.readdirSync(tmpDir)).toEqual([])
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+      },
     }
+
+    await expect(
+      runBackgroundInteraction(
+        mockClient,
+        { model: 'gemini-nano-banana-3', input: 'fail-test' },
+        { pollIntervalMs: 50, maxWaitMs: 5000, scheduler }
+      )
+    ).rejects.toThrow(/\[INVALID_ARGUMENT\] Scale exceeds 4x limit/)
+
+    // Must stop after the very first failed poll (never catch its own terminal error and loop!)
+    expect(pollCalls).toBe(1)
   })
 })

@@ -1,7 +1,8 @@
 import { createBrowserRouter, Navigate, useNavigate, useOutletContext, useParams } from 'react-router'
 import { EmptyState } from '@/components/EmptyState'
 import { AppShell, type AppShellContext } from '@/shell/AppShell'
-import { LegacyWorkshopHost, NewGameRoute } from '@/shell/LegacyWorkshopHost'
+import { NewGameRoute } from '@/shell/NewGameRoute'
+import { BundleWorkshop } from '@/workshops/bundle/BundleWorkshop'
 import { CharacterWorkshop } from '@/workshops/character/CharacterWorkshop'
 import { ModularWorkshop } from '@/workshops/modular/ModularWorkshop'
 import { PropWorkshop } from '@/workshops/prop/PropWorkshop'
@@ -67,14 +68,9 @@ export const router = createBrowserRouter([
       { path: 'g/:gameId/ui/new', element: <UiWorkshop /> },
       { path: 'g/:gameId/ui/:segment1', element: <UiWorkshop /> },
       { path: 'g/:gameId/ui/:assetId/:step', element: <UiWorkshop /> },
-      {
-        element: <LegacyWorkshopHost />,
-        children: [
-          { path: 'g/:gameId/bundle/:step?', element: null },
-          { path: 'g/:gameId/:workshop', element: null },
-          { path: 'g/:gameId/:workshop/:assetId/:step?', element: null },
-        ],
-      },
+      { path: 'g/:gameId/bundle', element: <BundleWorkshop /> },
+      { path: 'g/:gameId/bundle/:step', element: <BundleWorkshop /> },
+      { path: 'g/:gameId/*', element: <GameIndexRedirect /> },
       { path: '*', element: <Navigate to="/" replace /> },
     ],
   },

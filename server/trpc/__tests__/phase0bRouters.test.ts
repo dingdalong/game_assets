@@ -12,7 +12,6 @@ import {
   type StudioWorkspaceConfig,
 } from '../../../shared/types.js'
 import { createJobEngine, defineJobKind } from '../../jobs/jobEngine.js'
-import { createSystemRouter as createExpressSystemRouter } from '../../routes/systemRoutes.js'
 import { normalizeProxyInput, resolveEffectiveProxy } from '../../services/proxyFetch.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import { createStylePackStore } from '../../storage/stylePackStore.js'
@@ -659,8 +658,8 @@ describe('Phase 0B/2 tRPC games & styles routers', () => {
   })
 })
 
-describe('appRouter registration & trimmed Express systemRoutes', () => {
-  it('exposes system, games, styles, and jobs namespaces on appRouter', async () => {
+describe('appRouter registration', () => {
+  it('exposes system, games, styles, jobs, and bundle namespaces on appRouter', async () => {
     const caller = createAppCaller({})
     const status = await caller.system.status()
     expect(typeof status.configured).toBe('boolean')
@@ -677,19 +676,9 @@ describe('appRouter registration & trimmed Express systemRoutes', () => {
 
     const styleJobs = await caller.jobs.list({ scope: { kind: 'styles' } })
     expect(Array.isArray(styleJobs)).toBe(true)
-  })
 
-  it('keeps only POST /api/sync-export in Express systemRoutes', () => {
-    const expressRouter = createExpressSystemRouter()
-    const routes = (
-      expressRouter.stack as Array<{ route?: { path?: string; methods?: Record<string, boolean> } }>
-    )
-      .filter((layer) => Boolean(layer.route))
-      .map((layer) => ({
-        path: layer.route!.path,
-        methods: Object.keys(layer.route!.methods || {}),
-      }))
-
-    expect(routes).toEqual([{ path: '/api/sync-export', methods: ['post'] }])
+    expect(typeof caller.bundle.manifest).toBe('function')
+    expect(typeof caller.bundle.startUpscale).toBe('function')
+    expect(typeof caller.bundle.startAudit).toBe('function')
   })
 })

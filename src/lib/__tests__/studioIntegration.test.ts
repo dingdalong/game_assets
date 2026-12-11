@@ -2814,13 +2814,7 @@ Frame Time: 0.1
     expect(filmic.enabled).toBe(true)
   })
 
-  it('persists modular composites lookbook, rolling asset snapshots, per-StylePack workspace profiles, character QA, and full-strip Godot .tres', async () => {
-    const {
-      listAssetSnapshots,
-      MAX_ASSET_SNAPSHOTS,
-      recordAssetFileSnapshot,
-      restoreAssetFileSnapshot,
-    } = await import('../../../server/storage/historyUtils')
+  it('persists modular composites lookbook, versioned store snapshots, character QA, and full-strip Godot .tres', async () => {
     const { createModularStore } = await import('../../../server/storage/modularStore')
     const { createSceneStore } = await import('../../../server/storage/sceneStore')
     const { buildGodot4CharacterStripsTres } = await import('../bundleExport')
@@ -2839,23 +2833,7 @@ Frame Time: 0.1
 
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-planb-'))
     try {
-      // 1. Unified rolling snapshot utility (cap = MAX_ASSET_SNAPSHOTS = 5 & byte-exact rollback)
-      const snapDir = path.join(tmpRoot, 'snap_asset')
-      fs.mkdirSync(snapDir, { recursive: true })
-      const targetFile = path.join(snapDir, 'base.png')
-      for (let ver = 1; ver <= MAX_ASSET_SNAPSHOTS + 2; ver++) {
-        fs.writeFileSync(targetFile, Buffer.from(`png-v${ver}`))
-        recordAssetFileSnapshot(snapDir, 'base.png', `v${ver}`)
-      }
-      fs.writeFileSync(targetFile, Buffer.from('png-latest'))
-      const snaps = listAssetSnapshots(snapDir, 'base.png')
-      expect(snaps).toHaveLength(MAX_ASSET_SNAPSHOTS)
-      const restored = restoreAssetFileSnapshot(snapDir, 'base.png')
-      expect(restored).not.toBeNull()
-      expect(fs.readFileSync(targetFile, 'utf8')).toBe(`png-v${MAX_ASSET_SNAPSHOTS + 2}`)
-      expect(listAssetSnapshots(snapDir, 'base.png')).toHaveLength(MAX_ASSET_SNAPSHOTS - 1)
-
-      // 2. Modular Composites Lookbook CRUD + overwrite snapshot rollback
+      // 1. Modular Composites Lookbook CRUD + versioned rollback
       const modStore = createModularStore(path.join(tmpRoot, 'modular'))
       const v1Png = makeSolidPngDataUrl(20, 180, 90)
       const v2Png = makeSolidPngDataUrl(210, 60, 40)
@@ -2974,10 +2952,6 @@ Frame Time: 0.1
       })
       expect(cStore.getView(createdChar.id)?.lastQaReport?.overallScore).toBe(93)
       expect(getColorGradePresetConfig('jrpg_sunlit').presetId).toBe('jrpg_sunlit')
-
-      const sheetUrl = cStore.saveBundleAuditSheetPng('style_a', Buffer.from([137, 80, 78, 71]))
-      expect(sheetUrl).toContain('/api/bundle/audit-sheet/style_a')
-      expect(cStore.resolveBundleAuditSheetPath('style_a')).not.toBeNull()
 
       // 5. Full-strip Godot 4 SpriteFrames .tres generator for per-direction bundle strips
       const stripsTres = buildGodot4CharacterStripsTres({

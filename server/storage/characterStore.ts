@@ -68,7 +68,6 @@ import {
 } from '../../shared/types.js'
 import {
   assertInsideDir,
-  atomicWriteFile,
   atomicWriteJson,
   sanitizeId,
 } from './fsUtils.js'
@@ -82,7 +81,6 @@ import {
 export { buildImmutableAssetUrl }
 
 const ASSET_MANIFEST_FILE = 'asset.json'
-const BUNDLE_AUDIT_DIR = '_bundle_audit'
 
 export interface ResolvedCapabilitiesContext {
   capabilities: StyleCapabilities
@@ -298,8 +296,6 @@ export function createCharacterStore(
 ) {
   const rootDir = path.resolve(charactersRootDir)
   const gameId = options.gameId
-  const gameQueryPrefix = gameId ? `gameId=${encodeURIComponent(gameId)}&` : ''
-  const bundleAuditDir = path.join(rootDir, BUNDLE_AUDIT_DIR)
 
   const ensureRoot = () => {
     fs.mkdirSync(rootDir, { recursive: true })
@@ -1640,27 +1636,6 @@ export function createCharacterStore(
     })
   }
 
-  // --- Bundle Audit Sheet (retained for unmigrated Phase 5 bundleRoutes) ---
-
-  const saveBundleAuditSheetPng = (scopeKey: string, pngBuffer: Buffer): string => {
-    ensureRoot()
-    const safeScope = sanitizeId(scopeKey || 'all', 'all', 64)
-    const absPath = assertInsideDir(bundleAuditDir, path.join(bundleAuditDir, `${safeScope}.png`))
-    atomicWriteFile(absPath, pngBuffer)
-    return `/api/bundle/audit-sheet/${encodeURIComponent(safeScope)}?${gameQueryPrefix}v=${Date.now()}`
-  }
-
-  const resolveBundleAuditSheetPath = (scopeKey: string): string | null => {
-    try {
-      const safeScope = sanitizeId(scopeKey || 'all', 'all', 64)
-      const absPath = assertInsideDir(bundleAuditDir, path.join(bundleAuditDir, `${safeScope}.png`))
-      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return null
-      return absPath
-    } catch {
-      return null
-    }
-  }
-
   return {
     list,
     get,
@@ -1694,8 +1669,6 @@ export function createCharacterStore(
     resolveActiveFile,
     readActiveFileBuffer,
     syncExport,
-    saveBundleAuditSheetPng,
-    resolveBundleAuditSheetPath,
   }
 }
 

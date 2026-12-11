@@ -23,8 +23,27 @@ interface UploadTypeRule {
   defaultExt: string
   allowedExts: readonly string[]
   maxBytes: number
-  category: 'image' | 'video' | 'motion'
+  category: 'image' | 'video' | 'motion' | 'export_text'
 }
+
+const TEXT_EXPORT_RULE: UploadTypeRule = {
+  canonicalMime: 'text/plain; charset=utf-8',
+  defaultExt: '.txt',
+  allowedExts: ['.cube', '.tres', '.tscn', '.gdshader', '.shader'],
+  maxBytes: 25 * 1024 * 1024,
+  category: 'export_text',
+}
+
+const TEXT_PLAIN_ALLOWED_EXTS = new Set<string>([
+  '.bvh',
+  '.svg',
+  '.json',
+  '.cube',
+  '.tres',
+  '.tscn',
+  '.gdshader',
+  '.shader',
+])
 
 const MIME_RULES: Record<string, UploadTypeRule> = {
   'image/png': {
@@ -54,6 +73,20 @@ const MIME_RULES: Record<string, UploadTypeRule> = {
     allowedExts: ['.gif'],
     maxBytes: 25 * 1024 * 1024,
     category: 'image',
+  },
+  'image/svg+xml': {
+    canonicalMime: 'image/svg+xml',
+    defaultExt: '.svg',
+    allowedExts: ['.svg'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'image',
+  },
+  'application/json': {
+    canonicalMime: 'application/json',
+    defaultExt: '.json',
+    allowedExts: ['.json'],
+    maxBytes: 25 * 1024 * 1024,
+    category: 'export_text',
   },
   'video/mp4': {
     canonicalMime: 'video/mp4',
@@ -99,17 +132,24 @@ const MIME_RULES: Record<string, UploadTypeRule> = {
   },
 }
 
-const EXT_TO_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.mp4': 'video/mp4',
-  '.webm': 'video/webm',
-  '.mov': 'video/quicktime',
-  '.glb': 'model/gltf-binary',
-  '.bvh': 'model/bvh',
+const EXT_TO_RULE: Record<string, UploadTypeRule> = {
+  '.png': MIME_RULES['image/png'],
+  '.jpg': MIME_RULES['image/jpeg'],
+  '.jpeg': MIME_RULES['image/jpeg'],
+  '.webp': MIME_RULES['image/webp'],
+  '.gif': MIME_RULES['image/gif'],
+  '.svg': MIME_RULES['image/svg+xml'],
+  '.json': MIME_RULES['application/json'],
+  '.mp4': MIME_RULES['video/mp4'],
+  '.webm': MIME_RULES['video/webm'],
+  '.mov': MIME_RULES['video/quicktime'],
+  '.glb': MIME_RULES['model/gltf-binary'],
+  '.bvh': MIME_RULES['model/bvh'],
+  '.cube': TEXT_EXPORT_RULE,
+  '.tres': TEXT_EXPORT_RULE,
+  '.tscn': TEXT_EXPORT_RULE,
+  '.gdshader': TEXT_EXPORT_RULE,
+  '.shader': TEXT_EXPORT_RULE,
 }
 
 export interface UploadStorageOptions {
@@ -160,7 +200,7 @@ export function resolveUploadFilePath(
   options: UploadStorageOptions = {}
 ): string {
   const trimmed = String(uploadId || '').trim()
-  if (!/^[a-z0-9_-]+\.[a-z0-9]{2,5}$/i.test(trimmed)) {
+  if (!/^[a-z0-9_-]+\.[a-z0-9]{2,8}$/i.test(trimmed)) {
     throw new Error('非法的 uploadId 格式。')
   }
   const dir = getUploadsDirForScope(scope, options)
@@ -180,25 +220,28 @@ function resolveUploadType(
   const originalName = rawFilename ? path.basename(String(rawFilename).trim()) : undefined
   const rawExt = originalName ? path.extname(originalName).toLowerCase() : ''
 
-  // Generic binary/text MIME types must supply a recognized file extension
+  // Generic binary/text MIME types must supply a recognized whitelisted file extension
   if (!baseMime || baseMime === 'application/octet-stream' || baseMime === 'text/plain') {
-    if (!rawExt || !EXT_TO_MIME[rawExt]) {
+    const rule = rawExt ? EXT_TO_RULE[rawExt] : undefined
+    if (!rule) {
       return {
-        error: '无法识别上传文件类型，请设置正确的 Content-Type 或提供合法扩展名（png/jpg/webp/gif/mp4/webm/mov/glb/bvh）。',
+        error:
+          '无法识别上传文件类型，请设置正确的 Content-Type 或提供合法扩展名（png/jpg/webp/gif/svg/json/mp4/webm/mov/glb/bvh/cube/tres/tscn/gdshader/shader）。',
       }
     }
-    if (baseMime === 'text/plain' && rawExt !== '.bvh') {
-      return { error: 'text/plain 仅允许上传 .bvh 动作文件。' }
+    if (baseMime === 'text/plain' && !TEXT_PLAIN_ALLOWED_EXTS.has(rawExt)) {
+      return {
+        error:
+          'text/plain 仅允许上传白名单文本导出或动作文件（.bvh/.svg/.json/.cube/.tres/.tscn/.gdshader/.shader）。',
+      }
     }
-    const mappedMime = EXT_TO_MIME[rawExt]
-    const rule = MIME_RULES[mappedMime]
     return { rule, ext: rawExt, originalName }
   }
 
   const rule = MIME_RULES[baseMime]
   if (!rule) {
     return {
-      error: `不支持的上传文件类型：${baseMime}（仅支持常见图片、视频与 .glb/.bvh 动作文件）。`,
+      error: `不支持的上传文件类型：${baseMime}（仅支持常见图片/SVG、JSON、白名单引擎导出文本、视频与 .glb/.bvh 动作文件）。`,
     }
   }
   if (rawExt && !rule.allowedExts.includes(rawExt)) {

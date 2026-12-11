@@ -1,7 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import crypto from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
 import { GoogleGenAI, type GoogleGenAIRequestOptions, type RetryConfig } from '@google/genai'
 import type { GeminiLane } from '../../shared/jobs.js'
 import { getApiKey, getNetworkProxyStatus } from '../config.js'
@@ -28,12 +25,6 @@ export {
   isGeminiQuotaOrCapacityError,
 }
 
-const DEFAULT_PENDING_INTERACTIONS_DIR = path.resolve(
-  process.cwd(),
-  '.cache',
-  'pending_interactions'
-)
-const PENDING_INTERACTION_TTL_MS = 30 * 60 * 1000 // 30 minutes
 const REMOTE_CANCEL_TIMEOUT_MS = 10_000
 
 // Carries the original caller AbortSignal across @google/genai's internal `Request.clone()`,
@@ -550,14 +541,6 @@ export async function withGeminiRetry<T>(
   throw lastErr
 }
 
-export interface PendingInteractionRecord {
-  key: string
-  interactionId: string
-  model: string
-  label?: string
-  createdAt: number
-}
-
 export interface BackgroundInteractionClient {
   interactions: {
     create: (params: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>
@@ -575,8 +558,6 @@ export interface BackgroundInteractionClient {
 }
 
 export interface RunBackgroundInteractionOptions {
-  /** Optional explicit dedupe/resume key (legacy hash cache); defaults to SHA-256 of payload */
-  resumeKey?: string
   /** Stable per-item call label used for JobContext $0 resume (e.g. "image", "drift-retry") */
   callLabel?: string
   /** Human-readable log label (e.g. "scene:layer_1", "walk:omni:E") */
@@ -595,80 +576,6 @@ export interface RunBackgroundInteractionOptions {
   maxWaitMs?: number
   /** Consecutive transient poll errors tolerated before giving up (default 8) */
   maxPollErrors?: number
-  /** Override legacy disk cache directory (useful for isolated tests) */
-  cacheDir?: string
-  /** TTL in ms for persisted pending interaction IDs (default 30 min) */
-  ttlMs?: number
-}
-
-export function computeInteractionResumeKey(createParams: Record<string, unknown>): string {
-  const hash = crypto.createHash('sha256')
-  const stableSubset = {
-    model: createParams.model ?? '',
-    input: createParams.input ?? null,
-    response_format: createParams.response_format ?? null,
-    response_modalities: createParams.response_modalities ?? null,
-    generation_config: createParams.generation_config ?? null,
-    system_instruction: createParams.system_instruction ?? null,
-    previous_interaction_id: createParams.previous_interaction_id ?? null,
-  }
-  hash.update(JSON.stringify(stableSubset))
-  return hash.digest('hex').slice(0, 24)
-}
-
-function getPendingRecordPath(cacheDir: string, key: string): string {
-  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
-  return path.join(cacheDir, `${safeKey}.json`)
-}
-
-function readPendingRecord(
-  cacheDir: string,
-  key: string,
-  ttlMs: number
-): PendingInteractionRecord | null {
-  const filePath = getPendingRecordPath(cacheDir, key)
-  try {
-    if (!fs.existsSync(filePath)) return null
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<PendingInteractionRecord>
-    if (!raw.interactionId || typeof raw.createdAt !== 'number') {
-      fs.unlinkSync(filePath)
-      return null
-    }
-    if (Date.now() - raw.createdAt > ttlMs) {
-      fs.unlinkSync(filePath)
-      return null
-    }
-    return {
-      key: raw.key || key,
-      interactionId: raw.interactionId,
-      model: raw.model || '',
-      label: raw.label,
-      createdAt: raw.createdAt,
-    }
-  } catch {
-    return null
-  }
-}
-
-function writePendingRecord(cacheDir: string, record: PendingInteractionRecord): void {
-  try {
-    fs.mkdirSync(cacheDir, { recursive: true })
-    const filePath = getPendingRecordPath(cacheDir, record.key)
-    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
-    fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2) + '\n', 'utf8')
-    fs.renameSync(tmpPath, filePath)
-  } catch {
-    // Cache persistence is best-effort and must never fail generation
-  }
-}
-
-function deletePendingRecord(cacheDir: string, key: string): void {
-  const filePath = getPendingRecordPath(cacheDir, key)
-  try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
-  } catch {
-    // Ignore cleanup races
-  }
 }
 
 function getInteractionStatus(interaction: unknown): string {
@@ -800,7 +707,7 @@ async function tryResumeExistingInteraction(
  * Submit a slow Gemini Interaction in `background: true` mode and poll `interactions.get(id)`
  * until completion:
  * - Scheduled through `geminiScheduler` (per-lane concurrency + 60s circuit breaker).
- * - Supports $0 resume via `jobContext.getRecordedInteraction(callLabel)` (and legacy hash disk cache).
+ * - Supports $0 resume via `jobContext.getRecordedInteraction(callLabel)`.
  * - Persists new `interactionId` immediately via `await jobContext.recordInteraction(callLabel, id)`.
  * - Interrupts polling immediately on AbortSignal and invokes remote `ai.interactions.cancel(id)`.
  */
@@ -819,19 +726,13 @@ export async function runBackgroundInteraction(
   const lane = options?.lane ?? inferGeminiLane(createParams)
   const label = options?.label ?? options?.callLabel
   const effectiveCallLabel = options?.callLabel ?? options?.label
-  // When running inside a JobContext with an explicit callLabel, jobContext is the
-  // sole resume store and we avoid touching the legacy `.cache/pending_interactions/` dir.
-  const useLegacyDiskCache = !(jobContext && options?.callLabel)
-  const cacheDir = options?.cacheDir ?? DEFAULT_PENDING_INTERACTIONS_DIR
-  const ttlMs = options?.ttlMs ?? PENDING_INTERACTION_TTL_MS
   const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
   const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
-  const resumeKey = options?.resumeKey ?? computeInteractionResumeKey(createParams)
 
   let resumedPendingId = ''
 
-  // 1A) Try $0 resume from JobContext recorded interactionId (highest priority)
+  // 1) Try $0 resume from JobContext recorded interactionId
   const recordedId =
     jobContext && effectiveCallLabel
       ? jobContext.getRecordedInteraction(effectiveCallLabel)
@@ -839,33 +740,10 @@ export async function runBackgroundInteraction(
   if (recordedId) {
     const probe = await tryResumeExistingInteraction(ai, recordedId, label, effectiveSignal)
     if (probe.kind === 'completed') {
-      if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
       return probe.interaction
     }
     if (probe.kind === 'pending') {
       resumedPendingId = probe.interactionId
-    }
-  }
-
-  // 1B) Fallback to legacy disk cache when not resumed via JobContext
-  if (!resumedPendingId && useLegacyDiskCache) {
-    const existing = readPendingRecord(cacheDir, resumeKey, ttlMs)
-    if (existing) {
-      const probe = await tryResumeExistingInteraction(
-        ai,
-        existing.interactionId,
-        label,
-        effectiveSignal
-      )
-      if (probe.kind === 'completed') {
-        deletePendingRecord(cacheDir, resumeKey)
-        return probe.interaction
-      }
-      if (probe.kind === 'pending') {
-        resumedPendingId = probe.interactionId
-      } else {
-        deletePendingRecord(cacheDir, resumeKey)
-      }
     }
   }
 
@@ -959,16 +837,6 @@ export async function runBackgroundInteraction(
             await cancelRemoteInteraction(ai, interactionId, label)
             throw createAbortError(activeSignal)
           }
-
-          if (useLegacyDiskCache) {
-            writePendingRecord(cacheDir, {
-              key: resumeKey,
-              interactionId,
-              model: String(createParams.model || ''),
-              label,
-              createdAt: Date.now(),
-            })
-          }
         } else if (typeof ai.interactions.cancel === 'function') {
           setCancellable(true)
         }
@@ -981,7 +849,6 @@ export async function runBackgroundInteraction(
         while (Date.now() - startedAt < maxWaitMs) {
           if (activeSignal?.aborted) {
             await cancelRemoteInteraction(ai, interactionId, label)
-            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
             throw createAbortError(activeSignal)
           }
 
@@ -992,7 +859,6 @@ export async function runBackgroundInteraction(
           } catch (sleepErr) {
             if (activeSignal?.aborted || isAbortError(sleepErr)) {
               await cancelRemoteInteraction(ai, interactionId, label)
-              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
               throw createAbortError(activeSignal)
             }
             throw sleepErr
@@ -1010,7 +876,6 @@ export async function runBackgroundInteraction(
           } catch (pollErr) {
             if (activeSignal?.aborted || isAbortError(pollErr)) {
               await cancelRemoteInteraction(ai, interactionId, label)
-              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
               throw createAbortError(activeSignal)
             }
             const msg = unwrapErrorChain(pollErr).toLowerCase()
@@ -1021,7 +886,6 @@ export async function runBackgroundInteraction(
               msg.includes('not found') ||
               msg.includes('api_key_invalid')
             ) {
-              if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
               throw pollErr
             }
             consecutivePollErrors++
@@ -1038,19 +902,15 @@ export async function runBackgroundInteraction(
             if (isPendingStatus(status)) {
               await cancelRemoteInteraction(ai, interactionId, label)
             }
-            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
             throw createAbortError(activeSignal)
           }
           if (status === 'completed') {
-            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
             return current
           }
           if (isTerminalFailureStatus(status)) {
-            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
             throw new Error(formatInteractionTerminalError(current, label))
           }
           if (!isPendingStatus(status)) {
-            if (useLegacyDiskCache) deletePendingRecord(cacheDir, resumeKey)
             return current
           }
 

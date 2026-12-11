@@ -222,6 +222,43 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
               queryKey: trpc.ui.get.queryKey(),
             })
           }
+          if (job.target?.workshop === 'bundle' || job.kind.startsWith('bundle.')) {
+            void queryClient.invalidateQueries({
+              queryKey: trpc.bundle.manifest.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.games.get.queryKey({ id: stableScope.gameId }),
+            })
+            if (job.kind === 'bundle.upscale') {
+              void queryClient.invalidateQueries({
+                queryKey: trpc.character.list.queryKey({ gameId: stableScope.gameId }),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.character.get.queryKey(),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.modular.overview.queryKey({ gameId: stableScope.gameId }),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.scene.list.queryKey({ gameId: stableScope.gameId }),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.scene.get.queryKey(),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.prop.list.queryKey({ gameId: stableScope.gameId }),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.prop.get.queryKey(),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.ui.list.queryKey({ gameId: stableScope.gameId }),
+              })
+              void queryClient.invalidateQueries({
+                queryKey: trpc.ui.get.queryKey(),
+              })
+            }
+          }
         }
 
         // Notify via Sonner once per job completion event

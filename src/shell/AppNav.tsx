@@ -15,9 +15,9 @@ import {
 } from 'lucide-react'
 import { useLocation, useNavigate, useParams } from 'react-router'
 import type { JobCostSummary, JobScope } from '@shared/jobs'
+import type { WorkshopKind } from '@shared/pipelines'
 import { usePrefsStore } from '@/app/prefsStore'
 import { useTRPC } from '@/app/trpc'
-import type { StudioModule } from '@/components/HeaderBar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatUsd } from '@/lib/format'
 import { GameSwitcher } from './GameSwitcher'
@@ -25,7 +25,7 @@ import { GameSwitcher } from './GameSwitcher'
 export interface AppNavProps {
   activeGameId: string | null
   effectiveGameId: string | null
-  activeModule: StudioModule | null
+  activeModule: WorkshopKind | null
   demoMode: boolean
   activeJobScope: JobScope | null
   onOpenSettings: () => void
@@ -33,7 +33,7 @@ export interface AppNavProps {
 }
 
 interface WorkshopNavItem {
-  id: Exclude<StudioModule, 'style'>
+  id: Exclude<WorkshopKind, 'style'>
   label: string
   subtitle: string
   icon: typeof User

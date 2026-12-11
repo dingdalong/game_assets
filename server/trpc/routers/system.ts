@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import {
@@ -10,7 +12,6 @@ import {
   saveProxyUrlToLocalEnv,
   updateModelSettings,
 } from '../../config.js'
-import { getSdkVersion } from '../../routes/routeUtils.js'
 import { formatGeminiError, testGeminiConnection } from '../../services/geminiClient.js'
 import { getStudioConfig, updateStudioConfig } from '../../storage/gameProjectStore.js'
 import type {
@@ -20,6 +21,19 @@ import type {
   StudioWorkspaceConfig,
 } from '../../../shared/types.js'
 import { publicProcedure, redactSensitiveText, router } from '../trpc.js'
+
+function readInstalledSdkVersion(): string {
+  try {
+    const pkgPath = path.join(process.cwd(), 'node_modules', '@google', 'genai', 'package.json')
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string }
+      return pkg.version || 'unknown'
+    }
+  } catch {
+    // ignore
+  }
+  return '3.x'
+}
 
 const modelSettingsPatchSchema = z.object({
   imageModel: z.literal('gemini-nano-banana-3').optional(),
@@ -110,7 +124,7 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
   const readMaskedApiKey = deps.getMaskedApiKey ?? getMaskedApiKey
   const readModelSettings = deps.getModelSettings ?? getModelSettings
   const readNetworkProxyStatus = deps.getNetworkProxyStatus ?? getNetworkProxyStatus
-  const readSdkVersion = deps.getSdkVersion ?? getSdkVersion
+  const readSdkVersion = deps.getSdkVersion ?? readInstalledSdkVersion
   const writeApiKey = deps.saveApiKeyToLocalEnv ?? saveApiKeyToLocalEnv
   const writeProxyUrl = deps.saveProxyUrlToLocalEnv ?? saveProxyUrlToLocalEnv
   const patchModelSettings = deps.updateModelSettings ?? updateModelSettings

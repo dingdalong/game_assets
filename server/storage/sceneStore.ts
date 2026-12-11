@@ -3001,7 +3001,7 @@ export function createSceneStore(
     resolveVersionFileBuffer,
     syncExport,
 
-    // Compatible aliases & transition helpers (used by gameProjectStore / bundleRoutes)
+    // Compatible aliases for gameProjectStore summaries & existing callers
     listScenes: list,
     loadScene: getView,
     createScene: create,

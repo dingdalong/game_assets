@@ -6,7 +6,7 @@
 
 import JSZip from 'jszip'
 import { trpcClient } from '@/app/trpc'
-import { getActiveApiGameId } from './api'
+import { uploadFile } from '@/app/uploadFile'
 import {
   buildColorGradeCubeLutText,
   buildGodot4ColorGradeShader,
@@ -43,6 +43,7 @@ import {
   type SceneProject,
   type StylePack,
   type SyncExportFilePayload,
+  type SyncExportResult,
   type UiAsset,
 } from '@shared/types'
 
@@ -336,6 +337,7 @@ function canvasToPngBase64(canvas: HTMLCanvasElement): string {
 }
 
 export async function buildFullGameBundleFiles(params: {
+  gameId?: string | null
   selection: FullGameBundleSelection
   stylePack?: StylePack | null
   colorGrade: ColorGradeConfig
@@ -349,7 +351,8 @@ export async function buildFullGameBundleFiles(params: {
   uiAssets: UiAsset[]
   onProgress?: (label: string) => void
 }): Promise<{ files: SyncExportFilePayload[]; manifest: GameBundleManifest }> {
-  const { selection, stylePack, colorGrade } = params
+  const { gameId = null, selection, stylePack, colorGrade } = params
+  const activeGameId = gameId && gameId.trim() ? gameId.trim() : null
   const files: SyncExportFilePayload[] = []
   const bakeGrade = selection.bakeColorGradeIntoPngs && colorGrade.enabled ? colorGrade : undefined
 
@@ -396,8 +399,7 @@ export async function buildFullGameBundleFiles(params: {
         content: b64,
       })
 
-      // Hydrate full CharacterView so anchors & actions are never omitted from full-game bundle!
-      const activeGameId = getActiveApiGameId()
+      // Hydrate full CharacterView via tRPC so anchors & actions are never omitted from full-game bundle!
       const fullView = activeGameId
         ? await trpcClient.character.get
             .query({ gameId: activeGameId, id: ch.id, recordLastOpened: false })
@@ -736,7 +738,6 @@ export async function buildFullGameBundleFiles(params: {
   let exportedPropCount = 0
   if (selection.includeProps && params.props.length > 0) {
     params.onProgress?.(`正在打包 ${params.props.length} 个道具与图标资产…`)
-    const activeGameId = getActiveApiGameId()
     const bundleWm = resolveWorldMetrics(stylePack, stylePack?.fusion.artRoute === 'pixel')
     const stdBodyPx = computeCanonicalBodyPx(
       stylePack?.techSpecs.defaultSpriteSize ?? (stylePack?.fusion.artRoute === 'pixel' ? 96 : 256),
@@ -808,7 +809,6 @@ export async function buildFullGameBundleFiles(params: {
   let exportedUiCount = 0
   if (selection.includeUi && params.uiAssets.length > 0) {
     params.onProgress?.(`正在打包 ${params.uiAssets.length} 个九宫格 UI 组件与引擎主题…`)
-    const activeGameId = getActiveApiGameId()
     const unityEntries: Parameters<typeof buildUnityNineSliceManifest>[0] = []
     for (const rawAsset of params.uiAssets) {
       const asset =
@@ -927,4 +927,142 @@ export async function exportFullGameBundleZipBlob(
     }
   }
   return zip.generateAsync({ type: 'blob' })
+}
+
+const SINGLE_FILE_UPLOAD_THRESHOLD_BYTES = 750_000
+const BATCH_JSON_BUDGET_BYTES = 1_100_000
+
+interface SyncExportWireFile {
+  relativePath: string
+  encoding: 'base64' | 'utf8'
+  content?: string
+  uploadId?: string
+}
+
+function base64ToBlob(b64: string, mimeType = 'application/octet-stream'): Blob {
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return new Blob([bytes], { type: mimeType })
+}
+
+export function resolveBundleUploadContentType(
+  relativePath: string,
+  encoding: 'base64' | 'utf8'
+): string {
+  const lower = relativePath.toLowerCase()
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.svg')) return 'image/svg+xml'
+  if (lower.endsWith('.json')) return 'application/json'
+  if (
+    lower.endsWith('.cube') ||
+    lower.endsWith('.tres') ||
+    lower.endsWith('.tscn') ||
+    lower.endsWith('.gdshader') ||
+    lower.endsWith('.shader') ||
+    lower.endsWith('.css') ||
+    lower.endsWith('.txt')
+  ) {
+    return 'text/plain;charset=utf-8'
+  }
+  return encoding === 'utf8' ? 'text/plain;charset=utf-8' : 'application/octet-stream'
+}
+
+/**
+ * Sync an arbitrary number of bundle files to disk via `trpcClient.bundle.syncExport`
+ * while staying strictly below the 2MB Express JSON body cap:
+ * - Files larger than ~750KB are uploaded as raw binaries to `/api/uploads` and referenced by `uploadId`
+ * - Remaining inline payloads are sent in sequential <= 1.1MB JSON batches.
+ */
+export async function syncBundleFilesViaTrpc(params: {
+  gameId: string
+  targetDir: string
+  createSubfolder: boolean
+  subfolderSlug?: string
+  files: SyncExportFilePayload[]
+  onProgress?: (label: string) => void
+}): Promise<SyncExportResult> {
+  const { gameId, targetDir, createSubfolder, subfolderSlug, files, onProgress } = params
+  if (files.length === 0) {
+    throw new Error('没有可同步导出的文件。')
+  }
+
+  const wireFiles: SyncExportWireFile[] = []
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]
+    const payloadSize = f.content.length
+    if (payloadSize > SINGLE_FILE_UPLOAD_THRESHOLD_BYTES) {
+      onProgress?.(`正在上传大文件 (${i + 1}/${files.length})：${f.relativePath}`)
+      const mimeType = resolveBundleUploadContentType(f.relativePath, f.encoding)
+      const blob =
+        f.encoding === 'base64'
+          ? base64ToBlob(f.content, mimeType)
+          : new Blob([f.content], { type: mimeType })
+      const uploaded = await uploadFile(blob, { kind: 'game', gameId }, {
+        filename: f.relativePath.split('/').pop() || 'asset.bin',
+        contentType: mimeType,
+      })
+      wireFiles.push({
+        relativePath: f.relativePath,
+        encoding: f.encoding,
+        uploadId: uploaded.uploadId,
+      })
+    } else {
+      wireFiles.push({
+        relativePath: f.relativePath,
+        encoding: f.encoding,
+        content: f.content,
+      })
+    }
+  }
+
+  // Group into JSON batches safely below Express 2MB limit
+  const batches: SyncExportWireFile[][] = []
+  let currentBatch: SyncExportWireFile[] = []
+  let currentBytes = 0
+  for (const wf of wireFiles) {
+    const estSize = (wf.content?.length ?? 0) + wf.relativePath.length + 128
+    if (currentBatch.length > 0 && currentBytes + estSize > BATCH_JSON_BUDGET_BYTES) {
+      batches.push(currentBatch)
+      currentBatch = []
+      currentBytes = 0
+    }
+    currentBatch.push(wf)
+    currentBytes += estSize
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch)
+  }
+
+  const allWritten: SyncExportResult['writtenFiles'] = []
+  let outputDir = targetDir
+  let syncedAt = new Date().toISOString()
+  for (let b = 0; b < batches.length; b++) {
+    onProgress?.(
+      batches.length > 1
+        ? `正在写入本地工程目录（批次 ${b + 1}/${batches.length}）…`
+        : '正在写入本地工程目录…'
+    )
+    const res = await trpcClient.bundle.syncExport.mutate({
+      gameId,
+      targetDir,
+      createSubfolder,
+      subfolderSlug,
+      files: batches[b],
+    })
+    outputDir = res.outputDir
+    syncedAt = res.syncedAt
+    allWritten.push(...res.writtenFiles)
+  }
+
+  return {
+    ok: true,
+    outputDir,
+    writtenFiles: allWritten,
+    syncedAt,
+  }
 }

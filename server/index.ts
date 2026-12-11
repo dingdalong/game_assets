@@ -14,8 +14,6 @@ import { recoverInterruptedOnStartup } from './jobs/jobEngine.js'
 import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
 import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
-import { createSystemRouter } from './routes/systemRoutes.js'
-import { createBundleRouter } from './routes/bundleRoutes.js'
 import { appRouter } from './trpc/appRouter.js'
 import { createCharacterDraftFlushRouter } from './trpc/routers/character.js'
 import { createTrpcContext } from './trpc/trpc.js'
@@ -30,9 +28,9 @@ app.use(cors())
 
 // Binary upload endpoint must run before express.json so raw bodies are never parsed as JSON
 app.use(createUploadRouter())
-app.use(express.json({ limit: '80mb' }))
+app.use(express.json({ limit: '2mb' }))
 
-// tRPC Control Plane & Native SSE Job Stream
+// tRPC Control Plane & Data-Plane Express Routes
 app.use(
   '/api/trpc',
   trpcExpress.createExpressMiddleware({
@@ -44,10 +42,6 @@ app.use(createJobStreamRouter())
 app.use(createAssetRouter())
 app.use(createMotionAssetRouter())
 app.use(createCharacterDraftFlushRouter())
-
-// Legacy Domain Routers pending Phase 5 migration (Sync Export / Global Bundle)
-app.use(createSystemRouter())
-app.use(createBundleRouter())
 
 // Production static fallback if dist/ exists
 const DIST_DIR = path.join(process.cwd(), 'dist')

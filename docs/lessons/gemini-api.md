@@ -102,7 +102,7 @@ Verified · Seen: 1× (2026-12-11)
 
 ### L-024 Nano Banana 3 `task: 'upscale'` 单次有 ≤4× 倍率上限，`1K → 8K` 会以 `INVALID_ARGUMENT` 失败
 
-`gemini-nano-banana-3` 的 `v1beta` `image_config.task = 'upscale'` 虽原生支持 `image_size: '8K'`（实测 `2048×2048 → 8192×8192` 透明 PNG 约 120s 成功），但单次放大倍率硬限制在 4× 以内——直接把 `1024×1024`（`1K`）送入 `8K`（8×）会在服务端约 2s 后返回 `status: "failed"`、`errors: [{ code: "INVALID_ARGUMENT" }]`。前后端必须在发起 `8K` 超分前校验源图长边 ≥ `1200px`（`1K` 图须先超分至 `2K`/`4K` 再升 `8K`），并用单测与真实 `2K → 8K` 超分验证。 [bundleDirector.ts](../../server/services/bundleDirector.ts) · [BundleHubStage.tsx](../../src/components/BundleHubStage.tsx)
+`gemini-nano-banana-3` 的 `v1beta` `image_config.task = 'upscale'` 虽原生支持 `image_size: '8K'`（实测 `2048×2048 → 8192×8192` 透明 PNG 约 120s 成功），但单次放大倍率硬限制在 4× 以内——直接把 `1024×1024`（`1K`）送入 `8K`（8×）会在服务端约 2s 后返回 `status: "failed"`、`errors: [{ code: "INVALID_ARGUMENT" }]`。前后端必须在发起 `8K` 超分前校验源图长边 ≥ `1200px`（`1K` 图须先超分至 `2K`/`4K` 再升 `8K`），并用单测与真实 `2K → 8K` 超分验证。 [bundleDirector.ts](../../server/services/bundleDirector.ts) · [bundleHelpers.ts](../../src/workshops/bundle/bundleHelpers.ts) · [AssetUpscaleCard.tsx](../../src/workshops/bundle/components/AssetUpscaleCard.tsx) · [BundleVersionsActionsTab.tsx](../../src/workshops/bundle/inspector/BundleVersionsActionsTab.tsx)
 
 Verified · Seen: 1× (2026-12-11)
 

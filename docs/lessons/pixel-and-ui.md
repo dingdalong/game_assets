@@ -46,7 +46,7 @@ Verified · Seen: 1× (2026-12-08)
 
 ### L-012 Express `res.sendFile` 读取 `.cache/` 隐藏目录须显式传 `dotfiles: 'allow'` 且勿在之前预写 `Cache-Control`
 
-Express `res.sendFile()` 默认 `dotfiles: 'ignore'`，任何位于 `.cache/` 等点号开头的本地缓存目录内的静态文件（如 3D 木偶参考 MP4）都会被 `send` 模块直接拒绝并返回 `404 Not Found`；更隐蔽的是，若在调用 `res.sendFile()` 之前先 `res.setHeader('Cache-Control', 'public, max-age=3600')`，浏览器还会把这次 404 响应按 1 小时写进磁盘缓存，导致后端修好后前端继续命中 404。应将缓存头和类型一并放进 `res.sendFile(filePath, { dotfiles: 'allow', maxAge: '1h', headers: { 'Content-Type': ... } })` 选项中（仅在成功响应时下发），并在浏览器实测验证冷门未缓存动作也能返回 `200`/`206` 正常起播。 [server/index.ts](../../server/index.ts)
+Express `res.sendFile()` 默认 `dotfiles: 'ignore'`，任何位于 `.cache/` 等点号开头的本地缓存目录内的静态文件（如 3D 木偶参考 MP4）都会被 `send` 模块直接拒绝并返回 `404 Not Found`；更隐蔽的是，若在调用 `res.sendFile()` 之前先 `res.setHeader('Cache-Control', 'public, max-age=3600')`，浏览器还会把这次 404 响应按 1 小时写进磁盘缓存，导致后端修好后前端继续命中 404。应将缓存头和类型一并放进 `res.sendFile(filePath, { dotfiles: 'allow', maxAge: '1h', headers: { 'Content-Type': ... } })` 选项中（仅在成功响应时下发），并在浏览器实测验证冷门未缓存动作也能返回 `200`/`206` 正常起播。 [motionAssetRoutes.ts](../../server/routes/motionAssetRoutes.ts) · [assetRoutes.ts](../../server/assets/assetRoutes.ts)
 
 Verified · Seen: 1× (2026-12-08)
 
@@ -90,7 +90,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-020 `useDeferredValue(processConfig)` 严禁延迟加载存档、切换尺寸或输出模式，避免首帧白算旧尺寸并闪缩微图
 
-`App.tsx` 初始 `processConfig` 为默认像素 `96px`，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在 `96`，会导致系统先白跑一整遍 136 帧 `96px` 像素 K-means 量化并把 `96/256 = 37.5%` 缩微人物画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `boundStylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；同时在 `hydrateProjectFromManifest` 中并发预加载 `boundStylePack` 并在同一次状态提交落位，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [src/App.tsx](../../src/App.tsx) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
+角色工作台初始 `processConfig` 为默认尺寸，若整包套用 `useDeferredValue(processConfig)`，在加载 `256px` 高清存档或点击切尺寸按钮的首帧，`processConfig.targetSize` 已变为 `256` 而 `deferredProcessConfig` 仍滞留在旧值，会导致系统先白跑一整遍旧尺寸像素 K-means 量化并把缩微人物闪画上舞台，紧接着再丢弃重算一整遍 `256px`（同时异步加载的 `stylePack` 与 `motionCatalog` 若直接进入核心动作 `useMemo` 依赖还会引发第三次全量重算）。正确做法是在 `useProcessedCharacter` 中通过 `resolveImmediateProcessConfig` 只对连续滑块（`chromaTolerance` / `despillStrength` / `footMarginPx` / `maxColors`）启用延迟，一切离散状态变更（加载存档、`outputMode`、`targetSize`、开关复选框）首帧直出；并在非动作/试玩步骤跳过冗余动作派生，把 `walk/idle/attack` 的画布倍率与 `motionCatalog` 数组引用解耦。 [shared/types.ts](../../shared/types.ts) · [useProcessedCharacter.ts](../../src/workshops/character/hooks/useProcessedCharacter.ts) · [CharacterWorkshop.tsx](../../src/workshops/character/CharacterWorkshop.tsx) · [pixelCore.test.ts](../../shared/__tests__/pixelCore.test.ts)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -98,7 +98,7 @@ Verified · Seen: 1× (2026-12-10)
 
 ### L-026 `<StrictMode>` 开发态无 `cancelled` / 序号取消守卫的启动异步水合与重型 `useMemo` 会触发双倍 40MB 拉取与双倍帧处理卡死
 
-`main.tsx` 开启 `<StrictMode>` 后，React 在开发态会立即「挂载 → 卸载 → 重挂载」并双次调用每个 `useMemo`；若 `App.tsx` 首屏启动 `useEffect` 缺少 `cancelled` 清理标志与单调 `hydrateSeqRef`，会并发跑两遍完整角色水合（单角色 `158MB` 存档直接拉取 99 次 / 43MB、JS 堆冲到 `1.22GB`、主线程连续两次 7.1 秒假死），且未做精确输入去重的 `buildProcessed8DirWalk` 会在单次渲染内把 64 帧去背 + Lanczos3 算两遍。应在启动 `useEffect` 中严格以 `cancelled` + `hydrateSeqRef` 终止过期水合，仅首屏并行拉取当前激活主动作（经 `createImageBitmap` 直接按格 `getImageData` 切帧、免去整条 base64 字符串与中间拷贝），重型次要动作（如 `512px` 攻击）改为点击/按 `J`/导出时按需载入，并在 `buildProcessed8DirWalk` 中加 4 槽精确输入去重缓存；改动后用 Chrome Long Task 探针核对冷刷新阻塞与堆内存。 [src/App.tsx](../../src/App.tsx) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
+`main.tsx` 开启 `<StrictMode>` 后，React 在开发态会立即「挂载 → 卸载 → 重挂载」并双次调用每个 `useMemo`；若角色水合缺少中止取消守卫，会并发跑两遍完整解码拉取（单角色 `158MB` 存档直接拉取 99 次 / 43MB、JS 堆冲到 `1.22GB`、主线程连续两次 7.1 秒假死），且未做精确输入去重的 `buildProcessed8DirWalk` 会在单次渲染内把 64 帧去背 + Lanczos3 算两遍。应在 `useVersionFrames` 中将 React Query 的 `signal` 直接透传给 `createImageBitmap` 按格 `getImageData` 切帧解码（设短 `gcTime: 10_000` 与 `structuralSharing: false` 自动作废过期加载并及时释放内存），首屏仅拉取当前激活主动作，重型次要动作（如 `512px` 攻击）改为点击/按 `J`/导出时按需载入，并在 `buildProcessed8DirWalk` 中保留 4 槽精确输入去重缓存；改动后用 Chrome Long Task 探针核对冷刷新阻塞与堆内存。 [useVersionFrames.ts](../../src/workshops/character/hooks/useVersionFrames.ts) · [useProcessedCharacter.ts](../../src/workshops/character/hooks/useProcessedCharacter.ts) · [CharacterWorkshop.tsx](../../src/workshops/character/CharacterWorkshop.tsx) · [pixelEngine.ts](../../src/lib/pixelEngine.ts)
 
 Verified · Seen: 1× (2026-12-11)
 
@@ -106,7 +106,7 @@ Verified · Seen: 1× (2026-12-11)
 
 ### L-027 `hd_smooth` 全彩图禁止逐像素 `rgbToHex` 哈希统计调色板，且切工坊挂载期严禁预拼 67MB 导出总表
 
-`hd_smooth` 抗锯齿高清角色每帧有数万种 24-bit 过渡色，`processSpriteBatch` 若直接走 `extractUniquePalette` 对全部 64 帧逐像素做 `rgbToHex` 字符串拼接并塞进 `Map<string, number>`，单批就会白耗 `550ms+` 与海量短命字符串；同时 `extraExportActions` 在进入第 3 步挂载时同步调用 `composeSpriteSheet` 预拼其他动作总表（如 `512px × 8×8 = 4096×4096` 占 `67MB`），会导致每次从「场景工坊」切回「角色工坊」固定卡顿 `240–300ms`。正确做法是 `extractUniquePalette` 改用 24-bit 整型键 `Map<number, number>`（仅对前 32 胜出色转 hex）且 `hd_smooth` 模式仅抽样前 4 帧步长 4；`extraExportActions` 传空占位 `masterSheet`，推迟到用户点击导出 ZIP / 同步目录时再在 `exporters.ts` 现拼；`compileRuntimeCanvases` 用 `WeakMap<PixelBuffer, number | null>` 缓存脚底 `maxY`。 [pixelCore.ts](../../shared/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [characterRuntime.ts](../../src/lib/characterRuntime.ts) · [src/App.tsx](../../src/App.tsx)
+`hd_smooth` 抗锯齿高清角色每帧有数万种 24-bit 过渡色，`processSpriteBatch` 若直接走 `extractUniquePalette` 对全部 64 帧逐像素做 `rgbToHex` 字符串拼接并塞进 `Map<string, number>`，单批就会白耗 `550ms+` 与海量短命字符串；同时若在角色工作台或导出页挂载时同步调用 `composeSpriteSheet` 预拼其他动作总表（如 `512px × 8×8 = 4096×4096` 占 `67MB`），会导致每次从其他工坊切回角色工坊固定卡顿 `240–300ms`。正确做法是 `extractUniquePalette` 改用 24-bit 整型键 `Map<number, number>`（仅对前 32 胜出色转 hex）且 `hd_smooth` 模式仅抽样前 4 帧步长 4；`useProcessedCharacter` 传入 `skipMasterSheet: true`，`CharacterExportTab` 通过懒解析 `onResolveExtraExportActions` 推迟到用户点击导出 ZIP / 同步目录时再在 `exporters.ts` 现拼总表；`compileRuntimeCanvases` 用 `WeakMap<PixelBuffer, number | null>` 缓存脚底 `maxY`。 [pixelCore.ts](../../shared/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [characterRuntime.ts](../../src/lib/characterRuntime.ts) · [useProcessedCharacter.ts](../../src/workshops/character/hooks/useProcessedCharacter.ts) · [CharacterExportTab.tsx](../../src/workshops/character/inspector/CharacterExportTab.tsx)
 
 Verified · Seen: 1× (2026-12-11)
 

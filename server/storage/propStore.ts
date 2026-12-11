@@ -1418,7 +1418,7 @@ export function createPropStore(
   }
 
   // ============================================================================
-  // Compatible Transition Helpers (for `gameProjectStore` / `bundleRoutes` until Phase 5)
+  // Compatible Helpers (for `gameProjectStore` summaries & existing callers)
   // ============================================================================
 
   const mapLegacyRelPathToSlot = (dir: string, relPath: string): PropSlot | null => {

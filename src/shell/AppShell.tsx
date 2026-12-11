@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router'
 import type { JobScope } from '@shared/jobs'
+import type { WorkshopKind } from '@shared/pipelines'
 import type { StudioStatusResponse } from '@shared/types'
 import { useTRPC } from '@/app/trpc'
-import type { StudioModule } from '@/components/HeaderBar'
 import { AppNav } from './AppNav'
 import { GameDialog } from './GameDialog'
 import { SettingsDialog } from './SettingsDialog'
@@ -17,7 +17,7 @@ export interface AppShellContext {
   openGameDialog: (tab?: 'create' | 'manage', preselectStyleId?: string | null) => void
 }
 
-const GAME_WORKSHOP_MODULES = new Set<Exclude<StudioModule, 'style'>>([
+const GAME_WORKSHOP_MODULES = new Set<Exclude<WorkshopKind, 'style'>>([
   'character',
   'modular',
   'scene',
@@ -26,14 +26,14 @@ const GAME_WORKSHOP_MODULES = new Set<Exclude<StudioModule, 'style'>>([
   'bundle',
 ])
 
-function isGameWorkshopModule(value: string | undefined): value is Exclude<StudioModule, 'style'> {
-  return Boolean(value && GAME_WORKSHOP_MODULES.has(value as Exclude<StudioModule, 'style'>))
+function isGameWorkshopModule(value: string | undefined): value is Exclude<WorkshopKind, 'style'> {
+  return Boolean(value && GAME_WORKSHOP_MODULES.has(value as Exclude<WorkshopKind, 'style'>))
 }
 
 export function resolveActiveModule(
   pathname: string,
   workshopParam?: string
-): StudioModule | null {
+): WorkshopKind | null {
   if (pathname.startsWith('/styles')) return 'style'
   if (pathname.startsWith('/demo/')) {
     const demoSegment = pathname.split('/')[2]

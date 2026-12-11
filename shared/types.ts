@@ -3208,64 +3208,63 @@ export const DEFAULT_PAPER_DOLL_SOCKETS: Record<PaperDollSlotId, PaperDollSocket
   weapon_main: { x: -0.3, y: 0.04, scale: 0.62, rotationDeg: -8, zIndex: 40 },
 }
 
-export type UpscalableAssetKind =
-  | 'character_master'
-  | 'modular_body'
-  | 'modular_part'
-  | 'modular_composite'
-  | 'scene_master'
-  | 'scene_tile'
-  | 'scene_prop'
-  | 'prop'
-  | 'prop_variant'
-  | 'ui'
+export type BundleWorkshopKind = 'character' | 'modular' | 'scene' | 'prop' | 'ui'
 
 export type AssetUpscaleTargetSize = '2K' | '4K' | '8K' | 'pixel_2x' | 'pixel_4x'
 
-export interface AssetLineageRef {
-  module: 'style' | 'character' | 'modular' | 'scene' | 'prop' | 'ui'
-  kind: string
-  id: string
+export interface BundleLineageRef {
+  ref: AssetRef
+  workshop: BundleWorkshopKind | 'style'
   name: string
-  relationLabel: string
+  relation: string
+  label?: string
 }
 
-export interface AssetLineageSummary {
-  parents: AssetLineageRef[]
-  children: AssetLineageRef[]
-}
-
-export interface BundleAssetInventoryItem {
-  kind: UpscalableAssetKind
-  module: 'character' | 'modular' | 'scene' | 'prop' | 'ui'
-  id: string
-  /** Optional secondary ID (e.g. parent sceneId for `scene_prop` or parent propId for `prop_variant`) */
-  parentId?: string
+export interface BundleManifestEntry {
+  /** Stable unique key `${ref.kind}:${ref.id}:${ref.slot}` */
+  key: string
+  ref: AssetRef & { slot: string }
+  kind: BundleWorkshopKind
+  workshop: BundleWorkshopKind
+  /** Display subtype (e.g. 'master', 'body', 'part', 'composite', 'tile', 'object', 'base', 'variant') */
+  subKind: string
   name: string
   categoryLabel: string
-  stylePackId: string | null
   imageUrl: string
+  activeVersionId: string | null
+  chromaSource?: AssetChromaSource
   width: number
   height: number
   hasAlphaBorder: boolean
-  isPixelStyle?: boolean
   hasSvg?: boolean
-  historyCount?: number
-  lineage?: AssetLineageSummary
+  versionCount: number
+  canRestorePrevious: boolean
+  /** Blocking downstream assets referencing this entry */
+  downstreamCount: number
+  downstreamRefs: BundleLineageRef[]
+  /** Upstream source references recorded on this entry */
+  upstreamRefs: BundleLineageRef[]
+  /** Deep link to the owning workshop */
+  href: string
   updatedAt: string
 }
 
-export interface OrphanCharacterProjectInfo {
+export interface BundleOrphanCharacter {
   id: string
   name: string
   reason: string
   updatedAt: string
 }
 
-export interface BundleInventoryResponse {
-  stylePackId: string | null
-  items: BundleAssetInventoryItem[]
-  orphanProjects: OrphanCharacterProjectInfo[]
+export interface BundleManifest {
+  gameId: string
+  gameName: string
+  stylePackId: string
+  stylePackName: string
+  isPixelStyle: boolean
+  upscaleMode: StyleUpscaleMode
+  items: BundleManifestEntry[]
+  orphanCharacters: BundleOrphanCharacter[]
   counts: {
     character: number
     modular: number
@@ -3274,11 +3273,22 @@ export interface BundleInventoryResponse {
     ui: number
     total: number
   }
+  colorGrade: ColorGradeConfig
+  paperDollRig: PaperDollRigConfig | null
+  uiHudBinding: UiHudThemeBinding | null
+  lastBundleAudit: CrossAssetStyleAudit | null
+  progress: {
+    hasAudit: boolean
+    hasGrade: boolean
+    hasExported: boolean
+  }
 }
 
 export interface CrossAssetAuditIssue {
-  assetKind: UpscalableAssetKind
-  module: 'character' | 'modular' | 'scene' | 'prop' | 'ui'
+  ref: AssetRef
+  kind: AssetKind
+  slot?: string
+  workshop: BundleWorkshopKind
   assetId: string
   assetName: string
   severity: 'high' | 'medium' | 'low'
@@ -3303,35 +3313,6 @@ export interface CrossAssetStyleAudit {
   recommendedPresetId: Exclude<ColorGradePresetId, 'custom'>
   recommendedReason: string
   contactSheetDataUrl?: string
-  /** Persisted server URL for the audit contact sheet so page reloads never lose it */
+  /** Persisted immutable asset URL for the audit contact sheet */
   contactSheetUrl?: string
-}
-
-export interface AssetUpscaleResult {
-  assetKind: UpscalableAssetKind
-  assetId: string
-  beforeWidth: number
-  beforeHeight: number
-  afterWidth: number
-  afterHeight: number
-  targetSize: AssetUpscaleTargetSize
-  mode?: 'ai_nb3' | 'pixel_nearest'
-  imageUrl: string
-  estimatedCostUsd: number
-}
-
-export type AssetManageAction =
-  | 'rename'
-  | 'rebind_style'
-  | 'restore_latest_snapshot'
-  | 'delete'
-  | 'cleanup_orphans'
-
-export interface AssetManageResult {
-  ok: boolean
-  action: AssetManageAction
-  message: string
-  /** When `delete` is blocked because downstream assets reference this item (`force !== true`) */
-  blockedByReferences?: AssetLineageRef[]
-  deletedCount?: number
 }

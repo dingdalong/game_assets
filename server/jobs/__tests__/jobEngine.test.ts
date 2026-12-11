@@ -21,7 +21,6 @@ import { createJobsRouter } from '../../trpc/routers/jobs.js'
 import { createCallerFactory, createTrpcContext, gameProcedure, redactSensitiveText, router } from '../../trpc/trpc.js'
 import { createGeminiScheduler, GeminiCircuitOpenError } from '../geminiScheduler.js'
 import { createJobEngine, defineJobKind, JobLockConflictError } from '../jobEngine.js'
-import { assertLegacyJobNotAborted, withLegacyJob } from '../legacyJobAdapter.js'
 
 function createTempRoots() {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-job-engine-test-'))
@@ -553,162 +552,6 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
     expect(engine.list(scope)).toEqual([])
   })
 
-  it('legacyJobAdapter preserves HTTP JSON protocol, records cost, and cancels on client disconnect or tray cancel', async () => {
-    const scheduler = createGeminiScheduler()
-    const engine = createJobEngine({ gamesRootDir, stylesRootDir, scheduler })
-    const scope: JobScope = { kind: 'game', gameId: 'game_alpha' }
-
-    const app = express()
-    app.use(express.json())
-
-    // 1) Normal route preserving protocol and recording estimatedCostUsd
-    app.post(
-      '/api/test/prop-generate',
-      withLegacyJob(
-        {
-          kind: 'legacy.prop.generate',
-          title: '生成测试道具',
-          resolveScope: (req) =>
-            req.header('x-game-id') === 'game_alpha' ? scope : null,
-          engine,
-        },
-        async (req, res) => {
-          if (!req.header('x-game-id')) {
-            res.status(400).json({ error: '缺少 gameId' })
-            return
-          }
-          res.json({ prop: { id: 'prop_1', name: req.body.name }, estimatedCostUsd: 0.045 })
-        }
-      )
-    )
-
-    // 2) Slow route simulating Gemini background interaction for disconnect & tray cancel tests
-    let slowStarted = deferred<void>()
-    let cancelIds: string[] = []
-    let savedAfterAbort = false
-
-    const makeSlowMockAi = (): BackgroundInteractionClient => ({
-      interactions: {
-        create: vi.fn(async () => {
-          slowStarted.resolve()
-          return { id: 'int_legacy_slow', status: 'in_progress' }
-        }),
-        get: vi.fn(async () => ({ id: 'int_legacy_slow', status: 'in_progress' })),
-        cancel: vi.fn(async (id: string) => {
-          cancelIds.push(id)
-          return { id, status: 'cancelled' }
-        }),
-      },
-    })
-
-    app.post(
-      '/api/test/slow-gen',
-      withLegacyJob(
-        {
-          kind: 'legacy.character.actionStrip',
-          title: '慢速动作生成',
-          resolveScope: () => scope,
-          engine,
-        },
-        async (_req, res) => {
-          try {
-            await runBackgroundInteraction(
-              makeSlowMockAi(),
-              { model: 'gemini-omni-1.2-flash', input: 'slow' },
-              {
-                callLabel: 'video',
-                lane: 'video',
-                pollIntervalMs: 30,
-                scheduler,
-              }
-            )
-            assertLegacyJobNotAborted()
-            savedAfterAbort = true
-            res.json({ ok: true, estimatedCostUsd: 0.12 })
-          } catch (err) {
-            res.status(500).json({ error: err instanceof Error ? err.message : String(err) })
-          }
-        }
-      )
-    )
-
-    const srv = await startTestServer(app)
-    activeServers.push(srv.close)
-
-    // Missing gameId -> original 400 untouched, no job created
-    const badRes = await fetch(`${srv.baseUrl}/api/test/prop-generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: '药水' }),
-    })
-    expect(badRes.status).toBe(400)
-    expect(engine.list(scope)).toHaveLength(0)
-
-    // Valid request -> exact response preserved + non-retryable job with cost persisted
-    const okRes = await fetch(`${srv.baseUrl}/api/test/prop-generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Game-Id': 'game_alpha' },
-      body: JSON.stringify({ name: '烈焰药水' }),
-    })
-    expect(okRes.status).toBe(200)
-    expect(await okRes.json()).toEqual({
-      prop: { id: 'prop_1', name: '烈焰药水' },
-      estimatedCostUsd: 0.045,
-    })
-
-    const jobsAfterOk = engine.list(scope)
-    expect(jobsAfterOk).toHaveLength(1)
-    expect(jobsAfterOk[0].state).toBe('succeeded')
-    expect(jobsAfterOk[0].retryable).toBe(false)
-    expect(jobsAfterOk[0].costUsd).toBe(0.045)
-    expect(engine.costSummary(scope).totalCostUsd).toBe(0.045)
-
-    // Client disconnect cancels job and invokes remote interactions.cancel
-    slowStarted = deferred<void>()
-    cancelIds = []
-    savedAfterAbort = false
-    const clientAbort = new AbortController()
-    const disconnectedFetch = fetch(`${srv.baseUrl}/api/test/slow-gen`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Game-Id': 'game_alpha' },
-      body: JSON.stringify({}),
-      signal: clientAbort.signal,
-    }).catch(() => null)
-
-    await slowStarted.promise
-    await new Promise((r) => setTimeout(r, 25))
-    clientAbort.abort()
-    await disconnectedFetch
-    await new Promise((r) => setTimeout(r, 80))
-
-    expect(cancelIds).toEqual(['int_legacy_slow'])
-    expect(savedAfterAbort).toBe(false)
-    expect(engine.list(scope)[0].state).toBe('cancelled')
-
-    // TaskTray cancel (engine.cancel) while client stays connected -> cancels remote & sends clean 499 JSON
-    slowStarted = deferred<void>()
-    cancelIds = []
-    savedAfterAbort = false
-    const pendingTrayFetch = fetch(`${srv.baseUrl}/api/test/slow-gen`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Game-Id': 'game_alpha' },
-      body: JSON.stringify({}),
-    })
-
-    await slowStarted.promise
-    await new Promise((r) => setTimeout(r, 25))
-    const runningJob = engine.list(scope).find((j) => j.state === 'running')
-    expect(runningJob).toBeDefined()
-    engine.cancel(scope, runningJob!.id)
-
-    const trayRes = await pendingTrayFetch
-    expect(trayRes.status).toBe(499)
-    expect(await trayRes.json()).toEqual({ error: '任务已取消' })
-    await new Promise((r) => setTimeout(r, 60))
-    expect(cancelIds).toEqual(['int_legacy_slow'])
-    expect(savedAfterAbort).toBe(false)
-  })
-
   it('streams scoped SSE snapshots, delta events, and heartbeats with clean teardown', async () => {
     const engine = createJobEngine({ gamesRootDir, stylesRootDir })
     const app = express()
@@ -836,6 +679,96 @@ describe('JobEngine, LegacyJobAdapter, SSE, Uploads & tRPC Jobs', () => {
       body: Buffer.from('HIERARCHY\nROOT Hips\n'),
     })
     expect(bvhRes.status).toBe(201)
+
+    // Whitelisted SVG, JSON, and engine export text formats (including 8-char .gdshader)
+    const exportUploads: Array<{
+      filename: string
+      contentType: string
+      body: string
+      expectedExt: string
+    }> = [
+      {
+        filename: 'panel_layered.svg',
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+        expectedExt: '.svg',
+      },
+      {
+        filename: 'panel_text.svg',
+        contentType: 'text/plain; charset=utf-8',
+        body: '<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>',
+        expectedExt: '.svg',
+      },
+      {
+        filename: 'game_bundle_manifest.json',
+        contentType: 'application/json',
+        body: '{"version":1}',
+        expectedExt: '.json',
+      },
+      {
+        filename: 'grade.cube',
+        contentType: 'text/plain; charset=utf-8',
+        body: 'LUT_3D_SIZE 2\n0 0 0\n',
+        expectedExt: '.cube',
+      },
+      {
+        filename: 'hero_frames.tres',
+        contentType: 'text/plain; charset=utf-8',
+        body: '[gd_resource type="SpriteFrames" format=3]\n',
+        expectedExt: '.tres',
+      },
+      {
+        filename: 'plaza_parallax.tscn',
+        contentType: 'text/plain; charset=utf-8',
+        body: '[gd_scene format=3]\n',
+        expectedExt: '.tscn',
+      },
+      {
+        filename: 'color_grade.gdshader',
+        contentType: 'text/plain; charset=utf-8',
+        body: 'shader_type canvas_item;\n',
+        expectedExt: '.gdshader',
+      },
+      {
+        filename: 'relight_2d.shader',
+        contentType: 'text/plain; charset=utf-8',
+        body: 'Shader "PixelForge/Relight2D" {}\n',
+        expectedExt: '.shader',
+      },
+    ]
+
+    for (const item of exportUploads) {
+      const res = await fetch(
+        `${srv.baseUrl}/api/uploads?gameId=game_alpha&filename=${encodeURIComponent(item.filename)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': item.contentType },
+          body: item.body,
+        }
+      )
+      expect(res.status).toBe(201)
+      const meta = (await res.json()) as { uploadId: string; extension: string }
+      expect(meta.extension).toBe(item.expectedExt)
+      const resolvedPath = resolveUploadFilePath(
+        { kind: 'game', gameId: 'game_alpha' },
+        meta.uploadId,
+        { gamesRootDir, stylesRootDir }
+      )
+      expect(fs.readFileSync(resolvedPath, 'utf8')).toBe(item.body)
+    }
+
+    // Reject unlisted extensions with text/plain (e.g. .html, .png, .exe)
+    for (const badName of ['evil.html', 'spoof.png', 'malware.exe']) {
+      const badTextRes = await fetch(
+        `${srv.baseUrl}/api/uploads?gameId=game_alpha&filename=${badName}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          body: 'not allowed',
+        }
+      )
+      expect(badTextRes.status).toBe(400)
+    }
 
     // Reject path-traversal gameId instead of silently sanitizing into an existing game
     const uploadsDirBefore = fs.readdirSync(path.join(gamesRootDir, 'game_alpha', '_uploads'))

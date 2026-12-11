@@ -5,7 +5,7 @@
  * animations behave identically across `角色工坊`, `场景工坊`, and future `UI 工坊`.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Footprints, RotateCcw, Swords, User } from 'lucide-react'
 import {
   DIRECTIONS_8,
@@ -56,6 +56,10 @@ interface PlayableCharacterCanvasProps {
   relightDepthMetalUrl?: string | null
   /** Disable keyboard listeners when not visible */
   active?: boolean
+  /** Optional overlay rendered strictly inside the 16:9 stage box (e.g. HUD + LUT split compare) */
+  stageOverlay?: ReactNode
+  /** Suppress the default bottom-right keyboard hint badge inside the 16:9 stage box */
+  hideFooterHint?: boolean
 }
 
 const STAGE_W = 960
@@ -139,6 +143,8 @@ export function PlayableCharacterCanvas({
   relightNormalUrl = null,
   relightDepthMetalUrl = null,
   active = true,
+  stageOverlay,
+  hideFooterHint = false,
 }: PlayableCharacterCanvasProps) {
   const stageBoxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -992,11 +998,14 @@ export function PlayableCharacterCanvas({
             relightMood !== 'off' && !relightFailed ? 'opacity-100' : 'opacity-0'
           }`}
         />
-        <div className="pointer-events-none absolute right-3 bottom-3 rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300 backdrop-blur-xs">
-          {relightMood !== 'off' && lanternOn
-            ? '移动鼠标引导提灯实时打光 · WASD 走动 · J 攻击'
-            : 'WASD / 方向键 8 向跑动 · J 攻击 · 与角色工坊共用同一动画引擎'}
-        </div>
+        {stageOverlay}
+        {!hideFooterHint && (
+          <div className="pointer-events-none absolute right-3 bottom-3 rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300 backdrop-blur-xs">
+            {relightMood !== 'off' && lanternOn
+              ? '移动鼠标引导提灯实时打光 · WASD 走动 · J 攻击'
+              : 'WASD / 方向键 8 向跑动 · J 攻击 · 与角色工坊共用同一动画引擎'}
+          </div>
+        )}
       </div>
     </div>
   )
