@@ -33,9 +33,9 @@ import {
 } from './pixelCore'
 import {
   buildProcessed8DirWalk,
-  dataUrlToPixelBuffer,
+  loadAndSliceUrlToBuffers,
+  loadUrlToPixelBuffer,
   pixelBufferToCanvas,
-  sliceDataUrlToBuffers,
 } from './pixelEngine'
 import { resolveAnimatedDirections, type PreviewActionState } from './previewState'
 
@@ -254,6 +254,20 @@ export function buildPlayableCharacterRuntime(params: {
   }
 }
 
+// WeakMap cache of immutable frame bottom-foot Y (`getOpaqueBBox(b)?.maxY ?? null`) so mounting
+// AnimationStudioStage or PlayableCharacterCanvas never rescans 192 frames (16M+ pixels!) on tab switch.
+const frameOpaqueMaxYCache = new WeakMap<PixelBuffer, number | null>()
+
+function getCachedOpaqueMaxY(buf: PixelBuffer): number | null {
+  if (frameOpaqueMaxYCache.has(buf)) {
+    return frameOpaqueMaxYCache.get(buf) ?? null
+  }
+  const bbox = getOpaqueBBox(buf)
+  const maxY = bbox ? bbox.maxY : null
+  frameOpaqueMaxYCache.set(buf, maxY)
+  return maxY
+}
+
 /**
  * Pre-convert all 3 action pools of a `PlayableCharacterRuntime` into deduplicated offscreen
  * HTMLCanvases + normalized vertical jump lift ratios + animated direction sets.
@@ -281,11 +295,12 @@ export function compileRuntimeCanvases(
       lifts[dir] = bufs.map((b) => {
         const cached = liftCache.get(b)
         if (cached !== undefined) return cached
-        const bbox = getOpaqueBBox(b)
+        const maxY = getCachedOpaqueMaxY(b)
         const floorY = Math.max(1, b.height - 1 - footMarginPx)
-        const lift = bbox
-          ? Math.max(0, Math.min(1, (floorY - bbox.maxY) / Math.max(1, b.height * 0.45)))
-          : 0
+        const lift =
+          maxY !== null
+            ? Math.max(0, Math.min(1, (floorY - maxY) / Math.max(1, b.height * 0.45)))
+            : 0
         liftCache.set(b, lift)
         return lift
       })
@@ -383,18 +398,6 @@ export function drawCharacterFrameOnCanvas(
   }
 }
 
-async function fetchUrlAsDataUrl(url: string): Promise<string> {
-  const resp = await fetch(url)
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-  const blob = await resp.blob()
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result || ''))
-    reader.onerror = () => reject(new Error('读取图片失败'))
-    reader.readAsDataURL(blob)
-  })
-}
-
 const runtimeCache = new Map<string, PlayableCharacterRuntime>()
 
 /**
@@ -424,37 +427,43 @@ export async function loadSavedCharacterRuntime(
   const ver = encodeURIComponent(manifest.updatedAt)
 
   let rawMasterBuf: PixelBuffer | null = null
-  if (manifest.assets.hasMaster) {
-    try {
-      const url = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
-      rawMasterBuf = await dataUrlToPixelBuffer(url)
-    } catch {
-      // fallback cleanly
-    }
-  }
-
   const rawAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
-  await Promise.all(
-    (Object.entries(manifest.assets.anchors || {}) as [Direction8, string][]).map(
-      async ([dir, rel]) => {
-        if (!rel) return
-        try {
-          const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
-          rawAnchors[dir] = await dataUrlToPixelBuffer(url)
-        } catch {
-          // ignore missing anchor
-        }
-      }
-    )
-  )
-
   const coreActions: PreviewActionState[] = ['walk', 'idle', 'attack']
   const rawActionFrames: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {
     walk: {},
     idle: {},
     attack: {},
   }
-  const actionTasks: Promise<void>[] = []
+  const rawOverrides: Partial<
+    Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
+  > = { walk: {}, idle: {}, attack: {} }
+
+  const allTasks: Promise<void>[] = []
+
+  if (manifest.assets.hasMaster) {
+    allTasks.push(
+      loadUrlToPixelBuffer(`${assetBase}/master.png?v=${ver}`)
+        .then((buf) => {
+          rawMasterBuf = buf
+        })
+        .catch(() => {})
+    )
+  }
+
+  for (const [dir, rel] of Object.entries(manifest.assets.anchors || {}) as [
+    Direction8,
+    string,
+  ][]) {
+    if (!rel) continue
+    allTasks.push(
+      loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+        .then((buf) => {
+          rawAnchors[dir] = buf
+        })
+        .catch(() => {})
+    )
+  }
+
   for (const act of coreActions) {
     const dirMap = manifest.assets.actions?.[act] || {}
     for (const [dir, ref] of Object.entries(dirMap) as [
@@ -462,45 +471,37 @@ export async function loadSavedCharacterRuntime(
       NonNullable<(typeof dirMap)[Direction8]>,
     ][]) {
       if (!ref) continue
-      actionTasks.push(
-        (async () => {
-          try {
-            const stripUrl = await fetchUrlAsDataUrl(`${assetBase}/${ref.file}?v=${ver}`)
-            const tiles = await sliceDataUrlToBuffers(stripUrl, ref.cols, ref.rows)
+      allTasks.push(
+        loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+          .then((tiles) => {
             rawActionFrames[act]![dir] = tiles.slice(0, ref.frameCount)
-          } catch {
-            // skip unreadable strip
-          }
-        })()
+          })
+          .catch(() => {})
       )
     }
   }
-  await Promise.all(actionTasks)
 
-  const rawOverrides: Partial<
-    Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
-  > = { walk: {}, idle: {}, attack: {} }
-  const overrideTasks: Promise<void>[] = []
   for (const act of coreActions) {
     const dirMap = manifest.assets.overrides?.[act] || {}
-    for (const [dir, frameMap] of Object.entries(dirMap) as [Direction8, Record<number, string>][]) {
+    for (const [dir, frameMap] of Object.entries(dirMap) as [
+      Direction8,
+      Record<number, string>,
+    ][]) {
       if (!rawOverrides[act]![dir]) rawOverrides[act]![dir] = {}
       for (const [idxStr, rel] of Object.entries(frameMap || {})) {
         const fIdx = Number(idxStr)
-        overrideTasks.push(
-          (async () => {
-            try {
-              const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
-              rawOverrides[act]![dir]![fIdx] = await dataUrlToPixelBuffer(url)
-            } catch {
-              // skip missing override
-            }
-          })()
+        allTasks.push(
+          loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+            .then((buf) => {
+              rawOverrides[act]![dir]![fIdx] = buf
+            })
+            .catch(() => {})
         )
       }
     }
   }
-  await Promise.all(overrideTasks)
+
+  await Promise.all(allTasks)
 
   const runtime = buildPlayableCharacterRuntime({
     projectId: manifest.id,

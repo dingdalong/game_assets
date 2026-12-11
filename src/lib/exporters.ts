@@ -17,7 +17,7 @@ import {
   type SyncExportFilePayload,
   type SyncExportPreset,
 } from '@shared/types'
-import { cleanFringeBleed, type PixelBuffer } from './pixelCore'
+import { cleanFringeBleed, composeSpriteSheet, type PixelBuffer } from './pixelCore'
 import { pixelBufferToCanvas } from './pixelEngine'
 
 export function slugifyName(name: string): string {
@@ -340,8 +340,12 @@ export async function exportFullAssetBundleZip(params: {
       loop: act.loop ?? true,
     })
 
-    // 1. Master Sprite Sheet PNG per action
-    zip.file(sheetFilename, await pixelBufferToPngBlob(act.masterSheet))
+    // 1. Master Sprite Sheet PNG per action (composed lazily if caller passed an empty placeholder!)
+    const sheetBuf =
+      act.masterSheet.width > 0 && act.masterSheet.height > 0
+        ? act.masterSheet
+        : composeSpriteSheet(DIRECTIONS_8.map((d) => act.framesByDir[d] || []))
+    zip.file(sheetFilename, await pixelBufferToPngBlob(sheetBuf))
 
     // 2. Atlas JSON per action (Unity / Phaser / PixiJS)
     const atlas = buildAtlasJson({
@@ -463,7 +467,11 @@ export async function buildSyncExportFiles(params: {
       loop: act.loop ?? true,
     })
 
-    const pngBlob = await pixelBufferToPngBlob(act.masterSheet)
+    const sheetBuf =
+      act.masterSheet.width > 0 && act.masterSheet.height > 0
+        ? act.masterSheet
+        : composeSpriteSheet(DIRECTIONS_8.map((d) => act.framesByDir[d] || []))
+    const pngBlob = await pixelBufferToPngBlob(sheetBuf)
     files.push({
       relativePath: sheetFilename,
       encoding: 'base64',

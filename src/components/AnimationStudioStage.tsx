@@ -150,12 +150,15 @@ interface AnimationStudioStageProps {
   /** Directions that already have persisted/generated raw frames for `activeAction` (survives reload!) */
   readyActionDirs?: Direction8[]
   onActionChange: (action: ActionType) => void
+  /** Trigger on-demand background hydration of a secondary action (e.g. pressing J for attack) */
+  onRequestAction?: (action: ActionType) => void
   actionReadyCounts: Record<string, number>
   /** Pre-processed pools for the 3 interactive preview states (`walk` / `idle` / `attack`) with static 8-dir fallback */
   previewPools: Record<PreviewActionState, PreviewActionPool>
   /** Directions with real animation (including mirror_5 mirrors) for `activeAction` */
   activeAnimatedDirs: Direction8[]
   extraExportActions?: ExportActionPayload[]
+  onResolveExtraExportActions?: () => Promise<ExportActionPayload[]>
   customSceneTiles?: { id: string; name: string; tileUrl: string }[]
   characterName: string
   bible: CharacterBible | null
@@ -465,10 +468,12 @@ export function AnimationStudioStage({
   activeActionHasFrames,
   readyActionDirs = [],
   onActionChange,
+  onRequestAction,
   actionReadyCounts,
   previewPools,
   activeAnimatedDirs,
   extraExportActions = [],
+  onResolveExtraExportActions,
   customSceneTiles = [],
   characterName,
   bible,
@@ -699,14 +704,26 @@ export function AnimationStudioStage({
   const [autoWalk, setAutoWalk] = useState(false)
   const [padDir, setPadDir] = useState<Direction8 | null>(null)
   const [matrixPlaying, setMatrixPlaying] = useState(true)
-  // Paint above-the-fold Arena + Inspector on Frame 1, then mount the 64 below-the-fold matrix
-  // canvases inside a low-priority React transition on the next animation frame (zero click block!).
-  const [matrixMounted, setMatrixMounted] = useState(false)
+  // Paint above-the-fold Arena + Inspector on Frame 1, then progressively mount the 8 matrix rows
+  // in 2-row waves (16 canvases/frame) so switching back to 角色工坊 stays buttery 60fps with 0 Long Tasks!
+  const [matrixVisibleRows, setMatrixVisibleRows] = useState(0)
   useEffect(() => {
-    const id = requestAnimationFrame(() => {
-      startTransition(() => setMatrixMounted(true))
-    })
-    return () => cancelAnimationFrame(id)
+    let cancelled = false
+    let rafId = 0
+    const step = (nextCount: number) => {
+      rafId = requestAnimationFrame(() => {
+        if (cancelled) return
+        startTransition(() => setMatrixVisibleRows(nextCount))
+        if (nextCount < DIRECTIONS_8.length) {
+          step(Math.min(DIRECTIONS_8.length, nextCount + 2))
+        }
+      })
+    }
+    step(2)
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(rafId)
+    }
   }, [])
   const actionTablistRef = useRef<HTMLDivElement>(null)
   const stageTablistRef = useRef<HTMLDivElement>(null)
@@ -1009,6 +1026,7 @@ export function AnimationStudioStage({
   }, [treadmillWalking])
 
   const triggerPreviewAttack = () => {
+    onRequestAction?.('attack')
     if (sandboxModeRef.current === 'treadmill') {
       setSandboxMode('free')
     }
@@ -1221,6 +1239,7 @@ export function AnimationStudioStage({
       if (key === 'j' && !e.repeat) {
         if (sandboxModeRef.current === 'free' || sandboxModeRef.current === 'treadmill') {
           if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
+          onRequestAction?.('attack')
           attackPendingRef.current = true
           wakeArenaRef.current?.()
         }
@@ -1235,6 +1254,7 @@ export function AnimationStudioStage({
         if (sandboxModeRef.current === 'free' || sandboxModeRef.current === 'treadmill') {
           e.preventDefault()
           if (sandboxModeRef.current === 'treadmill') setSandboxMode('free')
+          onRequestAction?.('attack')
           attackPendingRef.current = true
           wakeArenaRef.current?.()
         }
@@ -3665,7 +3685,7 @@ export function AnimationStudioStage({
             </div>
 
             <div className="studio-scroll space-y-1.5 overflow-x-auto pb-1">
-              {!matrixMounted ? (
+              {matrixVisibleRows === 0 ? (
                 <div
                   aria-hidden="true"
                   className="flex min-h-[600px] items-center justify-center rounded-lg border border-slate-800/70 bg-[#0D111A] text-xs text-slate-500"
@@ -3673,7 +3693,7 @@ export function AnimationStudioStage({
                   正在载入 8 方向帧序列…
                 </div>
               ) : (
-                DIRECTIONS_8.map((dir) => {
+                DIRECTIONS_8.slice(0, matrixVisibleRows).map((dir) => {
                 const rowFrames = framesByDir[dir] || []
                 const rowCanvases = frameCanvases[dir] || []
                 const mirroredFrom =
@@ -3847,6 +3867,7 @@ export function AnimationStudioStage({
           activeMotionMeta={activeMotionMeta}
           isActiveLooping={isActiveLooping}
           extraExportActions={extraExportActions}
+          onResolveExtraExportActions={onResolveExtraExportActions}
           framesByDir={framesByDir}
           masterSheet={masterSheet}
           palette={palette}

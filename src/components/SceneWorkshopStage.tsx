@@ -1039,6 +1039,7 @@ export function SceneWorkshopStage({
                     <img
                       src={scene.masterUrl}
                       alt={scene.name}
+                      decoding="async"
                       className={`mx-auto max-h-[430px] w-full object-contain ${
                         isPixelStyle ? 'pixel-crisp' : ''
                       }`}
@@ -1088,6 +1089,7 @@ export function SceneWorkshopStage({
                         <img
                           src={scene.tileUrl}
                           alt={`无缝地砖预览 ${idx + 1}`}
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                       </div>
@@ -1653,6 +1655,7 @@ export function SceneWorkshopStage({
                         <img
                           src={target.imageUrl}
                           alt={target.label}
+                          decoding="async"
                           className={`h-full w-full object-contain ${
                             isPixelStyle ? 'pixel-crisp' : ''
                           }`}
@@ -1664,6 +1667,7 @@ export function SceneWorkshopStage({
                       <img
                         src={scene.diffHeatmapUrl}
                         alt="5× 差异热力图三联对比"
+                        decoding="async"
                         className="max-h-full max-w-full object-contain"
                       />
                       <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-300">
@@ -1676,6 +1680,7 @@ export function SceneWorkshopStage({
                       <img
                         src={scene.partSegUrl}
                         alt="Stage 0 语义分区图"
+                        decoding="async"
                         className="h-full w-full object-cover"
                       />
                       <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center gap-2 rounded bg-slate-950/85 px-2.5 py-1.5 text-[10px] text-slate-200">
@@ -1694,6 +1699,7 @@ export function SceneWorkshopStage({
                     <img
                       src={scene.masterUrl}
                       alt={scene.name}
+                      decoding="async"
                       className={`h-full w-full object-cover ${
                         isPixelStyle ? 'pixel-crisp' : ''
                       }`}
@@ -1706,6 +1712,7 @@ export function SceneWorkshopStage({
                           key={layer.id}
                           src={layer.imageUrl}
                           alt={layer.label}
+                          decoding="async"
                           className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
                             isPixelStyle ? 'pixel-crisp' : ''
                           }`}
@@ -1729,6 +1736,7 @@ export function SceneWorkshopStage({
                           }}
                           src={layer.imageUrl}
                           alt={layer.label}
+                          decoding="async"
                           style={{
                             transform: initialTransform,
                             willChange: autoPan ? 'transform' : undefined,
@@ -1745,6 +1753,7 @@ export function SceneWorkshopStage({
                     <img
                       src={scene.masterUrl}
                       alt={scene.name}
+                      decoding="async"
                       className="h-full w-full object-cover opacity-55"
                     />
                     <div className="absolute inset-0 flex items-center justify-center bg-slate-950/45 p-4 text-center">

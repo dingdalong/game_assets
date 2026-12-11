@@ -960,9 +960,15 @@ export function createCharacterRouter(): Router {
       res.status(404).json({ error: '资产文件不存在' })
       return
     }
-    res.setHeader('Content-Type', resolved.mimeType)
-    res.setHeader('Cache-Control', 'no-cache')
-    res.sendFile(resolved.absPath)
+    const hasVersionToken = typeof req.query.v === 'string' && req.query.v.length > 0
+    res.sendFile(resolved.absPath, {
+      dotfiles: 'allow',
+      maxAge: hasVersionToken ? '1h' : 0,
+      headers: {
+        'Content-Type': resolved.mimeType,
+        ...(hasVersionToken ? {} : { 'Cache-Control': 'no-cache' }),
+      },
+    })
   })
 
   return router

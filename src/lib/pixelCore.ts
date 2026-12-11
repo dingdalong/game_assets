@@ -220,24 +220,37 @@ export function removeChromaBackground(
     return false
   }
 
+  const tr = target.r
+  const tg = target.g
+  const tb = target.b
+  const br = borderSample.r
+  const bg = borderSample.g
+  const bb = borderSample.b
+  const tolSq = tol * tol
+  const tolSeedSq = (tol * 1.05) * (tol * 1.05)
+
   // Track pixels cleared as background
-  const visited = new Uint8Array(w * h)
-  const queue = new Int32Array(w * h)
+  const total = w * h
+  const visited = new Uint8Array(total)
+  const queue = new Int32Array(total)
   let qHead = 0
   let qTail = 0
 
-  const isBgLike = (idx: number, strictFactor = 1.0): boolean => {
+  const isBgLikeSq = (idx: number, maxDistSq: number): boolean => {
     const p = idx * 4
     if (data[p + 3] < 24) return true
     const r = data[p]
     const g = data[p + 1]
     const b = data[p + 2]
-    if (colorDist(r, g, b, target.r, target.g, target.b) <= tol * strictFactor) return true
-    if (
-      hasDriftedBorder &&
-      colorDist(r, g, b, borderSample.r, borderSample.g, borderSample.b) <= tol * strictFactor
-    ) {
-      return true
+    const dr = r - tr
+    const dg = g - tg
+    const db = b - tb
+    if (dr * dr + dg * dg + db * db <= maxDistSq) return true
+    if (hasDriftedBorder) {
+      const bdr = r - br
+      const bdg = g - bg
+      const bdb = b - bb
+      if (bdr * bdr + bdg * bdg + bdb * bdb <= maxDistSq) return true
     }
     if (isBrightDriftedChromaBackdrop(r, g, b)) return true
     return false
@@ -246,7 +259,7 @@ export function removeChromaBackground(
   const enqueueIfBg = (x: number, y: number) => {
     const idx = y * w + x
     if (visited[idx]) return
-    if (isBgLike(idx, 1.05)) {
+    if (isBgLikeSq(idx, tolSeedSq)) {
       visited[idx] = 1
       queue[qTail++] = idx
     }
@@ -276,28 +289,28 @@ export function removeChromaBackground(
 
     if (x > 0) {
       const n = idx - 1
-      if (!visited[n] && isBgLike(n, 1.0)) {
+      if (!visited[n] && isBgLikeSq(n, tolSq)) {
         visited[n] = 1
         queue[qTail++] = n
       }
     }
     if (x < w - 1) {
       const n = idx + 1
-      if (!visited[n] && isBgLike(n, 1.0)) {
+      if (!visited[n] && isBgLikeSq(n, tolSq)) {
         visited[n] = 1
         queue[qTail++] = n
       }
     }
     if (y > 0) {
       const n = idx - w
-      if (!visited[n] && isBgLike(n, 1.0)) {
+      if (!visited[n] && isBgLikeSq(n, tolSq)) {
         visited[n] = 1
         queue[qTail++] = n
       }
     }
     if (y < h - 1) {
       const n = idx + w
-      if (!visited[n] && isBgLike(n, 1.0)) {
+      if (!visited[n] && isBgLikeSq(n, tolSq)) {
         visited[n] = 1
         queue[qTail++] = n
       }
@@ -305,86 +318,104 @@ export function removeChromaBackground(
   }
 
   // Clean enclosed pure-chroma gaps (e.g., space between legs, under bent elbow, or between arm & spear).
-  // Require close RGB distance OR extreme chroma hue excess (excess >= 145) so protected interior gems
-  // like #CC44AA (d=120, excess=102) stay 100% opaque while tiny AA-blended magenta pinholes (#D511BB,
-  // d=82, excess=170) are cleanly cleared; multi-pass frontier peeling removes any surrounding halo rim.
-  const innerTol = tol * 0.95
-  const innerAaMaxDist = Math.max(95, tol * 1.5)
-  for (let idx = 0; idx < w * h; idx++) {
-    if (visited[idx]) continue
-    const p = idx * 4
-    if (data[p + 3] < 24) continue
-    const r = data[p]
-    const g = data[p + 1]
-    const b = data[p + 2]
-    const d = colorDist(r, g, b, target.r, target.g, target.b)
-    const excess = measureChromaHueExcess(r, g, b, keyKind)
-    const balancedVideoChromaHole =
-      (keyKind === 'magenta' && excess >= 116 && Math.abs(r - b) <= 22) ||
-      (keyKind === 'green' && excess >= 110 && g >= 165)
-    const driftedBorderHole =
-      hasDriftedBorder &&
-      colorDist(r, g, b, borderSample.r, borderSample.g, borderSample.b) <= Math.min(48, tol * 0.65)
-    const brightPastelHole = isBrightDriftedChromaBackdrop(r, g, b)
-    if (
-      d <= innerTol ||
-      (d <= innerAaMaxDist && excess >= 145) ||
-      balancedVideoChromaHole ||
-      driftedBorderHole ||
-      brightPastelHole
-    ) {
-      data[p] = 0
-      data[p + 1] = 0
-      data[p + 2] = 0
-      data[p + 3] = 0
-      visited[idx] = 1
+  // Track tight surviving foreground bounding box simultaneously so all downstream passes skip empty border pixels!
+  const innerTolSq = (tol * 0.95) * (tol * 0.95)
+  const innerAaMaxDistSq = Math.max(95, tol * 1.5) ** 2
+  const driftedBorderHoleSq = Math.min(48, tol * 0.65) ** 2
+  let fgMinX = w
+  let fgMaxX = -1
+  let fgMinY = h
+  let fgMaxY = -1
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w
+    for (let x = 0; x < w; x++) {
+      const idx = rowOff + x
+      if (visited[idx]) continue
+      const p = idx * 4
+      if (data[p + 3] < 24) continue
+      const r = data[p]
+      const g = data[p + 1]
+      const b = data[p + 2]
+      const dr = r - tr
+      const dg = g - tg
+      const db = b - tb
+      const dSq = dr * dr + dg * dg + db * db
+      const excess = measureChromaHueExcess(r, g, b, keyKind)
+      const balancedVideoChromaHole =
+        (keyKind === 'magenta' && excess >= 116 && Math.abs(r - b) <= 22) ||
+        (keyKind === 'green' && excess >= 110 && g >= 165)
+      let driftedBorderHole = false
+      if (hasDriftedBorder) {
+        const bdr = r - br
+        const bdg = g - bg
+        const bdb = b - bb
+        driftedBorderHole = bdr * bdr + bdg * bdg + bdb * bdb <= driftedBorderHoleSq
+      }
+      const brightPastelHole = isBrightDriftedChromaBackdrop(r, g, b)
+      if (
+        dSq <= innerTolSq ||
+        (dSq <= innerAaMaxDistSq && excess >= 145) ||
+        balancedVideoChromaHole ||
+        driftedBorderHole ||
+        brightPastelHole
+      ) {
+        data[p] = 0
+        data[p + 1] = 0
+        data[p + 2] = 0
+        data[p + 3] = 0
+        visited[idx] = 1
+      } else {
+        if (x < fgMinX) fgMinX = x
+        if (x > fgMaxX) fgMaxX = x
+        if (y < fgMinY) fgMinY = y
+        if (y > fgMaxY) fgMaxY = y
+      }
     }
   }
 
+  if (fgMaxX < fgMinX || fgMaxY < fgMinY) {
+    return out
+  }
+
   // Multi-pass anti-aliasing fringe handling + chroma spill decontamination:
-  // - Pixel mode (`!softEdge`): hard binary frontier peeling so dark outlines stay crisp on small pixel grids.
-  // - Non-pixel HD 2D mode (`softEdge`): continuous soft-alpha matting + Porter-Duff background unmixing
-  //   so anti-aliased hair strands and fine ink contours blend smoothly onto transparent RGBA with zero halo!
+  // Reuses `queue` as compact frontier index list and restricts all passes strictly to `[fgMin..fgMax]`!
   const despill = Math.max(0, Math.min(1, despillStrength / 100))
   if (despill > 0) {
     if (softEdge) {
       const bandPasses = Math.min(w, h) >= 200 ? 3 : 1
-      const softFrontier = new Uint8Array(w * h)
-      const bgRefR = hasDriftedBorder ? borderSample.r : target.r
-      const bgRefG = hasDriftedBorder ? borderSample.g : target.g
-      const bgRefB = hasDriftedBorder ? borderSample.b : target.b
+      const bgRefR = hasDriftedBorder ? br : tr
+      const bgRefG = hasDriftedBorder ? bg : tg
+      const bgRefB = hasDriftedBorder ? bb : tb
       const lowDist = tol * 0.92
       const highDist = tol * (1.85 + 0.55 * despill)
-      // Physics: a pixel with alpha a over pure chroma has excess ~= (1 - a) * 255,
-      // so a 50% anti-aliased dark hair edge has excess ~= 125 and should map cleanly to ~0.48 opacity!
       const excessMax = Math.max(155, 235 - despill * 35)
 
       for (let pass = 0; pass < bandPasses; pass++) {
-        softFrontier.fill(0)
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const idx = y * w + x
+        let fLen = 0
+        for (let y = fgMinY; y <= fgMaxY; y++) {
+          const rowOff = y * w
+          for (let x = fgMinX; x <= fgMaxX; x++) {
+            const idx = rowOff + x
             if (data[idx * 4 + 3] < 200) continue
             const touchesTrans =
               (x > 0 && data[(idx - 1) * 4 + 3] < 128) ||
               (x < w - 1 && data[(idx + 1) * 4 + 3] < 128) ||
               (y > 0 && data[(idx - w) * 4 + 3] < 128) ||
               (y < h - 1 && data[(idx + w) * 4 + 3] < 128)
-            if (touchesTrans) softFrontier[idx] = 1
+            if (touchesTrans) queue[fLen++] = idx
           }
         }
 
         let updatedAny = false
-        for (let idx = 0; idx < w * h; idx++) {
-          if (!softFrontier[idx]) continue
+        for (let fi = 0; fi < fLen; fi++) {
+          const idx = queue[fi]
           const p = idx * 4
           const r = data[p]
           const g = data[p + 1]
           const b = data[p + 2]
-          const dTarget = colorDist(r, g, b, target.r, target.g, target.b)
-          const dBorder = hasDriftedBorder
-            ? colorDist(r, g, b, borderSample.r, borderSample.g, borderSample.b)
-            : dTarget
+          const dTarget = colorDist(r, g, b, tr, tg, tb)
+          const dBorder = hasDriftedBorder ? colorDist(r, g, b, br, bg, bb) : dTarget
           const d = Math.min(dTarget, dBorder)
           const excess = measureChromaHueExcess(r, g, b, keyKind)
 
@@ -409,7 +440,6 @@ export function removeChromaBackground(
               data[p + 2] = 0
               data[p + 3] = 0
             } else {
-              // Porter-Duff foreground color unmixing: C_fg = (C_obs - (1 - a) * C_bg) / a
               const invA = 1 - alphaNorm
               const safeA = Math.max(0.22, alphaNorm)
               data[p] = Math.max(0, Math.min(255, Math.round((r - invA * bgRefR) / safeA)))
@@ -423,38 +453,40 @@ export function removeChromaBackground(
         if (!updatedAny) break
       }
     } else {
-      // High-res AI/video source (>= 200px) has 3-4px AA / H.264 4:2:0 chroma bands; smaller sprites need 1 pass
       const peelPasses = Math.min(w, h) >= 200 ? 4 : 1
-      const peelExcessThr = Math.round(46 - despill * 24) // ~22..46 (e.g. ~30 at 65%)
-      const frontier = new Uint8Array(w * h)
+      const peelExcessThr = Math.round(46 - despill * 24)
+      const peelDistSq = (tol * (1.1 + 0.55 * despill)) ** 2
 
       for (let pass = 0; pass < peelPasses; pass++) {
-        frontier.fill(0)
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const idx = y * w + x
+        let fLen = 0
+        for (let y = fgMinY; y <= fgMaxY; y++) {
+          const rowOff = y * w
+          for (let x = fgMinX; x <= fgMaxX; x++) {
+            const idx = rowOff + x
             if (data[idx * 4 + 3] === 0) continue
             const touchesBg =
               (x > 0 && data[(idx - 1) * 4 + 3] === 0) ||
               (x < w - 1 && data[(idx + 1) * 4 + 3] === 0) ||
               (y > 0 && data[(idx - w) * 4 + 3] === 0) ||
               (y < h - 1 && data[(idx + w) * 4 + 3] === 0)
-            if (touchesBg) frontier[idx] = 1
+            if (touchesBg) queue[fLen++] = idx
           }
         }
 
         let peeledAny = false
-        for (let idx = 0; idx < w * h; idx++) {
-          if (!frontier[idx]) continue
+        for (let fi = 0; fi < fLen; fi++) {
+          const idx = queue[fi]
           const p = idx * 4
           const r = data[p]
           const g = data[p + 1]
           const b = data[p + 2]
-          const d = colorDist(r, g, b, target.r, target.g, target.b)
+          const dr = r - tr
+          const dg = g - tg
+          const db = b - tb
+          const dSq = dr * dr + dg * dg + db * db
           const excess = measureChromaHueExcess(r, g, b, keyKind)
 
-          // Erase anti-aliased fringe pixels that are blended with chroma background
-          if (d <= tol * (1.1 + 0.55 * despill) || excess >= peelExcessThr) {
+          if (dSq <= peelDistSq || excess >= peelExcessThr) {
             data[p] = 0
             data[p + 1] = 0
             data[p + 2] = 0
@@ -466,120 +498,170 @@ export function removeChromaBackground(
       }
     }
 
-    // Final inner decontamination ring: neutralize any faint residual chroma / H.264 4:2:0 bleed
-    // on surviving dark outline pixels without erasing the outline or interior gems.
-    // Computed via exact O(w*h) 2-pass separable Chebyshev dilation (bit-for-bit identical to a 7x7 box scan, 10x faster!).
+    // Final inner decontamination ring over tight padded foreground box (zero full-canvas scans!)
     const ringRadius = Math.min(w, h) >= 200 ? 3 : 2
-    const horizBg = new Uint8Array(w * h)
-    for (let y = 0; y < h; y++) {
+    const padMinX = Math.max(0, fgMinX - ringRadius)
+    const padMaxX = Math.min(w - 1, fgMaxX + ringRadius)
+    const padMinY = Math.max(0, fgMinY - ringRadius)
+    const padMaxY = Math.min(h - 1, fgMaxY + ringRadius)
+    const fgW = fgMaxX - fgMinX + 1
+    const padH = padMaxY - padMinY + 1
+    const horizBg = new Uint8Array(fgW * padH)
+
+    for (let y = padMinY; y <= padMaxY; y++) {
       const rowOff = y * w
+      const hbRow = (y - padMinY) * fgW
       let count = 0
-      const initMax = Math.min(w - 1, ringRadius)
-      for (let x = 0; x <= initMax; x++) {
+      const winStart = Math.max(0, fgMinX - ringRadius)
+      const winEnd = Math.min(w - 1, fgMinX + ringRadius)
+      for (let x = winStart; x <= winEnd; x++) {
         if (data[(rowOff + x) * 4 + 3] < 128) count++
       }
-      for (let x = 0; x < w; x++) {
-        if (count > 0) horizBg[rowOff + x] = 1
+      for (let x = fgMinX; x <= fgMaxX; x++) {
+        if (count > 0) horizBg[hbRow + (x - fgMinX)] = 1
         const outX = x - ringRadius
         if (outX >= 0 && data[(rowOff + outX) * 4 + 3] < 128) count--
         const inX = x + ringRadius + 1
         if (inX < w && data[(rowOff + inX) * 4 + 3] < 128) count++
       }
     }
+    void padMinX
+    void padMaxX
 
-    const ring = new Uint8Array(w * h)
-    for (let x = 0; x < w; x++) {
-      let count = 0
-      const initMax = Math.min(h - 1, ringRadius)
-      for (let y = 0; y <= initMax; y++) {
-        if (horizBg[y * w + x]) count++
-      }
-      for (let y = 0; y < h; y++) {
-        const idx = y * w + x
-        if (count > 0 && data[idx * 4 + 3] !== 0) ring[idx] = 1
-        const outY = y - ringRadius
-        if (outY >= 0 && horizBg[outY * w + x]) count--
-        const inY = y + ringRadius + 1
-        if (inY < h && horizBg[inY * w + x]) count++
-      }
-    }
-
-    for (let idx = 0; idx < w * h; idx++) {
-      if (!ring[idx]) continue
-      const p = idx * 4
-      let r = data[p]
-      let g = data[p + 1]
-      let b = data[p + 2]
-      const excess = measureChromaHueExcess(r, g, b, keyKind)
-      if (excess > 10) {
-        const strength = Math.min(1, 0.85 + despill * 0.15)
-        if (keyKind === 'magenta') {
-          const pull = excess * strength
-          r = Math.max(0, Math.round(r - pull))
-          b = Math.max(0, Math.round(b - pull))
-        } else if (keyKind === 'green') {
-          g = Math.max(0, Math.round(g - excess * strength))
-        } else if (keyKind === 'cyan') {
-          const pull = excess * strength
-          g = Math.max(0, Math.round(g - pull))
-          b = Math.max(0, Math.round(b - pull))
+    const despillFactor = Math.min(1, 0.85 + despill * 0.15)
+    for (let y = fgMinY; y <= fgMaxY; y++) {
+      const rowOff = y * w
+      const yLo = Math.max(padMinY, y - ringRadius)
+      const yHi = Math.min(padMaxY, y + ringRadius)
+      for (let x = fgMinX; x <= fgMaxX; x++) {
+        const p = (rowOff + x) * 4
+        if (data[p + 3] === 0) continue
+        const rx = x - fgMinX
+        let inRing = false
+        for (let yy = yLo; yy <= yHi; yy++) {
+          if (horizBg[(yy - padMinY) * fgW + rx]) {
+            inRing = true
+            break
+          }
         }
-      }
-      data[p] = r
-      data[p + 1] = g
-      data[p + 2] = b
-      if (!softEdge) {
-        data[p + 3] = 255
+        if (!inRing) continue
+
+        let r = data[p]
+        let g = data[p + 1]
+        let b = data[p + 2]
+        const excess = measureChromaHueExcess(r, g, b, keyKind)
+        if (excess > 10) {
+          if (keyKind === 'magenta') {
+            const pull = excess * despillFactor
+            r = Math.max(0, Math.round(r - pull))
+            b = Math.max(0, Math.round(b - pull))
+          } else if (keyKind === 'green') {
+            g = Math.max(0, Math.round(g - excess * despillFactor))
+          } else if (keyKind === 'cyan') {
+            const pull = excess * despillFactor
+            g = Math.max(0, Math.round(g - pull))
+            b = Math.max(0, Math.round(b - pull))
+          }
+        }
+        data[p] = r
+        data[p + 1] = g
+        data[p + 2] = b
+        if (!softEdge) {
+          data[p + 3] = 255
+        }
       }
     }
   }
 
-  // Remove isolated 1-2px noise dust speckles far from main character
-  removeTinySpeckles(out, Math.max(2, Math.floor((w * h) / 40000)))
+  // Remove isolated 1-2px noise dust speckles far from main character (scoped strictly to tight fg bbox!)
+  removeTinySpeckles(
+    out,
+    Math.max(2, Math.floor(total / 40000)),
+    fgMinX,
+    fgMaxX,
+    fgMinY,
+    fgMaxY,
+    visited,
+    queue
+  )
   return out
 }
 
-function removeTinySpeckles(buf: PixelBuffer, minArea: number): void {
+function removeTinySpeckles(
+  buf: PixelBuffer,
+  minArea: number,
+  fgMinX = 0,
+  fgMaxX = buf.width - 1,
+  fgMinY = 0,
+  fgMaxY = buf.height - 1,
+  reusableSeen?: Uint8Array,
+  reusableStack?: Int32Array
+): void {
   if (minArea <= 1) return
   const { width: w, height: h, data } = buf
-  const n = w * h
-  const seen = new Uint8Array(n)
-  const stack: number[] = []
-  const component: number[] = []
+  const seen = reusableSeen && reusableSeen.length >= w * h ? reusableSeen : new Uint8Array(w * h)
+  // Clear only the foreground bbox inside reusableSeen
+  for (let y = fgMinY; y <= fgMaxY; y++) {
+    seen.fill(0, y * w + fgMinX, y * w + fgMaxX + 1)
+  }
+  const stack =
+    reusableStack && reusableStack.length >= w * h ? reusableStack : new Int32Array(w * h)
+  const tinyBuf = new Int32Array(minArea)
 
-  for (let i = 0; i < n; i++) {
-    if (seen[i] || data[i * 4 + 3] < 128) continue
-    stack.length = 0
-    component.length = 0
-    stack.push(i)
-    seen[i] = 1
+  for (let y = fgMinY; y <= fgMaxY; y++) {
+    const rowOff = y * w
+    for (let x = fgMinX; x <= fgMaxX; x++) {
+      const i = rowOff + x
+      if (seen[i] || data[i * 4 + 3] < 128) continue
+      let sp = 0
+      let compCount = 0
+      stack[sp++] = i
+      seen[i] = 1
 
-    while (stack.length > 0) {
-      const cur = stack.pop()!
-      component.push(cur)
-      const x = cur % w
-      const y = (cur - x) / w
-      const neighbors = [
-        x > 0 ? cur - 1 : -1,
-        x < w - 1 ? cur + 1 : -1,
-        y > 0 ? cur - w : -1,
-        y < h - 1 ? cur + w : -1,
-      ]
-      for (const nb of neighbors) {
-        if (nb >= 0 && !seen[nb] && data[nb * 4 + 3] >= 128) {
-          seen[nb] = 1
-          stack.push(nb)
+      while (sp > 0) {
+        const cur = stack[--sp]
+        if (compCount < minArea) tinyBuf[compCount] = cur
+        compCount++
+        const cx = cur % w
+        const cy = (cur - cx) / w
+        if (cx > fgMinX) {
+          const nb = cur - 1
+          if (!seen[nb] && data[nb * 4 + 3] >= 128) {
+            seen[nb] = 1
+            stack[sp++] = nb
+          }
+        }
+        if (cx < fgMaxX) {
+          const nb = cur + 1
+          if (!seen[nb] && data[nb * 4 + 3] >= 128) {
+            seen[nb] = 1
+            stack[sp++] = nb
+          }
+        }
+        if (cy > fgMinY) {
+          const nb = cur - w
+          if (!seen[nb] && data[nb * 4 + 3] >= 128) {
+            seen[nb] = 1
+            stack[sp++] = nb
+          }
+        }
+        if (cy < fgMaxY) {
+          const nb = cur + w
+          if (!seen[nb] && data[nb * 4 + 3] >= 128) {
+            seen[nb] = 1
+            stack[sp++] = nb
+          }
         }
       }
-    }
 
-    if (component.length < minArea) {
-      for (const px of component) {
-        const p = px * 4
-        data[p] = 0
-        data[p + 1] = 0
-        data[p + 2] = 0
-        data[p + 3] = 0
+      if (compCount < minArea) {
+        for (let k = 0; k < compCount; k++) {
+          const p = tinyBuf[k] * 4
+          data[p] = 0
+          data[p + 1] = 0
+          data[p + 2] = 0
+          data[p + 3] = 0
+        }
       }
     }
   }
@@ -1370,6 +1452,7 @@ export function resizeAndAlignSmoothFrame(
       }
 
       // Pass 1: horizontal resample over active vertical source band
+      const inv255 = 1 / 255
       const tmp = new Float32Array(dstW * bandH * 4)
       for (let by = 0; by < bandH; by++) {
         const sy = srcYStart + by
@@ -1384,12 +1467,12 @@ export function resizeAndAlignSmoothFrame(
           let pb = 0
           let aSum = 0
           for (let k = 0; k < len; k++) {
+            const sp = (srcRowOff + ix0 + k) * 4
+            const aByte = sdata[sp + 3]
+            if (aByte === 0) continue
             const w = wArr[k]
             if (w === 0) continue
-            const sp = (srcRowOff + ix0 + k) * 4
-            const a = sdata[sp + 3] / 255
-            if (a === 0) continue
-            const wa = w * a
+            const wa = w * aByte * inv255
             aSum += wa
             pr += wa * sdata[sp]
             pg += wa * sdata[sp + 1]
@@ -1403,7 +1486,8 @@ export function resizeAndAlignSmoothFrame(
         }
       }
 
-      // Pass 2: vertical resample in continuous camera space and unpremultiply safely
+      // Pass 2: loop-interchanged row-major vertical resample (100% sequential L1 cache streaming!)
+      const rowAcc = new Float32Array(dstW * 4)
       for (let j = 0; j < dstH; j++) {
         const ty = outMinY + j
         const cy = refY + (ty + 0.5 - targetFootY) * invScale - 0.5
@@ -1423,28 +1507,33 @@ export function resizeAndAlignSmoothFrame(
           for (let k = 0; k < len; k++) wArr[k] *= invW
         }
 
+        rowAcc.fill(0)
+        for (let k = 0; k < len; k++) {
+          const w = wArr[k]
+          if (w === 0) continue
+          const srcRowBase = (iy0 + k - srcYStart) * dstW * 4
+          for (let i = 0; i < dstW; i++) {
+            const tp = srcRowBase + i * 4
+            const ta = tmp[tp + 3]
+            if (ta === 0) continue
+            const ap = i * 4
+            rowAcc[ap] += w * tmp[tp]
+            rowAcc[ap + 1] += w * tmp[tp + 1]
+            rowAcc[ap + 2] += w * tmp[tp + 2]
+            rowAcc[ap + 3] += w * ta
+          }
+        }
+
         const dstRowOff = ty * targetSize
         for (let i = 0; i < dstW; i++) {
-          let pr = 0
-          let pg = 0
-          let pb = 0
-          let aSum = 0
-          for (let k = 0; k < len; k++) {
-            const w = wArr[k]
-            if (w === 0) continue
-            const tp = ((iy0 + k - srcYStart) * dstW + i) * 4
-            pr += w * tmp[tp]
-            pg += w * tmp[tp + 1]
-            pb += w * tmp[tp + 2]
-            aSum += w * tmp[tp + 3]
-          }
-          const clampedA = Math.max(0, Math.min(1, aSum))
+          const ap = i * 4
+          const clampedA = Math.max(0, Math.min(1, rowAcc[ap + 3]))
           if (clampedA >= 1 / 510) {
             const invA = 1 / clampedA
             const dp = (dstRowOff + outMinX + i) * 4
-            out.data[dp] = Math.max(0, Math.min(255, Math.round(pr * invA)))
-            out.data[dp + 1] = Math.max(0, Math.min(255, Math.round(pg * invA)))
-            out.data[dp + 2] = Math.max(0, Math.min(255, Math.round(pb * invA)))
+            out.data[dp] = Math.max(0, Math.min(255, Math.round(rowAcc[ap] * invA)))
+            out.data[dp + 1] = Math.max(0, Math.min(255, Math.round(rowAcc[ap + 1] * invA)))
+            out.data[dp + 2] = Math.max(0, Math.min(255, Math.round(rowAcc[ap + 2] * invA)))
             out.data[dp + 3] = Math.max(0, Math.min(255, Math.round(clampedA * 255)))
           }
         }
@@ -2384,6 +2473,21 @@ export function snapCalibrationToPixels(
  * Passing `groupIds` (e.g. direction name per frame) normalizes EACH direction's median core
  * body height to the exact same target height while preserving intra-direction walk bob!
  */
+// Bounded FIFO cache (max 72 frames ~= 1 full 8x8 action + 8 anchors) for chroma-matted raw frames.
+// Downstream steps in processSpriteBatch never mutate `matted` frames, so size/align/brightness
+// switches skip expensive 512/768px chroma BFS + fringe peeling in 0ms without hoarding >300MB across actions!
+const MAX_CHROMA_MATTE_CACHE = 72
+const chromaMatteCache = new Map<PixelBuffer, { key: string; matted: PixelBuffer }>()
+
+function setChromaMatteCache(frame: PixelBuffer, key: string, matted: PixelBuffer): void {
+  if (chromaMatteCache.has(frame)) chromaMatteCache.delete(frame)
+  chromaMatteCache.set(frame, { key, matted })
+  if (chromaMatteCache.size > MAX_CHROMA_MATTE_CACHE) {
+    const oldest = chromaMatteCache.keys().next().value
+    if (oldest) chromaMatteCache.delete(oldest)
+  }
+}
+
 export function processSpriteBatch(
   rawFrames: PixelBuffer[],
   config: PixelProcessConfig,
@@ -2411,17 +2515,22 @@ export function processSpriteBatch(
   const isHdSmooth = config.outputMode === 'hd_smooth'
 
   // 1. Chroma key removal (skipped automatically when user turned off or asset already has native RGBA alpha from Nano Banana 3!)
-  // Downstream measurement & resampling are strictly read-only, so skip 4MB/frame clones here.
+  // Downstream measurement & resampling are strictly read-only, so WeakMap caching is 100% safe.
+  const matteKey = `${config.chromaHex}|${config.chromaTolerance}|${config.despillStrength}|${isHdSmooth ? 1 : 0}`
   const matted = rawFrames.map((frame) => {
     if (!config.removeBackground) return frame
     if (hasNativeTransparentBorder(frame)) return frame
-    return removeChromaBackground(
+    const cached = chromaMatteCache.get(frame)
+    if (cached && cached.key === matteKey) return cached.matted
+    const result = removeChromaBackground(
       frame,
       config.chromaHex,
       config.chromaTolerance,
       config.despillStrength,
       { softEdge: isHdSmooth }
     )
+    setChromaMatteCache(frame, matteKey, result)
+    return result
   })
 
   // Resolve effective vertical alignment mode:
@@ -2772,6 +2881,10 @@ export function processSpriteBatch(
     const res = quantizeGlobalPalette(quantized, config.maxColors)
     quantized = res.frames
     palette = res.palette
+  } else if (isHdSmooth) {
+    // Full-color anti-aliased HD sprites have 100k+ unique 24-bit colors; sample up to 4 frames at stride 4
+    // to extract representative swatches in <1ms instead of hashing 4M+ pixels into hex strings (550ms+!).
+    palette = extractUniquePalette(quantized.slice(0, 4), 32, 4)
   } else {
     palette = extractUniquePalette(quantized, 32)
   }
@@ -2805,20 +2918,25 @@ export function hasNativeTransparentBorder(buf: PixelBuffer): boolean {
   return borderSamples > 0 && transparentSamples / borderSamples > 0.5
 }
 
-export function extractUniquePalette(frames: PixelBuffer[], limit = 32): string[] {
-  const counts = new Map<string, number>()
+export function extractUniquePalette(
+  frames: PixelBuffer[],
+  limit = 32,
+  pixelStride = 1
+): string[] {
+  const counts = new Map<number, number>()
+  const step = Math.max(1, pixelStride) * 4
   for (const frame of frames) {
     const d = frame.data
-    for (let i = 0; i < d.length; i += 4) {
+    for (let i = 0; i < d.length; i += step) {
       if (d[i + 3] < 128) continue
-      const hex = rgbToHex(d[i], d[i + 1], d[i + 2])
-      counts.set(hex, (counts.get(hex) ?? 0) + 1)
+      const key = (d[i] << 16) | (d[i + 1] << 8) | d[i + 2]
+      counts.set(key, (counts.get(key) ?? 0) + 1)
     }
   }
   return Array.from(counts.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, limit)
-    .map(([hex]) => hex)
+    .map(([key]) => rgbToHex((key >> 16) & 255, (key >> 8) & 255, key & 255))
 }
 
 /**

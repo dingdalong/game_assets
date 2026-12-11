@@ -50,6 +50,7 @@ interface StudioInspectorPanelProps {
   activeMotionMeta: MotionClipMeta | null
   isActiveLooping: boolean
   extraExportActions: ExportActionPayload[]
+  onResolveExtraExportActions?: () => Promise<ExportActionPayload[]>
   framesByDir: Record<Direction8, PixelBuffer[]>
   masterSheet: PixelBuffer
   palette: string[]
@@ -71,6 +72,7 @@ export function StudioInspectorPanel({
   activeMotionMeta,
   isActiveLooping,
   extraExportActions,
+  onResolveExtraExportActions,
   framesByDir,
   masterSheet,
   palette,
@@ -217,6 +219,9 @@ export function StudioInspectorPanel({
   const handleExportZip = async () => {
     setExporting('zip')
     try {
+      const resolvedExtras = onResolveExtraExportActions
+        ? await onResolveExtraExportActions()
+        : extraExportActions
       const blob = await exportFullAssetBundleZip({
         characterName,
         bible,
@@ -227,7 +232,7 @@ export function StudioInspectorPanel({
         fps,
         actionType: activeAction,
         loop: isActiveLooping,
-        extraActions: extraExportActions,
+        extraActions: resolvedExtras,
       })
       triggerDownloadBlob(blob, `${slug}_8dir_bundle.zip`)
     } finally {

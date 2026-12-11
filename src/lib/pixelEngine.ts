@@ -34,7 +34,100 @@ export async function dataUrlToPixelBuffer(dataUrl: string): Promise<PixelBuffer
   return {
     width: canvas.width,
     height: canvas.height,
-    data: new Uint8ClampedArray(imgData.data),
+    data: imgData.data,
+  }
+}
+
+/**
+ * Decode an image URL directly into a PixelBuffer using off-main-thread `createImageBitmap`
+ * (avoids giant base64 `data:` strings and intermediate pixel array copies).
+ */
+export async function loadUrlToPixelBuffer(url: string): Promise<PixelBuffer> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const resp = await fetch(url)
+      if (!resp.ok) throw new Error(`加载资产文件失败 (${resp.status})`)
+      const blob = await resp.blob()
+      const bitmap = await createImageBitmap(blob)
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(bitmap, 0, 0)
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        return { width: canvas.width, height: canvas.height, data: imgData.data }
+      } finally {
+        bitmap.close()
+      }
+    } catch {
+      // Fall back cleanly to HTMLImageElement decode
+    }
+  }
+  return dataUrlToPixelBuffer(url)
+}
+
+/**
+ * Decode a sprite strip/grid URL directly into per-cell PixelBuffers using `createImageBitmap`
+ * and per-cell `getImageData` (zero base64 string bloat, zero giant full-strip RGBA copy!).
+ */
+export async function loadAndSliceUrlToBuffers(
+  url: string,
+  cols: number,
+  rows: number
+): Promise<PixelBuffer[]> {
+  const safeCols = Math.max(1, cols)
+  const safeRows = Math.max(1, rows)
+  let source: CanvasImageSource
+  let srcW = 0
+  let srcH = 0
+  let bitmapToClose: ImageBitmap | null = null
+
+  if (typeof createImageBitmap === 'function' && !url.startsWith('data:')) {
+    try {
+      const resp = await fetch(url)
+      if (!resp.ok) throw new Error(`加载资产文件失败 (${resp.status})`)
+      const blob = await resp.blob()
+      bitmapToClose = await createImageBitmap(blob)
+      source = bitmapToClose
+      srcW = bitmapToClose.width
+      srcH = bitmapToClose.height
+    } catch {
+      const img = await loadImage(url)
+      source = img
+      srcW = img.naturalWidth
+      srcH = img.naturalHeight
+    }
+  } else {
+    const img = await loadImage(url)
+    source = img
+    srcW = img.naturalWidth
+    srcH = img.naturalHeight
+  }
+
+  try {
+    const fw = Math.floor(srcW / safeCols)
+    const fh = Math.floor(srcH / safeRows)
+    if (fw <= 0 || fh <= 0) return []
+    // Reuse ONE single cell-sized canvas instead of allocating a 6144x768 full-strip canvas!
+    const canvas = document.createElement('canvas')
+    canvas.width = fw
+    canvas.height = fh
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+    ctx.imageSmoothingEnabled = false
+    const frames: PixelBuffer[] = []
+    for (let r = 0; r < safeRows; r++) {
+      for (let c = 0; c < safeCols; c++) {
+        ctx.clearRect(0, 0, fw, fh)
+        ctx.drawImage(source, c * fw, r * fh, fw, fh, 0, 0, fw, fh)
+        const imgData = ctx.getImageData(0, 0, fw, fh)
+        frames.push({ width: fw, height: fh, data: imgData.data })
+      }
+    }
+    return frames
+  } finally {
+    bitmapToClose?.close()
   }
 }
 
@@ -77,8 +170,7 @@ export async function sliceDataUrlToBuffers(
   cols: number,
   rows: number
 ): Promise<PixelBuffer[]> {
-  const buf = await dataUrlToPixelBuffer(dataUrl)
-  return sliceGridBuffer(buf, cols, rows)
+  return loadAndSliceUrlToBuffers(dataUrl, cols, rows)
 }
 
 /** Center-horizontally and bottom-align a smaller static anchor onto an expanded (e.g. 1.5x attack) square canvas */
@@ -102,6 +194,61 @@ function padAnchorFootAligned(src: PixelBuffer, targetSize: number): PixelBuffer
     }
   }
   return out
+}
+
+interface WalkBuildCacheEntry {
+  rawFramesByDir: Partial<Record<Direction8, PixelBuffer[]>>
+  directionMode: DirectionMode
+  frameCount: number
+  processConfig: PixelProcessConfig
+  actionPreserveVerticalArc: boolean
+  fixedTargetBodyPx: number | undefined
+  fallbackAnchors: Partial<Record<Direction8, PixelBuffer>> | undefined
+  calibrationsByDir: Partial<Record<Direction8, SpriteCalibrationAnchor>> | undefined
+  skipMasterSheet: boolean
+  offsets: Partial<Record<Direction8, FrameOffset[]>> | undefined
+  manualOverrides: Partial<Record<Direction8, Record<number, PixelBuffer>>> | undefined
+  result: {
+    framesByDir: Record<Direction8, PixelBuffer[]>
+    masterSheet: PixelBuffer
+    palette: string[]
+    scaleClamped: boolean
+  }
+}
+
+// 4-slot exact-input memo cache (prevents React <StrictMode> dev double-invocations of `useMemo`
+// from recomputing 64-frame chroma + Lanczos3 batches twice back-to-back on every load/slider edit!).
+const walkBuildCache: WalkBuildCacheEntry[] = []
+
+function shallowEqualProcessConfig(a: PixelProcessConfig, b: PixelProcessConfig): boolean {
+  if (a === b) return true
+  if (
+    a.outputMode !== b.outputMode ||
+    a.removeBackground !== b.removeBackground ||
+    a.chromaHex !== b.chromaHex ||
+    a.chromaTolerance !== b.chromaTolerance ||
+    a.despillStrength !== b.despillStrength ||
+    a.matchAnchorColor !== b.matchAnchorColor ||
+    a.quantizeToGrid !== b.quantizeToGrid ||
+    a.targetSize !== b.targetSize ||
+    a.sampleMethod !== b.sampleMethod ||
+    a.lockGlobalPalette !== b.lockGlobalPalette ||
+    a.maxColors !== b.maxColors ||
+    a.alignFeetBaseline !== b.alignFeetBaseline ||
+    a.verticalAlignMode !== b.verticalAlignMode ||
+    a.footMarginPx !== b.footMarginPx ||
+    a.addOutline !== b.addOutline ||
+    a.outlineColor !== b.outlineColor
+  ) {
+    return false
+  }
+  const ad = a.matchAnchorColorDirs
+  const bd = b.matchAnchorColorDirs
+  if (ad === bd) return true
+  for (const dir of DIRECTIONS_8) {
+    if (Boolean(ad?.[dir]) !== Boolean(bd?.[dir])) return false
+  }
+  return true
 }
 
 /**
@@ -144,6 +291,25 @@ export function buildProcessed8DirWalk(params: {
     offsets,
     manualOverrides,
   } = params
+
+  for (let i = walkBuildCache.length - 1; i >= 0; i--) {
+    const c = walkBuildCache[i]
+    if (
+      c.rawFramesByDir === rawFramesByDir &&
+      c.directionMode === directionMode &&
+      c.frameCount === frameCount &&
+      c.actionPreserveVerticalArc === actionPreserveVerticalArc &&
+      c.fixedTargetBodyPx === fixedTargetBodyPx &&
+      c.fallbackAnchors === fallbackAnchors &&
+      c.calibrationsByDir === calibrationsByDir &&
+      c.skipMasterSheet === skipMasterSheet &&
+      c.offsets === offsets &&
+      c.manualOverrides === manualOverrides &&
+      shallowEqualProcessConfig(c.processConfig, processConfig)
+    ) {
+      return c.result
+    }
+  }
 
   // Collect canonical raw frames first so height & palette lock are globally consistent
   const canonicalDirs: Direction8[] =
@@ -248,5 +414,23 @@ export function buildProcessed8DirWalk(params: {
     ? emptyFrame
     : composeSpriteSheet(DIRECTIONS_8.map((d) => framesByDir[d]))
 
-  return { framesByDir, masterSheet, palette, scaleClamped }
+  const result = { framesByDir, masterSheet, palette, scaleClamped }
+  walkBuildCache.push({
+    rawFramesByDir,
+    directionMode,
+    frameCount,
+    processConfig,
+    actionPreserveVerticalArc,
+    fixedTargetBodyPx,
+    fallbackAnchors,
+    calibrationsByDir,
+    skipMasterSheet,
+    offsets,
+    manualOverrides,
+    result,
+  })
+  if (walkBuildCache.length > 4) {
+    walkBuildCache.shift()
+  }
+  return result
 }

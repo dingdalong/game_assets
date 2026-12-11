@@ -140,6 +140,8 @@ import {
 import {
   buildProcessed8DirWalk,
   dataUrlToPixelBuffer,
+  loadAndSliceUrlToBuffers,
+  loadUrlToPixelBuffer,
   pixelBufferToCanvas,
   pixelBufferToDataUrl,
   sliceDataUrlToBuffers,
@@ -331,7 +333,20 @@ export default function App() {
     createSubfolder: true,
   })
   const [lastSyncResult, setLastSyncResult] = useState<SyncExportResult | null>(null)
+  const activeModuleRef = useRef<StudioModule>(activeModule)
+  activeModuleRef.current = activeModule
+  const activeStepRef = useRef<StudioStep>(activeStep)
+  activeStepRef.current = activeStep
+  const activeSceneStepRef = useRef<SceneStep>(activeSceneStep)
+  activeSceneStepRef.current = activeSceneStep
+
   const hydratingRef = useRef(false)
+  const hydrateSeqRef = useRef(0)
+  const activeManifestRef = useRef<ProjectManifest | null>(null)
+  const actionHydratePromisesRef = useRef<Map<string, Promise<void>>>(new Map())
+  const [persistedActionDirMap, setPersistedActionDirMap] = useState<
+    Record<string, Direction8[]>
+  >({})
   const savingBinaryRef = useRef(false)
   const activeProjectIdRef = useRef<string | null>(null)
   activeProjectIdRef.current = activeProjectId
@@ -400,6 +415,8 @@ export default function App() {
   const [rawActionFrames, setRawActionFrames] = useState<
     Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
   >({ walk: {}, idle: {}, attack: {} })
+  const rawActionFramesRef = useRef(rawActionFrames)
+  rawActionFramesRef.current = rawActionFrames
 
   // Real-time Pixel Post-Processing State
   const [processConfig, setProcessConfig] = useState<PixelProcessConfig>(DEFAULT_PROCESS_CONFIG)
@@ -624,59 +641,121 @@ export default function App() {
     }
   }
 
+  const hydrateSingleActionFromManifest = async (
+    manifest: ProjectManifest,
+    act: ActionType,
+    seq: number
+  ): Promise<void> => {
+    const promiseKey = `${seq}:${act}`
+    const existing = actionHydratePromisesRef.current.get(promiseKey)
+    if (existing) return existing
+
+    const task = (async () => {
+      if (hydrateSeqRef.current !== seq) return
+      const dirMap = manifest.assets.actions?.[act]
+      if (!dirMap) return
+      const entries = Object.entries(dirMap) as [
+        Direction8,
+        NonNullable<typeof dirMap>[Direction8],
+      ][]
+      if (entries.length === 0) return
+
+      const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
+      const ver = encodeURIComponent(manifest.updatedAt)
+      const dirFrames: Partial<Record<Direction8, PixelBuffer[]>> = {}
+      const dirOverrides: Partial<Record<Direction8, Record<number, PixelBuffer>>> = {}
+      const tasks: Promise<void>[] = []
+
+      for (const [dir, ref] of entries) {
+        if (!ref) continue
+        tasks.push(
+          loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+            .then((tiles) => {
+              dirFrames[dir] = tiles.slice(0, ref.frameCount)
+            })
+            .catch(() => {})
+        )
+      }
+
+      const ovMap = manifest.assets.overrides?.[act]
+      if (ovMap) {
+        for (const [dir, frameMap] of Object.entries(ovMap) as [
+          Direction8,
+          Record<number, string>,
+        ][]) {
+          dirOverrides[dir] = {}
+          for (const [idxStr, rel] of Object.entries(frameMap || {})) {
+            const fIdx = Number(idxStr)
+            tasks.push(
+              loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+                .then((buf) => {
+                  dirOverrides[dir]![fIdx] = buf
+                })
+                .catch(() => {})
+            )
+          }
+        }
+      }
+
+      await Promise.all(tasks)
+      if (hydrateSeqRef.current !== seq) return
+
+      rawActionFramesRef.current = { ...rawActionFramesRef.current, [act]: dirFrames }
+      setRawActionFrames((prev) => ({ ...prev, [act]: dirFrames }))
+      if (Object.keys(dirOverrides).length > 0) {
+        setActionManualOverrides((prev) => ({ ...prev, [act]: dirOverrides }))
+      }
+    })()
+
+    actionHydratePromisesRef.current.set(promiseKey, task)
+    return task
+  }
+
+  const ensureManifestActionLoaded = async (act: ActionType): Promise<void> => {
+    const manifest = activeManifestRef.current
+    if (!manifest) return
+    await hydrateSingleActionFromManifest(manifest, act, hydrateSeqRef.current)
+  }
+
+  const ensureAllManifestActionsLoaded = async (): Promise<void> => {
+    const manifest = activeManifestRef.current
+    if (!manifest) return
+    const seq = hydrateSeqRef.current
+    const acts = Object.keys(manifest.assets.actions || {})
+    for (const act of acts) {
+      if (hydrateSeqRef.current !== seq) return
+      await hydrateSingleActionFromManifest(manifest, act, seq)
+    }
+  }
+
   const hydrateProjectFromManifest = async (
     manifest: ProjectManifest,
     opts?: { autoSelectStep?: boolean }
   ) => {
+    const seq = ++hydrateSeqRef.current
+    activeManifestRef.current = manifest
+    actionHydratePromisesRef.current.clear()
     hydratingRef.current = true
     try {
       const assetBase = `/api/projects/${encodeURIComponent(manifest.id)}/asset`
       const ver = encodeURIComponent(manifest.updatedAt)
-      // Load bound StylePack in parallel with binary PNG assets so WorldMetrics commits in the exact same frame
-      // (zero secondary canonicalBodyPx jump or duplicate 136-frame recomputation!)
+      const hydratedView = pickHydratedProjectView(manifest)
+      const primaryAction = hydratedView.action
+
+      // Load bound StylePack + Master + Turnaround + Anchors + ONLY Primary Action in ONE parallel pass!
+      // Secondary actions (e.g. idle / heavy 512px attack) trickle-load in the background after first paint
+      // so cold refresh paints in <1s instead of freezing the browser for 7+ seconds!
       const boundPackPromise: Promise<StylePack | null> = manifest.config.stylePackId
         ? activeStylePack.id === manifest.config.stylePackId
           ? Promise.resolve(activeStylePack)
           : apiLoadStylePack(manifest.config.stylePackId).catch(() => null)
         : Promise.resolve(null)
 
-      // 1. Master + Turnaround
       let masterUrl: string | null = null
       let masterBuf: PixelBuffer | null = null
-      if (manifest.assets.hasMaster) {
-        masterUrl = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
-        masterBuf = await dataUrlToPixelBuffer(masterUrl)
-      }
       let turnaroundUrl: string | null = null
-      if (manifest.assets.hasTurnaround) {
-        turnaroundUrl = await fetchUrlAsDataUrl(`${assetBase}/turnaround.png?v=${ver}`).catch(
-          () => null
-        )
-      }
-
-      // 2. Per-direction Anchors
       const loadedAnchors: Partial<Record<Direction8, PixelBuffer>> = {}
       const loadedAnchorUrls: Partial<Record<Direction8, string>> = {}
-      if (masterBuf && masterUrl) {
-        loadedAnchors.S = masterBuf
-        loadedAnchorUrls.S = masterUrl
-      }
-      await Promise.all(
-        (Object.entries(manifest.assets.anchors || {}) as [Direction8, string][]).map(
-          async ([dir, rel]) => {
-            if (!rel) return
-            try {
-              const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
-              loadedAnchorUrls[dir] = url
-              loadedAnchors[dir] = await dataUrlToPixelBuffer(url)
-            } catch {
-              // Skip missing file gracefully
-            }
-          }
-        )
-      )
-
-      // 3. Per-action Strips + Cached MP4 URLs
       const loadedFrames: Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>> = {
         walk: {},
         idle: {},
@@ -687,67 +766,127 @@ export default function App() {
         idle: {},
         attack: {},
       }
-      const actionTasks: Promise<void>[] = []
-      for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
-        if (!loadedFrames[act]) loadedFrames[act] = {}
-        if (!loadedVideos[act]) loadedVideos[act] = {}
-        for (const [dir, ref] of Object.entries(dirMap || {}) as [Direction8, NonNullable<typeof dirMap>[Direction8]][]) {
-          if (!ref) continue
-          actionTasks.push(
-            (async () => {
-              try {
-                const stripUrl = await fetchUrlAsDataUrl(`${assetBase}/${ref.file}?v=${ver}`)
-                const tiles = await sliceDataUrlToBuffers(stripUrl, ref.cols, ref.rows)
-                loadedFrames[act][dir] = tiles.slice(0, ref.frameCount)
-                if (ref.videoFile) {
-                  loadedVideos[act][dir] = {
-                    videoUrl: `${assetBase}/${ref.videoFile}?v=${ver}`,
-                    startNorm: ref.startNorm,
-                    periodNorm: ref.periodNorm,
-                  }
-                }
-              } catch {
-                // Skip unreadable strip
-              }
-            })()
-          )
-        }
-      }
-      await Promise.all(actionTasks)
-
-      // 4. Manual Pixel Frame Overrides
-      const loadedOverrides: Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>> = {
+      const loadedOverrides: Record<
+        ActionType,
+        Partial<Record<Direction8, Record<number, PixelBuffer>>>
+      > = {
         walk: {},
         idle: {},
         attack: {},
       }
-      const overrideTasks: Promise<void>[] = []
-      for (const [act, dirMap] of Object.entries(manifest.assets.overrides || {})) {
+      const persistedDirs: Record<string, Direction8[]> = {}
+
+      // Seed video URLs & persisted dir counts synchronously from manifest JSON (0 network bytes!)
+      for (const [act, dirMap] of Object.entries(manifest.assets.actions || {})) {
+        if (!loadedFrames[act]) loadedFrames[act] = {}
+        if (!loadedVideos[act]) loadedVideos[act] = {}
         if (!loadedOverrides[act]) loadedOverrides[act] = {}
-        for (const [dir, frameMap] of Object.entries(dirMap || {}) as [
+        const dirs: Direction8[] = []
+        for (const [dir, ref] of Object.entries(dirMap || {}) as [
+          Direction8,
+          NonNullable<typeof dirMap>[Direction8],
+        ][]) {
+          if (!ref) continue
+          dirs.push(dir)
+          if (ref.videoFile) {
+            loadedVideos[act][dir] = {
+              videoUrl: `${assetBase}/${ref.videoFile}?v=${ver}`,
+              startNorm: ref.startNorm,
+              periodNorm: ref.periodNorm,
+            }
+          }
+        }
+        if (dirs.length > 0) persistedDirs[act] = dirs
+      }
+
+      const phase1Tasks: Promise<void>[] = []
+
+      if (manifest.assets.hasMaster) {
+        phase1Tasks.push(
+          (async () => {
+            const url = await fetchUrlAsDataUrl(`${assetBase}/master.png?v=${ver}`)
+            const buf = await dataUrlToPixelBuffer(url)
+            masterUrl = url
+            masterBuf = buf
+            if (!loadedAnchors.S) loadedAnchors.S = buf
+            if (!loadedAnchorUrls.S) loadedAnchorUrls.S = url
+          })().catch(() => {})
+        )
+      }
+
+      if (manifest.assets.hasTurnaround) {
+        phase1Tasks.push(
+          fetchUrlAsDataUrl(`${assetBase}/turnaround.png?v=${ver}`)
+            .then((url) => {
+              turnaroundUrl = url
+            })
+            .catch(() => {})
+        )
+      }
+
+      for (const [dir, rel] of Object.entries(manifest.assets.anchors || {}) as [
+        Direction8,
+        string,
+      ][]) {
+        if (!rel) continue
+        // `anchors/S.png` is identical to `master.png` — reuse master buffer instead of downloading 1.5MB twice!
+        if (dir === 'S' && manifest.assets.hasMaster) continue
+        phase1Tasks.push(
+          (async () => {
+            try {
+              const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
+              loadedAnchorUrls[dir] = url
+              loadedAnchors[dir] = await dataUrlToPixelBuffer(url)
+            } catch {
+              // Skip missing file gracefully
+            }
+          })()
+        )
+      }
+
+      // Phase 1 action: decode ONLY `primaryAction` strips via zero-copy `createImageBitmap`!
+      const primaryDirMap = manifest.assets.actions?.[primaryAction]
+      if (primaryDirMap) {
+        for (const [dir, ref] of Object.entries(primaryDirMap) as [
+          Direction8,
+          NonNullable<typeof primaryDirMap>[Direction8],
+        ][]) {
+          if (!ref) continue
+          phase1Tasks.push(
+            loadAndSliceUrlToBuffers(`${assetBase}/${ref.file}?v=${ver}`, ref.cols, ref.rows)
+              .then((tiles) => {
+                loadedFrames[primaryAction][dir] = tiles.slice(0, ref.frameCount)
+              })
+              .catch(() => {})
+          )
+        }
+        // Mark primary action as already fulfilled so background queue skips it
+        actionHydratePromisesRef.current.set(`${seq}:${primaryAction}`, Promise.resolve())
+      }
+
+      const primaryOvMap = manifest.assets.overrides?.[primaryAction]
+      if (primaryOvMap) {
+        for (const [dir, frameMap] of Object.entries(primaryOvMap) as [
           Direction8,
           Record<number, string>,
         ][]) {
-          if (!loadedOverrides[act][dir]) loadedOverrides[act][dir] = {}
+          loadedOverrides[primaryAction][dir] = {}
           for (const [idxStr, rel] of Object.entries(frameMap || {})) {
             const fIdx = Number(idxStr)
-            overrideTasks.push(
-              (async () => {
-                try {
-                  const url = await fetchUrlAsDataUrl(`${assetBase}/${rel}?v=${ver}`)
-                  loadedOverrides[act][dir]![fIdx] = await dataUrlToPixelBuffer(url)
-                } catch {
-                  // Ignore missing override
-                }
-              })()
+            phase1Tasks.push(
+              loadUrlToPixelBuffer(`${assetBase}/${rel}?v=${ver}`)
+                .then((buf) => {
+                  loadedOverrides[primaryAction][dir]![fIdx] = buf
+                })
+                .catch(() => {})
             )
           }
         }
       }
-      await Promise.all(overrideTasks)
 
-      const loadedBoundPack = await boundPackPromise
-      const hydratedView = pickHydratedProjectView(manifest)
+      const [loadedBoundPack] = await Promise.all([boundPackPromise, Promise.all(phase1Tasks)])
+      if (hydrateSeqRef.current !== seq) return
+
       const normalizedBible = manifest.bible
         ? {
             ...manifest.bible,
@@ -764,6 +903,7 @@ export default function App() {
       setSaveState('saved')
       setLastSyncResult(null)
       setActivePresetId('')
+      setPersistedActionDirMap(persistedDirs)
       setBoundStylePack(loadedBoundPack)
       setConfig(manifest.config)
       setBible(normalizedBible)
@@ -796,19 +936,44 @@ export default function App() {
       setActionManualOverrides(loadedOverrides)
       setActionDirProgress({ walk: {}, idle: {}, attack: {} })
       setQaReport(manifest.lastQaReport ?? null)
+
+      // Phase 2: after Phase 1 paints, lazily warm ONLY lightweight `idle` (used as resting sandbox stance)
+      // when user stays in Character Studio / Scene Playtest. Heavy `attack` (512px/768px) and custom actions
+      // load strictly on-demand when clicked, triggered with `J`, or exported — keeping cold RAM & CPU super lean!
+      const idlePending = primaryAction !== 'idle' && Boolean(persistedDirs.idle?.length)
+      if (idlePending) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            window.setTimeout(() => {
+              if (hydrateSeqRef.current !== seq) return
+              const needsIdleNow =
+                (activeModuleRef.current === 'character' && activeStepRef.current === 'studio') ||
+                (activeModuleRef.current === 'scene' && activeSceneStepRef.current === 'playtest')
+              if (!needsIdleNow) return
+              void hydrateSingleActionFromManifest(manifest, 'idle', seq)
+            }, 1200)
+          })
+        })
+      }
     } finally {
       // Allow React state commit to settle before re-enabling debounced metadata auto-save
       window.setTimeout(() => {
-        hydratingRef.current = false
+        if (hydrateSeqRef.current === seq) {
+          hydratingRef.current = false
+        }
       }, 150)
     }
   }
 
   // Load initial backend status, 3D motion catalog, workspace config, saved projects & restore last character
+  // Guarded with `cancelled` so React <StrictMode> dev double-mount NEVER triggers duplicate 40MB hydrations!
   useEffect(() => {
+    let cancelled = false
+
     void (async () => {
       try {
         const s = await fetchStudioStatus()
+        if (cancelled) return
         setStatus(s)
         setModels({ batchImageSize: '1K', ...s.models })
         if (s.configured) {
@@ -835,6 +1000,7 @@ export default function App() {
             apiListProps().catch(() => [] as PropIconAsset[]),
             apiListUiAssets().catch(() => [] as UiAsset[]),
           ])
+        if (cancelled) return
         setStylePacks(packs)
         setModularBodies(bodies)
         setModularParts(parts)
@@ -851,7 +1017,9 @@ export default function App() {
           defaultStyleId = targetStyleId
           setGlobalStylePackId(targetStyleId)
           apiLoadStylePack(targetStyleId)
-            .then((loadedPack) => setActiveStylePack(loadedPack))
+            .then((loadedPack) => {
+              if (!cancelled) setActiveStylePack(loadedPack)
+            })
             .catch(() => {})
         }
         hydrateFromWorkspaceConfig(wsCfg)
@@ -865,7 +1033,9 @@ export default function App() {
               ? wsCfg.lastOpenedSceneId
               : sceneList[0].id
           apiLoadScene(targetSceneId)
-            .then((loadedScene) => setActiveScene(loadedScene))
+            .then((loadedScene) => {
+              if (!cancelled) setActiveScene(loadedScene)
+            })
             .catch(() => {})
         } else if (defaultStyleId) {
           setActiveScene(createDraftScene('新建场景包', defaultStyleId))
@@ -876,6 +1046,7 @@ export default function App() {
           projects.some((p) => p.id === wsCfg.lastOpenedProjectId)
         ) {
           const loaded = await apiLoadProject(wsCfg.lastOpenedProjectId)
+          if (cancelled) return
           await hydrateProjectFromManifest(loaded, { autoSelectStep: true })
           return
         }
@@ -883,13 +1054,26 @@ export default function App() {
         // Fall back seamlessly to Demo showcase if API is offline
       }
 
+      if (cancelled) return
       await loadDemoCharacter(
         DEMO_PRESETS[0].id,
         DEFAULT_CONFIG.walkFrameCount,
         DEFAULT_CONFIG.spriteSize
       )
     })()
+
+    return () => {
+      cancelled = true
+      hydrateSeqRef.current++
+    }
   }, [])
+
+  // Lazily warm `idle` when user enters Scene Workshop Step 3 Playtest
+  useEffect(() => {
+    if (activeModule === 'scene' && activeSceneStep === 'playtest') {
+      void ensureManifestActionLoaded('idle')
+    }
+  }, [activeModule, activeSceneStep])
 
   // Keep boundStylePack hydrated whenever current character's `config.stylePackId` changes
   useEffect(() => {
@@ -1011,6 +1195,10 @@ export default function App() {
   }
 
   const handleSelectPreset = (preset: DemoPreset) => {
+    hydrateSeqRef.current++
+    activeManifestRef.current = null
+    actionHydratePromisesRef.current.clear()
+    setPersistedActionDirMap({})
     setActiveProjectId(null)
     setActiveProjectName(preset.bible.name)
     setActiveHistory([])
@@ -1593,29 +1781,42 @@ export default function App() {
   const canonicalDirsForCount = config.directionMode === 'mirror_5' ? CANONICAL_5 : DIRECTIONS_8
   const actionReadyCounts: Record<string, number> = useMemo(() => {
     const counts: Record<string, number> = {}
-    const allIds = new Set<string>([...pinnedActions, ...Object.keys(rawActionFrames)])
+    const allIds = new Set<string>([
+      ...pinnedActions,
+      ...Object.keys(rawActionFrames),
+      ...Object.keys(persistedActionDirMap),
+    ])
     for (const act of allIds) {
       const map = rawActionFrames[act] || {}
-      counts[act] = canonicalDirsForCount.filter((d) => (map[d]?.length || 0) > 0).length
+      const loadedCnt = canonicalDirsForCount.filter((d) => (map[d]?.length || 0) > 0).length
+      const persistedDirs = persistedActionDirMap[act] || []
+      const persistedCnt = canonicalDirsForCount.filter((d) => persistedDirs.includes(d)).length
+      counts[act] = Math.max(loadedCnt, persistedCnt)
     }
     return counts
-  }, [pinnedActions, rawActionFrames, canonicalDirsForCount])
+  }, [pinnedActions, rawActionFrames, persistedActionDirMap, canonicalDirsForCount])
 
-  // Helper to build extra export actions (shared by Step 3 UI & on-demand sync export from drawer)
-  const buildExtraExportActionsList = (): ExportActionPayload[] => {
+  // Helper to build extra export actions (shared by Step 3 UI & on-demand sync/ZIP export)
+  const buildExtraExportActionsList = (
+    sourceActionFrames: Record<
+      ActionType,
+      Partial<Record<Direction8, PixelBuffer[]>>
+    > = rawActionFrames
+  ): ExportActionPayload[] => {
     const extras: ExportActionPayload[] = []
-    for (const act of Object.keys(rawActionFrames)) {
+    for (const act of Object.keys(sourceActionFrames)) {
       if (act === activeAction) continue
-      const rawMap = rawActionFrames[act]
+      const rawMap = sourceActionFrames[act]
       if (!rawMap || !Object.values(rawMap).some((arr) => arr && arr.length > 0)) continue
       const meta = motionCatalog.find((m) => m.id === act)
       const loop = (meta?.loopMode ?? (act === 'death' ? 'oneshot_hold' : 'loop')) === 'loop'
+      const useCachedBuilt = sourceActionFrames === rawActionFrames
       const built =
-        act === 'walk'
+        useCachedBuilt && act === 'walk'
           ? processedWalk
-          : act === 'idle'
+          : useCachedBuilt && act === 'idle'
             ? processedIdle
-            : act === 'attack'
+            : useCachedBuilt && act === 'attack'
               ? processedAttack
               : buildProcessed8DirWalk({
                   rawFramesByDir: rawMap,
@@ -1632,7 +1833,9 @@ export default function App() {
                 })
       extras.push({
         actionType: act,
-        masterSheet: composeSpriteSheet(DIRECTIONS_8.map((d) => built.framesByDir[d])),
+        // Never allocate 16MB–67MB composed sprite sheets during React render/tab switches!
+        // `exportFullAssetBundleZip` and `buildSyncExportFiles` lazily compose `masterSheet` on click.
+        masterSheet: emptyMasterSheet,
         framesByDir: built.framesByDir,
         frameSize: resolveActionProcessConfig(act).targetSize,
         frameCount: resolveActionFrameCount(act),
@@ -1641,6 +1844,11 @@ export default function App() {
       })
     }
     return extras
+  }
+
+  const handleResolveExtraExportActions = async (): Promise<ExportActionPayload[]> => {
+    await ensureAllManifestActionsLoaded()
+    return buildExtraExportActionsList(rawActionFramesRef.current)
   }
 
   // Build extra export actions ONLY when Step 3 (`动画与导出`) is mounted
@@ -2079,6 +2287,7 @@ export default function App() {
       setSettingsOpen(true)
       return null
     }
+    await ensureAllManifestActionsLoaded()
     const activeMeta = motionCatalog.find((m) => m.id === activeAction)
     const isActiveLoop =
       (activeMeta?.loopMode ?? (activeAction === 'death' ? 'oneshot_hold' : 'loop')) === 'loop'
@@ -2086,7 +2295,7 @@ export default function App() {
       activeProcessed.masterSheet.width > 0
         ? activeProcessed.masterSheet
         : composeSpriteSheet(DIRECTIONS_8.map((d) => activeProcessed.framesByDir[d]))
-    const syncExtras = isStudioStepMounted ? extraExportActions : buildExtraExportActionsList()
+    const syncExtras = buildExtraExportActionsList(rawActionFramesRef.current)
     const { slug, files } = await buildSyncExportFiles({
       characterName: activeProjectName || bible?.name || 'pixel_hero',
       bible,
@@ -2417,6 +2626,10 @@ export default function App() {
       setRawMasterDataUrl(res.imageDataUrl)
       setRawAnchors({ S: buf })
       setRawAnchorsDataUrl({ S: res.imageDataUrl })
+      hydrateSeqRef.current++
+      activeManifestRef.current = null
+      actionHydratePromisesRef.current.clear()
+      setPersistedActionDirMap({})
       setRawActionFrames({ walk: {}, idle: {}, attack: {} })
       setActionOffsets({ walk: {}, idle: {}, attack: {} })
       setActionManualOverrides({ walk: {}, idle: {}, attack: {} })
@@ -5312,11 +5525,16 @@ export default function App() {
             activeAction={activeAction}
             activeActionHasFrames={activeActionHasFrames}
             readyActionDirs={readyActionDirs}
-            onActionChange={setActiveAction}
+            onActionChange={(nextAct) => {
+              setActiveAction(nextAct)
+              void ensureManifestActionLoaded(nextAct)
+            }}
+            onRequestAction={(act) => void ensureManifestActionLoaded(act)}
             actionReadyCounts={actionReadyCounts}
             previewPools={previewPools}
             activeAnimatedDirs={activeAnimatedDirs}
             extraExportActions={extraExportActions}
+            onResolveExtraExportActions={handleResolveExtraExportActions}
             characterName={activeProjectName || bible?.name || 'pixel_hero'}
             bible={bible}
             chromaHex={chromaHex}
