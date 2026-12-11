@@ -43,7 +43,7 @@ import {
   type SpriteSize,
   type StyleCapabilities,
 } from '@shared/types'
-import type { PixelBuffer } from '@/lib/pixelCore'
+import type { PixelBuffer } from '@shared/pixelCore'
 import { PixelCanvas } from './PixelCanvas'
 import {
   CanvasMarkupMaskOverlay,

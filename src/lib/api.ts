@@ -1,3 +1,4 @@
+import { trpcClient } from '@/app/trpc'
 import type {
   ActionType,
   AssetChromaSource,
@@ -135,9 +136,7 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
 }
 
 export async function fetchStudioStatus(): Promise<StudioStatusResponse> {
-  const resp = await fetch('/api/status')
-  if (!resp.ok) throw new Error('无法连接本地 PixelForge 后端服务（请确认 `npm run dev` 已启动）')
-  return resp.json() as Promise<StudioStatusResponse>
+  return trpcClient.system.status.query()
 }
 
 export async function saveStudioSettings(params: {
@@ -145,25 +144,7 @@ export async function saveStudioSettings(params: {
   proxyUrl?: string
   models?: Partial<ModelSettings>
 }): Promise<StudioStatusResponse> {
-  return postJson<StudioStatusResponse>('/api/settings', params)
-}
-
-export async function testApiConnection(
-  apiKey?: string,
-  proxyUrl?: string
-): Promise<{
-  ok: boolean
-  reply?: string
-  latencyMs?: number
-  egressLabel?: string
-  error?: string
-}> {
-  const resp = await fetch('/api/test-connection', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ apiKey, proxyUrl }),
-  })
-  return resp.json()
+  return trpcClient.system.saveSettings.mutate(params)
 }
 
 export async function apiRegenerateBible(params: {
@@ -344,15 +325,13 @@ export async function deleteCustomMotionApi(id: string): Promise<void> {
 // --- Studio Workspace Config & Folder-Based Character Asset Persistence ---
 
 export async function fetchStudioWorkspaceConfig(): Promise<StudioWorkspaceConfig> {
-  const data = await requestJson<{ config: StudioWorkspaceConfig }>('/api/studio-config', 'GET')
-  return data.config
+  return trpcClient.system.getStudioConfig.query()
 }
 
 export async function saveStudioWorkspaceConfig(
   patch: Partial<StudioWorkspaceConfig>
 ): Promise<StudioWorkspaceConfig> {
-  const data = await requestJson<{ config: StudioWorkspaceConfig }>('/api/studio-config', 'PUT', patch)
-  return data.config
+  return trpcClient.system.updateStudioConfig.mutate(patch)
 }
 
 export async function fetchSavedProjects(): Promise<SavedProjectSummary[]> {
@@ -662,25 +641,11 @@ export async function apiSyncExportToDisk(params: {
 // --- Top-Level Game Project Container APIs (`games/<gameId>/`) ---
 
 export async function apiListGames(): Promise<GameProjectSummary[]> {
-  const data = await requestJson<{ games: GameProjectSummary[] }>('/api/games', 'GET')
-  return Array.isArray(data.games) ? data.games : []
+  return trpcClient.games.list.query()
 }
 
 export async function apiLoadGame(id: string): Promise<GameProject> {
-  const data = await requestJson<{ game: GameProject }>(
-    `/api/games/${encodeURIComponent(id)}`,
-    'GET'
-  )
-  return data.game
-}
-
-export async function apiCreateGame(params: {
-  id?: string
-  name: string
-  description?: string
-  stylePackId: string
-}): Promise<GameProject> {
-  const data = await postJson<{ game: GameProject }>('/api/games', params)
+  const data = await trpcClient.games.get.query({ id })
   return data.game
 }
 
@@ -700,30 +665,17 @@ export async function apiUpdateGame(
     >
   >
 ): Promise<GameProject> {
-  const data = await requestJson<{ game: GameProject }>(
-    `/api/games/${encodeURIComponent(id)}`,
-    'PATCH',
-    patch
-  )
+  const data = await trpcClient.games.update.mutate({ id, ...patch })
   return data.game
-}
-
-export async function apiDeleteGame(id: string): Promise<void> {
-  await requestJson<{ ok: boolean }>(`/api/games/${encodeURIComponent(id)}`, 'DELETE')
 }
 
 // --- Game-Wide Art Style Pack APIs ---
 export async function apiListStylePacks(): Promise<StylePackSummary[]> {
-  const data = await requestJson<{ stylePacks: StylePackSummary[] }>('/api/style-packs', 'GET')
-  return data.stylePacks
+  return trpcClient.stylePacks.list.query()
 }
 
 export async function apiLoadStylePack(id: string): Promise<StylePack> {
-  const data = await requestJson<{ pack: StylePack }>(
-    `/api/style-packs/${encodeURIComponent(id)}`,
-    'GET'
-  )
-  return data.pack
+  return trpcClient.stylePacks.get.query({ id })
 }
 
 export async function apiCreateStylePack(params: {

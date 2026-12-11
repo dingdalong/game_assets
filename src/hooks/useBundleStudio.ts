@@ -6,8 +6,8 @@ import {
   apiUpdateGame,
   apiUpscaleAsset,
 } from '@/lib/api'
+import { toast } from 'sonner'
 import { createDefaultPaperDollRig } from '@/lib/paperDollRig'
-import type { NotifyInput } from '@/lib/notifications'
 import {
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_PAPER_DOLL_SOCKETS,
@@ -37,13 +37,6 @@ export interface UseBundleStudioParams {
   setErrorBanner: (msg: string | null) => void
   setBusy: (busy: boolean) => void
   setBusyLabel: (label: string) => void
-  addCost: (delta: {
-    imageCalls?: number
-    textCalls?: number
-    videoCalls?: number
-    estimatedUsd?: number
-  }) => void
-  notify: (input: NotifyInput) => void
   syncFilesToEngineDir: (params: {
     files: SyncExportFilePayload[]
     subfolderSlug: string
@@ -61,6 +54,18 @@ const EMPTY_HUD_BINDING: UiHudThemeBinding = {
   slotFrameId: null,
 }
 
+function pushToast(input: {
+  level: 'info' | 'success' | 'warning' | 'error'
+  title: string
+  detail?: string
+}) {
+  const opts = input.detail ? { description: input.detail } : undefined
+  if (input.level === 'success') toast.success(input.title, opts)
+  else if (input.level === 'warning') toast.warning(input.title, opts)
+  else if (input.level === 'error') toast.error(input.title, opts)
+  else toast.info(input.title, opts)
+}
+
 export function useBundleStudio({
   activeModule,
   activeGame,
@@ -70,8 +75,6 @@ export function useBundleStudio({
   setErrorBanner,
   setBusy,
   setBusyLabel,
-  addCost,
-  notify,
   syncFilesToEngineDir,
   onAfterAssetMutationRefresh,
 }: UseBundleStudioParams) {
@@ -200,12 +203,10 @@ export function useBundleStudio({
     setErrorBanner(null)
     setBusy(true)
     setBusyLabel('Gemini 4 正在拼合全品类巡检样板并执行跨资产画风与对比度体检…')
-    const started = Date.now()
     try {
       const res = await apiAuditCrossAssetBundle({ models })
       setBundleAudit(res.audit)
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      notify({
+      pushToast({
         level:
           res.audit.verdict === 'pass'
             ? 'success'
@@ -214,20 +215,18 @@ export function useBundleStudio({
               : 'error',
         title: `全品类画风巡检完成（综合 ${res.audit.overallScore} 分）`,
         detail: res.audit.summary,
-        durationMs: Date.now() - started,
-        costUsd: res.estimatedCostUsd,
       })
       return res.audit
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setErrorBanner(msg)
-      notify({ level: 'error', title: '全品类画风巡检失败', detail: msg })
+      pushToast({ level: 'error', title: '全品类画风巡检失败', detail: msg })
       return null
     } finally {
       setBusy(false)
       setBusyLabel('')
     }
-  }, [models, addCost, notify, setErrorBanner, setBusy, setBusyLabel])
+  }, [models, setErrorBanner, setBusy, setBusyLabel])
 
   const handleUpscaleAsset = useCallback(
     async (params: {
@@ -250,7 +249,6 @@ export function useBundleStudio({
           ? `正在本地无损整数倍放大「${params.assetName}」(${params.targetSize === 'pixel_4x' ? '4×' : '2×'})…`
           : `Nano Banana 3 正在无损超分「${params.assetName}」至 ${params.targetSize}（约 ${params.targetSize === '8K' ? '30–90' : '25–60'} 秒）…`
       )
-      const started = Date.now()
       try {
         const res = await apiUpscaleAsset({
           assetKind: params.assetKind,
@@ -258,26 +256,21 @@ export function useBundleStudio({
           parentId: params.parentId,
           targetSize: params.targetSize,
         })
-        if (res.estimatedCostUsd > 0) {
-          addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        }
         await onAfterAssetMutationRefresh(params.assetKind, params.parentId || params.assetId)
         await refreshBundleInventory()
-        notify({
+        pushToast({
           level: 'success',
           title:
             res.mode === 'pixel_nearest'
               ? `像素整数倍无损放大完成「${params.assetName}」`
               : `无损超分完成「${params.assetName}」`,
           detail: `${res.beforeWidth}×${res.beforeHeight} → ${res.afterWidth}×${res.afterHeight}（原版已自动留档可撤回）`,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: `超分「${params.assetName}」失败`, detail: msg })
+        pushToast({ level: 'error', title: `超分「${params.assetName}」失败`, detail: msg })
         return null
       } finally {
         setUpscalingKey(null)
@@ -286,8 +279,6 @@ export function useBundleStudio({
       }
     },
     [
-      addCost,
-      notify,
       onAfterAssetMutationRefresh,
       refreshBundleInventory,
       setBusy,
@@ -310,7 +301,7 @@ export function useBundleStudio({
       try {
         const res = await apiManageAsset(params)
         if (!res.ok) {
-          notify({
+          pushToast({
             level: 'warning',
             title: '已触发跨模块引用安全拦截',
             detail: res.message,
@@ -319,7 +310,7 @@ export function useBundleStudio({
         }
         await onAfterAssetMutationRefresh(params.assetKind, params.parentId || params.assetId)
         await refreshBundleInventory()
-        notify({
+        pushToast({
           level: 'success',
           title:
             params.action === 'rename'
@@ -335,11 +326,11 @@ export function useBundleStudio({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '资产管理操作失败', detail: msg })
+        pushToast({ level: 'error', title: '资产管理操作失败', detail: msg })
         return null
       }
     },
-    [notify, onAfterAssetMutationRefresh, refreshBundleInventory, setErrorBanner]
+    [onAfterAssetMutationRefresh, refreshBundleInventory, setErrorBanner]
   )
 
   const handleSyncExportFullBundle = useCallback(

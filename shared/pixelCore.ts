@@ -15,7 +15,7 @@ import type {
   Direction8,
   PixelProcessConfig,
   SpriteCalibrationAnchor,
-} from '@shared/types'
+} from './types.js'
 
 export interface PixelBuffer {
   width: number

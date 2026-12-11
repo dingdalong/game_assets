@@ -86,7 +86,7 @@ import {
   type WalkFrameCount,
 } from '@shared/types'
 import type { SkeletonClip } from '@shared/skeletonCore'
-import { getOpaqueBBox, pickActionPeakFrameIndexFromBuffers, type PixelBuffer } from '@/lib/pixelCore'
+import { getOpaqueBBox, pickActionPeakFrameIndexFromBuffers, type PixelBuffer } from '@shared/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
   compileRuntimeCanvases,

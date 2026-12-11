@@ -14,7 +14,7 @@ import {
   measureCoreBodySpan,
   removeChromaBackground,
   type PixelBuffer,
-} from '../pixelCore'
+} from '../pixelCore.js'
 
 function makeBuf(
   w: number,

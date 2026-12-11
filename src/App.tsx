@@ -1,5 +1,8 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, FolderPlus, Palette, Sparkles, X } from 'lucide-react'
+import { toast } from 'sonner'
+import { queryClient } from '@/app/queryClient'
+import { trpc } from '@/app/trpc'
 import {
   ACTION_LABELS_ZH,
   buildStyleBibleFromFusion,
@@ -35,11 +38,9 @@ import {
   type CharacterVariantAsset,
   type CharacterVariantKind,
   type ChromaKeyColor,
-  type CostMetrics,
   type Direction8,
   type FrameOffset,
   type GameProject,
-  type GameProjectSummary,
   type GeminiImageSize,
   type MasterEntryAuditReport,
   type ModelSettings,
@@ -79,13 +80,11 @@ import {
   apiCloneStylePack,
   apiComposeModularCharacter,
   apiCreateActionBatchSnapshot,
-  apiCreateGame,
   apiCreateManualMasterSnapshot,
   apiCreateProject,
   apiCreateStylePack,
   apiCreateTurnaroundBatchSnapshot,
   apiDeleteCharacterVariant,
-  apiDeleteGame,
   apiDeleteModularBody,
   apiDeleteModularComposite,
   apiDeleteModularPart,
@@ -108,7 +107,6 @@ import {
   apiGenerateSingleAnchor,
   apiGenerateTurnaround,
   apiGenerateWalkStrip,
-  apiListGames,
   apiListModularBodies,
   apiListModularComposites,
   apiListModularParts,
@@ -133,7 +131,6 @@ import {
   apiSaveProjectTurnaround,
   apiSyncExportToDisk,
   apiToggleProjectHistoryStar,
-  apiUpdateGame,
   apiUpdateModularBody,
   apiUpdateModularComposite,
   apiUpdateModularPart,
@@ -160,7 +157,7 @@ import {
   pickCalibrationBaselineFrameIndex,
   processSpriteBatch,
   type PixelBuffer,
-} from '@/lib/pixelCore'
+} from '@shared/pixelCore'
 import {
   buildProcessed8DirWalk,
   dataUrlToPixelBuffer,
@@ -171,21 +168,6 @@ import {
   sliceDataUrlToBuffers,
 } from '@/lib/pixelEngine'
 import {
-  appendNotification,
-  countUnreadNotifications,
-  createNotificationRecord,
-  createToastFromNotification,
-  loadStoredNotifications,
-  markAllNotificationsRead,
-  MAX_VISIBLE_TOASTS,
-  saveStoredNotifications,
-  type ActivityNotification,
-  type NotificationShortcut,
-  type NotifyInput,
-  type ToastItem,
-} from '@/lib/notifications'
-import {
-  StudioSidebar,
   StudioTopBar,
   type BundleStep,
   type ModularStep,
@@ -223,9 +205,6 @@ const UiWorkshopStage = lazy(() =>
 const BundleHubStage = lazy(() =>
   import('@/components/BundleHubStage').then((m) => ({ default: m.BundleHubStage }))
 )
-import { NotificationCenterDrawer, ToastStack } from '@/components/NotificationCenter'
-import { GameProjectModal } from '@/components/GameProjectModal'
-import { SettingsModal } from '@/components/SettingsModal'
 import { CharacterBibleModal } from '@/components/CharacterBibleModal'
 import { CharacterLibraryDrawer } from '@/components/CharacterLibraryDrawer'
 import { SpriteRulerCalibratorModal } from '@/components/SpriteRulerCalibratorModal'
@@ -351,29 +330,126 @@ function buildDefaultsForStylePack(pack: StylePack | null): {
   return { config: cfg, processConfig: proc }
 }
 
-export default function App() {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('pixelforge_sidebar_collapsed') === '1'
-    } catch {
-      return false
-    }
-  })
-  const [activeModule, setActiveModule] = useState<StudioModule>('character')
-  const [lastProjectModule, setLastProjectModule] = useState<StudioModule>('character')
-  const [activeStep, setActiveStep] = useState<StudioStep>('concept')
-  const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>('configure')
-  const [activeModularStep, setActiveModularStep] = useState<ModularStep>('bodies')
-  const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>('concept')
-  const [activePropStep, setActivePropStep] = useState<PropStep>('create')
-  const [activeUiStep, setActiveUiStep] = useState<UiStep>('create')
-  const [activeBundleStep, setActiveBundleStep] = useState<BundleStep>('audit')
-  const [games, setGames] = useState<GameProjectSummary[]>([])
+export interface LegacyAppProps {
+  routeGameId: string | null
+  routeModule: StudioModule
+  routeDemoMode: boolean
+  routeAssetId?: string | null
+  routeStep?: string | null
+  routeNewStyle?: boolean
+  settingsRevision?: number
+  onNavigateModule: (
+    mod: StudioModule,
+    opts?: { assetId?: string | null; step?: string | null }
+  ) => void
+  onNavigateGame: (gameId: string, mod?: StudioModule) => void
+  onNavigateDemo: (step?: string) => void
+  onInvalidGame: () => void
+  onOpenSettings: () => void
+  onOpenGameDialog: (tab?: 'create' | 'manage', preselectStyleId?: string | null) => void
+}
+
+type LegacyToastShortcut = 'open_history' | 'open_settings' | 'open_bible'
+
+interface LegacyToastInput {
+  level: 'info' | 'success' | 'warning' | 'error'
+  title: string
+  detail?: string
+  durationMs?: number
+  costUsd?: number
+  shortcut?: LegacyToastShortcut
+  toast?: boolean
+  persistent?: boolean
+}
+
+function mapRouteStepToCharacterStep(step: string): StudioStep | null {
+  if (step === 'master' || step === 'concept') return 'concept'
+  if (step === 'anchors' || step === 'turnaround') return 'turnaround'
+  if (step === 'actions' || step === 'refine' || step === 'playtest' || step === 'studio') {
+    return 'studio'
+  }
+  return null
+}
+
+function mapCharacterStepToRouteStep(step: StudioStep): string {
+  if (step === 'concept') return 'master'
+  if (step === 'turnaround') return 'anchors'
+  return 'actions'
+}
+
+function mapRouteStepToSceneStep(step: string): SceneStep | null {
+  if (step === 'master' || step === 'concept') return 'concept'
+  if (step === 'layers' || step === 'decompose') return 'decompose'
+  if (step === 'playtest') return 'playtest'
+  return null
+}
+
+function mapRouteStepToStyleStep(step: string): StyleLabStep | null {
+  if (step === 'configure' || step === 'benchmark' || step === 'lock') return step
+  return null
+}
+
+function mapRouteStepToModularStep(step: string): ModularStep | null {
+  if (step === 'bodies' || step === 'parts' || step === 'compose') return step
+  return null
+}
+
+function mapRouteStepToPropStep(step: string): PropStep | null {
+  if (step === 'create' || step === 'inspect' || step === 'export') return step
+  return null
+}
+
+function mapRouteStepToUiStep(step: string): UiStep | null {
+  if (step === 'create' || step === 'preview' || step === 'export') return step
+  return null
+}
+
+function mapRouteStepToBundleStep(step: string): BundleStep | null {
+  if (step === 'audit' || step === 'grade' || step === 'export') return step
+  return null
+}
+
+export default function App({
+  routeGameId,
+  routeModule,
+  routeDemoMode,
+  routeAssetId = null,
+  routeStep = null,
+  routeNewStyle = false,
+  settingsRevision = 0,
+  onNavigateModule,
+  onNavigateDemo,
+  onInvalidGame,
+  onOpenSettings,
+  onOpenGameDialog,
+}: LegacyAppProps) {
+  const [activeModule, setActiveModuleState] = useState<StudioModule>(routeModule)
+  const [lastProjectModule, setLastProjectModule] = useState<StudioModule>(
+    routeModule === 'style' ? 'character' : routeModule
+  )
+  const [activeStep, setActiveStep] = useState<StudioStep>(() =>
+    routeStep ? (mapRouteStepToCharacterStep(routeStep) ?? 'concept') : 'concept'
+  )
+  const [activeStyleStep, setActiveStyleStep] = useState<StyleLabStep>(() =>
+    routeStep ? (mapRouteStepToStyleStep(routeStep) ?? 'configure') : 'configure'
+  )
+  const [activeModularStep, setActiveModularStep] = useState<ModularStep>(() =>
+    routeStep ? (mapRouteStepToModularStep(routeStep) ?? 'bodies') : 'bodies'
+  )
+  const [activeSceneStep, setActiveSceneStep] = useState<SceneStep>(() =>
+    routeStep ? (mapRouteStepToSceneStep(routeStep) ?? 'concept') : 'concept'
+  )
+  const [activePropStep, setActivePropStep] = useState<PropStep>(() =>
+    routeStep ? (mapRouteStepToPropStep(routeStep) ?? 'create') : 'create'
+  )
+  const [activeUiStep, setActiveUiStep] = useState<UiStep>(() =>
+    routeStep ? (mapRouteStepToUiStep(routeStep) ?? 'create') : 'create'
+  )
+  const [activeBundleStep, setActiveBundleStep] = useState<BundleStep>(() =>
+    routeStep ? (mapRouteStepToBundleStep(routeStep) ?? 'audit') : 'audit'
+  )
   const [activeGame, setActiveGame] = useState<GameProject | null>(null)
   const [activeGameStylePack, setActiveGameStylePack] = useState<StylePack | null>(null)
-  const [gameModalOpen, setGameModalOpen] = useState(false)
-  const [gameModalTab, setGameModalTab] = useState<'create' | 'manage'>('create')
-  const [gameModalPreselectStyleId, setGameModalPreselectStyleId] = useState<string | null>(null)
   const [stylePacks, setStylePacks] = useState<StylePackSummary[]>([])
   const [activeStylePack, setActiveStylePack] = useState<StylePack>(() => createDraftStylePack())
   const [boundStylePack, setBoundStylePack] = useState<StylePack | null>(null)
@@ -381,7 +457,7 @@ export default function App() {
   const [modularParts, setModularParts] = useState<ModularEquipmentPart[]>([])
   const [modularComposites, setModularComposites] = useState<ModularCompositeRecord[]>([])
   const [modularComposeSeed, setModularComposeSeed] = useState<ModularComposeSeed | null>(null)
-  const [demoMode, setDemoMode] = useState(true)
+  const [demoMode, setDemoMode] = useState(routeDemoMode)
   const [status, setStatus] = useState<StudioStatusResponse | null>(null)
   const [models, setModels] = useState<ModelSettings>({
     imageModel: 'gemini-nano-banana-3',
@@ -392,7 +468,6 @@ export default function App() {
   })
   const [qualityTier, setQualityTier] = useState<StudioQualityTier>('preview_1k')
 
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [bibleModalOpen, setBibleModalOpen] = useState(false)
   const [bibleRegenBusy, setBibleRegenBusy] = useState(false)
   const [libraryOpen, setLibraryOpen] = useState(false)
@@ -420,6 +495,7 @@ export default function App() {
 
   const hydratingRef = useRef(false)
   const hydrateSeqRef = useRef(0)
+  const loadedWorkspaceKeyRef = useRef<string | null>(null)
   const activeManifestRef = useRef<ProjectManifest | null>(null)
   const actionHydratePromisesRef = useRef<Map<string, Promise<void>>>(new Map())
   const [persistedActionDirMap, setPersistedActionDirMap] = useState<
@@ -430,13 +506,23 @@ export default function App() {
   activeProjectIdRef.current = activeProjectId
   const creatingProjectPromiseRef = useRef<Promise<string | null> | null>(null)
 
-  const [notifications, setNotifications] = useState<ActivityNotification[]>(() =>
-    loadStoredNotifications()
+  const setSettingsOpen = useCallback(
+    (open: boolean) => {
+      if (open) onOpenSettings()
+    },
+    [onOpenSettings]
   )
-  const [toasts, setToasts] = useState<ToastItem[]>([])
-  const [notificationCenterOpen, setNotificationCenterOpen] = useState(false)
-  const notificationBellRef = useRef<HTMLButtonElement>(null)
-  const [activeTaskStartedAt, setActiveTaskStartedAt] = useState<number | null>(null)
+
+  const setActiveModule = useCallback(
+    (nextMod: StudioModule) => {
+      setActiveModuleState(nextMod)
+      if (nextMod !== 'style') {
+        setLastProjectModule(nextMod)
+      }
+      onNavigateModule(nextMod)
+    },
+    [onNavigateModule]
+  )
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -531,58 +617,41 @@ export default function App() {
     Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>
   >({ walk: {}, idle: {}, attack: {} })
 
-  const [cost, setCost] = useState<CostMetrics>({
-    imageCalls: 0,
-    textCalls: 0,
-    videoCalls: 0,
-    estimatedUsd: 0,
-  })
+  const notify = useCallback(
+    (input: LegacyToastInput) => {
+      if (input.toast === false) return
+      const action =
+        input.shortcut === 'open_history'
+          ? {
+              label: '查看留档',
+              onClick: () => {
+                setLibraryInitialTab('history')
+                setLibraryOpen(true)
+              },
+            }
+          : input.shortcut === 'open_settings'
+            ? {
+                label: '打开设置',
+                onClick: () => onOpenSettings(),
+              }
+            : input.shortcut === 'open_bible'
+              ? {
+                  label: '一致性描述',
+                  onClick: () => setBibleModalOpen(true),
+                }
+              : undefined
 
-  useEffect(() => {
-    saveStoredNotifications(notifications)
-  }, [notifications])
-
-  const unreadCounts = useMemo(() => countUnreadNotifications(notifications), [notifications])
-
-  const activeTaskLabel = busy
-    ? busyLabel || '正在执行 AI 生成任务…'
-    : regeneratingDir
-      ? `正在处理 ${regeneratingDir} 方向锚点…`
-      : bibleRegenBusy
-        ? 'Gemini 4 正在看图重写一致性描述…'
-        : qaBusy
-          ? 'Gemini 4 正在执行 8 方向视觉质检…'
-          : masterAuditBusy
-            ? '正在执行正面定妆入口体检…'
-            : calibratingScope
-              ? 'Gemini 4 正在执行 AI 视觉定标…'
-              : null
-
-  useEffect(() => {
-    if (activeTaskLabel) {
-      setActiveTaskStartedAt((prev) => prev ?? Date.now())
-    } else {
-      setActiveTaskStartedAt(null)
-    }
-  }, [activeTaskLabel])
-
-  const notify = useCallback((input: NotifyInput) => {
-    const record = createNotificationRecord(input)
-    setNotifications((prev) => appendNotification(prev, record))
-    if (input.toast !== false) {
-      const toast = createToastFromNotification(record, input.persistent)
-      setToasts((prev) => [toast, ...prev].slice(0, MAX_VISIBLE_TOASTS))
-    }
-  }, [])
-
-  const addCost = useCallback((delta: Partial<CostMetrics>) => {
-    setCost((prev) => ({
-      imageCalls: prev.imageCalls + (delta.imageCalls || 0),
-      textCalls: prev.textCalls + (delta.textCalls || 0),
-      videoCalls: prev.videoCalls + (delta.videoCalls || 0),
-      estimatedUsd: Number((prev.estimatedUsd + (delta.estimatedUsd || 0)).toFixed(5)),
-    }))
-  }, [])
+      const opts = {
+        ...(input.detail ? { description: input.detail } : {}),
+        ...(action ? { action } : {}),
+      }
+      if (input.level === 'success') toast.success(input.title, opts)
+      else if (input.level === 'warning') toast.warning(input.title, opts)
+      else if (input.level === 'error') toast.error(input.title, opts)
+      else toast.info(input.title, opts)
+    },
+    [onOpenSettings]
+  )
 
   const activeGameStylePackId = activeGameStylePack?.id || activeGame?.stylePackId || null
 
@@ -643,8 +712,6 @@ export default function App() {
     setBusy,
     setBusyLabel,
     setSettingsOpen,
-    addCost,
-    notify,
   })
 
   const afterAssetMutationRefreshRef = useRef<
@@ -676,47 +743,23 @@ export default function App() {
     setErrorBanner,
     setBusy,
     setBusyLabel,
-    addCost,
-    notify,
     syncFilesToEngineDir,
     onAfterAssetMutationRefresh: (kind, id) => afterAssetMutationRefreshRef.current(kind, id),
   })
 
-  const handleModuleChange = useCallback((nextMod: StudioModule) => {
-    setActiveModule(nextMod)
-    if (nextMod !== 'style') {
-      setLastProjectModule(nextMod)
-    }
-  }, [])
+  const handleModuleChange = useCallback(
+    (nextMod: StudioModule) => {
+      setActiveModule(nextMod)
+    },
+    [setActiveModule]
+  )
 
   const openGameModal = useCallback(
     (tab: 'create' | 'manage' = 'create', preselectStyleId?: string | null) => {
-      setGameModalTab(tab)
-      setGameModalPreselectStyleId(preselectStyleId ?? null)
-      setGameModalOpen(true)
+      onOpenGameDialog(tab, preselectStyleId ?? null)
     },
-    []
+    [onOpenGameDialog]
   )
-
-  const dismissToast = (id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id))
-  }
-
-  const handleOpenNotifications = () => {
-    setNotificationCenterOpen(true)
-    setNotifications((prev) => markAllNotificationsRead(prev))
-  }
-
-  const handleNotificationShortcut = (shortcut: NotificationShortcut) => {
-    if (shortcut === 'open_history') {
-      setLibraryInitialTab('history')
-      setLibraryOpen(true)
-    } else if (shortcut === 'open_settings') {
-      setSettingsOpen(true)
-    } else if (shortcut === 'open_bible') {
-      setBibleModalOpen(true)
-    }
-  }
 
   const refreshMotionLibrary = async () => {
     try {
@@ -1353,20 +1396,25 @@ export default function App() {
     setActiveStep('concept')
   }
 
-  const refreshGames = async (): Promise<GameProjectSummary[]> => {
-    try {
-      const list = await apiListGames()
-      setGames(list)
-      return list
-    } catch {
-      return []
-    }
-  }
+  const refreshGames = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() })
+  }, [])
 
-  const loadGameWorkspace = async (gameId: string, opts?: { switchToProjectModule?: boolean }) => {
+  const loadGameWorkspace = async (
+    gameId: string,
+    opts?: {
+      isCancelled?: () => boolean
+      initialCharacterId?: string | null
+      initialSceneId?: string | null
+      hasExplicitStep?: boolean
+    }
+  ) => {
+    const isCancelled = opts?.isCancelled ?? (() => false)
     setActiveApiGameId(gameId)
     const loadedGame = await apiLoadGame(gameId)
+    if (isCancelled()) return
     const loadedStyle = await apiLoadStylePack(loadedGame.stylePackId).catch(() => null)
+    if (isCancelled()) return
     setActiveGame(loadedGame)
     setActiveGameStylePack(loadedStyle)
     setBoundStylePack(loadedStyle)
@@ -1381,6 +1429,7 @@ export default function App() {
       apiListProps().catch(() => [] as PropIconAsset[]),
       apiListUiAssets().catch(() => [] as UiAsset[]),
     ])
+    if (isCancelled()) return
 
     setModularBodies(bodies)
     setModularParts(parts)
@@ -1391,11 +1440,16 @@ export default function App() {
 
     if (sceneList.length > 0) {
       const targetSceneId =
-        loadedGame.lastOpenedSceneId && sceneList.some((sc) => sc.id === loadedGame.lastOpenedSceneId)
+        (opts?.initialSceneId && sceneList.some((sc) => sc.id === opts.initialSceneId)
+          ? opts.initialSceneId
+          : null) ||
+        (loadedGame.lastOpenedSceneId && sceneList.some((sc) => sc.id === loadedGame.lastOpenedSceneId)
           ? loadedGame.lastOpenedSceneId
-          : sceneList[0].id
+          : sceneList[0].id)
       void apiLoadScene(targetSceneId)
-        .then((sc) => setActiveScene(sc))
+        .then((sc) => {
+          if (!isCancelled()) setActiveScene(sc)
+        })
         .catch(() => {})
     } else {
       const draftScene = createDraftScene('新建场景包', loadedStyle?.id || loadedGame.stylePackId)
@@ -1405,87 +1459,37 @@ export default function App() {
 
     if (projects.length > 0) {
       const targetProjId =
-        loadedGame.lastOpenedCharacterId &&
+        (opts?.initialCharacterId && projects.some((p) => p.id === opts.initialCharacterId)
+          ? opts.initialCharacterId
+          : null) ||
+        (loadedGame.lastOpenedCharacterId &&
         projects.some((p) => p.id === loadedGame.lastOpenedCharacterId)
           ? loadedGame.lastOpenedCharacterId
-          : projects[0].id
+          : projects[0].id)
       const manifest = await apiLoadProject(targetProjId)
-      await hydrateProjectFromManifest(manifest, { autoSelectStep: true })
+      if (isCancelled()) return
+      await hydrateProjectFromManifest(manifest, {
+        autoSelectStep: !opts?.hasExplicitStep,
+      })
     } else {
       resetCharacterWorkspaceForStylePack(loadedStyle)
     }
 
-    if (opts?.switchToProjectModule && activeModuleRef.current === 'style') {
-      setActiveModule(lastProjectModule === 'style' ? 'character' : lastProjectModule)
-    }
+    if (isCancelled()) return
+    loadedWorkspaceKeyRef.current = `game:${loadedGame.id}`
     void saveStudioWorkspaceConfig({ lastOpenedGameId: loadedGame.id }).catch(() => {})
   }
 
-  const handleCreateGame = async (params: {
-    name: string
-    description?: string
-    stylePackId: string
-  }) => {
-    setErrorBanner(null)
-    const created = await apiCreateGame(params)
-    await Promise.all([refreshGames(), refreshStylePacks()])
-    await loadGameWorkspace(created.id, { switchToProjectModule: true })
-    setActiveModule('character')
-    setLastProjectModule('character')
-    notify({
-      level: 'success',
-      title: `已创建游戏项目「${created.name}」`,
-      detail: '已锁定所选风格包并初始化独立资产目录，可直接开始创作。',
-    })
-  }
-
-  const handleSelectGame = async (id: string) => {
-    setErrorBanner(null)
-    await loadGameWorkspace(id, { switchToProjectModule: true })
-    const g = games.find((x) => x.id === id)
-    notify({
-      level: 'info',
-      title: `已切换到项目「${g?.name || id}」`,
-    })
-  }
-
-  const handleRenameGame = async (id: string, name: string) => {
-    const updated = await apiUpdateGame(id, { name })
-    if (activeGame?.id === id) setActiveGame(updated)
-    await Promise.all([refreshGames(), refreshStylePacks()])
-    notify({ level: 'success', title: `项目已重命名为「${updated.name}」` })
-  }
-
-  const handleDeleteGame = async (id: string) => {
-    await apiDeleteGame(id)
-    const remaining = await refreshGames()
-    await refreshStylePacks()
-    if (activeGame?.id === id) {
-      if (remaining.length > 0) {
-        await loadGameWorkspace(remaining[0].id)
-      } else {
-        setActiveApiGameId(null)
-        setActiveGame(null)
-        setActiveGameStylePack(null)
-        setBoundStylePack(null)
-        setSavedProjects([])
-        setModularBodies([])
-        setModularParts([])
-        setModularComposites([])
-        setScenes([])
-        setPropAssets([])
-        setUiAssets([])
-        resetCharacterWorkspaceForStylePack(null)
-      }
-    }
-    notify({ level: 'info', title: '已删除游戏项目', detail: '对应风格包仍完好保留在风格实验室中。' })
-  }
-
-  // Load initial backend status, 3D motion catalog, global StylePacks & Game Projects
+  // Bootstrap global status, models, workspace preferences, 3D motion catalog, and StylePacks.
+  // Also re-runs whenever SettingsDialog saves new configuration (`settingsRevision`).
   useEffect(() => {
     let cancelled = false
 
-    const retryStartup = async <T,>(fn: () => Promise<T>, maxAttempts = 5, delayMs = 600): Promise<T> => {
+    const retryStartup = async <T,>(
+      fn: () => Promise<T>,
+      maxAttempts = 4,
+      delayMs = 500
+    ): Promise<T> => {
       let lastErr: unknown
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (cancelled) throw new Error('cancelled')
@@ -1501,32 +1505,27 @@ export default function App() {
       throw lastErr
     }
 
-    void retryStartup(() => refreshMotionLibrary(), 3, 600).catch(() => {})
+    if (settingsRevision === 0) {
+      void retryStartup(() => refreshMotionLibrary(), 3, 600).catch(() => {})
+    }
 
     void (async () => {
-      let apiConfigured = false
       try {
         const s = await retryStartup(() => fetchStudioStatus())
         if (cancelled) return
         setStatus(s)
         setModels({ batchImageSize: '1K', ...s.models })
-        apiConfigured = Boolean(s.configured)
-        if (apiConfigured) {
-          setDemoMode(false)
-        }
       } catch {
         // Keep demo mode smoothly if API server hasn't booted yet
       }
 
       try {
-        const [wsCfg, packs, gameList] = await Promise.all([
+        const [wsCfg, packs] = await Promise.all([
           retryStartup(() => fetchStudioWorkspaceConfig()),
           apiListStylePacks().catch(() => [] as StylePackSummary[]),
-          apiListGames().catch(() => [] as GameProjectSummary[]),
         ])
         if (cancelled) return
         setStylePacks(packs)
-        setGames(gameList)
 
         if (wsCfg.qualityTier === 'production_2k' || wsCfg.qualityTier === 'preview_1k') {
           setQualityTier(wsCfg.qualityTier)
@@ -1534,48 +1533,157 @@ export default function App() {
         setAutoCalibrateOnGenerate(wsCfg.autoCalibrateOnGenerate !== false)
         setSyncExportConfig(wsCfg.defaultSyncExport)
 
-        if (packs.length > 0) {
+        if (packs.length > 0 && !activeStylePack.id && !routeNewStyle) {
           const targetStyleId =
-            wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
+            (routeModule === 'style' && routeAssetId && packs.some((s) => s.id === routeAssetId)
+              ? routeAssetId
+              : null) ||
+            (wsCfg.lastOpenedStylePackId && packs.some((s) => s.id === wsCfg.lastOpenedStylePackId)
               ? wsCfg.lastOpenedStylePackId
-              : packs[0].id
+              : packs[0].id)
           void apiLoadStylePack(targetStyleId)
             .then((loadedPack) => {
               if (!cancelled) setActiveStylePack(loadedPack)
             })
             .catch(() => {})
         }
-
-        if (gameList.length > 0) {
-          const targetGameId =
-            wsCfg.lastOpenedGameId && gameList.some((g) => g.id === wsCfg.lastOpenedGameId)
-              ? wsCfg.lastOpenedGameId
-              : gameList[0].id
-          await loadGameWorkspace(targetGameId)
-          return
-        }
-
-        // No games created yet: if API key is configured, show clean onboarding screen instead of legacy demo fallback
-        if (apiConfigured) {
-          return
-        }
       } catch {
-        // Fall back seamlessly to Demo showcase if API is offline
+        // Offline / browser-only demo fallback
       }
-
-      if (cancelled) return
-      await loadDemoCharacter(
-        DEMO_PRESETS[0].id,
-        DEFAULT_CONFIG.walkFrameCount,
-        DEFAULT_CONFIG.spriteSize
-      )
     })()
 
     return () => {
       cancelled = true
-      hydrateSeqRef.current++
     }
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsRevision])
+
+  // URL-driven workspace loader: switches cleanly between Demo Mode and `/g/:gameId/*`
+  // with strict StrictMode `cancelled` + `hydrateSeqRef` guards (L-026).
+  useEffect(() => {
+    let cancelled = false
+
+    if (routeDemoMode) {
+      setActiveApiGameId(null)
+      setActiveGame(null)
+      setActiveGameStylePack(null)
+      setBoundStylePack(null)
+      setDemoMode(true)
+      setSaveState('demo')
+      if (loadedWorkspaceKeyRef.current !== 'demo') {
+        loadedWorkspaceKeyRef.current = null
+        void loadDemoCharacter(
+          DEMO_PRESETS[0].id,
+          DEFAULT_CONFIG.walkFrameCount,
+          DEFAULT_CONFIG.spriteSize
+        ).then(() => {
+          if (!cancelled) {
+            loadedWorkspaceKeyRef.current = 'demo'
+          }
+        })
+      }
+      return () => {
+        cancelled = true
+        hydrateSeqRef.current++
+      }
+    }
+
+    if (routeGameId) {
+      setDemoMode(false)
+      if (loadedWorkspaceKeyRef.current === `game:${routeGameId}`) {
+        return
+      }
+      loadedWorkspaceKeyRef.current = null
+      void loadGameWorkspace(routeGameId, {
+        isCancelled: () => cancelled,
+        initialCharacterId: routeModule === 'character' ? routeAssetId : null,
+        initialSceneId: routeModule === 'scene' ? routeAssetId : null,
+        hasExplicitStep: Boolean(routeStep),
+      }).catch(() => {
+        if (!cancelled) {
+          onInvalidGame()
+        }
+      })
+      return () => {
+        cancelled = true
+        hydrateSeqRef.current++
+      }
+    }
+
+    // Global Style Lab (`/styles*`) keeps existing game context (if any) untouched and disables demo flag
+    if (routeModule === 'style') {
+      setDemoMode(false)
+    }
+
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeGameId, routeDemoMode])
+
+  // Sync URL module, step, and assetId into legacy stage state without unmounting App.
+  useEffect(() => {
+    setActiveModuleState(routeModule)
+    if (routeModule !== 'style') {
+      setLastProjectModule(routeModule)
+    }
+
+    if (routeStep) {
+      if (routeModule === 'character') {
+        const mapped = mapRouteStepToCharacterStep(routeStep)
+        if (mapped) setActiveStep(mapped)
+      } else if (routeModule === 'style') {
+        const mapped = mapRouteStepToStyleStep(routeStep)
+        if (mapped) setActiveStyleStep(mapped)
+      } else if (routeModule === 'modular') {
+        const mapped = mapRouteStepToModularStep(routeStep)
+        if (mapped) setActiveModularStep(mapped)
+      } else if (routeModule === 'scene') {
+        const mapped = mapRouteStepToSceneStep(routeStep)
+        if (mapped) setActiveSceneStep(mapped)
+      } else if (routeModule === 'prop') {
+        const mapped = mapRouteStepToPropStep(routeStep)
+        if (mapped) setActivePropStep(mapped)
+      } else if (routeModule === 'ui') {
+        const mapped = mapRouteStepToUiStep(routeStep)
+        if (mapped) setActiveUiStep(mapped)
+      } else if (routeModule === 'bundle') {
+        const mapped = mapRouteStepToBundleStep(routeStep)
+        if (mapped) setActiveBundleStep(mapped)
+      }
+    }
+
+    if (routeModule === 'style') {
+      if (routeNewStyle) {
+        setActiveStylePack(createDraftStylePack(`游戏风格包 ${stylePacks.length + 1}`))
+        setActiveStyleStep('configure')
+      } else if (routeAssetId && routeAssetId !== activeStylePack.id) {
+        void handleSelectStylePack(routeAssetId)
+      }
+    } else if (
+      routeModule === 'character' &&
+      !routeDemoMode &&
+      routeGameId &&
+      routeAssetId &&
+      loadedWorkspaceKeyRef.current === `game:${routeGameId}` &&
+      routeAssetId !== activeProjectIdRef.current
+    ) {
+      void apiLoadProject(routeAssetId)
+        .then((manifest) =>
+          hydrateProjectFromManifest(manifest, { autoSelectStep: !routeStep })
+        )
+        .catch(() => {})
+    } else if (
+      routeModule === 'scene' &&
+      routeGameId &&
+      routeAssetId &&
+      loadedWorkspaceKeyRef.current === `game:${routeGameId}` &&
+      routeAssetId !== activeScene.id
+    ) {
+      void handleSelectScene(routeAssetId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeModule, routeStep, routeAssetId, routeNewStyle])
 
   // Lazily warm `idle` when user enters Scene Workshop Step 3 Playtest
   useEffect(() => {
@@ -1740,6 +1848,7 @@ export default function App() {
     frameCount = config.walkFrameCount,
     spriteSize = config.spriteSize
   ) => {
+    const seq = ++hydrateSeqRef.current
     setPersistedOverrideKeysMap({ walk: {}, idle: {}, attack: {} })
     setAnchorChromaMap({})
     setActionChromaMap({ walk: {}, idle: {}, attack: {} })
@@ -1751,6 +1860,7 @@ export default function App() {
     // 1. Prefer real pre-generated Gemini Nano Banana 2.1 assets under /demo/<id>/
     try {
       const realSuite = await loadRealAiDemoSuite(presetId)
+      if (hydrateSeqRef.current !== seq) return
       if (realSuite) {
         const m = realSuite.manifest
         setActiveProjectName(m.bible.name)
@@ -1797,6 +1907,7 @@ export default function App() {
     }
 
     // 2. Fallback to procedural demo sprite pack
+    if (hydrateSeqRef.current !== seq) return
     const pack = generateDemoPack(presetId, frameCount, spriteSize)
     setActiveProjectName(pack.preset.bible.name)
     setBible(pack.preset.bible)
@@ -3510,7 +3621,6 @@ export default function App() {
       }
 
       await commitCalibrations(next)
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       const okCount = Object.keys(res.calibrations).length
       const scopeLabel =
         scope === 'master'
@@ -3692,7 +3802,6 @@ export default function App() {
       setActionDirProgress({ walk: {}, idle: {}, attack: {} })
       setActionCachedVideos({ walk: {}, idle: {}, attack: {} })
       setQaReport(null)
-      addCost({ textCalls: 1, imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
 
       // Auto-persist master image & metadata deterministically (auto-snapshots previous master into history/)
       let archivedPrevious = false
@@ -3832,7 +3941,6 @@ export default function App() {
       }
       setBible(normalized)
       setChromaHex(normalized.recommendedChromaHex)
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       notify({
         level: 'success',
         title: '一致性描述已更新',
@@ -3905,7 +4013,6 @@ export default function App() {
       })
       bakedWrittenHashRef.current.delete('master')
       bakedWrittenHashRef.current.delete('anchor:S')
-      addCost({ imageCalls: 1, textCalls: res.bible ? 1 : 0, estimatedUsd: res.estimatedCostUsd })
 
       savingBinaryRef.current = true
       try {
@@ -4006,7 +4113,6 @@ export default function App() {
       })
       setActiveVariants(res.project.variants || [])
       setLastSavedAt(res.project.updatedAt)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       void refreshSavedProjects()
       notify({
         level: 'success',
@@ -4164,11 +4270,6 @@ export default function App() {
         return next
       })
       for (const d of freshDirs) bakedWrittenHashRef.current.delete(`anchor:${d}`)
-      addCost({
-        imageCalls: freshDirs.length,
-        textCalls: includesBack ? 1 : 0,
-        estimatedUsd: res.estimatedCostUsd,
-      })
 
       savingBinaryRef.current = true
       try {
@@ -4321,11 +4422,6 @@ export default function App() {
       if (res.bible) {
         setBible(res.bible)
       }
-      addCost({
-        imageCalls: 1,
-        textCalls: res.bible ? 1 : 0,
-        estimatedUsd: res.estimatedCostUsd,
-      })
 
       savingBinaryRef.current = true
       try {
@@ -4445,11 +4541,6 @@ export default function App() {
       if (res.bible) {
         setBible(res.bible)
       }
-      addCost({
-        imageCalls: 1,
-        textCalls: res.bible ? 1 : 0,
-        estimatedUsd: res.estimatedCostUsd,
-      })
 
       savingBinaryRef.current = true
       try {
@@ -4830,11 +4921,6 @@ export default function App() {
           ...prev,
           [action]: { ...(prev[action] || {}), [dir]: { status: 'done' } },
         }))
-        addCost(
-          isOmni
-            ? { videoCalls: 1, estimatedUsd: res.estimatedCostUsd }
-            : { imageCalls: 1, estimatedUsd: res.estimatedCostUsd }
-        )
 
         // Auto-save generated action strip + raw Omni MP4 into projects/<id>/actions/ (with rollback history!)
         const projId = await ensurePersistentProject()
@@ -5073,9 +5159,6 @@ export default function App() {
         skipVisionAudit: demoMode,
       })
       setMasterEntryAudit(res.report)
-      if (res.estimatedCostUsd > 0) {
-        addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-      }
       notify({
         level: res.report.strictPass ? 'success' : 'warning',
         title: res.report.strictPass
@@ -5097,7 +5180,7 @@ export default function App() {
     } finally {
       setMasterAuditBusy(false)
     }
-  }, [rawMasterDataUrl, bible, models, demoMode, addCost, notify])
+  }, [rawMasterDataUrl, bible, models, demoMode, notify])
 
   // --- Step 3C: Run Gemini 4 Vision QA on Active 8-Dir Sheet ---
   const handleRunQA = async () => {
@@ -5117,7 +5200,6 @@ export default function App() {
           () => {}
         )
       }
-      addCost({ textCalls: 1, estimatedUsd: 0.002 })
       notify({
         level: 'success',
         title: `AI 视觉质检完成（综合 ${report.overallScore} 分）`,
@@ -5348,6 +5430,7 @@ export default function App() {
     try {
       const list = await apiListStylePacks()
       setStylePacks(list)
+      void queryClient.invalidateQueries({ queryKey: trpc.stylePacks.list.queryKey() })
       return list
     } catch {
       return []
@@ -5568,7 +5651,6 @@ export default function App() {
       }
       const saved = await handlePersistStylePack(nextPack)
       if (saved) setActiveStylePack(saved)
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       notify({
         level: 'success',
         title: `纯画风反推完成（已隔离 ${res.bible.excludedContentTags.length} 个防抄词）`,
@@ -5606,7 +5688,6 @@ export default function App() {
       const res = await apiRefineStylePack(targetPack.id, { instruction, models })
       setActiveStylePack(res.pack)
       await Promise.all([refreshStylePacks(), syncStylePackChangeToActiveGame(res.pack.id)])
-      addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
       notify({
         level: 'success',
         title: '风格圣经已微调',
@@ -5667,11 +5748,6 @@ export default function App() {
       const res = await apiRunStyleBenchmark(targetPack.id, { ...params, models })
       setActiveStylePack(res.pack)
       await Promise.all([refreshStylePacks(), syncStylePackChangeToActiveGame(res.pack.id)])
-      addCost({
-        imageCalls: res.generatedSlots.length,
-        textCalls: res.audit ? 1 : 0,
-        estimatedUsd: res.estimatedCostUsd,
-      })
       const failedSlots = res.failedSlots || []
       const skippedSlots = res.skippedSlots || []
       const hasPartialBenchmark =
@@ -5717,9 +5793,11 @@ export default function App() {
   const openActiveGameStyleInLab = useCallback(() => {
     if (activeGameStylePack?.id) {
       void handleSelectStylePack(activeGameStylePack.id)
+      onNavigateModule('style', { assetId: activeGameStylePack.id })
+    } else {
+      onNavigateModule('style')
     }
-    setActiveModule('style')
-  }, [activeGameStylePack?.id])
+  }, [activeGameStylePack?.id, onNavigateModule])
 
   const handleCreateGameWithStylePack = async (pack: StylePack) => {
     setErrorBanner(null)
@@ -5765,7 +5843,6 @@ export default function App() {
     const started = Date.now()
     try {
       const res = await apiGenerateModularBody(params)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       await refreshModularAssets()
       notify({
         level: 'success',
@@ -5845,7 +5922,6 @@ export default function App() {
     const started = Date.now()
     try {
       const res = await apiGenerateModularPart(params)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       await refreshModularAssets()
       notify({
         level: 'success',
@@ -5881,7 +5957,6 @@ export default function App() {
     const started = Date.now()
     try {
       const res = await apiExtractModularPart(params)
-      addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
       await refreshModularAssets()
       notify({
         level: 'success',
@@ -5981,7 +6056,6 @@ export default function App() {
         stylePackId: params.stylePackId,
         models: { ...models, imageSize: params.imageSize },
       })
-      addCost({ imageCalls: 1, textCalls: 2, estimatedUsd: res.estimatedCostUsd })
       if (res.composite) {
         setModularComposites((prev) => [
           res.composite!,
@@ -6191,7 +6265,11 @@ export default function App() {
   }
 
   const handleJumpToAsset = (module: StudioModule, assetId?: string) => {
-    setActiveModule(module)
+    setActiveModuleState(module)
+    if (module !== 'style') {
+      setLastProjectModule(module)
+    }
+    onNavigateModule(module, assetId ? { assetId } : undefined)
     if (!assetId) return
     if (module === 'character' && savedProjects.some((p) => p.id === assetId)) {
       void handleSelectSavedProject(assetId)
@@ -6233,18 +6311,6 @@ export default function App() {
     }),
     [bundleAudit, globalColorGrade.enabled, paperDollRig.baseBodyId, totalStudioAssetsCount]
   )
-
-  const handleToggleSidebar = () => {
-    setSidebarCollapsed((prev) => {
-      const next = !prev
-      try {
-        window.localStorage.setItem('pixelforge_sidebar_collapsed', next ? '1' : '0')
-      } catch {
-        // ignore storage errors
-      }
-      return next
-    })
-  }
 
   const completedSteps: Record<StudioStep, boolean> = useMemo(
     () => ({
@@ -6390,57 +6456,18 @@ export default function App() {
 
   const needsGameOnboarding = !demoMode && !activeGame && activeModule !== 'style'
 
+  const handleCharacterStepChange = (s: StudioStep) => {
+    setActiveStep(s)
+    if (demoMode) {
+      onNavigateDemo(mapCharacterStepToRouteStep(s))
+    } else if (activeModule !== 'character') {
+      handleModuleChange('character')
+    }
+  }
+
   return (
-    <div className="flex min-h-dvh bg-[#0B0E14] text-slate-100">
-      <a
-        href="#studio-main"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-cyan-400 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-slate-950"
-      >
-        跳到主工作区
-      </a>
-
-      {/* Left Collapsible Studio Sidebar Rail (Layout 2.A: Top Game Switcher + Middle 6 Workshops + Bottom Independent Style Lab) */}
-      <StudioSidebar
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={handleToggleSidebar}
-        activeModule={activeModule}
-        onModuleChange={handleModuleChange}
-        activeGame={activeGame}
-        activeGameStylePack={activeGameStylePack}
-        gameCount={games.length}
-        onOpenGameModal={(tab) => openGameModal(tab)}
-        stylePackCount={stylePacks.length}
-        modularAssetCount={modularBodies.length + modularParts.length}
-        savedProjectCount={savedProjects.length}
-        sceneCount={scenes.length}
-        propCount={propAssets.length}
-        uiAssetCount={uiAssets.length}
-        totalBundleAssetCount={totalStudioAssetsCount}
-        colorGradeEnabled={globalColorGrade.enabled}
-        demoMode={demoMode}
-        onToggleDemoMode={(isDemo) => {
-          setDemoMode(isDemo)
-          if (isDemo && !activeProjectId && !rawMasterDataUrl) {
-            void loadDemoCharacter(
-              DEMO_PRESETS[0].id,
-              DEFAULT_CONFIG.walkFrameCount,
-              DEFAULT_CONFIG.spriteSize
-            )
-          } else if (!isDemo && !status?.configured) {
-            setSettingsOpen(true)
-          }
-        }}
-        status={status}
-        cost={cost}
-        unreadNotificationCount={unreadCounts.total}
-        unreadErrorCount={unreadCounts.errors}
-        isTaskRunning={Boolean(activeTaskLabel)}
-        onOpenNotifications={handleOpenNotifications}
-        onOpenSettings={() => setSettingsOpen(true)}
-        notificationButtonRef={notificationBellRef}
-      />
-
-      {/* Right Main Workspace Column: Slim Context Top Bar + Active Stage */}
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0E14] text-slate-100">
+      {/* Main Workspace Column: Slim Context Top Bar + Active Stage */}
       <div className="flex min-w-0 flex-1 flex-col">
         <StudioTopBar
           activeModule={activeModule}
@@ -6451,10 +6478,7 @@ export default function App() {
             handleModuleChange(lastProjectModule === 'style' ? 'character' : lastProjectModule)
           }
           activeStep={activeStep}
-          onStepChange={(s) => {
-            handleModuleChange('character')
-            setActiveStep(s)
-          }}
+          onStepChange={handleCharacterStepChange}
           completedSteps={completedSteps}
           activeProjectName={activeProjectName || bible?.name || '未命名角色'}
           activeProjectPreviewUrl={
@@ -6612,14 +6636,7 @@ export default function App() {
               <div className="mt-5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setDemoMode(true)
-                    void loadDemoCharacter(
-                      DEMO_PRESETS[0].id,
-                      DEFAULT_CONFIG.walkFrameCount,
-                      DEFAULT_CONFIG.spriteSize
-                    )
-                  }}
+                  onClick={() => onNavigateDemo('master')}
                   className="cursor-pointer text-[11px] text-slate-500 underline-offset-4 hover:text-slate-300 hover:underline"
                 >
                   或先进入无 Key 演示模式体验功能
@@ -6850,7 +6867,7 @@ export default function App() {
             onRestoreHistoryVersion={handleRestoreHistory}
             onToggleHistoryStar={handleToggleHistoryStar}
             onDeleteHistoryVersion={handleDeleteHistory}
-            onNextStage={() => setActiveStep('turnaround')}
+            onNextStage={() => handleCharacterStepChange('turnaround')}
           />
         )}
 
@@ -6898,8 +6915,8 @@ export default function App() {
             onRestoreHistoryVersion={handleRestoreHistory}
             onToggleHistoryStar={handleToggleHistoryStar}
             onDeleteHistoryVersion={handleDeleteHistory}
-            onPrevStage={() => setActiveStep('concept')}
-            onNextStage={() => setActiveStep('studio')}
+            onPrevStage={() => handleCharacterStepChange('concept')}
+            onNextStage={() => handleCharacterStepChange('studio')}
           />
         )}
 
@@ -6910,7 +6927,7 @@ export default function App() {
             imageSize={models.batchImageSize || '1K'}
             onImageSizeChange={handleBatchImageSizeChange}
             onOpenBibleModal={() => setBibleModalOpen(true)}
-            onJumpToTurnaround={() => setActiveStep('turnaround')}
+            onJumpToTurnaround={() => handleCharacterStepChange('turnaround')}
             motionCatalog={motionCatalog}
             pinnedActions={pinnedActions}
             onPinMotion={handlePinMotion}
@@ -7041,36 +7058,6 @@ export default function App() {
         regenerating={bibleRegenBusy}
       />
 
-      {/* Settings Modal */}
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        status={status}
-        models={models}
-        onStatusUpdated={(next) => {
-          setStatus(next)
-          setModels({ batchImageSize: '1K', ...next.models })
-          if (next.configured) {
-            setDemoMode(false)
-            if (!activeGame && games.length > 0) {
-              void loadGameWorkspace(games[0].id)
-            }
-          }
-        }}
-        onModelsChange={setModels}
-        syncExportConfig={syncExportConfig}
-        autoCalibrateOnGenerate={autoCalibrateOnGenerate}
-        onAutoCalibrateChange={setAutoCalibrateOnGenerate}
-        onSyncExportConfigSaved={(next) => {
-          setSyncExportConfig(next)
-          notify({
-            level: 'success',
-            title: '设置已保存',
-            detail: '模型偏好与同步导出目录已写入本地配置。',
-          })
-        }}
-      />
-
       {/* Universal Interactive Ruler Calibration Modal (shared across Step 1 Master, Step 2 Anchors & Step 3 Actions) */}
       {calibratorTarget && (() => {
         const tgt = calibratorTarget
@@ -7137,51 +7124,6 @@ export default function App() {
           />
         )
       })()}
-
-      {/* Game Project Container Create / Switch Modal (Native Modal <dialog>) */}
-      <GameProjectModal
-        open={gameModalOpen}
-        initialTab={gameModalTab}
-        games={games}
-        activeGameId={activeGame?.id ?? null}
-        stylePacks={stylePacks}
-        preselectedStylePackId={gameModalPreselectStyleId}
-        busy={busy}
-        onClose={() => setGameModalOpen(false)}
-        onCreateGame={handleCreateGame}
-        onSelectGame={handleSelectGame}
-        onRenameGame={handleRenameGame}
-        onDeleteGame={handleDeleteGame}
-        onOpenStyleLab={(styleId) => {
-          if (styleId) void handleSelectStylePack(styleId)
-          setActiveModule('style')
-        }}
-      />
-
-      {/* Floating Toast Tips (Top-Layer popover="manual") */}
-      <ToastStack
-        toasts={toasts}
-        suppressed={notificationCenterOpen}
-        onDismiss={dismissToast}
-        onTriggerShortcut={handleNotificationShortcut}
-        onOpenCenter={handleOpenNotifications}
-        fallbackFocusRef={notificationBellRef}
-      />
-
-      {/* Notification Center Slide-Over Drawer (Native Modal <dialog>) */}
-      <NotificationCenterDrawer
-        open={notificationCenterOpen}
-        onClose={() => setNotificationCenterOpen(false)}
-        notifications={notifications}
-        activeTaskLabel={activeTaskLabel}
-        activeTaskStartedAt={activeTaskStartedAt}
-        onMarkAllRead={() => setNotifications((prev) => markAllNotificationsRead(prev))}
-        onClearAll={() => {
-          setNotifications([])
-          setToasts([])
-        }}
-        onTriggerShortcut={handleNotificationShortcut}
-      />
     </div>
   )
 }

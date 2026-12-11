@@ -17,7 +17,7 @@ import {
   type SyncExportFilePayload,
   type SyncExportPreset,
 } from '@shared/types'
-import { cleanFringeBleed, composeSpriteSheet, type PixelBuffer } from './pixelCore'
+import { cleanFringeBleed, composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { pixelBufferToCanvas } from './pixelEngine'
 
 export function slugifyName(name: string): string {

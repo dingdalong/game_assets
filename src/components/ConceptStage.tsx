@@ -54,7 +54,7 @@ import {
   type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
-import type { PixelBuffer } from '@/lib/pixelCore'
+import type { PixelBuffer } from '@shared/pixelCore'
 import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
 import { downloadEquipmentIconPng } from '@/lib/iconExport'
 import { PixelCanvas } from './PixelCanvas'

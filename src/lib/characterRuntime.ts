@@ -32,7 +32,7 @@ import {
   mirrorHorizontal,
   processSpriteBatch,
   type PixelBuffer,
-} from './pixelCore'
+} from '@shared/pixelCore'
 import {
   buildProcessed8DirWalk,
   loadAndSliceUrlToBuffers,

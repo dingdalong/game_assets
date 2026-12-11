@@ -14,7 +14,7 @@ import {
   processSpriteBatch,
   removeChromaBackground,
   type PixelBuffer,
-} from '@/lib/pixelCore'
+} from '@shared/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 
 interface SpriteRulerCalibratorModalProps {

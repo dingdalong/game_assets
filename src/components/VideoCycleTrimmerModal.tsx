@@ -8,7 +8,7 @@ import {
   type PixelProcessConfig,
   type WalkFrameCount,
 } from '@shared/types'
-import { processSpriteBatch, type PixelBuffer } from '@/lib/pixelCore'
+import { processSpriteBatch, type PixelBuffer } from '@shared/pixelCore'
 import {
   decodeCandidateFilmstripFromVideo,
   type CandidateFilmstripFrame,

@@ -5,7 +5,7 @@
  */
 
 import type { MotionAmplitudeTier } from '@shared/types'
-import { hexToRgb, type PixelBuffer } from './pixelCore'
+import { hexToRgb, type PixelBuffer } from '@shared/pixelCore'
 
 export interface VideoExtractOptions {
   /** Automatically detect one seamless left+right walking cycle via SSM instead of naive uniform slicing */

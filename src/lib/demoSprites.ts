@@ -22,7 +22,7 @@ import {
   type SpriteSize,
   type WalkFrameCount,
 } from '@shared/types'
-import { createPixelBuffer, hexToRgb, type PixelBuffer } from './pixelCore'
+import { createPixelBuffer, hexToRgb, type PixelBuffer } from '@shared/pixelCore'
 
 export interface DemoPreset {
   id: string

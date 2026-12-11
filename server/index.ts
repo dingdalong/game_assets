@@ -13,7 +13,6 @@ import { recoverInterruptedOnStartup } from './jobs/jobEngine.js'
 import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
 import { createSystemRouter } from './routes/systemRoutes.js'
-import { createGameRouter } from './routes/gameRoutes.js'
 import { createCharacterRouter } from './routes/characterRoutes.js'
 import { createStyleRouter } from './routes/styleRoutes.js'
 import { createModularRouter } from './routes/modularRoutes.js'
@@ -46,9 +45,8 @@ app.use(
 )
 app.use(createJobStreamRouter())
 
-// Modular Domain Routers (System / Game Projects / Characters / Style Lab / Modular / Scenes / Props / UI / Global Bundle)
+// Modular Domain Routers (Sync Export / Characters / Style Lab / Modular / Scenes / Props / UI / Global Bundle)
 app.use(createSystemRouter())
-app.use(createGameRouter())
 app.use(createCharacterRouter())
 app.use(createStyleRouter())
 app.use(createModularRouter())

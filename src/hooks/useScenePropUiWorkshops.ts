@@ -31,7 +31,7 @@ import {
   apiUpdateScene,
   apiUpdateUiAsset,
 } from '@/lib/api'
-import type { NotifyInput } from '@/lib/notifications'
+import { toast } from 'sonner'
 import type { PropStep, SceneStep, StudioModule, UiStep } from '@/components/HeaderBar'
 import type {
   GeminiImageSize,
@@ -75,6 +75,18 @@ export function createDraftScene(
   }
 }
 
+function pushToast(input: {
+  level: 'info' | 'success' | 'warning' | 'error'
+  title: string
+  detail?: string
+}) {
+  const opts = input.detail ? { description: input.detail } : undefined
+  if (input.level === 'success') toast.success(input.title, opts)
+  else if (input.level === 'warning') toast.warning(input.title, opts)
+  else if (input.level === 'error') toast.error(input.title, opts)
+  else toast.info(input.title, opts)
+}
+
 export interface UseScenePropUiWorkshopsParams {
   models: ModelSettings
   activeStylePackId: string | null
@@ -86,8 +98,6 @@ export interface UseScenePropUiWorkshopsParams {
   setBusy: (busy: boolean) => void
   setBusyLabel: (label: string) => void
   setSettingsOpen: (open: boolean) => void
-  addCost: (delta: { imageCalls?: number; textCalls?: number; videoCalls?: number; estimatedUsd?: number }) => void
-  notify: (input: NotifyInput) => void
 }
 
 export function useScenePropUiWorkshops({
@@ -101,8 +111,6 @@ export function useScenePropUiWorkshops({
   setBusy,
   setBusyLabel,
   setSettingsOpen,
-  addCost,
-  notify,
 }: UseScenePropUiWorkshopsParams) {
   const [scenes, setScenes] = useState<SceneProjectSummary[]>([])
   const [activeScene, setActiveScene] = useState<SceneProject>(() => createDraftScene())
@@ -120,7 +128,7 @@ export function useScenePropUiWorkshops({
     }) => {
       if (!syncExportConfig.targetDir.trim()) {
         setSettingsOpen(true)
-        notify({
+        pushToast({
           level: 'warning',
           title: '请先配置本地游戏工程导出目录',
           detail: params.warningDetail,
@@ -136,7 +144,7 @@ export function useScenePropUiWorkshops({
           subfolderSlug: params.subfolderSlug,
           files: params.files,
         })
-        notify({
+        pushToast({
           level: 'success',
           title: `已同步 ${res.writtenFiles.length} 个${params.noun}文件到工程目录`,
           detail: res.outputDir,
@@ -145,14 +153,14 @@ export function useScenePropUiWorkshops({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: `同步导出${params.noun}失败`, detail: msg })
+        pushToast({ level: 'error', title: `同步导出${params.noun}失败`, detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [syncExportConfig, setSettingsOpen, notify, setBusy, setBusyLabel, setErrorBanner]
+    [syncExportConfig, setSettingsOpen, setBusy, setBusyLabel, setErrorBanner]
   )
 
   // --- Phase 3: Scene Workshop ---
@@ -240,13 +248,13 @@ export function useScenePropUiWorkshops({
         } else {
           setActiveScene(createDraftScene('新建场景包', activeStylePackId || null))
         }
-        notify({ level: 'info', title: '已删除场景包' })
+        pushToast({ level: 'info', title: '已删除场景包' })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
       }
     },
-    [refreshScenes, activeStylePackId, notify, setErrorBanner]
+    [refreshScenes, activeStylePackId, setErrorBanner]
   )
 
   const handleGenerateSceneMaster = useCallback(
@@ -259,7 +267,6 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在生成同画风场景定调图…')
-      const started = Date.now()
       try {
         const persisted = await ensurePersistedScene({
           ...activeScene,
@@ -269,19 +276,16 @@ export function useScenePropUiWorkshops({
         })
         const res = await apiGenerateSceneMaster(persisted.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title: `已生成场景定调图「${res.scene.name}」`,
           detail: '满意后点击「下一步：一键多图层拆解」即可拆成多层透明视差图。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成场景定调图失败', detail: msg })
+        pushToast({ level: 'error', title: '生成场景定调图失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -290,9 +294,7 @@ export function useScenePropUiWorkshops({
     [
       activeScene,
       ensurePersistedScene,
-      addCost,
       refreshScenes,
-      notify,
       setErrorBanner,
       setBusy,
       setBusyLabel,
@@ -309,7 +311,6 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在生成无缝拼接地砖…')
-      const started = Date.now()
       try {
         const persisted = await ensurePersistedScene({
           ...activeScene,
@@ -318,24 +319,21 @@ export function useScenePropUiWorkshops({
         })
         const res = await apiGenerateSceneTile(persisted.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
         const seamInfo = res.scene.tileSeamMetrics
           ? `接缝比 ${res.scene.tileSeamMetrics.overallScore.toFixed(2)}（${
               res.scene.tileSeamMetrics.passed ? '无缝通过' : '建议点一键半格修缝'
             }）。`
           : ''
-        notify({
+        pushToast({
           level: 'success',
           title: `已生成无缝地砖「${res.scene.name}」`,
           detail: `${seamInfo}可在右侧 3×3 验收拼缝。`,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成无缝地砖失败', detail: msg })
+        pushToast({ level: 'error', title: '生成无缝地砖失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -344,9 +342,7 @@ export function useScenePropUiWorkshops({
     [
       activeScene,
       ensurePersistedScene,
-      addCost,
       refreshScenes,
-      notify,
       setErrorBanner,
       setBusy,
       setBusyLabel,
@@ -359,26 +355,22 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('正在执行半格偏移 + 中心十字修缝（外缘像素 100% 锁定）…')
-      const started = Date.now()
       try {
         const res = await apiMendSceneTileSeam(activeScene.id, {
           axis: params?.axis || 'both',
           imageSize: params?.imageSize || models.imageSize,
         })
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title: `半格修缝完成「${res.scene.name}」`,
           detail: `接缝比 ${res.beforeMetrics.overallScore.toFixed(2)} → ${res.afterMetrics.overallScore.toFixed(2)}（原版已自动留档可撤回）`,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '半格修缝失败', detail: msg })
+        pushToast({ level: 'error', title: '半格修缝失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -387,9 +379,7 @@ export function useScenePropUiWorkshops({
     [
       activeScene.id,
       models.imageSize,
-      addCost,
       refreshScenes,
-      notify,
       setErrorBanner,
       setBusy,
       setBusyLabel,
@@ -411,7 +401,6 @@ export function useScenePropUiWorkshops({
           ? 'Nano Banana 3 正在生成 3 格横版平台并自动连通域对齐…'
           : 'Nano Banana 3 正在生成 3×3 透明岛屿自动砖套装…'
       )
-      const started = Date.now()
       try {
         const persisted = await ensurePersistedScene({
           ...activeScene,
@@ -419,22 +408,19 @@ export function useScenePropUiWorkshops({
         })
         const res = await apiGenerateSceneAutoTile(persisted.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title:
             params.mode === 'platform_3tile'
               ? `已生成 3 格横版平台「${res.scene.name}」`
               : `已生成 3×3 岛屿自动砖「${res.scene.name}」`,
           detail: '可在右侧免费交互试拼地图并导出 Godot 4 TileSet 片段。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成自动砖块套装失败', detail: msg })
+        pushToast({ level: 'error', title: '生成自动砖块套装失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -443,9 +429,7 @@ export function useScenePropUiWorkshops({
     [
       activeScene,
       ensurePersistedScene,
-      addCost,
       refreshScenes,
-      notify,
       setErrorBanner,
       setBusy,
       setBusyLabel,
@@ -459,7 +443,6 @@ export function useScenePropUiWorkshops({
       setBusy(true)
       const countText = params.layerCount === 'auto' ? '智能 3–5' : `${params.layerCount}`
       setBusyLabel(`先做互斥景深规划，再分批（≤3路）专抽 ${countText} 层原生透明 PNG…`)
-      const started = Date.now()
       try {
         const res = await apiDecomposeSceneLayers(activeScene.id, {
           layerCount: params.layerCount,
@@ -467,11 +450,6 @@ export function useScenePropUiWorkshops({
           models,
         })
         setActiveScene(res.scene)
-        addCost({
-          imageCalls: res.layerCount,
-          textCalls: res.abortedByQuota ? 1 : 2,
-          estimatedUsd: res.estimatedCostUsd,
-        })
         void refreshScenes()
         const missingCount = (res.failedLayers?.length || 0) + (res.skippedLayers?.length || 0)
         if (res.abortedByQuota || missingCount > 0) {
@@ -479,34 +457,30 @@ export function useScenePropUiWorkshops({
             ...(res.failedLayers || []).map((f) => f.label),
             ...(res.skippedLayers || []).map((s) => s.label),
           ].join('、')
-          notify({
+          pushToast({
             level: 'warning',
             title: `已保本保存 ${res.layerCount}/${res.plannedLayerCount} 层（${res.abortedByQuota ? '触发配额熔断已停发' : '部分层失败'}）`,
             detail: `${missedNames ? `待补齐：${missedNames}。` : ''}可在右侧图层栈直接点「补抽/单层重拆」，无需重画已成功图层。`,
-            durationMs: Date.now() - started,
-            costUsd: res.estimatedCostUsd,
           })
         } else {
-          notify({
+          pushToast({
             level: res.audit && !res.audit.passed ? 'warning' : 'success',
             title: `互斥多图层拆解完成（共 ${res.layerCount} 层）`,
             detail:
               res.audit?.summary ||
               '可切换「原图 / 0偏移回叠 / 2.5D视差」验重影，有问题可单层重拆。',
-            durationMs: Date.now() - started,
-            costUsd: res.estimatedCostUsd,
           })
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '多图层拆解失败', detail: msg })
+        pushToast({ level: 'error', title: '多图层拆解失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [activeScene.id, models, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+    [activeScene.id, models, refreshScenes, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleRegenerateSceneLayer = useCallback(
@@ -519,26 +493,22 @@ export function useScenePropUiWorkshops({
         activeScene.decompositionPlan?.layers.find((l) => l.id === params.layerId)?.label ||
         params.layerId
       setBusyLabel(`Nano Banana 3 正在单层重拆「${label}」并刷新像素重叠体检…`)
-      const started = Date.now()
       try {
         const res = await apiRegenerateSceneLayer(activeScene.id, params.layerId, {
           userInstruction: params.userInstruction,
           imageSize: params.imageSize,
         })
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: res.audit && !res.audit.passed ? 'warning' : 'success',
           title: `单层重拆完成「${label}」`,
           detail: res.audit?.summary || '旧版已自动留档，并已重新计算像素重叠与 0 偏移回叠图。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: `单层重拆「${label}」失败`, detail: msg })
+        pushToast({ level: 'error', title: `单层重拆「${label}」失败`, detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
@@ -548,9 +518,7 @@ export function useScenePropUiWorkshops({
       activeScene.id,
       activeScene.layers,
       activeScene.decompositionPlan,
-      addCost,
       refreshScenes,
-      notify,
       setErrorBanner,
       setBusy,
       setBusyLabel,
@@ -565,10 +533,7 @@ export function useScenePropUiWorkshops({
       try {
         const res = await apiRecomputeSceneAudit(activeScene.id, options)
         setActiveScene(res.scene)
-        if (runVision) {
-          addCost({ textCalls: 1, estimatedUsd: 0.001 })
-        }
-        notify({
+        pushToast({
           level: res.audit && !(res.audit.strictPass ?? res.audit.passed) ? 'warning' : 'success',
           title: runOptical
             ? '光学锚定与 5× 差异热力图已刷新 ($0)'
@@ -582,7 +547,7 @@ export function useScenePropUiWorkshops({
         setErrorBanner(msg)
       }
     },
-    [activeScene.id, addCost, notify, setErrorBanner]
+    [activeScene.id, setErrorBanner]
   )
 
   const handleGenerateSceneRelightMaps = useCallback(
@@ -591,29 +556,25 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在并行生成法线 / 深度 / 金属度三通道并打包 2 张 PBR 贴图…')
-      const started = Date.now()
       try {
         const res = await apiGenerateSceneRelightMaps(activeScene.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 3, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title: 'HD-2D 重光照贴图（法线 + 深度/金属）已生成',
           detail: '现在可在下方直接切换「暮光 / 烛火 / 月夜 + 提灯」体验真实 3D 光影，也可一键导出 Godot 4 / Unity 着色器。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成 HD-2D 重光照贴图失败', detail: msg })
+        pushToast({ level: 'error', title: '生成 HD-2D 重光照贴图失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [activeScene.id, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+    [activeScene.id, refreshScenes, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleExtractSceneProp = useCallback(
@@ -635,13 +596,11 @@ export function useScenePropUiWorkshops({
           ? `Nano Banana 3 正在双出拆取「${label}」并补全背后场景…`
           : `Nano Banana 3 正在提取透明物件「${label}」…`
       )
-      const started = Date.now()
       try {
         const res = await apiExtractSceneProp(activeScene.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title: `已提取透明物件「${label}」`,
           detail:
@@ -650,19 +609,17 @@ export function useScenePropUiWorkshops({
               : params.placementMode === 'placed'
                 ? '已按原场景坐标原位对齐输出，可直接叠回空场景。'
                 : undefined,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '提取场景物件失败', detail: msg })
+        pushToast({ level: 'error', title: '提取场景物件失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [activeScene.id, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+    [activeScene.id, refreshScenes, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleExtractScenePropsBatch = useCallback(
@@ -677,32 +634,28 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在同板批量拆件并自动连通域切图入库…')
-      const started = Date.now()
       try {
         const res = await apiExtractScenePropsBatch(activeScene.id, params)
         setActiveScene(res.scene)
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
         void refreshScenes()
-        notify({
+        pushToast({
           level: 'success',
           title: `批量同板拆件完成（共切出 ${res.extractedCount} 件）`,
           detail:
             params.updateSceneMaster && res.cleanedSceneDataUrl
               ? '已将全部物件入库，并同步更新清空后的干净场景底图。'
               : '已自动通过连通域切图并全部存入下方物件库。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '批量同板拆件失败', detail: msg })
+        pushToast({ level: 'error', title: '批量同板拆件失败', detail: msg })
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [activeScene.id, addCost, refreshScenes, notify, setErrorBanner, setBusy, setBusyLabel]
+    [activeScene.id, refreshScenes, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleDeleteSceneProp = useCallback(
@@ -727,7 +680,7 @@ export function useScenePropUiWorkshops({
       try {
         const created = await apiPromoteScenePropToProp(activeScene.id, propId)
         setPropAssets((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
-        notify({
+        pushToast({
           level: 'success',
           title: `已将「${created.name}」转入道具与图标库`,
           detail: '现可在「道具与图标」工坊中生成状态变体、剪影盲测或单独打包导出。',
@@ -736,11 +689,11 @@ export function useScenePropUiWorkshops({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '转入道具库失败', detail: msg })
+        pushToast({ level: 'error', title: '转入道具库失败', detail: msg })
         return null
       }
     },
-    [activeScene.id, notify, setErrorBanner]
+    [activeScene.id, setErrorBanner]
   )
 
   const handleSyncExportScene = useCallback(
@@ -785,30 +738,26 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在生成同画风游戏道具/图标…')
-      const started = Date.now()
       try {
         const res = await apiGeneratePropIcon(params)
         setPropAssets((prev) => [res.prop, ...prev.filter((p) => p.id !== res.prop.id)])
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        notify({
+        pushToast({
           level: 'success',
           title: `已生成道具/图标「${res.prop.name}」`,
           detail: '可直接生成交互状态变体，或进入第 2 步做纯黑剪影盲测与实景比例尺检验。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res.prop
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成道具/图标失败', detail: msg })
+        pushToast({ level: 'error', title: '生成道具/图标失败', detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleGeneratePropVariant = useCallback(
@@ -819,30 +768,26 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Nano Banana 3 正在生成像素对齐状态变体…')
-      const started = Date.now()
       try {
         const res = await apiGeneratePropVariant(id, params)
         setPropAssets((prev) => prev.map((p) => (p.id === res.prop.id ? res.prop : p)))
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        notify({
+        pushToast({
           level: 'success',
           title: `已生成状态变体「${res.prop.name}」`,
           detail: '可在预览区与第 2 步实景检验中一键切换默认态与变体态。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res.prop
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成状态变体失败', detail: msg })
+        pushToast({ level: 'error', title: '生成状态变体失败', detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleAuditPropIcon = useCallback(
@@ -850,30 +795,26 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Gemini 4 正在执行 64px 剪影与小图可读性体检…')
-      const started = Date.now()
       try {
         const res = await apiAuditPropIcon(id, { models })
         setPropAssets((prev) => prev.map((p) => (p.id === res.prop.id ? res.prop : p)))
-        addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        notify({
+        pushToast({
           level: res.audit.passed ? 'success' : 'warning',
           title: `图标可读性体检完成（小图 ${res.audit.smallSizeReadabilityScore} 分）`,
           detail: res.audit.summary,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res.prop
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '图标可读性体检失败', detail: msg })
+        pushToast({ level: 'error', title: '图标可读性体检失败', detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [models, addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [models, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleUpdatePropIcon = useCallback(
@@ -885,7 +826,7 @@ export function useScenePropUiWorkshops({
         const updated = await apiUpdatePropIcon(id, patch)
         setPropAssets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
         if (patch.worldHeightRatio !== undefined) {
-          notify({
+          pushToast({
             level: 'success',
             title: `已保存「${updated.name}」实景比例尺 (${updated.worldHeightRatio?.toFixed(2)}H)`,
             detail: '将自动写入全游戏整包导出清单，引擎加载时可直接按此比例还原。',
@@ -896,7 +837,7 @@ export function useScenePropUiWorkshops({
         return null
       }
     },
-    [notify]
+    []
   )
 
   const handleDeletePropIcon = useCallback(
@@ -905,13 +846,13 @@ export function useScenePropUiWorkshops({
         await apiDeletePropIcon(id)
         setPropAssets((prev) => prev.filter((p) => p.id !== id))
         void refreshProps()
-        notify({ level: 'info', title: '已删除道具/图标资产' })
+        pushToast({ level: 'info', title: '已删除道具/图标资产' })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
       }
     },
-    [refreshProps, notify, setErrorBanner]
+    [refreshProps, setErrorBanner]
   )
 
   const handleDeletePropVariant = useCallback(
@@ -971,32 +912,28 @@ export function useScenePropUiWorkshops({
           ? 'Nano Banana 3 正在生成矢量分层 UI (svg_layering，约 30–60 秒)…'
           : 'Nano Banana 3 正在生成 9-Slice 游戏 UI 组件…'
       )
-      const started = Date.now()
       try {
         const res = await apiGenerateUiAsset(params)
         setUiAssets((prev) => [res.asset, ...prev.filter((a) => a.id !== res.asset.id)])
-        addCost({ imageCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        notify({
+        pushToast({
           level: 'success',
           title: `已生成 UI 组件「${res.asset.name}」`,
           detail: res.asset.svgUrl
             ? '已同步产出可编辑矢量 .SVG 与预览图，可调整 9-Slice 切线后进入实景 HUD 验收。'
             : '可微调 9-Slice 切线并进入第 2 步叠进实景画面试玩验收。',
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res.asset
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: '生成 UI 组件失败', detail: msg })
+        pushToast({ level: 'error', title: '生成 UI 组件失败', detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleAuditUiAsset = useCallback(
@@ -1004,30 +941,26 @@ export function useScenePropUiWorkshops({
       setErrorBanner(null)
       setBusy(true)
       setBusyLabel('Gemini 4 正在执行 UI 正视平面、承字对比与九宫格体检…')
-      const started = Date.now()
       try {
         const res = await apiAuditUiAsset(id, { models })
         setUiAssets((prev) => prev.map((a) => (a.id === res.asset.id ? res.asset : a)))
-        addCost({ textCalls: 1, estimatedUsd: res.estimatedCostUsd })
-        notify({
+        pushToast({
           level: res.audit.passed ? 'success' : 'warning',
           title: `UI 体检完成（九宫格 ${res.audit.nineSliceReadinessScore} 分 · 承字 ${res.audit.textContrastScore} 分）`,
           detail: res.audit.summary,
-          durationMs: Date.now() - started,
-          costUsd: res.estimatedCostUsd,
         })
         return res.asset
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
-        notify({ level: 'error', title: 'UI 体检失败', detail: msg })
+        pushToast({ level: 'error', title: 'UI 体检失败', detail: msg })
         return null
       } finally {
         setBusy(false)
         setBusyLabel('')
       }
     },
-    [models, addCost, notify, setErrorBanner, setBusy, setBusyLabel]
+    [models, setErrorBanner, setBusy, setBusyLabel]
   )
 
   const handleUpdateUiAsset = useCallback(
@@ -1038,7 +971,7 @@ export function useScenePropUiWorkshops({
       try {
         const updated = await apiUpdateUiAsset(id, patch)
         setUiAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
-        notify({ level: 'info', title: `已保存「${updated.name}」的 9-Slice 切线参数` })
+        pushToast({ level: 'info', title: `已保存「${updated.name}」的 9-Slice 切线参数` })
         return updated
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -1046,7 +979,7 @@ export function useScenePropUiWorkshops({
         return null
       }
     },
-    [notify, setErrorBanner]
+    [setErrorBanner]
   )
 
   const handleDeleteUiAsset = useCallback(
@@ -1054,13 +987,13 @@ export function useScenePropUiWorkshops({
       try {
         await apiDeleteUiAsset(id)
         setUiAssets((prev) => prev.filter((a) => a.id !== id))
-        notify({ level: 'info', title: '已删除 UI 组件' })
+        pushToast({ level: 'info', title: '已删除 UI 组件' })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         setErrorBanner(msg)
       }
     },
-    [notify, setErrorBanner]
+    [setErrorBanner]
   )
 
   const handleSyncExportUi = useCallback(

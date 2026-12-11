@@ -31,7 +31,7 @@ import {
   type SyncExportResult,
   type VerticalAlignMode,
 } from '@shared/types'
-import { composeSpriteSheet, type PixelBuffer } from '@/lib/pixelCore'
+import { composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 import {
   buildAtlasJson,

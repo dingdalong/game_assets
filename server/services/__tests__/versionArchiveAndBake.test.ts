@@ -11,7 +11,7 @@ import {
   type PixelProcessConfig,
 } from '../../../shared/types.js'
 import { createProjectStore, detectPngChromaSource } from '../../storage/projectStore.js'
-import { createPixelBuffer, processSpriteBatch, type PixelBuffer } from '../../../src/lib/pixelCore'
+import { createPixelBuffer, processSpriteBatch, type PixelBuffer } from '../../../shared/pixelCore.js'
 
 const TEST_CONFIG: CharacterConfig = {
   prompt: 'blonde valkyrie paladin',

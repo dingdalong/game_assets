@@ -12,7 +12,7 @@ import {
   type Direction8,
   type PixelTier,
 } from '@shared/types'
-import { sliceGridBuffer, type PixelBuffer } from './pixelCore'
+import { sliceGridBuffer, type PixelBuffer } from '@shared/pixelCore'
 import { dataUrlToPixelBuffer } from './pixelEngine'
 
 export interface RealDemoManifest {

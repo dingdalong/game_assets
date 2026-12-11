@@ -1,15 +1,87 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: dark;
+  --pf-bg: #0b0e14;
+  --pf-surface: #111622;
+  --pf-surface-inset: #0d111a;
+  --pf-border: rgba(148, 163, 184, 0.15);
+  --pf-accent: #22d3ee;
+  --scrollbar-thumb: #3b4b6b;
+  --scrollbar-track: #0d111a;
+
+  /* shadcn/ui semantic dark tokens mapped to PixelForge palette */
+  --background: var(--pf-bg);
+  --foreground: #e2e8f0;
+  --card: var(--pf-surface);
+  --card-foreground: #e2e8f0;
+  --popover: #131926;
+  --popover-foreground: #e2e8f0;
+  --primary: var(--pf-accent);
+  --primary-foreground: #06131c;
+  --secondary: #1a2234;
+  --secondary-foreground: #e2e8f0;
+  --muted: #161e2e;
+  --muted-foreground: #94a3b8;
+  --accent: #1d283d;
+  --accent-foreground: #f1f5f9;
+  --destructive: #dc2626;
+  --destructive-foreground: #fef2f2;
+  --border: var(--pf-border);
+  --input: rgba(148, 163, 184, 0.22);
+  --ring: var(--pf-accent);
+  --radius: 0.5rem;
+
+  --sidebar: var(--pf-surface-inset);
+  --sidebar-foreground: #e2e8f0;
+  --sidebar-primary: var(--pf-accent);
+  --sidebar-primary-foreground: #06131c;
+  --sidebar-accent: #1a2234;
+  --sidebar-accent-foreground: #f1f5f9;
+  --sidebar-border: var(--pf-border);
+  --sidebar-ring: var(--pf-accent);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
 
 @layer base {
-  :root {
-    color-scheme: dark;
-    --pf-bg: #0b0e14;
-    --pf-surface: #111622;
-    --pf-surface-inset: #0d111a;
-    --pf-border: rgba(148, 163, 184, 0.15);
-    --pf-accent: #22d3ee;
-    --scrollbar-thumb: #3b4b6b;
-    --scrollbar-track: #0d111a;
+  * {
+    @apply border-border;
   }
 
   html {

@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef } from 'react'
-import type { PixelBuffer } from '@/lib/pixelCore'
+import type { PixelBuffer } from '@shared/pixelCore'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 
 export interface PixelCanvasRulerOverlay {

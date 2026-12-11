@@ -4,7 +4,7 @@ import { resolveJointAnatomicalColor } from '../../../shared/mannequinMesh.js'
 import { UI_CATEGORY_META } from '../../../shared/types.js'
 import { getMotionEntry } from '../motionLibrary.js'
 import { renderMocapStripGuidePng } from '../mannequinRasterizer.js'
-import { createPixelBuffer, sliceFramesByConnectedComponents } from '../../../src/lib/pixelCore.js'
+import { createPixelBuffer, sliceFramesByConnectedComponents } from '../../../shared/pixelCore.js'
 
 describe('Stage 4: 4-Color 3D Mocap Strip, Connected-Component Slicing & 4:1 Bar Framing', () => {
   it('resolveJointAnatomicalColor maps 4 limbs distinctly while leaving torso/head neutral', () => {

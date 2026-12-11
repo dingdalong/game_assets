@@ -19,7 +19,7 @@ import {
   inpaintTelea,
   rgbToHex,
   type PixelBuffer,
-} from '@/lib/pixelCore'
+} from '@shared/pixelCore'
 
 interface PixelFrameEditorModalProps {
   open: boolean

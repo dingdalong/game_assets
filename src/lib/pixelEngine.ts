@@ -21,7 +21,7 @@ import {
   shiftPixelBuffer,
   sliceGridBuffer,
   type PixelBuffer,
-} from './pixelCore'
+} from '@shared/pixelCore'
 
 export async function dataUrlToPixelBuffer(dataUrl: string): Promise<PixelBuffer> {
   const img = await loadImage(dataUrl)
