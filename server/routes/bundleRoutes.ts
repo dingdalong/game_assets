@@ -6,60 +6,7 @@ import {
   inspectPngFileMetrics,
   upscaleImageWithNanoBanana3,
 } from '../services/bundleDirector.js'
-import {
-  countModularSnapshots,
-  deleteBaseBody,
-  deleteComposite,
-  deleteEquipmentPart,
-  listBaseBodies,
-  listComposites,
-  listEquipmentParts,
-  readBaseBodyDataUrl,
-  readCompositeDataUrl,
-  readEquipmentPartDataUrl,
-  replaceBodyImage,
-  replaceCompositeImage,
-  replacePartImage,
-  resolveModularAssetPath,
-  restoreModularSnapshot,
-  updateBaseBody,
-  updateComposite,
-  updateEquipmentPart,
-} from '../storage/modularStore.js'
-import {
-  deleteProject,
-  listProjects,
-  loadProject,
-  resolveBundleAuditSheetPath,
-  resolveProjectAssetFile,
-  restoreHistorySnapshot,
-  saveBundleAuditSheetPng,
-  saveProjectMaster,
-  updateProjectMetadata,
-  updateStudioConfig,
-} from '../storage/projectStore.js'
-import { propStore } from '../storage/propStore.js'
-import {
-  countSceneSnapshots,
-  deleteScene,
-  deleteSceneProp,
-  listScenes,
-  loadScene,
-  readSceneAssetDataUrl,
-  renameSceneProp,
-  replaceScenePropImage,
-  resolveSceneAssetPath,
-  restoreSceneSnapshot,
-  saveSceneMaster,
-  saveSceneTile,
-  updateScene,
-} from '../storage/sceneStore.js'
-import {
-  listStylePacks,
-  loadStylePack,
-  resolveStyleAssetPath,
-} from '../storage/stylePackStore.js'
-import { uiStore } from '../storage/uiStore.js'
+import { updateGameProject } from '../storage/gameProjectStore.js'
 import {
   getModularPartSlotMeta,
   PROP_ICON_CATEGORY_META,
@@ -74,10 +21,15 @@ import {
   type BundleInventoryResponse,
   type ModelSettings,
   type OrphanCharacterProjectInfo,
-  type StyleArtRoute,
   type UpscalableAssetKind,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+import {
+  logApiDone,
+  logApiError,
+  logApiStart,
+  requireGameContext,
+  type ResolvedGameContext,
+} from './routeUtils.js'
 
 function itemKey(kind: UpscalableAssetKind, id: string, parentId?: string): string {
   return parentId ? `${kind}:${parentId}:${id}` : `${kind}:${id}`
@@ -96,30 +48,18 @@ function decodeBase64DataUrl(dataUrl: string): Buffer {
   return Buffer.from(payload, 'base64')
 }
 
-function collectBundleInventory(stylePackId?: string | null): {
+function collectBundleInventory(ctx: ResolvedGameContext): {
   response: BundleInventoryResponse
   filePathByKey: Map<string, string>
   allItemsByKey: Map<string, BundleAssetInventoryItem>
 } {
-  const filterId = stylePackId?.trim() || null
+  const { game, stylePack, stores } = ctx
+  const isPixelStyle = stylePack.fusion.artRoute === 'pixel'
   const allItems: BundleAssetInventoryItem[] = []
   const filePathByKey = new Map<string, string>()
   const allItemsByKey = new Map<string, BundleAssetInventoryItem>()
   const lineageByKey = new Map<string, AssetLineageSummary>()
   const orphanProjects: OrphanCharacterProjectInfo[] = []
-
-  const stylePackNames = new Map<string, string>()
-  const stylePackRoutes = new Map<string, StyleArtRoute>()
-  for (const sp of listStylePacks()) {
-    stylePackNames.set(sp.id, sp.name)
-    stylePackRoutes.set(sp.id, sp.artRoute)
-  }
-  const resolveIsPixelStyle = (stylePackId?: string | null, fallbackIsPixel?: boolean): boolean => {
-    if (stylePackId && stylePackRoutes.has(stylePackId)) {
-      return stylePackRoutes.get(stylePackId) === 'pixel'
-    }
-    return Boolean(fallbackIsPixel)
-  }
 
   const ensureLineage = (key: string): AssetLineageSummary => {
     let entry = lineageByKey.get(key)
@@ -138,36 +78,35 @@ function collectBundleInventory(stylePackId?: string | null): {
       filePathByKey.set(key, absPath)
     }
     const lin = ensureLineage(key)
-    if (item.stylePackId) {
-      addUniqueRef(lin.parents, {
-        module: 'style',
-        kind: 'style_pack',
-        id: item.stylePackId,
-        name: stylePackNames.get(item.stylePackId) || item.stylePackId,
-        relationLabel: '画风包',
-      })
-    }
+    addUniqueRef(lin.parents, {
+      module: 'style',
+      kind: 'style_pack',
+      id: stylePack.id,
+      name: stylePack.name,
+      relationLabel: '项目风格',
+    })
   }
 
-  // 1. Characters + Orphan empty character detection
-  const projectManifests = new Map<string, NonNullable<ReturnType<typeof loadProject>>>()
-  for (const proj of listProjects()) {
-    const manifest = loadProject(proj.id)
+  // 1. Characters + empty draft detection inside this game
+  const projectManifests = new Map<
+    string,
+    NonNullable<ReturnType<typeof stores.characters.loadProject>>
+  >()
+  for (const proj of stores.characters.listProjects()) {
+    const manifest = stores.characters.loadProject(proj.id)
     if (!manifest) continue
     projectManifests.set(proj.id, manifest)
 
     const anchorCount = Object.keys(manifest.assets.anchors || {}).length
-    const resolved = resolveProjectAssetFile(proj.id, 'master.png')
+    const resolved = stores.characters.resolveProjectAssetFile(proj.id, 'master.png')
     if (!manifest.assets.hasMaster || !resolved || !fs.existsSync(resolved.absPath)) {
       if (anchorCount === 0) {
-        if (!filterId || !proj.stylePackId || proj.stylePackId === filterId) {
-          orphanProjects.push({
-            id: proj.id,
-            name: proj.name,
-            reason: '缺少正面定妆图且无任何 8 向锚点',
-            updatedAt: proj.updatedAt,
-          })
-        }
+        orphanProjects.push({
+          id: proj.id,
+          name: proj.name,
+          reason: '缺少正面定妆图且无任何 8 向锚点',
+          updatedAt: proj.updatedAt,
+        })
       }
       continue
     }
@@ -181,15 +120,12 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: proj.id,
         name: proj.name,
         categoryLabel: '角色定妆原图',
-        stylePackId: proj.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(
-          proj.stylePackId,
-          manifest.config?.sourceRenderMode === 'native_pixel'
-        ),
+        stylePackId: stylePack.id,
+        isPixelStyle,
         imageUrl:
           proj.masterUrl ||
           proj.previewUrl ||
-          `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png`,
+          `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
@@ -201,10 +137,10 @@ function collectBundleInventory(stylePackId?: string | null): {
   }
 
   // 2. Modular bodies, parts & saved fusion composites
-  const bodies = listBaseBodies()
+  const bodies = stores.modular.listBaseBodies()
   const bodyById = new Map(bodies.map((b) => [b.id, b]))
   for (const body of bodies) {
-    const abs = resolveModularAssetPath('bodies', body.id, body.imageFile)
+    const abs = stores.modular.resolveModularAssetPath('bodies', body.id, body.imageFile)
     if (!abs || !fs.existsSync(abs)) continue
     const m = inspectPngFileMetrics(abs)
     registerItem(
@@ -214,24 +150,25 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: body.id,
         name: body.name,
         categoryLabel: '标准体模',
-        stylePackId: body.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(body.stylePackId),
+        stylePackId: stylePack.id,
+        isPixelStyle,
         imageUrl:
-          body.imageUrl || `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}`,
+          body.imageUrl ||
+          `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
-        historyCount: countModularSnapshots('bodies', body.id),
+        historyCount: stores.modular.countModularSnapshots('bodies', body.id),
         updatedAt: body.updatedAt,
       },
       abs
     )
   }
 
-  const parts = listEquipmentParts()
+  const parts = stores.modular.listEquipmentParts()
   const partById = new Map(parts.map((p) => [p.id, p]))
   for (const part of parts) {
-    const abs = resolveModularAssetPath('parts', part.id, part.imageFile)
+    const abs = stores.modular.resolveModularAssetPath('parts', part.id, part.imageFile)
     if (!abs || !fs.existsSync(abs)) continue
     const m = inspectPngFileMetrics(abs)
     registerItem(
@@ -241,23 +178,24 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: part.id,
         name: part.name,
         categoryLabel: getModularPartSlotMeta(part.slot)?.label || '装备散件',
-        stylePackId: part.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(part.stylePackId),
+        stylePackId: stylePack.id,
+        isPixelStyle,
         imageUrl:
-          part.imageUrl || `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}`,
+          part.imageUrl ||
+          `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
-        historyCount: countModularSnapshots('parts', part.id),
+        historyCount: stores.modular.countModularSnapshots('parts', part.id),
         updatedAt: part.updatedAt,
       },
       abs
     )
   }
 
-  const composites = listComposites()
+  const composites = stores.modular.listComposites()
   for (const comp of composites) {
-    const abs = resolveModularAssetPath('composites', comp.id, comp.imageFile)
+    const abs = stores.modular.resolveModularAssetPath('composites', comp.id, comp.imageFile)
     if (!abs || !fs.existsSync(abs)) continue
     const m = inspectPngFileMetrics(abs)
     registerItem(
@@ -267,15 +205,15 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: comp.id,
         name: comp.name,
         categoryLabel: comp.mode === 'swap_slot' ? '局部换装定妆' : '融合定妆留档',
-        stylePackId: comp.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(comp.stylePackId),
+        stylePackId: stylePack.id,
+        isPixelStyle,
         imageUrl:
           comp.imageUrl ||
-          `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}`,
+          `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
-        historyCount: countModularSnapshots('composites', comp.id),
+        historyCount: stores.modular.countModularSnapshots('composites', comp.id),
         updatedAt: comp.updatedAt,
       },
       abs
@@ -283,11 +221,11 @@ function collectBundleInventory(stylePackId?: string | null): {
   }
 
   // 3. Scenes (Master + Seamless Tile + Extracted Scene Props)
-  for (const sSum of listScenes()) {
-    const scene = loadScene(sSum.id)
+  for (const sSum of stores.scenes.listScenes()) {
+    const scene = stores.scenes.loadScene(sSum.id)
     if (!scene) continue
     if (scene.masterFile && scene.masterUrl) {
-      const abs = resolveSceneAssetPath(scene.id, scene.masterFile)
+      const abs = stores.scenes.resolveSceneAssetPath(scene.id, scene.masterFile)
       if (abs && fs.existsSync(abs)) {
         const m = inspectPngFileMetrics(abs)
         registerItem(
@@ -297,13 +235,13 @@ function collectBundleInventory(stylePackId?: string | null): {
             id: scene.id,
             name: `${scene.name} · 主场景`,
             categoryLabel: `场景定调 (${scene.aspectRatio})`,
-            stylePackId: scene.stylePackId ?? null,
-            isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
+            stylePackId: stylePack.id,
+            isPixelStyle,
             imageUrl: scene.masterUrl,
             width: m.width,
             height: m.height,
             hasAlphaBorder: m.hasAlphaBorder,
-            historyCount: countSceneSnapshots(scene.id, scene.masterFile),
+            historyCount: stores.scenes.countSceneSnapshots(scene.id, scene.masterFile),
             updatedAt: scene.updatedAt,
           },
           abs
@@ -311,7 +249,7 @@ function collectBundleInventory(stylePackId?: string | null): {
       }
     }
     if (scene.tileFile && scene.tileUrl) {
-      const abs = resolveSceneAssetPath(scene.id, scene.tileFile)
+      const abs = stores.scenes.resolveSceneAssetPath(scene.id, scene.tileFile)
       if (abs && fs.existsSync(abs)) {
         const m = inspectPngFileMetrics(abs)
         registerItem(
@@ -321,13 +259,13 @@ function collectBundleInventory(stylePackId?: string | null): {
             id: scene.id,
             name: `${scene.name} · 无缝地砖`,
             categoryLabel: '无缝地砖',
-            stylePackId: scene.stylePackId ?? null,
-            isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
+            stylePackId: stylePack.id,
+            isPixelStyle,
             imageUrl: scene.tileUrl,
             width: m.width,
             height: m.height,
             hasAlphaBorder: m.hasAlphaBorder,
-            historyCount: countSceneSnapshots(scene.id, scene.tileFile),
+            historyCount: stores.scenes.countSceneSnapshots(scene.id, scene.tileFile),
             updatedAt: scene.updatedAt,
           },
           abs
@@ -336,7 +274,7 @@ function collectBundleInventory(stylePackId?: string | null): {
     }
     for (const sp of scene.props || []) {
       if (!sp.imageUrl) continue
-      const abs = resolveSceneAssetPath(scene.id, sp.file)
+      const abs = stores.scenes.resolveSceneAssetPath(scene.id, sp.file)
       if (!abs || !fs.existsSync(abs)) continue
       const m = inspectPngFileMetrics(abs)
       registerItem(
@@ -347,13 +285,13 @@ function collectBundleInventory(stylePackId?: string | null): {
           parentId: scene.id,
           name: sp.name,
           categoryLabel: '场景提取物件',
-          stylePackId: scene.stylePackId ?? null,
-          isPixelStyle: resolveIsPixelStyle(scene.stylePackId),
+          stylePackId: stylePack.id,
+          isPixelStyle,
           imageUrl: sp.imageUrl,
           width: m.width,
           height: m.height,
           hasAlphaBorder: m.hasAlphaBorder,
-          historyCount: countSceneSnapshots(scene.id, sp.file),
+          historyCount: stores.scenes.countSceneSnapshots(scene.id, sp.file),
           updatedAt: sp.createdAt || scene.updatedAt,
         },
         abs
@@ -378,8 +316,8 @@ function collectBundleInventory(stylePackId?: string | null): {
   }
 
   // 4. Props & Icons + State Variants
-  for (const prop of propStore.listProps()) {
-    const abs = propStore.resolveAssetPath(prop.id, prop.file)
+  for (const prop of stores.props.listProps()) {
+    const abs = stores.props.resolveAssetPath(prop.id, prop.file)
     if (!abs || !fs.existsSync(abs)) continue
     const m = inspectPngFileMetrics(abs)
     registerItem(
@@ -389,19 +327,21 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: prop.id,
         name: prop.name,
         categoryLabel: PROP_ICON_CATEGORY_META[prop.category]?.shortLabel || '道具/图标',
-        stylePackId: prop.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(prop.stylePackId, prop.isPixelStyle),
-        imageUrl: prop.imageUrl || `/api/props/${encodeURIComponent(prop.id)}/asset/${prop.file}`,
+        stylePackId: stylePack.id,
+        isPixelStyle,
+        imageUrl:
+          prop.imageUrl ||
+          `/api/props/${encodeURIComponent(prop.id)}/asset/${prop.file}?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
-        historyCount: propStore.countPropSnapshots(prop.id, prop.file),
+        historyCount: stores.props.countPropSnapshots(prop.id, prop.file),
         updatedAt: prop.updatedAt,
       },
       abs
     )
     for (const variant of prop.variants || []) {
-      const vAbs = propStore.resolveAssetPath(prop.id, variant.file)
+      const vAbs = stores.props.resolveAssetPath(prop.id, variant.file)
       if (!vAbs || !fs.existsSync(vAbs)) continue
       const vm = inspectPngFileMetrics(vAbs)
       registerItem(
@@ -412,14 +352,15 @@ function collectBundleInventory(stylePackId?: string | null): {
           parentId: prop.id,
           name: `${prop.name} · ${variant.label}`,
           categoryLabel: '道具状态变体',
-          stylePackId: prop.stylePackId ?? null,
-          isPixelStyle: resolveIsPixelStyle(prop.stylePackId, prop.isPixelStyle),
+          stylePackId: stylePack.id,
+          isPixelStyle,
           imageUrl:
-            variant.imageUrl || `/api/props/${encodeURIComponent(prop.id)}/asset/${variant.file}`,
+            variant.imageUrl ||
+            `/api/props/${encodeURIComponent(prop.id)}/asset/${variant.file}?gameId=${encodeURIComponent(game.id)}`,
           width: vm.width,
           height: vm.height,
           hasAlphaBorder: vm.hasAlphaBorder,
-          historyCount: propStore.countPropSnapshots(prop.id, variant.file),
+          historyCount: stores.props.countPropSnapshots(prop.id, variant.file),
           updatedAt: variant.createdAt || prop.updatedAt,
         },
         vAbs
@@ -444,8 +385,8 @@ function collectBundleInventory(stylePackId?: string | null): {
   }
 
   // 5. UI Assets
-  for (const ui of uiStore.listUiAssets()) {
-    const abs = uiStore.resolveAssetPath(ui.id, ui.file)
+  for (const ui of stores.ui.listUiAssets()) {
+    const abs = stores.ui.resolveAssetPath(ui.id, ui.file)
     if (!abs || !fs.existsSync(abs)) continue
     const m = inspectPngFileMetrics(abs)
     registerItem(
@@ -455,14 +396,16 @@ function collectBundleInventory(stylePackId?: string | null): {
         id: ui.id,
         name: ui.name,
         categoryLabel: UI_CATEGORY_META[ui.category]?.shortLabel || 'UI 组件',
-        stylePackId: ui.stylePackId ?? null,
-        isPixelStyle: resolveIsPixelStyle(ui.stylePackId, ui.isPixelStyle),
-        imageUrl: ui.imageUrl || `/api/ui-assets/${encodeURIComponent(ui.id)}/asset/${ui.file}`,
+        stylePackId: stylePack.id,
+        isPixelStyle,
+        imageUrl:
+          ui.imageUrl ||
+          `/api/ui-assets/${encodeURIComponent(ui.id)}/asset/${ui.file}?gameId=${encodeURIComponent(game.id)}`,
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
         hasSvg: Boolean(ui.svgUrl),
-        historyCount: uiStore.countUiSnapshots(ui.id),
+        historyCount: stores.ui.countUiSnapshots(ui.id),
         updatedAt: ui.updatedAt,
       },
       abs
@@ -550,7 +493,7 @@ function collectBundleInventory(stylePackId?: string | null): {
           kind: 'character_master',
           id: manifest.id,
           name: manifest.name,
-          relationLabel: '角色项目',
+          relationLabel: '角色资产',
         })
       }
     }
@@ -570,7 +513,7 @@ function collectBundleInventory(stylePackId?: string | null): {
         kind: 'character_master',
         id: manifest.id,
         name: manifest.name,
-        relationLabel: '角色项目',
+        relationLabel: '角色资产',
       })
     }
   }
@@ -595,25 +538,22 @@ function collectBundleInventory(stylePackId?: string | null): {
     })
   }
 
-  // Attach computed lineage to every item, then apply optional stylePack filter
   for (const item of allItems) {
     const key = itemKey(item.kind, item.id, item.parentId)
     item.lineage = lineageByKey.get(key) || { parents: [], children: [] }
   }
 
-  const items = filterId ? allItems.filter((i) => i.stylePackId === filterId) : allItems
-
   const counts = {
-    character: items.filter((i) => i.module === 'character').length,
-    modular: items.filter((i) => i.module === 'modular').length,
-    scene: items.filter((i) => i.module === 'scene').length,
-    prop: items.filter((i) => i.module === 'prop').length,
-    ui: items.filter((i) => i.module === 'ui').length,
-    total: items.length,
+    character: allItems.filter((i) => i.module === 'character').length,
+    modular: allItems.filter((i) => i.module === 'modular').length,
+    scene: allItems.filter((i) => i.module === 'scene').length,
+    prop: allItems.filter((i) => i.module === 'prop').length,
+    ui: allItems.filter((i) => i.module === 'ui').length,
+    total: allItems.length,
   }
 
   return {
-    response: { stylePackId: filterId, items, orphanProjects, counts },
+    response: { stylePackId: stylePack.id, items: allItems, orphanProjects, counts },
     filePathByKey,
     allItemsByKey,
   }
@@ -623,18 +563,18 @@ export function createBundleRouter(): Router {
   const router = Router()
 
   router.get('/api/bundle/inventory', (req, res) => {
-    const stylePackId =
-      typeof req.query.stylePackId === 'string' && req.query.stylePackId.trim()
-        ? req.query.stylePackId.trim()
-        : null
-    const { response } = collectBundleInventory(stylePackId)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const { response } = collectBundleInventory(ctx)
     res.json(response)
   })
 
   router.get('/api/bundle/audit-sheet/:scopeKey', (req, res) => {
-    const absPath = resolveBundleAuditSheetPath(req.params.scopeKey)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const absPath = ctx.stores.characters.resolveBundleAuditSheetPath(req.params.scopeKey)
     if (!absPath) {
-      res.status(404).json({ error: '暂未保存该画风包的巡检总览图' })
+      res.status(404).json({ error: '暂未保存当前游戏项目的巡检总览图' })
       return
     }
     res.sendFile(absPath, {
@@ -645,19 +585,17 @@ export function createBundleRouter(): Router {
   })
 
   router.post('/api/bundle/audit', async (req, res) => {
-    const startedAt = logApiStart('POST /api/bundle/audit')
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/bundle/audit', ctx.game.id)
     try {
-      const { stylePackId, models } = (req.body || {}) as {
-        stylePackId?: string | null
-        models?: Partial<ModelSettings>
-      }
-      const { response, filePathByKey } = collectBundleInventory(stylePackId)
+      const { models } = (req.body || {}) as { models?: Partial<ModelSettings> }
+      const { response, filePathByKey } = collectBundleInventory(ctx)
       if (response.items.length === 0) {
-        res.status(400).json({ error: '当前筛选条件下暂无可巡检的本地资产，请先在任意工坊生成资产。' })
+        res.status(400).json({ error: '当前游戏项目暂无可巡检的本地资产，请先在任意工坊生成资产。' })
         return
       }
 
-      // Stratified sample across all 5 categories so every workshop is represented in the contact sheet
       const buckets: Array<BundleAssetInventoryItem['module']> = [
         'character',
         'scene',
@@ -698,39 +636,25 @@ export function createBundleRouter(): Router {
         return
       }
 
-      const pack = stylePackId ? loadStylePack(stylePackId) : null
-      let styleAnchorBuffer: Buffer | null = null
-      if (pack?.benchmarks.neutral_char?.file) {
-        const anchorAbs = resolveStyleAssetPath(pack.id, pack.benchmarks.neutral_char.file)
-        if (anchorAbs && fs.existsSync(anchorAbs)) {
-          styleAnchorBuffer = fs.readFileSync(anchorAbs)
-        }
-      }
+      const styleAnchorBuffer = ctx.styleContext.anchorDataUrl
+        ? decodeBase64DataUrl(ctx.styleContext.anchorDataUrl)
+        : null
 
       const settings = { ...getModelSettings(), ...(models || {}) }
       const { audit, estimatedCostUsd } = await auditCrossAssetBundle({
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         styleAnchorBuffer,
         assets: assetsWithBuffers,
         settings,
       })
 
-      // Persist contact sheet PNG to disk so reload never loses the visual grid
-      const scopeKey = stylePackId?.trim() || '__all__'
       if (audit.contactSheetDataUrl) {
         const sheetBuf = decodeBase64DataUrl(audit.contactSheetDataUrl)
-        audit.contactSheetUrl = saveBundleAuditSheetPng(scopeKey, sheetBuf)
+        audit.contactSheetUrl = ctx.stores.characters.saveBundleAuditSheetPng(ctx.game.id, sheetBuf)
       }
 
       const { contactSheetDataUrl: _omitSheet, ...persistedAudit } = audit
-      updateStudioConfig({
-        lastBundleAudit: persistedAudit,
-        styleProfiles: {
-          [scopeKey]: {
-            lastBundleAudit: persistedAudit,
-          },
-        },
-      })
+      updateGameProject(ctx.game.id, { lastBundleAudit: persistedAudit })
 
       logApiDone(
         'POST /api/bundle/audit',
@@ -745,6 +669,8 @@ export function createBundleRouter(): Router {
   })
 
   router.post('/api/assets/upscale', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const { assetKind, assetId, parentId, targetSize = '2K' } = (req.body || {}) as {
       assetKind?: UpscalableAssetKind
       assetId?: string
@@ -760,10 +686,12 @@ export function createBundleRouter(): Router {
     ]
     const safeTarget: AssetUpscaleTargetSize = validTargets.includes(targetSize)
       ? targetSize
-      : '2K'
+      : ctx.capabilities.upscaleMode === 'pixel_nearest'
+        ? 'pixel_2x'
+        : '2K'
     const startedAt = logApiStart(
       'POST /api/assets/upscale',
-      `kind=${assetKind || '?'}, id=${assetId || '?'}, target=${safeTarget}`
+      `${ctx.game.id}, kind=${assetKind || '?'}, id=${assetId || '?'}, target=${safeTarget}`
     )
     try {
       if (!assetKind || !assetId) {
@@ -771,52 +699,57 @@ export function createBundleRouter(): Router {
         return
       }
 
-      const { allItemsByKey } = collectBundleInventory(null)
-      const invItem = allItemsByKey.get(itemKey(assetKind, assetId, parentId))
-      const isPixelStyle = Boolean(invItem?.isPixelStyle)
-      if (isPixelStyle && safeTarget !== 'pixel_2x' && safeTarget !== 'pixel_4x') {
+      const isPixelRoute = ctx.capabilities.upscaleMode === 'pixel_nearest'
+      if (isPixelRoute && safeTarget !== 'pixel_2x' && safeTarget !== 'pixel_4x') {
         res.status(400).json({
           error:
-            '像素画资产已自动启用防糊化护栏：禁止使用 AI 2K/4K/8K 超分，请改用本地 2× / 4× 整数倍无损放大（$0）。',
+            '当前项目风格为像素艺术路线：禁止使用 AI 2K/4K/8K 超分，请使用本地 2× / 4× 整数倍无损放大（$0）。',
+        })
+        return
+      }
+      if (!isPixelRoute && (safeTarget === 'pixel_2x' || safeTarget === 'pixel_4x')) {
+        res.status(400).json({
+          error: '当前项目风格为高清 2D 路线，请使用 AI 2K / 4K / 8K 超分。',
         })
         return
       }
 
+      const { stores } = ctx
       let sourceDataUrl: string | null = null
       if (assetKind === 'character_master') {
-        const resolved = resolveProjectAssetFile(assetId, 'master.png')
+        const resolved = stores.characters.resolveProjectAssetFile(assetId, 'master.png')
         if (resolved && fs.existsSync(resolved.absPath)) {
           sourceDataUrl = `data:image/png;base64,${fs.readFileSync(resolved.absPath).toString('base64')}`
         }
       } else if (assetKind === 'modular_body') {
-        sourceDataUrl = readBaseBodyDataUrl(assetId)
+        sourceDataUrl = stores.modular.readBaseBodyDataUrl(assetId)
       } else if (assetKind === 'modular_part') {
-        sourceDataUrl = readEquipmentPartDataUrl(assetId)
+        sourceDataUrl = stores.modular.readEquipmentPartDataUrl(assetId)
       } else if (assetKind === 'modular_composite') {
-        sourceDataUrl = readCompositeDataUrl(assetId)
+        sourceDataUrl = stores.modular.readCompositeDataUrl(assetId)
       } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
-        const scene = loadScene(assetId)
+        const scene = stores.scenes.loadScene(assetId)
         const rel = assetKind === 'scene_master' ? scene?.masterFile : scene?.tileFile
         if (scene && rel) {
-          sourceDataUrl = readSceneAssetDataUrl(scene.id, rel)
+          sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, rel)
         }
       } else if (assetKind === 'scene_prop' && parentId) {
-        const scene = loadScene(parentId)
+        const scene = stores.scenes.loadScene(parentId)
         const sp = scene?.props.find((p) => p.id === assetId)
         if (scene && sp) {
-          sourceDataUrl = readSceneAssetDataUrl(scene.id, sp.file)
+          sourceDataUrl = stores.scenes.readSceneAssetDataUrl(scene.id, sp.file)
         }
       } else if (assetKind === 'prop') {
-        sourceDataUrl = propStore.readBaseImageDataUrl(assetId)
+        sourceDataUrl = stores.props.readBaseImageDataUrl(assetId)
       } else if (assetKind === 'prop_variant' && parentId) {
-        const prop = propStore.loadProp(parentId)
+        const prop = stores.props.loadProp(parentId)
         const variant = prop?.variants.find((v) => v.id === assetId)
-        const full = prop && variant ? propStore.resolveAssetPath(prop.id, variant.file) : null
+        const full = prop && variant ? stores.props.resolveAssetPath(prop.id, variant.file) : null
         if (full && fs.existsSync(full)) {
           sourceDataUrl = `data:image/png;base64,${fs.readFileSync(full).toString('base64')}`
         }
       } else if (assetKind === 'ui') {
-        sourceDataUrl = uiStore.readBaseImageDataUrl(assetId)
+        sourceDataUrl = stores.ui.readBaseImageDataUrl(assetId)
       }
 
       if (!sourceDataUrl) {
@@ -827,7 +760,7 @@ export function createBundleRouter(): Router {
       const upscaled = await upscaleImageWithNanoBanana3({
         imageDataUrl: sourceDataUrl,
         targetSize: safeTarget,
-        isPixelStyle,
+        isPixelStyle: isPixelRoute,
       })
 
       const snapLabel =
@@ -837,29 +770,41 @@ export function createBundleRouter(): Router {
 
       let updatedImageUrl = ''
       if (assetKind === 'character_master') {
-        const proj = saveProjectMaster(assetId, {
+        const proj = stores.characters.saveProjectMaster(assetId, {
           imageDataUrl: upscaled.imageDataUrl,
           label: snapLabel,
         })
         const ver = encodeURIComponent(proj.updatedAt)
-        updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?v=${ver}`
+        updatedImageUrl = `/api/projects/${encodeURIComponent(proj.id)}/asset/master.png?gameId=${encodeURIComponent(ctx.game.id)}&v=${ver}`
       } else if (assetKind === 'modular_body') {
-        const body = replaceBodyImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
+        const body = stores.modular.replaceBodyImage(
+          assetId,
+          upscaled.imageDataUrl,
+          `${snapLabel} 前留档`
+        )
         updatedImageUrl = body.imageUrl || ''
       } else if (assetKind === 'modular_part') {
-        const part = replacePartImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
+        const part = stores.modular.replacePartImage(
+          assetId,
+          upscaled.imageDataUrl,
+          `${snapLabel} 前留档`
+        )
         updatedImageUrl = part.imageUrl || ''
       } else if (assetKind === 'modular_composite') {
-        const comp = replaceCompositeImage(assetId, upscaled.imageDataUrl, `${snapLabel} 前留档`)
+        const comp = stores.modular.replaceCompositeImage(
+          assetId,
+          upscaled.imageDataUrl,
+          `${snapLabel} 前留档`
+        )
         updatedImageUrl = comp.imageUrl || ''
       } else if (assetKind === 'scene_master') {
-        const scene = saveSceneMaster(assetId, upscaled.imageDataUrl)
+        const scene = stores.scenes.saveSceneMaster(assetId, upscaled.imageDataUrl)
         updatedImageUrl = scene.masterUrl || ''
       } else if (assetKind === 'scene_tile') {
-        const scene = saveSceneTile(assetId, upscaled.imageDataUrl)
+        const scene = stores.scenes.saveSceneTile(assetId, upscaled.imageDataUrl)
         updatedImageUrl = scene.tileUrl || ''
       } else if (assetKind === 'scene_prop' && parentId) {
-        const scene = replaceScenePropImage(
+        const scene = stores.scenes.replaceScenePropImage(
           parentId,
           assetId,
           upscaled.imageDataUrl,
@@ -867,14 +812,14 @@ export function createBundleRouter(): Router {
         )
         updatedImageUrl = scene.props.find((p) => p.id === assetId)?.imageUrl || ''
       } else if (assetKind === 'prop') {
-        const prop = propStore.replacePropImage(
+        const prop = stores.props.replacePropImage(
           assetId,
           upscaled.imageDataUrl,
           `${snapLabel} 前留档`
         )
         updatedImageUrl = prop.imageUrl || ''
       } else if (assetKind === 'prop_variant' && parentId) {
-        const prop = propStore.replaceVariantImage(
+        const prop = stores.props.replaceVariantImage(
           parentId,
           assetId,
           upscaled.imageDataUrl,
@@ -882,7 +827,7 @@ export function createBundleRouter(): Router {
         )
         updatedImageUrl = prop.variants.find((v) => v.id === assetId)?.imageUrl || ''
       } else if (assetKind === 'ui') {
-        const ui = uiStore.replaceUiImage(
+        const ui = stores.ui.replaceUiImage(
           assetId,
           upscaled.imageDataUrl,
           `${snapLabel} 前留档`
@@ -915,14 +860,15 @@ export function createBundleRouter(): Router {
   })
 
   router.post('/api/assets/manage', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const { action, assetKind, assetId, parentId, name, stylePackId, force } = (req.body || {}) as {
+      const { action, assetKind, assetId, parentId, name, force } = (req.body || {}) as {
         action?: AssetManageAction
         assetKind?: UpscalableAssetKind
         assetId?: string
         parentId?: string
         name?: string
-        stylePackId?: string | null
         force?: boolean
       }
       if (!action) {
@@ -930,11 +876,13 @@ export function createBundleRouter(): Router {
         return
       }
 
+      const { stores } = ctx
+
       if (action === 'cleanup_orphans') {
-        const { response } = collectBundleInventory(null)
+        const { response } = collectBundleInventory(ctx)
         let deletedCount = 0
         for (const orphan of response.orphanProjects) {
-          if (deleteProject(orphan.id)) deletedCount++
+          if (stores.characters.deleteProject(orphan.id)) deletedCount++
         }
         const out: AssetManageResult = {
           ok: true,
@@ -946,6 +894,13 @@ export function createBundleRouter(): Router {
               : '当前没有需要清理的空壳角色草稿。',
         }
         res.json(out)
+        return
+      }
+
+      if (action === 'rebind_style') {
+        res.status(400).json({
+          error: '游戏项目已统一锁定风格，不支持单独改绑某一项资产的风格包。',
+        })
         return
       }
 
@@ -961,21 +916,21 @@ export function createBundleRouter(): Router {
           return
         }
         if (assetKind === 'character_master') {
-          updateProjectMetadata(assetId, { name: trimmed })
+          stores.characters.updateProjectMetadata(assetId, { name: trimmed })
         } else if (assetKind === 'modular_body') {
-          updateBaseBody(assetId, { name: trimmed })
+          stores.modular.updateBaseBody(assetId, { name: trimmed })
         } else if (assetKind === 'modular_part') {
-          updateEquipmentPart(assetId, { name: trimmed })
+          stores.modular.updateEquipmentPart(assetId, { name: trimmed })
         } else if (assetKind === 'modular_composite') {
-          updateComposite(assetId, { name: trimmed })
+          stores.modular.updateComposite(assetId, { name: trimmed })
         } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
-          updateScene(assetId, { name: trimmed })
+          stores.scenes.updateScene(assetId, { name: trimmed })
         } else if (assetKind === 'scene_prop' && parentId) {
-          renameSceneProp(parentId, assetId, trimmed)
+          stores.scenes.renameSceneProp(parentId, assetId, trimmed)
         } else if (assetKind === 'prop') {
-          propStore.updateProp(assetId, { name: trimmed })
+          stores.props.updateProp(assetId, { name: trimmed })
         } else if (assetKind === 'ui') {
-          uiStore.updateUiAsset(assetId, { name: trimmed })
+          stores.ui.updateUiAsset(assetId, { name: trimmed })
         } else {
           res.status(400).json({ error: '该资产类型暂不支持直接重命名' })
           return
@@ -985,70 +940,37 @@ export function createBundleRouter(): Router {
         return
       }
 
-      if (action === 'rebind_style') {
-        const targetStyleId = stylePackId?.trim() ? stylePackId.trim() : null
-        if (assetKind === 'character_master') {
-          const manifest = loadProject(assetId)
-          if (!manifest) throw new Error('角色项目不存在')
-          updateProjectMetadata(assetId, {
-            config: { ...manifest.config, stylePackId: targetStyleId },
-          })
-        } else if (assetKind === 'modular_body') {
-          updateBaseBody(assetId, { stylePackId: targetStyleId })
-        } else if (assetKind === 'modular_part') {
-          updateEquipmentPart(assetId, { stylePackId: targetStyleId })
-        } else if (assetKind === 'modular_composite') {
-          updateComposite(assetId, { stylePackId: targetStyleId })
-        } else if (assetKind === 'scene_master' || assetKind === 'scene_tile' || assetKind === 'scene_prop') {
-          const targetSceneId = assetKind === 'scene_prop' ? parentId || assetId : assetId
-          updateScene(targetSceneId, { stylePackId: targetStyleId })
-        } else if (assetKind === 'prop' || assetKind === 'prop_variant') {
-          const targetPropId = assetKind === 'prop_variant' ? parentId || assetId : assetId
-          propStore.updateProp(targetPropId, { stylePackId: targetStyleId })
-        } else if (assetKind === 'ui') {
-          uiStore.updateUiAsset(assetId, { stylePackId: targetStyleId })
-        }
-        const packName = targetStyleId ? loadStylePack(targetStyleId)?.name || targetStyleId : '未绑定画风包'
-        const out: AssetManageResult = {
-          ok: true,
-          action,
-          message: `已重新归属到画风包「${packName}」。`,
-        }
-        res.json(out)
-        return
-      }
-
       if (action === 'restore_latest_snapshot') {
         let restored = false
         if (assetKind === 'character_master') {
-          const manifest = loadProject(assetId)
+          const manifest = stores.characters.loadProject(assetId)
           const latestMaster = manifest?.history.find((h) => h.kind === 'master')
           if (latestMaster) {
-            restoreHistorySnapshot(assetId, latestMaster.id)
+            stores.characters.restoreHistorySnapshot(assetId, latestMaster.id)
             restored = true
           }
         } else if (assetKind === 'modular_body') {
-          restored = restoreModularSnapshot('bodies', assetId)
+          restored = stores.modular.restoreModularSnapshot('bodies', assetId)
         } else if (assetKind === 'modular_part') {
-          restored = restoreModularSnapshot('parts', assetId)
+          restored = stores.modular.restoreModularSnapshot('parts', assetId)
         } else if (assetKind === 'modular_composite') {
-          restored = restoreModularSnapshot('composites', assetId)
+          restored = stores.modular.restoreModularSnapshot('composites', assetId)
         } else if (assetKind === 'scene_master') {
-          restored = Boolean(restoreSceneSnapshot(assetId, 'master.png'))
+          restored = Boolean(stores.scenes.restoreSceneSnapshot(assetId, 'master.png'))
         } else if (assetKind === 'scene_tile') {
-          restored = Boolean(restoreSceneSnapshot(assetId, 'tile.png'))
+          restored = Boolean(stores.scenes.restoreSceneSnapshot(assetId, 'tile.png'))
         } else if (assetKind === 'scene_prop' && parentId) {
-          const scene = loadScene(parentId)
+          const scene = stores.scenes.loadScene(parentId)
           const sp = scene?.props.find((p) => p.id === assetId)
-          if (sp) restored = Boolean(restoreSceneSnapshot(parentId, sp.file))
+          if (sp) restored = Boolean(stores.scenes.restoreSceneSnapshot(parentId, sp.file))
         } else if (assetKind === 'prop') {
-          restored = Boolean(propStore.restorePropSnapshot(assetId, 'base.png'))
+          restored = Boolean(stores.props.restorePropSnapshot(assetId, 'base.png'))
         } else if (assetKind === 'prop_variant' && parentId) {
-          const prop = propStore.loadProp(parentId)
+          const prop = stores.props.loadProp(parentId)
           const variant = prop?.variants.find((v) => v.id === assetId)
-          if (variant) restored = Boolean(propStore.restorePropSnapshot(parentId, variant.file))
+          if (variant) restored = Boolean(stores.props.restorePropSnapshot(parentId, variant.file))
         } else if (assetKind === 'ui') {
-          restored = Boolean(uiStore.restoreUiSnapshot(assetId))
+          restored = Boolean(stores.ui.restoreUiSnapshot(assetId))
         }
         if (!restored) {
           res.status(400).json({ error: '该资产暂无可撤回的历史留档版本。' })
@@ -1064,7 +986,7 @@ export function createBundleRouter(): Router {
       }
 
       if (action === 'delete') {
-        const { allItemsByKey } = collectBundleInventory(null)
+        const { allItemsByKey } = collectBundleInventory(ctx)
         const target = allItemsByKey.get(itemKey(assetKind, assetId, parentId))
         const children = target?.lineage?.children || []
         if (children.length > 0 && !force) {
@@ -1079,23 +1001,23 @@ export function createBundleRouter(): Router {
         }
 
         if (assetKind === 'character_master') {
-          deleteProject(assetId)
+          stores.characters.deleteProject(assetId)
         } else if (assetKind === 'modular_body') {
-          deleteBaseBody(assetId)
+          stores.modular.deleteBaseBody(assetId)
         } else if (assetKind === 'modular_part') {
-          deleteEquipmentPart(assetId)
+          stores.modular.deleteEquipmentPart(assetId)
         } else if (assetKind === 'modular_composite') {
-          deleteComposite(assetId)
+          stores.modular.deleteComposite(assetId)
         } else if (assetKind === 'scene_master' || assetKind === 'scene_tile') {
-          deleteScene(assetId)
+          stores.scenes.deleteScene(assetId)
         } else if (assetKind === 'scene_prop' && parentId) {
-          deleteSceneProp(parentId, assetId)
+          stores.scenes.deleteSceneProp(parentId, assetId)
         } else if (assetKind === 'prop') {
-          propStore.deleteProp(assetId)
+          stores.props.deleteProp(assetId)
         } else if (assetKind === 'prop_variant' && parentId) {
-          propStore.deleteVariant(parentId, assetId)
+          stores.props.deleteVariant(parentId, assetId)
         } else if (assetKind === 'ui') {
-          uiStore.deleteUiAsset(assetId)
+          stores.ui.deleteUiAsset(assetId)
         }
         const out: AssetManageResult = {
           ok: true,

@@ -259,9 +259,14 @@ export interface ProjectMetadataPatch {
   previewDataUrl?: string
 }
 
-export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
+export function createProjectStore(
+  projectsRootDir = DEFAULT_PROJECTS_DIR,
+  options: { gameId?: string } = {}
+) {
   const rootDir = path.resolve(projectsRootDir)
   const studioConfigPath = path.join(rootDir, STUDIO_CONFIG_FILENAME)
+  const gameQueryPrefix = options.gameId ? `gameId=${encodeURIComponent(options.gameId)}&` : ''
+  const gameQueryOnly = options.gameId ? `?gameId=${encodeURIComponent(options.gameId)}` : ''
 
   const ensureRoot = () => {
     fs.mkdirSync(rootDir, { recursive: true })
@@ -279,9 +284,13 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const ver = encodeURIComponent(manifest.updatedAt)
     const variants = (manifest.variants || []).map((v) => ({
       ...v,
-      imageUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/${v.file}?v=${ver}`,
+      imageUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/${v.file}?${gameQueryPrefix}v=${ver}`,
     }))
-    return { ...manifest, variants }
+    const history = (manifest.history || []).map((h) => ({
+      ...h,
+      previewUrl: `/api/projects/${encodeURIComponent(manifest.id)}/asset/history/${encodeURIComponent(h.id)}/preview.png${gameQueryOnly}`,
+    }))
+    return { ...manifest, variants, history }
   }
 
   const readManifestFromDir = (dir: string): ProjectManifest | null => {
@@ -361,14 +370,14 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
       actionCounts,
       historyCount: m.history.length,
       previewUrl: hasPreview
-        ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?v=${ver}`
+        ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?${gameQueryPrefix}v=${ver}`
         : m.assets.hasMaster
-          ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?v=${ver}`
+          ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?${gameQueryPrefix}v=${ver}`
           : undefined,
       masterUrl: m.assets.hasMaster
-        ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?v=${ver}`
+        ? `/api/projects/${encodeURIComponent(m.id)}/asset/master.png?${gameQueryPrefix}v=${ver}`
         : hasPreview
-          ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?v=${ver}`
+          ? `/api/projects/${encodeURIComponent(m.id)}/asset/preview.png?${gameQueryPrefix}v=${ver}`
           : undefined,
       lastSyncedAt: m.lastSyncedAt,
       lastSyncedDir: m.lastSyncedDir,
@@ -1711,7 +1720,7 @@ export function createProjectStore(projectsRootDir = DEFAULT_PROJECTS_DIR) {
     const safeScope = sanitizeId(scopeKey || 'all', 'all')
     const absPath = assertInsideDir(bundleAuditDir, path.join(bundleAuditDir, `${safeScope}.png`))
     atomicWriteFile(absPath, pngBuffer)
-    return `/api/bundle/audit-sheet/${encodeURIComponent(safeScope)}?v=${Date.now()}`
+    return `/api/bundle/audit-sheet/${encodeURIComponent(safeScope)}?${gameQueryPrefix}v=${Date.now()}`
   }
 
   const resolveBundleAuditSheetPath = (scopeKey: string): string | null => {

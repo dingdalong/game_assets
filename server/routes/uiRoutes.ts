@@ -1,33 +1,32 @@
 import { Router } from 'express'
 import { getModelSettings } from '../config.js'
 import { auditUiAssetReadability, generateUiAsset } from '../services/uiDirector.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
-import { uiStore, type UpdateUiAssetPatch } from '../storage/uiStore.js'
+import type { UpdateUiAssetPatch } from '../storage/uiStore.js'
 import {
-  PIXEL_ART_STYLES,
+  stylePackToLegacyCharacterStyle,
   type GeminiImageSize,
   type ModelSettings,
-  type PixelArtStyle,
   type UiAssetCategory,
   type UiOutputMode,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+import { logApiDone, logApiError, logApiStart, requireGameContext } from './routeUtils.js'
 
 export function createUiRouter(): Router {
   const router = Router()
 
   router.get('/api/ui-assets', (req, res) => {
-    const stylePackId =
-      typeof req.query.stylePackId === 'string' ? req.query.stylePackId : undefined
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const category = typeof req.query.category === 'string' ? req.query.category : undefined
-    let assets = uiStore.listUiAssets()
-    if (stylePackId) assets = assets.filter((a) => a.stylePackId === stylePackId)
+    let assets = ctx.stores.ui.listUiAssets()
     if (category) assets = assets.filter((a) => a.category === category)
     res.json({ assets })
   })
 
   router.get('/api/ui-assets/:id', (req, res) => {
-    const asset = uiStore.loadUiAsset(req.params.id)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const asset = ctx.stores.ui.loadUiAsset(req.params.id)
     if (!asset) {
       res.status(404).json({ error: 'UI 资产不存在' })
       return
@@ -36,9 +35,11 @@ export function createUiRouter(): Router {
   })
 
   router.get('/api/ui-assets/:id/asset/{*assetPath}', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const rawParam = (req.params as Record<string, string | string[]>).assetPath
     const relPath = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '')
-    const filePath = uiStore.resolveAssetPath(req.params.id, relPath)
+    const filePath = ctx.stores.ui.resolveAssetPath(req.params.id, relPath)
     if (!filePath) {
       res.status(404).json({ error: 'UI 资源文件不存在' })
       return
@@ -48,9 +49,11 @@ export function createUiRouter(): Router {
   })
 
   router.patch('/api/ui-assets/:id', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const patch = req.body as UpdateUiAssetPatch
-      const asset = uiStore.updateUiAsset(req.params.id, patch)
+      const { stylePackId: _locked, ...safePatch } = (req.body || {}) as UpdateUiAssetPatch
+      const asset = ctx.stores.ui.updateUiAsset(req.params.id, safePatch)
       res.json({ asset })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -58,8 +61,10 @@ export function createUiRouter(): Router {
   })
 
   router.delete('/api/ui-assets/:id', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      uiStore.deleteUiAsset(req.params.id)
+      ctx.stores.ui.deleteUiAsset(req.params.id)
       res.json({ ok: true })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -67,9 +72,11 @@ export function createUiRouter(): Router {
   })
 
   router.post('/api/ui-assets/generate', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const startedAt = logApiStart(
       'POST /api/ui-assets/generate',
-      `${String(req.body?.category || 'panel')}/${String(req.body?.outputMode || 'png_rgba')}`
+      `${ctx.game.id}/${String(req.body?.category || 'panel')}/${String(req.body?.outputMode || 'png_rgba')}`
     )
     try {
       const {
@@ -78,9 +85,7 @@ export function createUiRouter(): Router {
         outputMode = 'png_rgba',
         prompt,
         paletteNote,
-        stylePackId,
         suiteRefAssetId,
-        fallbackStyle,
         imageSize,
       } = req.body as {
         name?: string
@@ -88,34 +93,29 @@ export function createUiRouter(): Router {
         outputMode?: UiOutputMode
         prompt?: string
         paletteNote?: string
-        stylePackId?: string | null
         suiteRefAssetId?: string | null
-        fallbackStyle?: PixelArtStyle
         imageSize?: GeminiImageSize
       }
       if (!prompt?.trim()) {
         res.status(400).json({ error: '请输入 UI 组件的外观与材质描述。' })
         return
       }
-      const pack = stylePackId ? loadStylePack(stylePackId) : null
-      const isPixelRoute = pack
-        ? pack.fusion.artRoute === 'pixel'
-        : Boolean(fallbackStyle && PIXEL_ART_STYLES.includes(fallbackStyle))
-      if (outputMode === 'svg_layering' && isPixelRoute) {
+      if (outputMode === 'svg_layering' && !ctx.capabilities.allowUiSvgLayering) {
         res.status(400).json({
           error:
-            '像素画风不支持矢量分层 SVG（会丢失像素网格质感），请改用「透明光栅 PNG」管线。',
+            ctx.stylePack.fusion.artRoute === 'pixel'
+              ? '像素画风不支持矢量分层 SVG（会丢失像素网格质感），请使用「透明光栅 PNG」管线。'
+              : `当前项目风格「${ctx.stylePack.name}」未开放 UI 分层 SVG 能力；如需开启请前往风格实验室勾选。`,
         })
         return
       }
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
 
       let suiteRefDataUrl: string | null = null
       let suiteRefName: string | null = null
       if (suiteRefAssetId) {
-        const refAsset = uiStore.loadUiAsset(suiteRefAssetId)
+        const refAsset = ctx.stores.ui.loadUiAsset(suiteRefAssetId)
         if (refAsset) {
-          suiteRefDataUrl = uiStore.readBaseImageDataUrl(refAsset.id)
+          suiteRefDataUrl = ctx.stores.ui.readBaseImageDataUrl(refAsset.id)
           suiteRefName = refAsset.name
         }
       }
@@ -126,23 +126,23 @@ export function createUiRouter(): Router {
         outputMode,
         prompt: prompt.trim(),
         paletteNote,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         suiteRefDataUrl,
         suiteRefName,
-        fallbackStyle,
+        fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
         imageSize: size,
       })
 
-      const saved = uiStore.createUiAsset({
+      const saved = ctx.stores.ui.createUiAsset({
         name: name?.trim() || prompt.trim().slice(0, 14),
         category,
         outputMode: result.outputMode,
         aspectRatio: result.aspectRatio,
         prompt: prompt.trim(),
         paletteNote,
-        stylePackId: pack ? pack.id : null,
-        isPixelStyle: pack ? pack.fusion.artRoute === 'pixel' : false,
+        stylePackId: ctx.stylePack.id,
+        isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
         imageDataUrl: result.imageDataUrl,
         svgText: result.svgText,
         svgGroupCount: result.svgGroupCount,
@@ -161,31 +161,31 @@ export function createUiRouter(): Router {
   })
 
   router.post('/api/ui-assets/:id/audit', async (req, res) => {
-    const startedAt = logApiStart('POST /api/ui-assets/:id/audit', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/ui-assets/:id/audit', `${ctx.game.id}/${req.params.id}`)
     try {
-      const existing = uiStore.loadUiAsset(req.params.id)
+      const existing = ctx.stores.ui.loadUiAsset(req.params.id)
       if (!existing) {
         res.status(404).json({ error: 'UI 资产不存在' })
         return
       }
-      const baseDataUrl = uiStore.readBaseImageDataUrl(existing.id)
+      const baseDataUrl = ctx.stores.ui.readBaseImageDataUrl(existing.id)
       if (!baseDataUrl) {
         res.status(400).json({ error: '原始 UI 图片丢失，无法执行体检。' })
         return
       }
       const { models } = (req.body || {}) as { models?: Partial<ModelSettings> }
-      const pack = existing.stylePackId ? loadStylePack(existing.stylePackId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
       const settings = { ...getModelSettings(), ...(models || {}) }
       const result = await auditUiAssetReadability({
         imageDataUrl: baseDataUrl,
         category: existing.category,
         name: existing.name,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         settings,
       })
-      const updated = uiStore.updateUiAsset(existing.id, { lastAudit: result.audit })
+      const updated = ctx.stores.ui.updateUiAsset(existing.id, { lastAudit: result.audit })
       logApiDone(
         'POST /api/ui-assets/:id/audit',
         startedAt,

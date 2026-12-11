@@ -78,7 +78,11 @@ export interface UpdatePropAssetPatch {
   lastAudit?: PropIconReadabilityAudit | null
 }
 
-export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
+export function createPropStore(
+  rootDir = DEFAULT_PROPS_DIR,
+  options: { gameId?: string } = {}
+) {
+  const gameQueryPrefix = options.gameId ? `gameId=${encodeURIComponent(options.gameId)}&` : ''
   const ensureRoot = () => {
     fs.mkdirSync(rootDir, { recursive: true })
   }
@@ -98,12 +102,13 @@ export function createPropStore(rootDir = DEFAULT_PROPS_DIR) {
   const hydrateUrls = (asset: PropIconAsset): PropIconAsset => {
     const ver = encodeURIComponent(asset.updatedAt)
     const base = `/api/props/${encodeURIComponent(asset.id)}/asset`
+    const qs = `?${gameQueryPrefix}v=${ver}`
     return {
       ...asset,
-      imageUrl: asset.file ? `${base}/${asset.file}?v=${ver}` : undefined,
+      imageUrl: asset.file ? `${base}/${asset.file}${qs}` : undefined,
       variants: (asset.variants || []).map((v) => ({
         ...v,
-        imageUrl: `${base}/${v.file}?v=${ver}`,
+        imageUrl: `${base}/${v.file}${qs}`,
       })),
     }
   }

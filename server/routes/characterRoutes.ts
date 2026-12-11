@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { Router } from 'express'
 import { getModelSettings } from '../config.js'
-import { formatGeminiError } from '../services/geminiClient.js'
+import { formatGeminiError, parseDataUrl } from '../services/geminiClient.js'
 import {
   auditMasterConceptEntry,
   buildCharacterBible,
@@ -10,7 +10,6 @@ import {
   syncBibleFromBackImage,
   syncBibleFromMasterImage,
 } from '../services/characterDirector.js'
-import { parseDataUrl } from '../services/geminiClient.js'
 import { calibrateSpritesWithGemini } from '../services/spriteCalibrator.js'
 import {
   editMasterConcept,
@@ -31,56 +30,57 @@ import {
   listMotionLibrary,
   registerCustomMotion,
 } from '../services/motionLibrary.js'
+import { updateGameProject } from '../storage/gameProjectStore.js'
+import type { ProjectMetadataPatch } from '../storage/projectStore.js'
 import {
-  createActionBatchSnapshot,
-  createManualMasterSnapshot,
-  createProject,
-  createTurnaroundBatchSnapshot,
-  deleteHistorySnapshot,
-  deleteProject,
-  deleteProjectVariant,
-  duplicateProject,
-  forkVariantToProject,
-  listProjects,
-  loadProject,
-  resolveProjectAssetFile,
-  restoreHistorySnapshot,
-  saveBakedAsset,
-  saveProjectActionDir,
-  saveProjectAnchor,
-  saveProjectMaster,
-  saveProjectOverride,
-  saveProjectTurnaround,
-  saveProjectVariant,
-  toggleHistoryStar,
-  updateProjectMetadata,
-  updateStudioConfig,
-  type ProjectMetadataPatch,
-} from '../storage/projectStore.js'
-import type {
-  ActionType,
-  AssetChromaSource,
-  CalibrateSpritesRequest,
-  CharacterBible,
-  CharacterConfig,
-  CharacterVariantKind,
-  ChromaKeyColor,
-  Direction8,
-  ModelSettings,
-  MotionLoopMode,
-  GeminiVideoResolution,
-  WalkEngineMode,
-  MotionRenderStyle,
-  PerspectiveMode,
-  PixelProcessConfig,
+  clampProcessConfigToCapabilities,
+  stylePackToLegacyCharacterStyle,
+  type ActionType,
+  type AssetChromaSource,
+  type CalibrateSpritesRequest,
+  type CharacterBible,
+  type CharacterConfig,
+  type CharacterVariantKind,
+  type ChromaKeyColor,
+  type Direction8,
+  type GeminiVideoResolution,
+  type ModelSettings,
+  type MotionLoopMode,
+  type MotionRenderStyle,
+  type PerspectiveMode,
+  type PixelProcessConfig,
+  type WalkEngineMode,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart, resolveStyleContext } from './routeUtils.js'
+import {
+  logApiDone,
+  logApiError,
+  logApiStart,
+  requireGameContext,
+  type ResolvedGameContext,
+} from './routeUtils.js'
+
+function lockConfigToGameStyle(
+  config: CharacterConfig,
+  ctx: ResolvedGameContext
+): CharacterConfig {
+  const { stylePack } = ctx
+  return {
+    ...config,
+    stylePackId: stylePack.id,
+    style: stylePackToLegacyCharacterStyle(stylePack),
+    perspective: stylePack.techSpecs.perspective,
+    sourceRenderMode: stylePack.techSpecs.sourceRenderMode,
+    spriteSize: stylePack.techSpecs.defaultSpriteSize,
+  }
+}
 
 export function createCharacterRouter(): Router {
   const router = Router()
 
   router.post('/api/generate/bible', async (req, res) => {
-    const startedAt = logApiStart('POST /api/generate/bible')
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/generate/bible', ctx.game.id)
     try {
       const { config, masterImageDataUrl, models } = req.body as {
         config: CharacterConfig
@@ -92,8 +92,13 @@ export function createCharacterRouter(): Router {
         return
       }
       const settings = { ...getModelSettings(), ...(models || {}) }
-      const styleCtx = resolveStyleContext(config)
-      const bible = await buildCharacterBible(config, settings, masterImageDataUrl, styleCtx?.pack)
+      const lockedConfig = lockConfigToGameStyle(config, ctx)
+      const bible = await buildCharacterBible(
+        lockedConfig,
+        settings,
+        masterImageDataUrl,
+        ctx.stylePack
+      )
       logApiDone('POST /api/generate/bible', startedAt, `hasMaster=${Boolean(masterImageDataUrl)}`)
       res.json({ bible, estimatedCostUsd: 0.001 })
     } catch (err) {
@@ -103,25 +108,32 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/master', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const { config, existingBible, models } = req.body as {
       config: CharacterConfig
       existingBible?: CharacterBible | null
       models?: Partial<ModelSettings>
     }
     const settings = { ...getModelSettings(), ...(models || {}) }
+    const lockedConfig = lockConfigToGameStyle(config, ctx)
     const startedAt = logApiStart(
       'POST /api/generate/master',
-      `mode=${config?.sourceRenderMode || 'native_pixel'}, style=${config?.style || 'unknown'}, size=${settings.imageSize}`
+      `${ctx.game.id}, route=${ctx.stylePack.fusion.artRoute}, style=${ctx.stylePack.name}, size=${settings.imageSize}`
     )
     try {
-      if (!config?.prompt?.trim()) {
+      if (!lockedConfig?.prompt?.trim()) {
         res.status(400).json({ error: '请输入角色描述提示词。' })
         return
       }
-      const styleCtx = resolveStyleContext(config)
       const initialBible =
-        existingBible || (await buildCharacterBible(config, settings, null, styleCtx?.pack))
-      const master = await generateMasterConcept(config, initialBible, settings, styleCtx)
+        existingBible || (await buildCharacterBible(lockedConfig, settings, null, ctx.stylePack))
+      const master = await generateMasterConcept(
+        lockedConfig,
+        initialBible,
+        settings,
+        ctx.styleContext
+      )
       let lockedBible = master.bible
       try {
         lockedBible = await syncBibleFromMasterImage(master.bible, master.imageDataUrl, settings)
@@ -159,7 +171,9 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/edit-master', async (req, res) => {
-    const startedAt = logApiStart('POST /api/generate/edit-master')
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/generate/edit-master', ctx.game.id)
     try {
       const {
         previousInteractionId,
@@ -223,6 +237,8 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/turnaround', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const {
       masterDataUrl,
       config,
@@ -240,9 +256,10 @@ export function createCharacterRouter(): Router {
       targetDirections?: Direction8[]
       existingAnchors?: Partial<Record<Direction8, string>>
     }
+    const lockedConfig = lockConfigToGameStyle(config, ctx)
     const startedAt = logApiStart(
       'POST /api/generate/turnaround',
-      `mode=${config?.directionMode || 'mirror_5'}, targets=${targetDirections?.join('/') || 'all'}, hasBackRef=${Boolean(existingAnchors?.N)}`
+      `${ctx.game.id}, mode=${lockedConfig.directionMode}, targets=${targetDirections?.join('/') || 'all'}, hasBackRef=${Boolean(existingAnchors?.N)}`
     )
     try {
       if (!masterDataUrl || !bible) {
@@ -250,16 +267,15 @@ export function createCharacterRouter(): Router {
         return
       }
       const settings = { ...getModelSettings(), ...(models || {}) }
-      const styleCtx = resolveStyleContext(config)
       const result = await generateTurnaroundSheet({
         masterDataUrl,
-        config,
+        config: lockedConfig,
         bible,
         chromaHex,
         settings,
         targetDirections,
         existingAnchors,
-        stylePack: styleCtx?.pack,
+        stylePack: ctx.stylePack,
       })
       logApiDone(
         'POST /api/generate/turnaround',
@@ -274,6 +290,8 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/direction-anchor', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const {
       masterDataUrl,
       backAnchorDataUrl,
@@ -291,22 +309,22 @@ export function createCharacterRouter(): Router {
       chromaHex: ChromaKeyColor
       models?: Partial<ModelSettings>
     }
+    const lockedConfig = lockConfigToGameStyle(config, ctx)
     const startedAt = logApiStart(
       'POST /api/generate/direction-anchor',
-      `dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
+      `${ctx.game.id}, dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
     )
     try {
       const settings = { ...getModelSettings(), ...(models || {}) }
-      const styleCtx = resolveStyleContext(config)
       const result = await generateSingleDirectionAnchor({
         masterDataUrl,
         backAnchorDataUrl,
         direction,
-        config,
+        config: lockedConfig,
         bible,
         chromaHex,
         settings,
-        stylePack: styleCtx?.pack,
+        stylePack: ctx.stylePack,
       })
       let updatedBible: CharacterBible | undefined
       let totalCost = result.estimatedCostUsd
@@ -333,6 +351,8 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/edit-anchor', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const {
       currentAnchorDataUrl,
       masterDataUrl,
@@ -358,9 +378,10 @@ export function createCharacterRouter(): Router {
       maskDataUrl?: string | null
       markupDataUrl?: string | null
     }
+    const lockedConfig = lockConfigToGameStyle(config, ctx)
     const startedAt = logApiStart(
       'POST /api/generate/edit-anchor',
-      `dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
+      `${ctx.game.id}, dir=${direction || '?'}, hasBackRef=${Boolean(backAnchorDataUrl && direction !== 'S' && direction !== 'N')}`
     )
     try {
       if (!currentAnchorDataUrl || !masterDataUrl || !editInstruction?.trim()) {
@@ -374,7 +395,7 @@ export function createCharacterRouter(): Router {
         backAnchorDataUrl,
         direction,
         editInstruction,
-        config,
+        config: lockedConfig,
         bible,
         chromaHex,
         settings,
@@ -410,7 +431,7 @@ export function createCharacterRouter(): Router {
     }
   })
 
-  // Unified CC0 + User-Uploaded 3D Skeletal Motion Library API
+  // Unified CC0 + User-Uploaded 3D Skeletal Motion Library API (Global, shared across all games)
   router.get('/api/motions', (_req, res) => {
     res.json({ motions: listMotionLibrary() })
   })
@@ -504,6 +525,8 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/walk-strip', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const {
       masterDataUrl,
       anchorDataUrl,
@@ -529,13 +552,13 @@ export function createCharacterRouter(): Router {
       chromaHex: ChromaKeyColor
       models?: Partial<ModelSettings>
     }
+    const lockedConfig = lockConfigToGameStyle(config, ctx)
     const startedAt = logApiStart(
       'POST /api/generate/walk-strip',
-      `action=${actionType || 'walk'}, dir=${direction || '?'}, style=${config?.motionRenderStyle || 'openpose'}, heroRef=${heroAttackFrameDataUrl ? heroAttackDirection || 'yes' : 'none'}`
+      `${ctx.game.id}, action=${actionType || 'walk'}, dir=${direction || '?'}, style=${lockedConfig.motionRenderStyle || 'openpose'}, heroRef=${heroAttackFrameDataUrl ? heroAttackDirection || 'yes' : 'none'}`
     )
     try {
       const settings = { ...getModelSettings(), ...(models || {}) }
-      const styleCtx = resolveStyleContext(config)
       const result = await generateWalkStrip({
         masterDataUrl,
         anchorDataUrl,
@@ -544,11 +567,11 @@ export function createCharacterRouter(): Router {
         heroAttackDirection,
         direction,
         actionType: actionType || 'walk',
-        config,
+        config: lockedConfig,
         bible,
         chromaHex,
         settings,
-        stylePack: styleCtx?.pack,
+        stylePack: ctx.stylePack,
       })
       logApiDone(
         'POST /api/generate/walk-strip',
@@ -563,7 +586,9 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/generate/walk-batch', async (req, res) => {
-    const startedAt = logApiStart('POST /api/generate/walk-batch')
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/generate/walk-batch', ctx.game.id)
     try {
       const { masterDataUrl, anchors, directions, actionType, config, bible, chromaHex, models } =
         req.body as {
@@ -577,12 +602,13 @@ export function createCharacterRouter(): Router {
           models?: Partial<ModelSettings>
         }
       const settings = { ...getModelSettings(), ...(models || {}) }
+      const lockedConfig = lockConfigToGameStyle(config, ctx)
       const result = await generateWalkBatch({
         masterDataUrl,
         anchors,
         directions,
         actionType: actionType || 'walk',
-        config,
+        config: lockedConfig,
         bible,
         chromaHex,
         settings,
@@ -669,12 +695,16 @@ export function createCharacterRouter(): Router {
     }
   })
 
-  // Local Folder-Based Character Asset Persistence (`projects/<id>/`)
-  router.get('/api/projects', (_req, res) => {
-    res.json({ projects: listProjects() })
+  // Per-Game Isolated Character Asset Persistence (`games/<gameId>/characters/<id>/`)
+  router.get('/api/projects', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    res.json({ projects: ctx.stores.characters.listProjects() })
   })
 
   router.post('/api/projects', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const body = req.body as {
         id?: string
@@ -688,8 +718,18 @@ export function createCharacterRouter(): Router {
         pinnedActions?: ActionType[]
         actionFps?: Record<ActionType, number>
       }
-      const project = createProject(body)
-      updateStudioConfig({ lastOpenedProjectId: project.id })
+      const lockedConfig = lockConfigToGameStyle(body.config, ctx)
+      const clampedProcess = clampProcessConfigToCapabilities(
+        body.processConfig,
+        ctx.capabilities,
+        ctx.stylePack.techSpecs.defaultSpriteSize
+      )
+      const project = ctx.stores.characters.createProject({
+        ...body,
+        config: lockedConfig,
+        processConfig: clampedProcess,
+      })
+      updateGameProject(ctx.game.id, { lastOpenedCharacterId: project.id })
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -697,18 +737,44 @@ export function createCharacterRouter(): Router {
   })
 
   router.get('/api/projects/:id', (req, res) => {
-    const project = loadProject(req.params.id)
-    if (!project) {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const loaded = ctx.stores.characters.loadProject(req.params.id)
+    if (!loaded) {
       res.status(404).json({ error: '角色资产不存在' })
       return
     }
-    updateStudioConfig({ lastOpenedProjectId: project.id })
-    res.json({ project })
+    // Live-align character style & clamp post-processing config to current StylePack capabilities
+    const aligned = {
+      ...loaded,
+      config: lockConfigToGameStyle(loaded.config, ctx),
+      processConfig: clampProcessConfigToCapabilities(
+        loaded.processConfig,
+        ctx.capabilities,
+        ctx.stylePack.techSpecs.defaultSpriteSize
+      ),
+    }
+    updateGameProject(ctx.game.id, { lastOpenedCharacterId: aligned.id })
+    res.json({ project: aligned })
   })
 
   router.patch('/api/projects/:id', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = updateProjectMetadata(req.params.id, req.body as ProjectMetadataPatch)
+      const rawPatch = (req.body || {}) as ProjectMetadataPatch
+      const nextPatch: ProjectMetadataPatch = { ...rawPatch }
+      if (nextPatch.config) {
+        nextPatch.config = lockConfigToGameStyle(nextPatch.config, ctx)
+      }
+      if (nextPatch.processConfig) {
+        nextPatch.processConfig = clampProcessConfigToCapabilities(
+          nextPatch.processConfig,
+          ctx.capabilities,
+          ctx.stylePack.techSpecs.defaultSpriteSize
+        )
+      }
+      const project = ctx.stores.characters.updateProjectMetadata(req.params.id, nextPatch)
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -716,9 +782,11 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/duplicate', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { name } = (req.body || {}) as { name?: string }
-      const project = duplicateProject(req.params.id, name)
+      const project = ctx.stores.characters.duplicateProject(req.params.id, name)
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -726,13 +794,20 @@ export function createCharacterRouter(): Router {
   })
 
   router.delete('/api/projects/:id', (req, res) => {
-    const ok = deleteProject(req.params.id)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const ok = ctx.stores.characters.deleteProject(req.params.id)
+    if (ok && ctx.game.lastOpenedCharacterId === req.params.id) {
+      updateGameProject(ctx.game.id, { lastOpenedCharacterId: null })
+    }
     res.json({ ok })
   })
 
   router.post('/api/projects/:id/master', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = saveProjectMaster(
+      const project = ctx.stores.characters.saveProjectMaster(
         req.params.id,
         req.body as {
           imageDataUrl: string
@@ -748,9 +823,11 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/turnaround', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { sheetDataUrl } = req.body as { sheetDataUrl: string }
-      const project = saveProjectTurnaround(req.params.id, sheetDataUrl)
+      const project = ctx.stores.characters.saveProjectTurnaround(req.params.id, sheetDataUrl)
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -758,8 +835,10 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/anchor', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = saveProjectAnchor(
+      const project = ctx.stores.characters.saveProjectAnchor(
         req.params.id,
         req.body as {
           direction: Direction8
@@ -776,8 +855,10 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/action-dir', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = saveProjectActionDir(
+      const project = ctx.stores.characters.saveProjectActionDir(
         req.params.id,
         req.body as {
           actionType: ActionType
@@ -803,8 +884,10 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/baked', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = saveBakedAsset(
+      const project = ctx.stores.characters.saveBakedAsset(
         req.params.id,
         req.body as {
           kind: 'master' | 'anchor' | 'action_dir'
@@ -825,8 +908,10 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/override', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = saveProjectOverride(
+      const project = ctx.stores.characters.saveProjectOverride(
         req.params.id,
         req.body as {
           actionType: ActionType
@@ -842,9 +927,11 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/history/snapshot', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { label } = (req.body || {}) as { label?: string }
-      const project = createManualMasterSnapshot(req.params.id, label)
+      const project = ctx.stores.characters.createManualMasterSnapshot(req.params.id, label)
       res.json({ project })
     } catch (err) {
       console.error(
@@ -856,9 +943,11 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/history/turnaround-batch', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { label } = (req.body || {}) as { label?: string }
-      const project = createTurnaroundBatchSnapshot(req.params.id, label)
+      const project = ctx.stores.characters.createTurnaroundBatchSnapshot(req.params.id, label)
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -866,6 +955,8 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/history/action-batch', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { actionType, label } = (req.body || {}) as {
         actionType: ActionType
@@ -875,7 +966,11 @@ export function createCharacterRouter(): Router {
         res.status(400).json({ error: '缺少 actionType 参数' })
         return
       }
-      const project = createActionBatchSnapshot(req.params.id, actionType, label)
+      const project = ctx.stores.characters.createActionBatchSnapshot(
+        req.params.id,
+        actionType,
+        label
+      )
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -883,9 +978,15 @@ export function createCharacterRouter(): Router {
   })
 
   router.patch('/api/projects/:id/history/:snapshotId', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { starred } = (req.body || {}) as { starred?: boolean }
-      const project = toggleHistoryStar(req.params.id, req.params.snapshotId, starred)
+      const project = ctx.stores.characters.toggleHistoryStar(
+        req.params.id,
+        req.params.snapshotId,
+        starred
+      )
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -893,17 +994,36 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/history/:snapshotId/restore', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = restoreHistorySnapshot(req.params.id, req.params.snapshotId)
-      res.json({ project })
+      const restored = ctx.stores.characters.restoreHistorySnapshot(
+        req.params.id,
+        req.params.snapshotId
+      )
+      const aligned = {
+        ...restored,
+        config: lockConfigToGameStyle(restored.config, ctx),
+        processConfig: clampProcessConfigToCapabilities(
+          restored.processConfig,
+          ctx.capabilities,
+          ctx.stylePack.techSpecs.defaultSpriteSize
+        ),
+      }
+      res.json({ project: aligned })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }
   })
 
   router.delete('/api/projects/:id/history/:snapshotId', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = deleteHistorySnapshot(req.params.id, req.params.snapshotId)
+      const project = ctx.stores.characters.deleteHistorySnapshot(
+        req.params.id,
+        req.params.snapshotId
+      )
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -912,12 +1032,14 @@ export function createCharacterRouter(): Router {
 
   // Character Portrait Variants: VN Facial Expressions (head-locked 0-drift) & Faction Palette Swaps
   router.post('/api/projects/:id/variants/generate', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const startedAt = logApiStart(
       'POST /api/projects/:id/variants/generate',
-      `id=${req.params.id}, kind=${String(req.body?.kind || 'expression')}`
+      `${ctx.game.id}/${req.params.id}, kind=${String(req.body?.kind || 'expression')}`
     )
     try {
-      const project = loadProject(req.params.id)
+      const project = ctx.stores.characters.loadProject(req.params.id)
       if (!project) {
         res.status(404).json({ error: '角色资产不存在' })
         return
@@ -944,7 +1066,7 @@ export function createCharacterRouter(): Router {
       }
       let resolvedMaster = masterDataUrl || ''
       if (!resolvedMaster) {
-        const masterFile = resolveProjectAssetFile(project.id, 'master.png')
+        const masterFile = ctx.stores.characters.resolveProjectAssetFile(project.id, 'master.png')
         if (masterFile) {
           resolvedMaster = `data:image/png;base64,${fs.readFileSync(masterFile.absPath).toString('base64')}`
         }
@@ -959,7 +1081,7 @@ export function createCharacterRouter(): Router {
       const cleanLabel =
         (label || '').trim() || (safeKind === 'palette_swap' ? '阵营换皮' : '表情差分')
       const settings = { ...getModelSettings(), ...(models || {}) }
-      const isPixelStyle = project.config?.sourceRenderMode !== 'hd_2d_art'
+      const isPixelStyle = ctx.stylePack.fusion.artRoute === 'pixel'
 
       const generated =
         safeKind === 'palette_swap'
@@ -980,7 +1102,7 @@ export function createCharacterRouter(): Router {
               headRatio,
             })
 
-      const saved = saveProjectVariant(project.id, {
+      const saved = ctx.stores.characters.saveProjectVariant(project.id, {
         kind: safeKind,
         label: cleanLabel,
         prompt: cleanPrompt,
@@ -1004,8 +1126,13 @@ export function createCharacterRouter(): Router {
   })
 
   router.delete('/api/projects/:id/variants/:variantId', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const project = deleteProjectVariant(req.params.id, req.params.variantId)
+      const project = ctx.stores.characters.deleteProjectVariant(
+        req.params.id,
+        req.params.variantId
+      )
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -1013,9 +1140,15 @@ export function createCharacterRouter(): Router {
   })
 
   router.post('/api/projects/:id/variants/:variantId/fork', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const { name } = (req.body || {}) as { name?: string }
-      const project = forkVariantToProject(req.params.id, req.params.variantId, name)
+      const project = ctx.stores.characters.forkVariantToProject(
+        req.params.id,
+        req.params.variantId,
+        name
+      )
       res.json({ project })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -1023,9 +1156,11 @@ export function createCharacterRouter(): Router {
   })
 
   router.get('/api/projects/:id/asset/{*assetPath}', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const rawParam = (req.params as Record<string, string | string[] | undefined>).assetPath
     const relPath = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '')
-    const resolved = resolveProjectAssetFile(req.params.id, relPath)
+    const resolved = ctx.stores.characters.resolveProjectAssetFile(req.params.id, relPath)
     if (!resolved) {
       res.status(404).json({ error: '资产文件不存在' })
       return

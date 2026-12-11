@@ -5,35 +5,33 @@ import {
   generatePropIconAsset,
   generatePropStateVariant,
 } from '../services/propDirector.js'
-import { loadEquipmentPart, readEquipmentPartDataUrl } from '../storage/modularStore.js'
-import { propStore, type UpdatePropAssetPatch } from '../storage/propStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
-import type {
-  GeminiImageSize,
-  ModelSettings,
-  PerspectiveMode,
-  PixelArtStyle,
-  PropIconCategory,
-  PropRarityTier,
-  SkillIconFraming,
+import type { UpdatePropAssetPatch } from '../storage/propStore.js'
+import {
+  stylePackToLegacyCharacterStyle,
+  type GeminiImageSize,
+  type ModelSettings,
+  type PropIconCategory,
+  type PropRarityTier,
+  type SkillIconFraming,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+import { logApiDone, logApiError, logApiStart, requireGameContext } from './routeUtils.js'
 
 export function createPropRouter(): Router {
   const router = Router()
 
   router.get('/api/props', (req, res) => {
-    const stylePackId =
-      typeof req.query.stylePackId === 'string' ? req.query.stylePackId : undefined
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const category = typeof req.query.category === 'string' ? req.query.category : undefined
-    let props = propStore.listProps()
-    if (stylePackId) props = props.filter((p) => p.stylePackId === stylePackId)
+    let props = ctx.stores.props.listProps()
     if (category) props = props.filter((p) => p.category === category)
     res.json({ props })
   })
 
   router.get('/api/props/:id', (req, res) => {
-    const prop = propStore.loadProp(req.params.id)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const prop = ctx.stores.props.loadProp(req.params.id)
     if (!prop) {
       res.status(404).json({ error: '道具/图标资产不存在' })
       return
@@ -42,9 +40,11 @@ export function createPropRouter(): Router {
   })
 
   router.get('/api/props/:id/asset/{*assetPath}', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const rawParam = (req.params as Record<string, string | string[]>).assetPath
     const relPath = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '')
-    const filePath = propStore.resolveAssetPath(req.params.id, relPath)
+    const filePath = ctx.stores.props.resolveAssetPath(req.params.id, relPath)
     if (!filePath) {
       res.status(404).json({ error: '道具资源文件不存在' })
       return
@@ -54,9 +54,11 @@ export function createPropRouter(): Router {
   })
 
   router.patch('/api/props/:id', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const patch = req.body as UpdatePropAssetPatch
-      const prop = propStore.updateProp(req.params.id, patch)
+      const { stylePackId: _locked, ...safePatch } = (req.body || {}) as UpdatePropAssetPatch
+      const prop = ctx.stores.props.updateProp(req.params.id, safePatch)
       res.json({ prop })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -64,8 +66,10 @@ export function createPropRouter(): Router {
   })
 
   router.delete('/api/props/:id', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      propStore.deleteProp(req.params.id)
+      ctx.stores.props.deleteProp(req.params.id)
       res.json({ ok: true })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -73,8 +77,10 @@ export function createPropRouter(): Router {
   })
 
   router.delete('/api/props/:id/variants/:variantId', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const prop = propStore.deleteVariant(req.params.id, req.params.variantId)
+      const prop = ctx.stores.props.deleteVariant(req.params.id, req.params.variantId)
       res.json({ prop })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -82,9 +88,11 @@ export function createPropRouter(): Router {
   })
 
   router.post('/api/props/generate', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const startedAt = logApiStart(
       'POST /api/props/generate',
-      String(req.body?.category || 'inventory_icon')
+      `${ctx.game.id}/${String(req.body?.category || 'inventory_icon')}`
     )
     try {
       const {
@@ -96,11 +104,8 @@ export function createPropRouter(): Router {
         frameCount,
         prompt,
         paletteNote,
-        stylePackId,
         seriesRefPropId,
         seriesRefPartId,
-        fallbackStyle,
-        fallbackPerspective,
         imageSize,
       } = req.body as {
         name?: string
@@ -111,32 +116,27 @@ export function createPropRouter(): Router {
         frameCount?: number
         prompt?: string
         paletteNote?: string
-        stylePackId?: string | null
         seriesRefPropId?: string | null
         seriesRefPartId?: string | null
-        fallbackStyle?: PixelArtStyle
-        fallbackPerspective?: PerspectiveMode
         imageSize?: GeminiImageSize
       }
       if (!prompt?.trim()) {
         res.status(400).json({ error: '请输入道具或图标的外观描述。' })
         return
       }
-      const pack = stylePackId ? loadStylePack(stylePackId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
 
       let seriesRefDataUrl: string | null = null
       let seriesRefName: string | null = null
       if (seriesRefPropId) {
-        const refProp = propStore.loadProp(seriesRefPropId)
+        const refProp = ctx.stores.props.loadProp(seriesRefPropId)
         if (refProp) {
-          seriesRefDataUrl = propStore.readBaseImageDataUrl(refProp.id)
+          seriesRefDataUrl = ctx.stores.props.readBaseImageDataUrl(refProp.id)
           seriesRefName = refProp.name
         }
       } else if (seriesRefPartId) {
-        const refPart = loadEquipmentPart(seriesRefPartId)
+        const refPart = ctx.stores.modular.loadEquipmentPart(seriesRefPartId)
         if (refPart) {
-          seriesRefDataUrl = readEquipmentPartDataUrl(refPart.id)
+          seriesRefDataUrl = ctx.stores.modular.readEquipmentPartDataUrl(refPart.id)
           seriesRefName = refPart.name
         }
       }
@@ -150,16 +150,16 @@ export function createPropRouter(): Router {
         frameCount,
         prompt: prompt.trim(),
         paletteNote,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         seriesRefDataUrl,
         seriesRefName,
-        fallbackStyle,
-        fallbackPerspective,
+        fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
+        fallbackPerspective: ctx.stylePack.techSpecs.perspective,
         imageSize: size,
       })
 
-      const saved = propStore.createProp({
+      const saved = ctx.stores.props.createProp({
         name: name?.trim() || prompt.trim().slice(0, 14),
         category,
         framing,
@@ -171,9 +171,9 @@ export function createPropRouter(): Router {
         fps: category === 'vfx_sheet' ? 10 : undefined,
         prompt: prompt.trim(),
         paletteNote,
-        stylePackId: pack ? pack.id : null,
-        perspective: pack?.techSpecs.perspective || fallbackPerspective || 'topdown_34',
-        isPixelStyle: pack ? pack.fusion.artRoute === 'pixel' : false,
+        stylePackId: ctx.stylePack.id,
+        perspective: ctx.stylePack.techSpecs.perspective,
+        isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
         imageDataUrl: result.imageDataUrl,
       })
 
@@ -190,14 +190,16 @@ export function createPropRouter(): Router {
   })
 
   router.post('/api/props/:id/variant', async (req, res) => {
-    const startedAt = logApiStart('POST /api/props/:id/variant', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/props/:id/variant', `${ctx.game.id}/${req.params.id}`)
     try {
-      const existing = propStore.loadProp(req.params.id)
+      const existing = ctx.stores.props.loadProp(req.params.id)
       if (!existing) {
         res.status(404).json({ error: '道具/图标资产不存在' })
         return
       }
-      const baseDataUrl = propStore.readBaseImageDataUrl(existing.id)
+      const baseDataUrl = ctx.stores.props.readBaseImageDataUrl(existing.id)
       if (!baseDataUrl) {
         res.status(400).json({ error: '原始道具图片丢失，无法生成变体。' })
         return
@@ -211,17 +213,16 @@ export function createPropRouter(): Router {
         res.status(400).json({ error: '请描述要切换的交互状态或高阶变体效果。' })
         return
       }
-      const pack = existing.stylePackId ? loadStylePack(existing.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
       const result = await generatePropStateVariant({
         baseImageDataUrl: baseDataUrl,
         category: existing.category,
         framing: existing.framing,
         variantPrompt: variantPrompt.trim(),
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
       })
-      const updated = propStore.addVariant(existing.id, {
+      const updated = ctx.stores.props.addVariant(existing.id, {
         label: label?.trim() || '交互状态变体',
         prompt: variantPrompt.trim(),
         imageDataUrl: result.imageDataUrl,
@@ -239,31 +240,31 @@ export function createPropRouter(): Router {
   })
 
   router.post('/api/props/:id/audit', async (req, res) => {
-    const startedAt = logApiStart('POST /api/props/:id/audit', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart('POST /api/props/:id/audit', `${ctx.game.id}/${req.params.id}`)
     try {
-      const existing = propStore.loadProp(req.params.id)
+      const existing = ctx.stores.props.loadProp(req.params.id)
       if (!existing) {
         res.status(404).json({ error: '道具/图标资产不存在' })
         return
       }
-      const baseDataUrl = propStore.readBaseImageDataUrl(existing.id)
+      const baseDataUrl = ctx.stores.props.readBaseImageDataUrl(existing.id)
       if (!baseDataUrl) {
         res.status(400).json({ error: '原始道具图片丢失，无法执行可读性体检。' })
         return
       }
       const { models } = (req.body || {}) as { models?: Partial<ModelSettings> }
-      const pack = existing.stylePackId ? loadStylePack(existing.stylePackId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
       const settings = { ...getModelSettings(), ...(models || {}) }
       const result = await auditPropIconReadability({
         imageDataUrl: baseDataUrl,
         category: existing.category,
         name: existing.name,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         settings,
       })
-      const updated = propStore.updateProp(existing.id, { lastAudit: result.audit })
+      const updated = ctx.stores.props.updateProp(existing.id, { lastAudit: result.audit })
       logApiDone(
         'POST /api/props/:id/audit',
         startedAt,

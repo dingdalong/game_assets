@@ -123,10 +123,14 @@ export interface UpdateModularCompositePatch {
   linkedProjectId?: string | null
 }
 
-export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
+export function createModularStore(
+  rootDir = DEFAULT_MODULAR_DIR,
+  options: { gameId?: string } = {}
+) {
   const bodiesRoot = path.join(rootDir, 'bodies')
   const partsRoot = path.join(rootDir, 'parts')
   const compositesRoot = path.join(rootDir, 'composites')
+  const gameQueryPrefix = options.gameId ? `gameId=${encodeURIComponent(options.gameId)}&` : ''
 
   const ensureRoots = () => {
     fs.mkdirSync(bodiesRoot, { recursive: true })
@@ -150,17 +154,17 @@ export function createModularStore(rootDir = DEFAULT_MODULAR_DIR) {
 
   const hydrateBodyUrl = (body: ModularBaseBody): ModularBaseBody => ({
     ...body,
-    imageUrl: `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}?v=${encodeURIComponent(body.updatedAt)}`,
+    imageUrl: `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}?${gameQueryPrefix}v=${encodeURIComponent(body.updatedAt)}`,
   })
 
   const hydratePartUrl = (part: ModularEquipmentPart): ModularEquipmentPart => ({
     ...part,
-    imageUrl: `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}?v=${encodeURIComponent(part.updatedAt)}`,
+    imageUrl: `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}?${gameQueryPrefix}v=${encodeURIComponent(part.updatedAt)}`,
   })
 
   const hydrateCompositeUrl = (comp: ModularCompositeRecord): ModularCompositeRecord => ({
     ...comp,
-    imageUrl: `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}?v=${encodeURIComponent(comp.updatedAt)}`,
+    imageUrl: `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}?${gameQueryPrefix}v=${encodeURIComponent(comp.updatedAt)}`,
   })
 
   const readCompositeFromDir = (dir: string): ModularCompositeRecord | null => {

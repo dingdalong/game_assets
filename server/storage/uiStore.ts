@@ -88,7 +88,11 @@ export interface UpdateUiAssetPatch {
   lastAudit?: UiAssetReadabilityAudit | null
 }
 
-export function createUiStore(rootDir = DEFAULT_UI_DIR) {
+export function createUiStore(
+  rootDir = DEFAULT_UI_DIR,
+  options: { gameId?: string } = {}
+) {
+  const gameQueryPrefix = options.gameId ? `gameId=${encodeURIComponent(options.gameId)}&` : ''
   const ensureRoot = () => {
     fs.mkdirSync(rootDir, { recursive: true })
   }
@@ -108,10 +112,11 @@ export function createUiStore(rootDir = DEFAULT_UI_DIR) {
   const hydrateUrls = (asset: UiAsset): UiAsset => {
     const ver = encodeURIComponent(asset.updatedAt)
     const base = `/api/ui-assets/${encodeURIComponent(asset.id)}/asset`
+    const qs = `?${gameQueryPrefix}v=${ver}`
     return {
       ...asset,
-      imageUrl: asset.file ? `${base}/${asset.file}?v=${ver}` : undefined,
-      svgUrl: asset.svgFile ? `${base}/${asset.svgFile}?v=${ver}` : undefined,
+      imageUrl: asset.file ? `${base}/${asset.file}${qs}` : undefined,
+      svgUrl: asset.svgFile ? `${base}/${asset.svgFile}${qs}` : undefined,
     }
   }
 

@@ -841,6 +841,7 @@ export interface StylePackWorkspaceProfile {
 
 export interface StudioWorkspaceConfig {
   defaultSyncExport: SyncExportConfig
+  lastOpenedGameId?: string | null
   lastOpenedProjectId?: string | null
   lastOpenedStylePackId?: string | null
   lastOpenedSceneId?: string | null
@@ -1635,6 +1636,187 @@ export interface StyleBenchmarkQA {
   suggestions: string[]
 }
 
+export type StyleUpscaleMode = 'ai_hd' | 'pixel_nearest'
+
+/**
+ * Post-processing & output capability matrix owned by a StylePack.
+ * Strictly constrains every downstream workshop inside bound Game Projects so
+ * projects never need risky live cross-route switching (`pixel` <-> `hd_smooth`).
+ */
+export interface StyleCapabilities {
+  /** Fixed output render pipeline derived strictly from artRoute */
+  outputMode: OutputRenderMode
+  /** Allowed character/sprite logical output sizes (non-empty sorted subset legal for artRoute) */
+  allowedSpriteSizes: SpriteSize[]
+  /** Allow chroma-key floodfill background removal & despill controls */
+  allowChromaKey: boolean
+  /** Allow per-direction hue-locked luminance calibration against 8-dir anchors */
+  allowAnchorLuminanceMatch: boolean
+  /** Allow core height & foot-baseline alignment controls */
+  allowFeetAlign: boolean
+  /** Pixel-only: allow choosing pixel resampling method (majority/median/center) */
+  allowPixelSampleMethod: boolean
+  /** Pixel-only: allow locking 8 directions to a shared unified color palette */
+  allowGlobalPaletteLock: boolean
+  /** Pixel-only: max selectable colors cap when palette lock is enabled (8..64) */
+  maxPaletteColorsCap: number
+  /** Pixel-only: allow adding automatic 1px crisp dark pixel outline */
+  allowAutoOutline: boolean
+  /** Upscale route in Bundle Hub ('ai_hd' for hd_2d, 'pixel_nearest' for pixel) */
+  upscaleMode: StyleUpscaleMode
+  /** HD-2D-only: allow generating layered editable SVG in UI Workshop */
+  allowUiSvgLayering: boolean
+  /** Allow generating 2.5D PBR normal/depth relighting maps in Scene Workshop */
+  allowSceneRelight: boolean
+  /** Allow global LUT color grading in Bundle Hub */
+  allowGlobalLut: boolean
+}
+
+export const HD_ALLOWED_SPRITE_SIZES: readonly SpriteSize[] = [128, 256, 512] as const
+export const PIXEL_ALLOWED_SPRITE_SIZES: readonly SpriteSize[] = [32, 48, 64, 96, 128] as const
+
+export const DEFAULT_HD_STYLE_CAPABILITIES: StyleCapabilities = {
+  outputMode: 'hd_smooth',
+  allowedSpriteSizes: [128, 256, 512],
+  allowChromaKey: true,
+  allowAnchorLuminanceMatch: true,
+  allowFeetAlign: true,
+  allowPixelSampleMethod: false,
+  allowGlobalPaletteLock: false,
+  maxPaletteColorsCap: 64,
+  allowAutoOutline: false,
+  upscaleMode: 'ai_hd',
+  allowUiSvgLayering: true,
+  allowSceneRelight: true,
+  allowGlobalLut: true,
+}
+
+export const DEFAULT_PIXEL_STYLE_CAPABILITIES: StyleCapabilities = {
+  outputMode: 'pixel',
+  allowedSpriteSizes: [32, 48, 64, 96, 128],
+  allowChromaKey: true,
+  allowAnchorLuminanceMatch: true,
+  allowFeetAlign: true,
+  allowPixelSampleMethod: true,
+  allowGlobalPaletteLock: true,
+  maxPaletteColorsCap: 48,
+  allowAutoOutline: true,
+  upscaleMode: 'pixel_nearest',
+  allowUiSvgLayering: false,
+  allowSceneRelight: false,
+  allowGlobalLut: true,
+}
+
+export function normalizeStyleCapabilities(
+  artRoute: StyleArtRoute,
+  input?: Partial<StyleCapabilities> | null,
+  defaultSpriteSize?: SpriteSize
+): StyleCapabilities {
+  const isPixel = artRoute === 'pixel'
+  const defaults = isPixel ? DEFAULT_PIXEL_STYLE_CAPABILITIES : DEFAULT_HD_STYLE_CAPABILITIES
+  const legalSizes = isPixel ? PIXEL_ALLOWED_SPRITE_SIZES : HD_ALLOWED_SPRITE_SIZES
+  const legalSet = new Set<number>(legalSizes)
+
+  const rawSizes = Array.isArray(input?.allowedSpriteSizes)
+    ? input!.allowedSpriteSizes.filter((s): s is SpriteSize => legalSet.has(s))
+    : defaults.allowedSpriteSizes
+  const deduped = Array.from(new Set<SpriteSize>(rawSizes)).sort((a, b) => a - b)
+  if (deduped.length === 0) {
+    const fallbackSize: SpriteSize =
+      defaultSpriteSize && legalSet.has(defaultSpriteSize)
+        ? defaultSpriteSize
+        : isPixel
+          ? 96
+          : 256
+    deduped.push(fallbackSize)
+  }
+
+  const maxCapRaw = Number(input?.maxPaletteColorsCap ?? defaults.maxPaletteColorsCap)
+  const maxPaletteColorsCap = Math.max(8, Math.min(64, Math.round(Number.isFinite(maxCapRaw) ? maxCapRaw : defaults.maxPaletteColorsCap)))
+
+  return {
+    outputMode: isPixel ? 'pixel' : 'hd_smooth',
+    allowedSpriteSizes: deduped,
+    allowChromaKey: input?.allowChromaKey ?? defaults.allowChromaKey,
+    allowAnchorLuminanceMatch: input?.allowAnchorLuminanceMatch ?? defaults.allowAnchorLuminanceMatch,
+    allowFeetAlign: input?.allowFeetAlign ?? defaults.allowFeetAlign,
+    allowPixelSampleMethod: isPixel ? (input?.allowPixelSampleMethod ?? defaults.allowPixelSampleMethod) : false,
+    allowGlobalPaletteLock: isPixel ? (input?.allowGlobalPaletteLock ?? defaults.allowGlobalPaletteLock) : false,
+    maxPaletteColorsCap: isPixel ? maxPaletteColorsCap : 64,
+    allowAutoOutline: isPixel ? (input?.allowAutoOutline ?? defaults.allowAutoOutline) : false,
+    upscaleMode: isPixel ? 'pixel_nearest' : 'ai_hd',
+    allowUiSvgLayering: isPixel ? false : (input?.allowUiSvgLayering ?? defaults.allowUiSvgLayering),
+    allowSceneRelight: input?.allowSceneRelight ?? defaults.allowSceneRelight,
+    allowGlobalLut: input?.allowGlobalLut ?? defaults.allowGlobalLut,
+  }
+}
+
+/**
+ * Clamp any Character `PixelProcessConfig` safely into the active StylePack's `StyleCapabilities`.
+ * When a user disables a capability or narrows `allowedSpriteSizes` in Style Lab, downstream
+ * projects gracefully converge on read/render without losing any raw AI assets.
+ */
+export function clampProcessConfigToCapabilities(
+  cfg: PixelProcessConfig,
+  caps: StyleCapabilities,
+  defaultSpriteSize?: SpriteSize
+): PixelProcessConfig {
+  const isPixel = caps.outputMode === 'pixel'
+  const allowed = caps.allowedSpriteSizes.length > 0
+    ? caps.allowedSpriteSizes
+    : isPixel
+      ? ([96] as SpriteSize[])
+      : ([256] as SpriteSize[])
+
+  let targetSize = cfg.targetSize
+  if (!allowed.includes(targetSize as SpriteSize)) {
+    if (defaultSpriteSize && allowed.includes(defaultSpriteSize)) {
+      targetSize = defaultSpriteSize
+    } else {
+      targetSize = allowed.reduce((best, cur) =>
+        Math.abs(cur - cfg.targetSize) < Math.abs(best - cfg.targetSize) ? cur : best
+      )
+    }
+  }
+
+  const next: PixelProcessConfig = {
+    ...cfg,
+    outputMode: caps.outputMode,
+    targetSize,
+    removeBackground: caps.allowChromaKey ? cfg.removeBackground : true,
+    matchAnchorColor: caps.allowAnchorLuminanceMatch ? cfg.matchAnchorColor : false,
+    matchAnchorColorDirs: caps.allowAnchorLuminanceMatch ? (cfg.matchAnchorColorDirs || {}) : {},
+    alignFeetBaseline: caps.allowFeetAlign ? cfg.alignFeetBaseline : true,
+    quantizeToGrid: isPixel,
+    sampleMethod: isPixel && caps.allowPixelSampleMethod ? cfg.sampleMethod : 'majority',
+    lockGlobalPalette: isPixel && caps.allowGlobalPaletteLock ? cfg.lockGlobalPalette : false,
+    maxColors: isPixel
+      ? Math.max(8, Math.min(caps.maxPaletteColorsCap, cfg.maxColors || caps.maxPaletteColorsCap))
+      : cfg.maxColors,
+    addOutline: isPixel && caps.allowAutoOutline ? cfg.addOutline : false,
+  }
+  return next
+}
+
+/**
+ * Sparse field-level overrides persisted on a derived child StylePack (`parentStylePackId != null`).
+ * Any omitted/undefined key automatically inherits live from the parent StylePack chain.
+ * Structural chassis (`artRoute`, `perspective`, `sourceRenderMode`) is always inherited from root parent.
+ */
+export interface StylePackOverrides {
+  fusion?: Partial<Omit<StyleFusionSpec, 'artRoute'>>
+  techSpecs?: Partial<Omit<StyleTechSpecs, 'perspective' | 'sourceRenderMode' | 'worldMetrics'>> & {
+    worldMetrics?: Partial<WorldMetricsSpec>
+  }
+  bible?: Partial<StyleBible>
+  capabilities?: Partial<Omit<StyleCapabilities, 'outputMode' | 'upscaleMode'>>
+}
+
+export interface StylePackRefInfo {
+  id: string
+  name: string
+}
+
 export interface StylePack {
   version: 1
   id: string
@@ -1642,27 +1824,216 @@ export interface StylePack {
   status: StylePackStatus
   createdAt: string
   updatedAt: string
+  /** Optional parent StylePack ID for derived child styles (same chassis, diff overrides) */
+  parentStylePackId?: string | null
+  /** Sparse diff overrides stored on derived child styles */
+  overrides?: StylePackOverrides
   fusion: StyleFusionSpec
   techSpecs: StyleTechSpecs
   bible: StyleBible
+  /** Post-processing & output capabilities controlled by this style */
+  capabilities?: StyleCapabilities
   benchmarks: Partial<Record<StyleBenchmarkSlot, StyleBenchmarkSample>>
   lastAudit?: StyleBenchmarkQA | null
   sourceSummary?: string
+  /** Transient resolved metadata (computed by store/resolver, never required on disk) */
+  parentStylePackName?: string | null
+  ancestorChain?: StylePackRefInfo[]
+  inheritedBenchmarkSlots?: StyleBenchmarkSlot[]
+  referencedGames?: StylePackRefInfo[]
+  childStylePacks?: StylePackRefInfo[]
 }
 
 export interface StylePackSummary {
   id: string
   name: string
   status: StylePackStatus
+  parentStylePackId?: string | null
+  parentStylePackName?: string | null
   artRoute: StyleArtRoute
   primaryMedium: StyleMediumId
   primaryGenre: StyleGenreId
   perspective: PerspectiveMode
   defaultSpriteSize: SpriteSize
+  capabilities?: StyleCapabilities
+  referencedGameCount?: number
+  childStyleCount?: number
   updatedAt: string
   hasNeutralAnchor: boolean
   benchmarkCount: number
   previewUrl?: string
+}
+
+/**
+ * Pure deterministic inheritance resolver merging an ancestor StylePack chain with sparse child overrides.
+ * Works identically on backend & frontend; prevents cycles automatically.
+ */
+export function resolveEffectiveStylePack(
+  target: StylePack,
+  allById: ReadonlyMap<string, StylePack>,
+  maxDepth = 8
+): StylePack {
+  const chain: StylePack[] = [target]
+  const visited = new Set<string>([target.id])
+  let cursor = target
+  while (cursor.parentStylePackId && chain.length <= maxDepth) {
+    const pid = cursor.parentStylePackId
+    if (visited.has(pid)) break
+    const parent = allById.get(pid)
+    if (!parent) break
+    visited.add(pid)
+    chain.push(parent)
+    cursor = parent
+  }
+
+  // Merge top-down from root ancestor -> ... -> target
+  const root = chain[chain.length - 1]
+  const artRoute = root.fusion.artRoute
+  let effFusion: StyleFusionSpec = { ...root.fusion }
+  let effTech: StyleTechSpecs = {
+    ...root.techSpecs,
+    worldMetrics: resolveWorldMetrics(root, artRoute === 'pixel'),
+  }
+  let effBible: StyleBible = {
+    ...root.bible,
+    excludedContentTags: [...(root.bible.excludedContentTags || [])],
+  }
+  let effCaps: StyleCapabilities = normalizeStyleCapabilities(
+    artRoute,
+    root.capabilities,
+    effTech.defaultSpriteSize
+  )
+  const effBenchmarks: Partial<Record<StyleBenchmarkSlot, StyleBenchmarkSample>> = {
+    ...(root.benchmarks || {}),
+  }
+  const ownBenchmarks = new Set<StyleBenchmarkSlot>(
+    Object.keys(target.benchmarks || {}) as StyleBenchmarkSlot[]
+  )
+
+  for (let i = chain.length - 2; i >= 0; i--) {
+    const child = chain[i]
+    const ov = child.overrides || {}
+
+    if (ov.fusion) {
+      effFusion = {
+        ...effFusion,
+        ...ov.fusion,
+        artRoute, // Chassis artRoute always stays locked to root ancestor
+      }
+    }
+    if (ov.techSpecs) {
+      const { worldMetrics: wmOv, ...restTech } = ov.techSpecs
+      const mergedWm: WorldMetricsSpec = {
+        ...resolveWorldMetrics({ fusion: effFusion, techSpecs: effTech }, artRoute === 'pixel'),
+        ...(wmOv || {}),
+      }
+      if (typeof restTech.tileUnitPx === 'number') {
+        mergedWm.tileUnitPx = restTech.tileUnitPx
+      }
+      effTech = {
+        ...effTech,
+        ...restTech,
+        perspective: root.techSpecs.perspective, // Chassis perspective stays locked to root ancestor
+        sourceRenderMode: root.techSpecs.sourceRenderMode,
+        tileUnitPx: mergedWm.tileUnitPx,
+        worldMetrics: mergedWm,
+      }
+    }
+    if (ov.bible) {
+      effBible = {
+        ...effBible,
+        ...ov.bible,
+        excludedContentTags: ov.bible.excludedContentTags
+          ? [...ov.bible.excludedContentTags]
+          : [...effBible.excludedContentTags],
+      }
+    }
+    if (ov.capabilities) {
+      effCaps = normalizeStyleCapabilities(
+        artRoute,
+        { ...effCaps, ...ov.capabilities },
+        effTech.defaultSpriteSize
+      )
+    } else {
+      effCaps = normalizeStyleCapabilities(artRoute, effCaps, effTech.defaultSpriteSize)
+    }
+
+    for (const [slot, sample] of Object.entries(child.benchmarks || {}) as [
+      StyleBenchmarkSlot,
+      StyleBenchmarkSample | undefined,
+    ][]) {
+      if (sample) effBenchmarks[slot] = sample
+    }
+  }
+
+  // Ensure defaultSpriteSize stays inside allowedSpriteSizes
+  if (!effCaps.allowedSpriteSizes.includes(effTech.defaultSpriteSize)) {
+    effTech = { ...effTech, defaultSpriteSize: effCaps.allowedSpriteSizes[0] }
+  }
+
+  const inheritedBenchmarkSlots = (
+    Object.keys(effBenchmarks) as StyleBenchmarkSlot[]
+  ).filter((slot) => !ownBenchmarks.has(slot))
+
+  const ancestorChain: StylePackRefInfo[] = chain
+    .slice(1)
+    .reverse()
+    .map((p) => ({ id: p.id, name: p.name }))
+
+  const directParent = chain.length > 1 ? chain[1] : null
+
+  return {
+    ...target,
+    fusion: effFusion,
+    techSpecs: effTech,
+    bible: effBible,
+    capabilities: effCaps,
+    benchmarks: effBenchmarks,
+    parentStylePackName: directParent ? directParent.name : null,
+    ancestorChain,
+    inheritedBenchmarkSlots,
+  }
+}
+
+/** Top-level Game Project container (`games/<id>/game.json`) binding an immutable StylePack ID */
+export interface GameProject {
+  version: 1
+  id: string
+  name: string
+  description?: string
+  /** Immutable after creation: points to a StylePack in `styles/` (live-resolved via inheritance!) */
+  stylePackId: string
+  colorGrade?: ColorGradeConfig
+  paperDollRig?: PaperDollRigConfig
+  uiHudBinding?: UiHudThemeBinding
+  lastBundleAudit?: CrossAssetStyleAudit | null
+  lastOpenedCharacterId?: string | null
+  lastOpenedSceneId?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface GameProjectSummary {
+  id: string
+  name: string
+  description?: string
+  stylePackId: string
+  stylePackName: string
+  styleArtRoute: StyleArtRoute
+  stylePerspective: PerspectiveMode
+  styleParentName?: string | null
+  counts: {
+    characters: number
+    modularBodies: number
+    modularParts: number
+    scenes: number
+    props: number
+    uiAssets: number
+    total: number
+  }
+  previewUrl?: string
+  createdAt: string
+  updatedAt: string
 }
 
 export const DEFAULT_STYLE_FUSION: StyleFusionSpec = {

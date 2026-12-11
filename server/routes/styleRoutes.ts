@@ -7,13 +7,18 @@ import {
   refineStyleBibleWithInstruction,
 } from '../services/styleDirector.js'
 import {
+  findGamesReferencingStylePack,
+  getGameScopedStores,
   getStudioConfig,
-  resolveProjectAssetFile,
+  loadGameProject,
   updateStudioConfig,
-} from '../storage/projectStore.js'
+} from '../storage/gameProjectStore.js'
 import {
+  cloneStylePack,
   createStylePack,
   deleteStylePack,
+  deriveStylePack,
+  detachStylePack,
   listStylePacks,
   loadStylePack,
   readStyleAnchorDataUrl,
@@ -28,17 +33,24 @@ import type {
   StyleBenchmarkMode,
   StyleBenchmarkSlot,
   StyleBible,
+  StyleCapabilities,
   StyleFusionSpec,
+  StylePackOverrides,
   StylePackStatus,
   StyleTechSpecs,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+import {
+  extractGameIdFromRequest,
+  logApiDone,
+  logApiError,
+  logApiStart,
+} from './routeUtils.js'
 
 export function createStyleRouter(): Router {
   const router = Router()
 
   router.get('/api/style-packs', (_req, res) => {
-    res.json({ stylePacks: listStylePacks() })
+    res.json({ stylePacks: listStylePacks(findGamesReferencingStylePack) })
   })
 
   router.post('/api/style-packs', (req, res) => {
@@ -50,18 +62,19 @@ export function createStyleRouter(): Router {
         fusion?: StyleFusionSpec
         techSpecs?: StyleTechSpecs
         bible?: StyleBible
+        capabilities?: Partial<StyleCapabilities>
         sourceSummary?: string
       }
       const pack = createStylePack(body)
       updateStudioConfig({ lastOpenedStylePackId: pack.id })
-      res.json({ pack })
+      res.json({ pack: loadStylePack(pack.id, findGamesReferencingStylePack) || pack })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }
   })
 
   router.get('/api/style-packs/:id', (req, res) => {
-    const pack = loadStylePack(req.params.id)
+    const pack = loadStylePack(req.params.id, findGamesReferencingStylePack)
     if (!pack) {
       res.status(404).json({ error: '风格包不存在' })
       return
@@ -72,24 +85,66 @@ export function createStyleRouter(): Router {
 
   router.patch('/api/style-packs/:id', (req, res) => {
     try {
-      const pack = updateStylePack(req.params.id, req.body as StylePackPatch)
+      const referencedGames = findGamesReferencingStylePack(req.params.id)
+      const pack = updateStylePack(
+        req.params.id,
+        req.body as StylePackPatch,
+        { referencedGames },
+        findGamesReferencingStylePack
+      )
       res.json({ pack })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }
   })
 
+  router.post('/api/style-packs/:id/derive', (req, res) => {
+    try {
+      const body = (req.body || {}) as { name?: string; overrides?: StylePackOverrides }
+      const derived = deriveStylePack(req.params.id, body)
+      updateStudioConfig({ lastOpenedStylePackId: derived.id })
+      res.json({ pack: loadStylePack(derived.id, findGamesReferencingStylePack) || derived })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/style-packs/:id/clone', (req, res) => {
+    try {
+      const body = (req.body || {}) as { name?: string }
+      const cloned = cloneStylePack(req.params.id, body)
+      updateStudioConfig({ lastOpenedStylePackId: cloned.id })
+      res.json({ pack: loadStylePack(cloned.id, findGamesReferencingStylePack) || cloned })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  router.post('/api/style-packs/:id/detach', (req, res) => {
+    try {
+      const detached = detachStylePack(req.params.id, findGamesReferencingStylePack)
+      res.json({ pack: detached })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
   router.delete('/api/style-packs/:id', (req, res) => {
-    const ok = deleteStylePack(req.params.id)
-    if (!ok) {
-      res.status(404).json({ error: '风格包不存在' })
-      return
+    try {
+      const referencedGames = findGamesReferencingStylePack(req.params.id)
+      const ok = deleteStylePack(req.params.id, { referencedGames })
+      if (!ok) {
+        res.status(404).json({ error: '风格包不存在' })
+        return
+      }
+      const ws = getStudioConfig()
+      if (ws.lastOpenedStylePackId === req.params.id) {
+        updateStudioConfig({ lastOpenedStylePackId: null })
+      }
+      res.json({ ok: true })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
     }
-    const ws = getStudioConfig()
-    if (ws.lastOpenedStylePackId === req.params.id) {
-      updateStudioConfig({ lastOpenedStylePackId: null })
-    }
-    res.json({ ok: true })
   })
 
   router.get('/api/style-packs/:id/asset/{*relPath}', (req, res) => {
@@ -110,16 +165,22 @@ export function createStyleRouter(): Router {
   router.post('/api/style/extract', async (req, res) => {
     const startedAt = logApiStart('POST /api/style/extract')
     try {
-      const { referenceImages, projectId, fusionNote, preferredArtRoute, models } = req.body as {
-        referenceImages?: string[]
-        projectId?: string
-        fusionNote?: string
-        preferredArtRoute?: StyleArtRoute
-        models?: Partial<ModelSettings>
-      }
+      const { referenceImages, projectId, gameId: bodyGameId, fusionNote, preferredArtRoute, models } =
+        req.body as {
+          referenceImages?: string[]
+          projectId?: string
+          gameId?: string
+          fusionNote?: string
+          preferredArtRoute?: StyleArtRoute
+          models?: Partial<ModelSettings>
+        }
       const imgs: string[] = Array.isArray(referenceImages) ? [...referenceImages] : []
-      if (projectId && imgs.length === 0) {
-        const masterFile = resolveProjectAssetFile(projectId, 'master.png')
+      const resolvedGameId = bodyGameId || extractGameIdFromRequest(req)
+      if (projectId && resolvedGameId && imgs.length === 0 && loadGameProject(resolvedGameId)) {
+        const masterFile = getGameScopedStores(resolvedGameId).characters.resolveProjectAssetFile(
+          projectId,
+          'master.png'
+        )
         if (masterFile && fs.existsSync(masterFile.absPath)) {
           const buf = fs.readFileSync(masterFile.absPath)
           imgs.push(`data:image/png;base64,${buf.toString('base64')}`)
@@ -151,7 +212,7 @@ export function createStyleRouter(): Router {
   router.post('/api/style-packs/:id/refine', async (req, res) => {
     const startedAt = logApiStart('POST /api/style-packs/:id/refine', `id=${req.params.id}`)
     try {
-      const pack = loadStylePack(req.params.id)
+      const pack = loadStylePack(req.params.id, findGamesReferencingStylePack)
       if (!pack) {
         res.status(404).json({ error: '风格包不存在' })
         return
@@ -166,7 +227,12 @@ export function createStyleRouter(): Router {
       }
       const settings = { ...getModelSettings(), ...(models || {}) }
       const refined = await refineStyleBibleWithInstruction({ pack, instruction, settings })
-      const updated = updateStylePack(pack.id, { bible: refined.bible, lastAudit: null })
+      const updated = updateStylePack(
+        pack.id,
+        { bible: refined.bible, lastAudit: null },
+        { referencedGames: findGamesReferencingStylePack(pack.id) },
+        findGamesReferencingStylePack
+      )
       logApiDone('POST /api/style-packs/:id/refine', startedAt, `id=${pack.id}`)
       res.json({ pack: updated, estimatedCostUsd: refined.estimatedCostUsd })
     } catch (err) {
@@ -189,7 +255,7 @@ export function createStyleRouter(): Router {
       `id=${req.params.id}, mode=${mode}`
     )
     try {
-      const pack = loadStylePack(req.params.id)
+      const pack = loadStylePack(req.params.id, findGamesReferencingStylePack)
       if (!pack) {
         res.status(404).json({ error: '风格包不存在' })
         return
@@ -210,13 +276,21 @@ export function createStyleRouter(): Router {
 
       let latest = pack
       for (const item of board.images) {
-        latest = saveStyleBenchmarkImage(pack.id, item.slot, item.imageDataUrl, {
-          labelZh: item.labelZh,
-          prompt: item.prompt,
-        })
+        latest = saveStyleBenchmarkImage(
+          pack.id,
+          item.slot,
+          item.imageDataUrl,
+          { labelZh: item.labelZh, prompt: item.prompt },
+          findGamesReferencingStylePack
+        )
       }
       if (board.audit !== null) {
-        latest = updateStylePack(pack.id, { lastAudit: board.audit })
+        latest = updateStylePack(
+          pack.id,
+          { lastAudit: board.audit },
+          { referencedGames: findGamesReferencingStylePack(pack.id) },
+          findGamesReferencingStylePack
+        )
       }
 
       logApiDone(

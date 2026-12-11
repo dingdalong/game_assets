@@ -19,60 +19,55 @@ import {
 } from '../services/sceneLayerMetrics.js'
 import { generateRelightMaps } from '../services/relightDirector.js'
 import { parseDataUrl, toDataUrl } from '../services/geminiClient.js'
-import { getStudioConfig, updateStudioConfig } from '../storage/projectStore.js'
-import { propStore } from '../storage/propStore.js'
+import { updateGameProject } from '../storage/gameProjectStore.js'
+import type { UpdateScenePatch } from '../storage/sceneStore.js'
 import {
-  createScene,
-  deleteScene,
-  deleteSceneProp,
-  listScenes,
-  loadScene,
-  readSceneAssetDataUrl,
-  resolveSceneAssetPath,
-  saveSceneLayers,
-  saveSceneMaster,
-  saveSceneProp,
-  saveSceneRecomposited,
-  saveSceneRelightMaps,
-  saveSceneTile,
-  saveSceneAutoTile,
-  saveSingleSceneLayer,
-  updateScene,
-  type UpdateScenePatch,
-} from '../storage/sceneStore.js'
-import { loadStylePack, readStyleAnchorDataUrl } from '../storage/stylePackStore.js'
-import type {
-  GeminiImageSize,
-  ModelSettings,
-  PerspectiveMode,
-  PixelArtStyle,
-  SceneAspectRatio,
-  SceneAutoTileMode,
-  SceneLayerPlanItem,
-  SceneProject,
+  stylePackToLegacyCharacterStyle,
+  type GeminiImageSize,
+  type ModelSettings,
+  type SceneAspectRatio,
+  type SceneAutoTileMode,
+  type SceneLayerPlanItem,
+  type SceneProject,
 } from '../../shared/types.js'
-import { logApiDone, logApiError, logApiStart } from './routeUtils.js'
+import {
+  logApiDone,
+  logApiError,
+  logApiStart,
+  requireGameContext,
+  type ResolvedGameContext,
+} from './routeUtils.js'
 
 export function createSceneRouter(): Router {
   const router = Router()
 
-  router.get('/api/scenes', (_req, res) => {
-    res.json({ scenes: listScenes() })
+  router.get('/api/scenes', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    res.json({ scenes: ctx.stores.scenes.listScenes() })
   })
 
   router.post('/api/scenes', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
       const body = req.body as {
         id?: string
         name: string
-        stylePackId?: string | null
-        perspective?: PerspectiveMode
         aspectRatio?: SceneAspectRatio
         masterPrompt?: string
         tilePrompt?: string
       }
-      const scene = createScene(body)
-      updateStudioConfig({ lastOpenedSceneId: scene.id })
+      const scene = ctx.stores.scenes.createScene({
+        id: body.id,
+        name: body.name,
+        stylePackId: ctx.stylePack.id,
+        perspective: ctx.stylePack.techSpecs.perspective,
+        aspectRatio: body.aspectRatio,
+        masterPrompt: body.masterPrompt,
+        tilePrompt: body.tilePrompt,
+      })
+      updateGameProject(ctx.game.id, { lastOpenedSceneId: scene.id })
       res.json({ scene })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -80,32 +75,35 @@ export function createSceneRouter(): Router {
   })
 
   router.get('/api/scenes/:id', (req, res) => {
-    let scene = loadScene(req.params.id)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    let scene = ctx.stores.scenes.loadScene(req.params.id)
     if (!scene) {
       res.status(404).json({ error: '场景不存在' })
       return
     }
     if (scene.tileFile && !scene.tileSeamMetrics) {
-      const tileAbs = resolveSceneAssetPath(scene.id, scene.tileFile)
+      const tileAbs = ctx.stores.scenes.resolveSceneAssetPath(scene.id, scene.tileFile)
       if (tileAbs && fs.existsSync(tileAbs)) {
         try {
           const metrics = measureSeamlessTileScore(fs.readFileSync(tileAbs))
-          scene = updateScene(scene.id, { tileSeamMetrics: metrics })
+          scene = ctx.stores.scenes.updateScene(scene.id, { tileSeamMetrics: metrics })
         } catch {
           // Non-fatal metric compute skip
         }
       }
     }
-    updateStudioConfig({ lastOpenedSceneId: scene.id })
+    updateGameProject(ctx.game.id, { lastOpenedSceneId: scene.id })
     res.json({ scene })
   })
 
   async function recomputeLocalRecompositeAndAudit(
+    ctx: ResolvedGameContext,
     scene: SceneProject,
     options?: { applyOpticalAnchoring?: boolean; runVisionAudit?: boolean }
   ): Promise<SceneProject> {
     if (!scene.masterFile || scene.layers.length === 0) return scene
-    const masterDataUrl = readSceneAssetDataUrl(scene.id, scene.masterFile)
+    const masterDataUrl = ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
     if (!masterDataUrl) return scene
     const loadedLayers: Array<{
       id: string
@@ -122,7 +120,7 @@ export function createSceneRouter(): Router {
       imageDataUrl: string
     }> = []
     for (const l of scene.layers) {
-      const dataUrl = readSceneAssetDataUrl(scene.id, l.file)
+      const dataUrl = ctx.stores.scenes.readSceneAssetDataUrl(scene.id, l.file)
       if (!dataUrl) continue
       loadedLayers.push({
         id: l.id,
@@ -159,7 +157,7 @@ export function createSceneRouter(): Router {
         const buf = anchored.anchoredBuffers.get(l.id)
         if (buf) {
           l.imageDataUrl = toDataUrl(buf.toString('base64'), 'image/png')
-          saveSingleSceneLayer(scene.id, l)
+          ctx.stores.scenes.saveSingleSceneLayer(scene.id, l)
         }
       }
     }
@@ -173,26 +171,29 @@ export function createSceneRouter(): Router {
       opticalAnchoringApplied: opticalAnchoringApplied || undefined,
     })
     if (qa.recompositedPngBuffer) {
-      return saveSceneRecomposited(
+      return ctx.stores.scenes.saveSceneRecomposited(
         scene.id,
         qa.recompositedPngBuffer,
         qa.audit,
         qa.diffHeatmapPngBuffer
       )
     }
-    return updateScene(scene.id, { lastAudit: qa.audit })
+    return ctx.stores.scenes.updateScene(scene.id, { lastAudit: qa.audit })
   }
 
   router.patch('/api/scenes/:id', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const prev = loadScene(req.params.id)
-      const patch = req.body as UpdateScenePatch
-      let scene = updateScene(req.params.id, patch)
-      if (prev && Array.isArray(patch.layers)) {
+      const prev = ctx.stores.scenes.loadScene(req.params.id)
+      const { stylePackId: _lockedStyle, perspective: _lockedPersp, ...safePatch } =
+        (req.body || {}) as UpdateScenePatch
+      let scene = ctx.stores.scenes.updateScene(req.params.id, safePatch)
+      if (prev && Array.isArray(safePatch.layers)) {
         const prevOrder = prev.layers.map((l) => l.id).join(',')
         const nextOrder = scene.layers.map((l) => l.id).join(',')
         if (prevOrder !== nextOrder) {
-          scene = await recomputeLocalRecompositeAndAudit(scene)
+          scene = await recomputeLocalRecompositeAndAudit(ctx, scene)
         }
       }
       res.json({ scene })
@@ -202,22 +203,25 @@ export function createSceneRouter(): Router {
   })
 
   router.delete('/api/scenes/:id', (req, res) => {
-    const ok = deleteScene(req.params.id)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const ok = ctx.stores.scenes.deleteScene(req.params.id)
     if (!ok) {
       res.status(404).json({ error: '场景不存在' })
       return
     }
-    const ws = getStudioConfig()
-    if (ws.lastOpenedSceneId === req.params.id) {
-      updateStudioConfig({ lastOpenedSceneId: null })
+    if (ctx.game.lastOpenedSceneId === req.params.id) {
+      updateGameProject(ctx.game.id, { lastOpenedSceneId: null })
     }
     res.json({ ok: true })
   })
 
   router.get('/api/scenes/:id/asset/{*relPath}', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const rawRel = (req.params as Record<string, string | string[]>).relPath
     const relPath = Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel || '')
-    const filePath = resolveSceneAssetPath(req.params.id, relPath)
+    const filePath = ctx.stores.scenes.resolveSceneAssetPath(req.params.id, relPath)
     if (!filePath || !fs.existsSync(filePath)) {
       res.status(404).json({ error: '场景资产文件不存在' })
       return
@@ -230,18 +234,21 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/generate-master', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/generate-master', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/generate-master',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const { prompt, aspectRatio, stylePackId, fallbackStyle, imageSize } = req.body as {
+      const { prompt, aspectRatio, imageSize } = req.body as {
         prompt?: string
         aspectRatio?: SceneAspectRatio
-        stylePackId?: string | null
-        fallbackStyle?: PixelArtStyle
         imageSize?: GeminiImageSize
       }
       const finalPrompt = (prompt ?? scene.masterPrompt).trim()
@@ -250,25 +257,19 @@ export function createSceneRouter(): Router {
         return
       }
       const finalAspect = aspectRatio || scene.aspectRatio || '16:9'
-      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
-      const pack = packId ? loadStylePack(packId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
       const size = imageSize || getModelSettings().imageSize || '1K'
 
       const result = await generateMasterScene({
         prompt: finalPrompt,
         aspectRatio: finalAspect,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
-        fallbackStyle,
-        fallbackPerspective: scene.perspective,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+        fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
+        fallbackPerspective: ctx.stylePack.techSpecs.perspective,
         imageSize: size,
       })
 
-      if (stylePackId !== undefined && stylePackId !== scene.stylePackId) {
-        updateScene(scene.id, { stylePackId })
-      }
-      const updated = saveSceneMaster(scene.id, result.imageDataUrl, {
+      const updated = ctx.stores.scenes.saveSceneMaster(scene.id, result.imageDataUrl, {
         masterPrompt: finalPrompt,
         aspectRatio: finalAspect,
       })
@@ -285,17 +286,20 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/generate-tile', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/generate-tile', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/generate-tile',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const { prompt, stylePackId, fallbackStyle, imageSize, matchMasterScene = true } = req.body as {
+      const { prompt, imageSize, matchMasterScene = true } = req.body as {
         prompt?: string
-        stylePackId?: string | null
-        fallbackStyle?: PixelArtStyle
         imageSize?: GeminiImageSize
         matchMasterScene?: boolean
       }
@@ -304,26 +308,25 @@ export function createSceneRouter(): Router {
         res.status(400).json({ error: '请输入无缝地面贴图材质描述。' })
         return
       }
-      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
-      const pack = packId ? loadStylePack(packId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
       const masterDataUrl =
-        matchMasterScene && scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+        matchMasterScene && scene.masterFile
+          ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+          : null
       const size = imageSize || getModelSettings().imageSize || '1K'
 
       const result = await generateSeamlessGroundTile({
         prompt: finalPrompt,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         masterSceneDataUrl: masterDataUrl,
-        fallbackStyle,
-        fallbackPerspective: scene.perspective,
+        fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
+        fallbackPerspective: ctx.stylePack.techSpecs.perspective,
         imageSize: size,
       })
 
       const tileBuf = Buffer.from(parseDataUrl(result.imageDataUrl).data, 'base64')
       const tileSeamMetrics = measureSeamlessTileScore(tileBuf)
-      const updated = saveSceneTile(scene.id, result.imageDataUrl, {
+      const updated = ctx.stores.scenes.saveSceneTile(scene.id, result.imageDataUrl, {
         tilePrompt: finalPrompt,
         tileSeamMetrics,
       })
@@ -340,9 +343,14 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/mend-tile-seam', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/mend-tile-seam', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/mend-tile-seam',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
@@ -351,7 +359,7 @@ export function createSceneRouter(): Router {
         res.status(400).json({ error: '当前场景尚未生成无缝地砖，无法执行半格修缝。' })
         return
       }
-      const tileDataUrl = readSceneAssetDataUrl(scene.id, scene.tileFile)
+      const tileDataUrl = ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.tileFile)
       if (!tileDataUrl) {
         res.status(404).json({ error: '无法读取地砖 PNG 文件。' })
         return
@@ -361,17 +369,16 @@ export function createSceneRouter(): Router {
         imageSize?: GeminiImageSize
       }
       const safeAxis: TileRollAxis = axis === 'x' || axis === 'y' ? axis : 'both'
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
 
       const result = await mendSeamlessTileSeam({
         tileDataUrl,
         axis: safeAxis,
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
       })
 
-      const updated = saveSceneTile(scene.id, result.imageDataUrl, {
+      const updated = ctx.stores.scenes.saveSceneTile(scene.id, result.imageDataUrl, {
         tileSeamMetrics: result.afterMetrics,
       })
       logApiDone(
@@ -392,9 +399,14 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/generate-auto-tile', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/generate-auto-tile', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/generate-auto-tile',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
@@ -402,17 +414,13 @@ export function createSceneRouter(): Router {
       const {
         mode = 'island_3x3',
         prompt,
-        stylePackId,
         imageSize,
         matchMasterScene = true,
-        fallbackStyle,
       } = (req.body || {}) as {
         mode?: SceneAutoTileMode
         prompt?: string
-        stylePackId?: string | null
         imageSize?: GeminiImageSize
         matchMasterScene?: boolean
-        fallbackStyle?: PixelArtStyle
       }
       const safeMode: SceneAutoTileMode =
         mode === 'platform_3tile' ? 'platform_3tile' : 'island_3x3'
@@ -421,27 +429,24 @@ export function createSceneRouter(): Router {
         res.status(400).json({ error: '请输入自动砖块或横版平台的地形材质描述。' })
         return
       }
-      const packId = stylePackId !== undefined ? stylePackId : scene.stylePackId
-      const pack = packId ? loadStylePack(packId) : null
-      const anchorUrl = pack ? readStyleAnchorDataUrl(pack.id, 'neutral_char') : null
       const masterUrl =
         matchMasterScene && scene.masterFile
-          ? readSceneAssetDataUrl(scene.id, scene.masterFile)
+          ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
           : null
       const size = imageSize || getModelSettings().imageSize || '1K'
 
       const result = await generateSceneAutoTile({
         prompt: finalPrompt,
         mode: safeMode,
-        stylePack: pack,
-        styleAnchorDataUrl: anchorUrl,
+        stylePack: ctx.stylePack,
+        styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
         masterSceneDataUrl: masterUrl,
-        fallbackStyle,
-        fallbackPerspective: scene.perspective,
+        fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
+        fallbackPerspective: ctx.stylePack.techSpecs.perspective,
         imageSize: size,
       })
 
-      const updated = saveSceneAutoTile(scene.id, {
+      const updated = ctx.stores.scenes.saveSceneAutoTile(scene.id, {
         mode: safeMode,
         prompt: finalPrompt,
         cols: result.cols,
@@ -466,14 +471,21 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/decompose', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/decompose', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/decompose',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const masterDataUrl = scene.masterFile
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+        : null
       if (!masterDataUrl) {
         res.status(400).json({ error: '请先在第 1 步生成「整张场景定调图」，再执行一键多图层拆解。' })
         return
@@ -483,7 +495,6 @@ export function createSceneRouter(): Router {
         imageSize?: GeminiImageSize
         models?: Partial<ModelSettings>
       }
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const settings = { ...getModelSettings(), ...(models || {}) }
       const size = imageSize || settings.imageSize || '1K'
 
@@ -491,18 +502,18 @@ export function createSceneRouter(): Router {
         masterSceneDataUrl: masterDataUrl,
         aspectRatio: scene.aspectRatio,
         layerCount,
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
         settings,
       })
 
-      let updated = saveSceneLayers(scene.id, result.layers, {
+      let updated = ctx.stores.scenes.saveSceneLayers(scene.id, result.layers, {
         decompositionPlan: result.plan,
         recompositedPngBuffer: result.recompositedPngBuffer,
         diffHeatmapPngBuffer: result.diffHeatmapPngBuffer,
         partSegPngBuffer: result.partSegPngBuffer,
       })
-      updated = updateScene(scene.id, { lastAudit: result.audit })
+      updated = ctx.stores.scenes.updateScene(scene.id, { lastAudit: result.audit })
       logApiDone(
         'POST /api/scenes/:id/decompose',
         startedAt,
@@ -526,17 +537,21 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/layers/:layerId/regenerate', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     const startedAt = logApiStart(
       'POST /api/scenes/:id/layers/:layerId/regenerate',
-      `id=${req.params.id}, layer=${req.params.layerId}`
+      `${ctx.game.id}/${req.params.id}, layer=${req.params.layerId}`
     )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const masterDataUrl = scene.masterFile
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+        : null
       if (!masterDataUrl) {
         res.status(400).json({ error: '请先生成整张场景定调图。' })
         return
@@ -572,10 +587,9 @@ export function createSceneRouter(): Router {
         return
       }
 
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
       const partSegDataUrl = scene.partSegFile
-        ? readSceneAssetDataUrl(scene.id, scene.partSegFile)
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.partSegFile)
         : null
 
       const extracted = await extractSingleSceneLayer({
@@ -583,18 +597,20 @@ export function createSceneRouter(): Router {
         aspectRatio: scene.aspectRatio,
         layer: targetPlan,
         allLayers: planLayers,
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
         userInstruction,
         partSegDataUrl,
       })
 
-      let updated = saveSingleSceneLayer(scene.id, {
+      let updated = ctx.stores.scenes.saveSingleSceneLayer(scene.id, {
         ...targetPlan,
         transparentRatio: extracted.transparentRatio,
         imageDataUrl: extracted.imageDataUrl,
       })
-      updated = await recomputeLocalRecompositeAndAudit(updated, { applyOpticalAnchoring: true })
+      updated = await recomputeLocalRecompositeAndAudit(ctx, updated, {
+        applyOpticalAnchoring: true,
+      })
 
       logApiDone(
         'POST /api/scenes/:id/layers/:layerId/regenerate',
@@ -614,8 +630,10 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/recompute-audit', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
@@ -624,7 +642,7 @@ export function createSceneRouter(): Router {
         applyOpticalAnchoring?: boolean
         runVisionAudit?: boolean
       }
-      const updated = await recomputeLocalRecompositeAndAudit(scene, {
+      const updated = await recomputeLocalRecompositeAndAudit(ctx, scene, {
         applyOpticalAnchoring,
         runVisionAudit,
       })
@@ -635,17 +653,27 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/generate-relight-maps', async (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    if (!ctx.capabilities.allowSceneRelight) {
+      res.status(400).json({
+        error: `当前项目风格「${ctx.stylePack.name}」未开放 2.5D 打光法线/深度贴图能力；如需开启请前往风格实验室勾选。`,
+      })
+      return
+    }
     const startedAt = logApiStart(
       'POST /api/scenes/:id/generate-relight-maps',
-      `id=${req.params.id}`
+      `${ctx.game.id}/${req.params.id}`
     )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const masterDataUrl = scene.masterFile
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+        : null
       if (!masterDataUrl) {
         res.status(400).json({ error: '请先生成整张场景定调图，再生成 HD-2D 法线/深度/金属度贴图。' })
         return
@@ -658,7 +686,7 @@ export function createSceneRouter(): Router {
         subjectKind: 'scene',
         imageSize: size,
       })
-      const updated = saveSceneRelightMaps(scene.id, {
+      const updated = ctx.stores.scenes.saveSceneRelightMaps(scene.id, {
         normalPngBuffer: maps.normalPngBuffer,
         depthMetalPngBuffer: maps.depthMetalPngBuffer,
       })
@@ -675,14 +703,21 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/extract-prop', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/extract-prop', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/extract-prop',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const masterDataUrl = scene.masterFile
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+        : null
       if (!masterDataUrl) {
         res.status(400).json({ error: '请先生成整张场景定调图，再从中提取透明场景物件。' })
         return
@@ -711,7 +746,6 @@ export function createSceneRouter(): Router {
           .json({ error: '请输入要从场景中提取的物件名称，或在场景图上红笔圈选目标。' })
         return
       }
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || getModelSettings().imageSize || '1K'
       const result = await extractSceneProp({
         masterSceneDataUrl: masterDataUrl,
@@ -721,13 +755,13 @@ export function createSceneRouter(): Router {
         markupDataUrl,
         placementMode: placementMode === 'placed' ? 'placed' : 'centered',
         removeFromBackdrop: Boolean(removeFromBackdrop),
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
       })
       if (updateSceneMaster && result.cleanedSceneDataUrl) {
-        saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
+        ctx.stores.scenes.saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
       }
-      const updated = saveSceneProp(scene.id, {
+      const updated = ctx.stores.scenes.saveSceneProp(scene.id, {
         name: cleanName,
         prompt: propHint?.trim() || cleanName,
         imageDataUrl: result.imageDataUrl,
@@ -749,14 +783,21 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/extract-props-batch', async (req, res) => {
-    const startedAt = logApiStart('POST /api/scenes/:id/extract-props-batch', `id=${req.params.id}`)
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
+    const startedAt = logApiStart(
+      'POST /api/scenes/:id/extract-props-batch',
+      `${ctx.game.id}/${req.params.id}`
+    )
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
       }
-      const masterDataUrl = scene.masterFile ? readSceneAssetDataUrl(scene.id, scene.masterFile) : null
+      const masterDataUrl = scene.masterFile
+        ? ctx.stores.scenes.readSceneAssetDataUrl(scene.id, scene.masterFile)
+        : null
       if (!masterDataUrl) {
         res.status(400).json({ error: '请先生成整张场景定调图，再执行批量拆件。' })
         return
@@ -779,7 +820,6 @@ export function createSceneRouter(): Router {
         res.status(400).json({ error: '请在场景图上圈选标号或填写至少 1 个物件名称。' })
         return
       }
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
       const size = imageSize || '2K'
       const result = await extractScenePropsBatchSheet({
         masterSceneDataUrl: masterDataUrl,
@@ -787,15 +827,15 @@ export function createSceneRouter(): Router {
         propNames: names,
         markupDataUrl,
         removeFromBackdrop: Boolean(removeFromBackdrop),
-        stylePack: pack,
+        stylePack: ctx.stylePack,
         imageSize: size,
       })
       if (updateSceneMaster && result.cleanedSceneDataUrl) {
-        saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
+        ctx.stores.scenes.saveSceneMaster(scene.id, result.cleanedSceneDataUrl)
       }
       let updated = scene
       for (const item of result.items) {
-        updated = saveSceneProp(scene.id, {
+        updated = ctx.stores.scenes.saveSceneProp(scene.id, {
           name: item.name,
           prompt: `批量同板拆件：${item.name}`,
           imageDataUrl: item.imageDataUrl,
@@ -819,8 +859,10 @@ export function createSceneRouter(): Router {
   })
 
   router.delete('/api/scenes/:id/props/:propId', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const updated = deleteSceneProp(req.params.id, req.params.propId)
+      const updated = ctx.stores.scenes.deleteSceneProp(req.params.id, req.params.propId)
       res.json({ scene: updated })
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
@@ -828,8 +870,10 @@ export function createSceneRouter(): Router {
   })
 
   router.post('/api/scenes/:id/props/:propId/promote-to-prop', (req, res) => {
+    const ctx = requireGameContext(req, res)
+    if (!ctx) return
     try {
-      const scene = loadScene(req.params.id)
+      const scene = ctx.stores.scenes.loadScene(req.params.id)
       if (!scene) {
         res.status(404).json({ error: '场景不存在' })
         return
@@ -839,22 +883,21 @@ export function createSceneRouter(): Router {
         res.status(404).json({ error: '场景提取物件不存在' })
         return
       }
-      const imageDataUrl = readSceneAssetDataUrl(scene.id, target.file)
+      const imageDataUrl = ctx.stores.scenes.readSceneAssetDataUrl(scene.id, target.file)
       if (!imageDataUrl) {
         res.status(404).json({ error: '场景物件图片文件缺失，无法转入道具库。' })
         return
       }
-      const pack = scene.stylePackId ? loadStylePack(scene.stylePackId) : null
-      const prop = propStore.createProp({
+      const prop = ctx.stores.props.createProp({
         name: target.name,
         category: 'world_prop',
         framing: 'transparent_emblem',
         rarityHint: 'none',
         prompt: target.prompt || `从场景「${scene.name}」提取的世界摆件`,
         paletteNote: `转入自场景「${scene.name}」`,
-        stylePackId: scene.stylePackId,
-        perspective: scene.perspective,
-        isPixelStyle: pack?.fusion.artRoute === 'pixel',
+        stylePackId: ctx.stylePack.id,
+        perspective: ctx.stylePack.techSpecs.perspective,
+        isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
         imageDataUrl,
       })
       res.json({ prop })

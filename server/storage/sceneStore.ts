@@ -84,7 +84,11 @@ export interface UpdateScenePatch {
   layers?: SceneLayerAsset[]
 }
 
-export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
+export function createSceneStore(
+  rootDir = DEFAULT_SCENES_DIR,
+  options: { gameId?: string } = {}
+) {
+  const gameQueryPrefix = options.gameId ? `gameId=${encodeURIComponent(options.gameId)}&` : ''
   const ensureRoot = () => {
     fs.mkdirSync(rootDir, { recursive: true })
   }
@@ -104,41 +108,42 @@ export function createSceneStore(rootDir = DEFAULT_SCENES_DIR) {
   const hydrateUrls = (scene: SceneProject): SceneProject => {
     const ver = encodeURIComponent(scene.updatedAt)
     const base = `/api/scenes/${encodeURIComponent(scene.id)}/asset`
+    const qs = `?${gameQueryPrefix}v=${ver}`
     return {
       ...scene,
-      masterUrl: scene.masterFile ? `${base}/${scene.masterFile}?v=${ver}` : undefined,
-      tileUrl: scene.tileFile ? `${base}/${scene.tileFile}?v=${ver}` : undefined,
+      masterUrl: scene.masterFile ? `${base}/${scene.masterFile}${qs}` : undefined,
+      tileUrl: scene.tileFile ? `${base}/${scene.tileFile}${qs}` : undefined,
       autoTile: scene.autoTile
         ? {
             ...scene.autoTile,
-            imageUrl: scene.autoTile.file ? `${base}/${scene.autoTile.file}?v=${ver}` : undefined,
+            imageUrl: scene.autoTile.file ? `${base}/${scene.autoTile.file}${qs}` : undefined,
           }
         : scene.autoTile,
       recompositedUrl: scene.recompositedFile
-        ? `${base}/${scene.recompositedFile}?v=${ver}`
+        ? `${base}/${scene.recompositedFile}${qs}`
         : undefined,
       diffHeatmapUrl: scene.diffHeatmapFile
-        ? `${base}/${scene.diffHeatmapFile}?v=${ver}`
+        ? `${base}/${scene.diffHeatmapFile}${qs}`
         : undefined,
-      partSegUrl: scene.partSegFile ? `${base}/${scene.partSegFile}?v=${ver}` : undefined,
+      partSegUrl: scene.partSegFile ? `${base}/${scene.partSegFile}${qs}` : undefined,
       relightMaps: scene.relightMaps
         ? {
             ...scene.relightMaps,
             normalUrl: scene.relightMaps.normalFile
-              ? `${base}/${scene.relightMaps.normalFile}?v=${ver}`
+              ? `${base}/${scene.relightMaps.normalFile}${qs}`
               : undefined,
             depthMetalUrl: scene.relightMaps.depthMetalFile
-              ? `${base}/${scene.relightMaps.depthMetalFile}?v=${ver}`
+              ? `${base}/${scene.relightMaps.depthMetalFile}${qs}`
               : undefined,
           }
         : scene.relightMaps,
       layers: (scene.layers || []).map((l) => ({
         ...l,
-        imageUrl: `${base}/${l.file}?v=${ver}`,
+        imageUrl: `${base}/${l.file}${qs}`,
       })),
       props: (scene.props || []).map((p) => ({
         ...p,
-        imageUrl: `${base}/${p.file}?v=${ver}`,
+        imageUrl: `${base}/${p.file}${qs}`,
       })),
     }
   }
