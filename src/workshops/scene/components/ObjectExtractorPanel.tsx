@@ -301,7 +301,7 @@ export function ObjectExtractorPanel({
                         onChange={(e) => setUpdateSceneMaster(e.target.checked)}
                         className="cursor-pointer accent-emerald-400"
                       />
-                      <span>覆盖更新主场景（旧版自动存为历史版本）</span>
+                      <span>覆盖更新主场景（旧版自动存为版本）</span>
                     </label>
                   )}
                 </div>

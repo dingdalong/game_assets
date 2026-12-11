@@ -29,6 +29,7 @@ import {
   renderButtonStateCanvas,
   resolvePixelNineSliceMargins,
 } from './uiExport'
+import type { CharacterSummary } from '@shared/character'
 import {
   computeCanonicalBodyPx,
   resolveWorldMetrics,
@@ -39,8 +40,7 @@ import {
   type ModularEquipmentPart,
   type PaperDollRigConfig,
   type PropIconAsset,
-  type SavedProjectSummary,
-  type SceneProject,
+  type SceneRecord,
   type StylePack,
   type SyncExportFilePayload,
   type SyncExportResult,
@@ -343,12 +343,12 @@ export async function buildFullGameBundleFiles(params: {
   selection: FullGameBundleSelection
   stylePack?: StylePack | null
   colorGrade: ColorGradeConfig
-  characters: SavedProjectSummary[]
+  characters: CharacterSummary[]
   modularBodies: ModularBaseBody[]
   modularParts: ModularEquipmentPart[]
   modularComposites?: ModularCompositeRecord[]
   paperDollRig: PaperDollRigConfig
-  scenes: SceneProject[]
+  scenes: SceneRecord[]
   props: PropIconAsset[]
   uiAssets: UiAsset[]
   onProgress?: (label: string) => void
@@ -558,7 +558,7 @@ export async function buildFullGameBundleFiles(params: {
         file: rel,
         stylePackId: comp.stylePackId,
         recipe: comp.recipe,
-        linkedProjectId: comp.linkedProjectId ?? null,
+        linkedCharacterId: comp.linkedCharacterId ?? null,
         audit: comp.audit ?? null,
         updatedAt: comp.updatedAt,
       })

@@ -45,7 +45,7 @@ export interface PlayableActionPool {
 }
 
 export interface PlayableCharacterRuntime {
-  projectId: string | null
+  characterId: string | null
   name: string
   frameSize: number
   frameCount: number
@@ -87,9 +87,9 @@ export { resolveAnimatedDirections }
  * Unanimated directions seamlessly fall back to static 8-direction anchors (zero blanks).
  */
 export function buildPlayableCharacterRuntime(params: {
-  projectId: string | null
+  characterId: string | null
   name: string
-  config: Pick<CharacterConfig, 'directionMode' | 'walkFrameCount' | 'heightScale' | 'actionCanvasScales'>
+  config: Pick<CharacterConfig, 'directionMode' | 'actionFrameCount' | 'heightScale' | 'actionCanvasScales'>
   processConfig: PixelProcessConfig
   chromaHex: ChromaKeyColor
   worldMetrics?: WorldMetricsSpec
@@ -107,7 +107,7 @@ export function buildPlayableCharacterRuntime(params: {
   preBakedActions?: Partial<Record<PreviewActionState, Partial<Record<Direction8, PixelBuffer[]>>>>
 }): PlayableCharacterRuntime {
   const {
-    projectId,
+    characterId,
     name,
     config,
     processConfig,
@@ -194,7 +194,7 @@ export function buildPlayableCharacterRuntime(params: {
     const framesByDir = {} as Record<Direction8, PixelBuffer[]>
     for (const d of DIRECTIONS_8) {
       const anchor = staticAnchors8Dir[d] || blank
-      framesByDir[d] = Array.from({ length: config.walkFrameCount }, () => anchor)
+      framesByDir[d] = Array.from({ length: config.actionFrameCount }, () => anchor)
     }
     return framesByDir
   }
@@ -248,7 +248,7 @@ export function buildPlayableCharacterRuntime(params: {
       framesByDir = buildProcessed8DirAction({
         rawFramesByDir: rawMap || {},
         directionMode: config.directionMode,
-        frameCount: config.walkFrameCount,
+        frameCount: config.actionFrameCount,
         processConfig: stateProcess,
         fixedTargetBodyPx: canonicalBodyPx,
         fallbackAnchors: staticAnchors8Dir,
@@ -276,10 +276,10 @@ export function buildPlayableCharacterRuntime(params: {
   }
 
   return {
-    projectId,
+    characterId,
     name,
     frameSize: resolvedProcess.targetSize,
-    frameCount: config.walkFrameCount,
+    frameCount: config.actionFrameCount,
     isHdSmooth: resolvedProcess.outputMode === 'hd_smooth',
     footMarginPx: resolvedProcess.footMarginPx,
     heightScale,

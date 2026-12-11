@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, UserRound } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import {
   resolveWorldMetrics,
   type ColorGradeConfig,
   type ModularEquipmentPart,
   type PropIconAsset,
-  type SavedProjectSummary,
-  type SceneProject,
-  type SceneProjectSummary,
+  type SceneRecord,
+  type SceneSummary,
   type StylePack,
   type UiAsset,
 } from '@shared/types'
@@ -27,10 +27,10 @@ export interface LiveGradeStageCanvasProps {
   gameId: string | null
   activeStylePack: StylePack | null
   effectiveColorGrade: ColorGradeConfig
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
-  scenes: readonly SceneProjectSummary[]
-  activeScene: SceneProject | null
+  scenes: readonly SceneSummary[]
+  activeScene: SceneRecord | null
   onSelectScene: (sceneId: string) => void
   props: readonly PropIconAsset[]
   modularParts: readonly ModularEquipmentPart[]

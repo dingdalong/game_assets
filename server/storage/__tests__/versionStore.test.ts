@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PNG } from 'pngjs'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createVersionStore, SLOT_HISTORY_LIMITS } from '../versionStore.js'
+import { createVersionStore, SLOT_VERSION_LIMITS } from '../versionStore.js'
 
 const tempDirs: string[] = []
 
@@ -210,10 +210,10 @@ describe('versionStore', () => {
     store.remove(v2.id)
     expect(store.get(v2.id)).toBeNull()
 
-    // Default SLOT_HISTORY_LIMITS sanity check
-    expect(SLOT_HISTORY_LIMITS.master).toBe(10)
-    expect(SLOT_HISTORY_LIMITS.anchors).toBe(6)
-    expect(SLOT_HISTORY_LIMITS.actions).toBe(8)
+    // Default SLOT_VERSION_LIMITS sanity check
+    expect(SLOT_VERSION_LIMITS.master).toBe(10)
+    expect(SLOT_VERSION_LIMITS.anchors).toBe(6)
+    expect(SLOT_VERSION_LIMITS.actions).toBe(8)
   })
 
   it('activates a batch atomically and clears diverged batch active pointer when a single slot diverges', () => {

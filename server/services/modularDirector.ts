@@ -911,7 +911,7 @@ export async function composeModularImage(
     perspective: stylePack?.techSpecs.perspective || fallbackPerspective || 'topdown_34',
     spriteSize: stylePack?.techSpecs.defaultSpriteSize || 256,
     directionMode: 'full_8',
-    walkFrameCount: 6,
+    actionFrameCount: 6,
     sourceRenderMode: stylePack?.techSpecs.sourceRenderMode || 'hd_2d_art',
     stylePackId: stylePack?.id ?? body.stylePackId ?? null,
     scaleClass: body.scaleClass || 'standard',

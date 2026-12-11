@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import type { SceneProject, SyncExportConfig, SyncExportResult } from '@shared/types'
+import type { SceneRecord, SyncExportConfig, SyncExportResult } from '@shared/types'
 import { ExportPanel, type ExportActionItem } from '@/components/ExportPanel'
 import { buildGodot4SceneParallaxTscn } from '@/lib/bundleExport'
 import {
@@ -17,7 +17,7 @@ import {
 } from '../sceneHelpers'
 
 export interface SceneExportTabProps {
-  scene: SceneProject
+  scene: SceneRecord
   demoMode: boolean
   onSyncExport: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
 }

@@ -58,7 +58,7 @@ interface DefaultTabSpec {
 const DEFAULT_TAB_SPECS: readonly DefaultTabSpec[] = [
   { id: 'params', label: '参数', icon: Settings2, emptyText: '当前步骤暂无参数配置' },
   { id: 'post', label: '后期', icon: SlidersHorizontal, emptyText: '暂无后期处理参数' },
-  { id: 'versions', label: '版本', icon: History, emptyText: '暂无历史版本记录' },
+  { id: 'versions', label: '版本', icon: History, emptyText: '暂无版本记录' },
   { id: 'export', label: '导出', icon: Download, emptyText: '生成资产后可在此导出' },
 ] as const
 

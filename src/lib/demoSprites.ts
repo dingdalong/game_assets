@@ -20,7 +20,7 @@ import {
   type PixelArtStyle,
   type PixelTier,
   type SpriteSize,
-  type WalkFrameCount,
+  type ActionFrameCount,
 } from '@shared/types'
 import { createPixelBuffer, hexToRgb, type PixelBuffer } from '@shared/pixelCore'
 
@@ -32,7 +32,7 @@ export interface DemoPreset {
   /** True when backed by real pre-generated Gemini showcase PNGs under public/demo/ */
   hasRealAiAssets?: boolean
   recommendedSize: SpriteSize
-  recommendedFrames: WalkFrameCount
+  recommendedFrames: ActionFrameCount
   recommendedMaxColors: number
   prompt: string
   style: PixelArtStyle
@@ -1075,7 +1075,7 @@ function upscaleNearest(src: PixelBuffer, targetSize: number): PixelBuffer {
 
 export function generateDemoPack(
   presetId: string,
-  frameCount: WalkFrameCount,
+  frameCount: ActionFrameCount,
   spriteSize: SpriteSize
 ): {
   preset: DemoPreset

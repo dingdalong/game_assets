@@ -38,7 +38,7 @@ type LineupBgMode = 'darkgrid' | 'meadow' | 'dungeon' | 'neutral_gray' | 'style_
 export interface LockStepProps {
   pack: StylePack
   characters: readonly LineupCharacterOption[]
-  busy: boolean
+  isJobRunning: boolean
   onToggleLock: () => Promise<void>
   onCreateGameWithStyle: () => void
   onOpenGame: (gameId: string) => void
@@ -49,7 +49,7 @@ export interface LockStepProps {
 export function LockStep({
   pack,
   characters,
-  busy,
+  isJobRunning,
   onToggleLock,
   onCreateGameWithStyle,
   onOpenGame,
@@ -260,7 +260,7 @@ export function LockStep({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy}
+            disabled={isJobRunning}
             onClick={() => void onToggleLock()}
             className={cn(
               'text-xs font-semibold',
@@ -285,7 +285,7 @@ export function LockStep({
           <Button
             type="button"
             size="sm"
-            disabled={busy}
+            disabled={isJobRunning}
             onClick={onCreateGameWithStyle}
             className="bg-cyan-400 text-xs font-semibold text-slate-950 hover:bg-cyan-300"
           >

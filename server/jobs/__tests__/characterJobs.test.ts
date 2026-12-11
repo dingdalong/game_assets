@@ -56,7 +56,7 @@ vi.mock('../../services/geminiClient.js', async (importOriginal) => {
 
 import { evaluateSpriteSheetQA } from '../../services/characterDirector.js'
 import { toDataUrl } from '../../services/geminiClient.js'
-import { editMasterConcept } from '../../services/spriteGenerator.js'
+import { editMaster } from '../../services/spriteGenerator.js'
 import { createCharacterRouter } from '../../trpc/routers/character.js'
 import { createMotionsRouter } from '../../trpc/routers/motions.js'
 import {
@@ -323,8 +323,8 @@ function seedReadyCharacter(
       perspective: 'topdown_34',
       spriteSize: 128,
       directionMode,
-      walkFrameCount: 8,
-      walkEngine: 'video_omni',
+      actionFrameCount: 8,
+      actionEngine: 'video_omni',
       videoResolution: '720p',
       motionRenderStyle: 'openpose',
       useMultiViewVideoRef: true,
@@ -841,7 +841,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
     expect(h.characterStore.readActiveFileBuffer(charId, anchorSlot('N'))).not.toBeNull()
   })
 
-  it('does NOT make a duplicate SDK call when editMasterConcept encounters HTTP 429, while still falling back once on expired previous_interaction_id', async () => {
+  it('does NOT make a duplicate SDK call when editMaster encounters HTTP 429, while still falling back once on expired previous_interaction_id', async () => {
     const h = createHarness(tmpRoot)
     const charId = seedReadyCharacter(h, {
       withMaster: true,
@@ -864,7 +864,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
     }
 
     await expect(
-      editMasterConcept({
+      editMaster({
         previousInteractionId: 'int_prev_master_429',
         currentMasterDataUrl: h.masterDataUrl,
         editInstruction: '给披风加上金色镶边',
@@ -914,7 +914,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
       },
     }
 
-    const fallbackRes = await editMasterConcept({
+    const fallbackRes = await editMaster({
       previousInteractionId: 'int_expired_123',
       currentMasterDataUrl: h.masterDataUrl,
       editInstruction: '换成红色披风',
@@ -1118,7 +1118,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
             passed: true,
             strictPass: true,
             artQualityScore: 95,
-            turnaroundReadinessScore: 93,
+            anchorReadinessScore: 93,
             framingScore: 94,
             summary: '定妆图质量良好',
             issues: [],

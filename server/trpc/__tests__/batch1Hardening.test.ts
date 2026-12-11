@@ -107,8 +107,8 @@ describe('Batch 1.1: Unified ID validation, lineage dedup, and single-write char
         sourceRenderMode: 'hd_2d_art',
         spriteSize: 128,
         directionMode: 'mirror_5',
-        walkEngine: 'video_omni',
-        walkFrameCount: 8,
+        actionEngine: 'video_omni',
+        actionFrameCount: 8,
       },
     })
 

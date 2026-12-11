@@ -4,7 +4,7 @@ import {
   estimateImageUnitUsd,
   type GeminiImageSize,
   type RelightMoodId,
-  type SceneProject,
+  type SceneRecord,
   type WorldMetricsSpec,
 } from '@shared/types'
 import { GenerateButton } from '@/components/GenerateButton'
@@ -19,7 +19,7 @@ import { cn } from '@/lib/utils'
 import { triggerBlobDownload, triggerUrlDownload } from '../sceneHelpers'
 
 export interface ScenePostRelightTabProps {
-  scene: SceneProject
+  scene: SceneRecord
   worldMetrics: WorldMetricsSpec
   allowSceneRelight: boolean
   relightMood: RelightMoodId
@@ -41,7 +41,7 @@ export interface ScenePostRelightTabProps {
   activeJobs: readonly JobRecord[]
   submitting: boolean
   retrying: boolean
-  onPatchDraft: (patch: Partial<SceneProject>) => void
+  onPatchDraft: (patch: Partial<SceneRecord>) => void
   onTriggerRelight: (params?: {
     mood?: RelightMoodId | 'pbr'
     imageSize?: GeminiImageSize

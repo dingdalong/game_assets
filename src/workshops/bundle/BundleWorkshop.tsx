@@ -18,7 +18,7 @@ import {
   type ColorGradeConfig,
   type ColorGradePresetId,
   type PropIconAsset,
-  type SceneProject,
+  type SceneRecord,
   type SyncExportConfig,
   type SyncExportResult,
   type UiAsset,
@@ -271,7 +271,7 @@ export function BundleWorkshop() {
   const [blockedDeleteMap, setBlockedDeleteMap] = useState<Record<string, BlockedDeleteInfo>>({})
   const [exportSelection, setExportSelection] =
     useState<FullGameBundleSelection>(DEFAULT_EXPORT_SELECTION)
-  const [exportBusy, setExportBusy] = useState(false)
+  const [isExportRunning, setIsExportRunning] = useState(false)
   const [exportProgress, setExportProgress] = useState('')
   const [hasExportedLocal, setHasExportedLocal] = useState(false)
 
@@ -369,7 +369,7 @@ export function BundleWorkshop() {
     () => (uiListQuery.data ?? []).map(mapUiSummaryToAsset),
     [uiListQuery.data]
   )
-  const activeScene: SceneProject | null = activeSceneQuery.data ?? null
+  const activeScene: SceneRecord | null = activeSceneQuery.data ?? null
 
   // Pipeline steps
   const bundleProgress = useMemo(
@@ -652,7 +652,7 @@ export function BundleWorkshop() {
       throw new Error('缺少游戏项目 ID，无法打包导出。')
     }
     setExportProgress('正在收集 5 大工坊完整资产与场景分层…')
-    let scenesToExport: SceneProject[] = []
+    let scenesToExport: SceneRecord[] = []
     if (exportSelection.includeScenes && sceneSummaries.length > 0) {
       const loaded = await Promise.all(
         sceneSummaries.map((sc) =>
@@ -699,7 +699,7 @@ export function BundleWorkshop() {
   ])
 
   const handleDownloadFullBundleZip = useCallback(async () => {
-    setExportBusy(true)
+    setIsExportRunning(true)
     setExportProgress('正在收集跨工坊全品类资产…')
     try {
       const { files } = await prepareFullBundleFiles()
@@ -713,7 +713,7 @@ export function BundleWorkshop() {
     } catch (err) {
       toast.error('打包整包 ZIP 失败', { description: formatErrorMessage(err) })
     } finally {
-      setExportBusy(false)
+      setIsExportRunning(false)
       setExportProgress('')
     }
   }, [prepareFullBundleFiles, subfolderSlug])
@@ -721,7 +721,7 @@ export function BundleWorkshop() {
   const handleSyncBundleToDisk = useCallback(
     async (config: SyncExportConfig): Promise<SyncExportResult | null> => {
       if (!gameId) return null
-      setExportBusy(true)
+      setIsExportRunning(true)
       setExportProgress('正在准备全品类整包同步文件…')
       try {
         const { files } = await prepareFullBundleFiles()
@@ -745,7 +745,7 @@ export function BundleWorkshop() {
         toast.error('同步整包到本地目录失败', { description: formatErrorMessage(err) })
         throw err
       } finally {
-        setExportBusy(false)
+        setIsExportRunning(false)
         setExportProgress('')
       }
     },
@@ -930,7 +930,7 @@ export function BundleWorkshop() {
           activeStylePack={activeStylePack}
           effectiveColorGrade={effectiveColorGrade}
           totalAssetsCount={counts.total}
-          exportBusy={exportBusy}
+          isExportRunning={isExportRunning}
           exportProgress={exportProgress}
           demoMode={demoMode}
           subfolderSlug={subfolderSlug}
@@ -1050,7 +1050,7 @@ export function BundleWorkshop() {
             uiAssets: uiAssets.length,
           }}
           exportProgress={exportProgress}
-          exportBusy={exportBusy}
+          isExportRunning={isExportRunning}
           demoMode={demoMode}
           onDownloadZip={handleDownloadFullBundleZip}
           onSyncToDisk={handleSyncBundleToDisk}

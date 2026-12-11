@@ -1156,7 +1156,7 @@ export function UiWorkshop() {
           formatSlotLabel={formatUiSlotLabel}
           disabled={Boolean(jobsState.generateJob)}
           disabledReason="UI 生成任务运行中，完成后可切换版本"
-          emptyText="当前 UI 组件暂无历史版本。生成光栅 PNG、矢量分层 SVG 或上传自绘图后会自动保留独立版本（含 chromaSource 与 .svg）。"
+          emptyText="当前 UI 组件暂无版本。生成光栅 PNG、矢量分层 SVG 或上传自绘图后会自动保留独立版本（含 chromaSource 与 .svg）。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}

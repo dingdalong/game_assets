@@ -28,7 +28,7 @@ export interface StyleBindingTabProps {
   pack: StylePack
   canLock?: boolean
   lockBlockedReason?: string
-  busy?: boolean
+  isJobRunning?: boolean
   onToggleLock: () => Promise<void>
   onCreateGameWithStyle: () => void
   onSelectStylePack: (styleId: string) => void
@@ -39,7 +39,7 @@ export function StyleBindingTab({
   pack,
   canLock = true,
   lockBlockedReason,
-  busy = false,
+  isJobRunning = false,
   onToggleLock,
   onCreateGameWithStyle,
   onSelectStylePack,
@@ -125,7 +125,7 @@ export function StyleBindingTab({
           <Button
             type="button"
             size="sm"
-            disabled={busy}
+            disabled={isJobRunning}
             onClick={onCreateGameWithStyle}
             className="w-full justify-center bg-cyan-400 text-xs font-semibold text-slate-950 hover:bg-cyan-300"
           >
@@ -157,7 +157,7 @@ export function StyleBindingTab({
               type="button"
               variant="outline"
               size="xs"
-              disabled={busy}
+              disabled={isJobRunning}
               onClick={() => void onToggleLock()}
               className="w-full justify-center border-slate-700 bg-[#111622] text-slate-200 hover:border-amber-400/50 hover:text-amber-200"
             >

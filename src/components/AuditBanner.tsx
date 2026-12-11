@@ -129,14 +129,14 @@ const MASTER_CATEGORY_LABELS: Record<string, string> = {
 export function adaptMasterEntryAudit(report: MasterEntryAuditReport): UnifiedAuditReport {
   const hasBlocker = report.issues.some((i) => i.severity === 'blocker')
   const avgScore = Math.round(
-    (report.artQualityScore + report.turnaroundReadinessScore + report.framingScore) / 3
+    (report.artQualityScore + report.anchorReadinessScore + report.framingScore) / 3
   )
   const metrics: AuditMetricItem[] = [
     { label: '画质', value: report.artQualityScore, tone: scoreTone(report.artQualityScore) },
     {
-      label: '转向就绪',
-      value: report.turnaroundReadinessScore,
-      tone: scoreTone(report.turnaroundReadinessScore),
+      label: '锚点就绪',
+      value: report.anchorReadinessScore,
+      tone: scoreTone(report.anchorReadinessScore),
     },
     { label: '构图安全', value: report.framingScore, tone: scoreTone(report.framingScore) },
   ]
@@ -548,7 +548,7 @@ export interface AuditBannerProps {
   /** One-click re-audit trigger */
   onReaudit?: () => void | Promise<void>
   reauditLabel?: string
-  reauditBusy?: boolean
+  isReauditRunning?: boolean
   reauditCostUsd?: number
   reauditDisabled?: boolean
   reauditDisabledReason?: string
@@ -616,7 +616,7 @@ export function AuditBanner({
   defaultExpanded,
   onReaudit,
   reauditLabel,
-  reauditBusy = false,
+  isReauditRunning = false,
   reauditCostUsd,
   reauditDisabled = false,
   reauditDisabledReason,
@@ -637,7 +637,7 @@ export function AuditBanner({
 
   const isFreeReaudit = reauditCostUsd === 0
   const effectiveReauditDisabled =
-    reauditDisabled || reauditBusy || (demoMode && !isFreeReaudit)
+    reauditDisabled || isReauditRunning || (demoMode && !isFreeReaudit)
   const effectiveReauditReason =
     reauditDisabledReason ||
     (demoMode && !isFreeReaudit ? '演示模式：配置 API Key 后可执行 AI 体检' : undefined)
@@ -650,7 +650,7 @@ export function AuditBanner({
           ? ' ($0)'
           : ` (~${formatUsd(reauditCostUsd)})`
         : ''
-    const labelText = reauditBusy
+    const labelText = isReauditRunning
       ? '体检中…'
       : `${reauditLabel ?? (report ? '重新体检' : '开始体检')}${costSuffix}`
 
@@ -663,7 +663,7 @@ export function AuditBanner({
         onClick={() => void onReaudit()}
         className="border-slate-700/90 bg-[#0D111A] text-slate-200 hover:border-cyan-400/50 hover:text-white"
       >
-        {reauditBusy ? (
+        {isReauditRunning ? (
           <Loader2 className="size-3 animate-spin" aria-hidden="true" />
         ) : (
           <RefreshCw className="size-3" aria-hidden="true" />

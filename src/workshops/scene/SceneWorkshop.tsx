@@ -26,7 +26,7 @@ import {
   type RelightMoodId,
   type SceneAutoTileMode,
   type SceneLayerAsset,
-  type SceneProject,
+  type SceneRecord,
   type SyncExportConfig,
   type SyncExportResult,
 } from '@shared/types'
@@ -80,7 +80,7 @@ interface SceneDraftRelightSettings {
   walkableMaxY?: number
 }
 
-type SceneDraftSnapshot = SceneProject & {
+type SceneDraftSnapshot = SceneRecord & {
   relightMood?: RelightMoodId
   relightSettings?: SceneDraftRelightSettings
 }
@@ -113,7 +113,7 @@ function buildSceneUpdatePayload(gameId: string, snapshot: SceneDraftSnapshot) {
   }
 }
 
-function createFallbackScene(stylePackId: string | null = null): SceneProject {
+function createFallbackScene(stylePackId: string | null = null): SceneRecord {
   const now = new Date().toISOString()
   return {
     version: 1,
@@ -411,7 +411,7 @@ export function SceneWorkshop() {
     }),
   })
 
-  const activeScene: SceneProject = useMemo(
+  const activeScene: SceneRecord = useMemo(
     () => draftScene ?? serverView ?? createFallbackScene(stylePackId),
     [draftScene, serverView, stylePackId]
   )

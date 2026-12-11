@@ -415,7 +415,7 @@ export function createModularRouter(deps: ModularRouterDeps = {}) {
         z.object({
           id: assetIdSchema,
           name: z.string().trim().min(1, '融合定妆名称不能为空。').max(120).optional(),
-          linkedProjectId: z.string().trim().max(64).nullable().optional(),
+          linkedCharacterId: z.string().trim().max(64).nullable().optional(),
         })
       )
       .mutation(({ ctx, input }): ModularCompositeView => {

@@ -27,7 +27,7 @@ export interface RulerCalibratorToolProps {
   standardBodyPx: number
   existingCalibration?: SpriteCalibrationAnchor | null
   demoMode: boolean
-  aiBusy?: boolean
+  isAiJobRunning?: boolean
   onRunSingleAi?: () => Promise<SpriteCalibrationAnchor | null>
   onApply: (next: SpriteCalibrationAnchor) => void
   onResetToAuto: () => void
@@ -48,7 +48,7 @@ export function RulerCalibratorTool({
   standardBodyPx,
   existingCalibration,
   demoMode,
-  aiBusy = false,
+  isAiJobRunning = false,
   onRunSingleAi,
   onApply,
   onResetToAuto,
@@ -388,7 +388,7 @@ export function RulerCalibratorTool({
           {onRunSingleAi && (
             <button
               type="button"
-              disabled={demoMode || aiBusy}
+              disabled={demoMode || isAiJobRunning}
               onClick={async () => {
                 const res = await onRunSingleAi()
                 if (res) {
@@ -406,7 +406,7 @@ export function RulerCalibratorTool({
               }
               className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {aiBusy ? (
+              {isAiJobRunning ? (
                 <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
               ) : (
                 <Sparkles className="h-3 w-3" aria-hidden="true" />

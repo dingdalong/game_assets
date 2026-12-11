@@ -8,10 +8,10 @@ import {
   Sparkles,
   UserRound,
 } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import {
   type RelightMoodId,
-  type SavedProjectSummary,
-  type SceneProject,
+  type SceneRecord,
   type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
@@ -31,10 +31,10 @@ export type PlaytestBgMode = 'layers' | 'tile' | 'master'
 
 export interface ScenePlaytestStageProps {
   gameId: string | null
-  scene: SceneProject
+  scene: SceneRecord
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   allowSceneRelight: boolean
   relightMood: RelightMoodId

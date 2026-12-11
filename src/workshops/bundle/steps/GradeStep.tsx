@@ -1,14 +1,14 @@
 import { useState } from 'react'
 import { PackageCheck, Shirt, SlidersHorizontal } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import type {
   ColorGradeConfig,
   ModularBaseBody,
   ModularEquipmentPart,
   PaperDollRigConfig,
   PropIconAsset,
-  SavedProjectSummary,
-  SceneProject,
-  SceneProjectSummary,
+  SceneRecord,
+  SceneSummary,
   StylePack,
   UiAsset,
 } from '@shared/types'
@@ -25,12 +25,12 @@ export interface GradeStepProps {
   onColorGradeChange: (next: ColorGradeConfig) => void
   paperDollRig: PaperDollRigConfig
   onPaperDollRigChange: (next: PaperDollRigConfig) => void
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   modularBodies: readonly ModularBaseBody[]
   modularParts: readonly ModularEquipmentPart[]
-  scenes: readonly SceneProjectSummary[]
-  activeScene: SceneProject | null
+  scenes: readonly SceneSummary[]
+  activeScene: SceneRecord | null
   onSelectScene: (sceneId: string) => void
   props: readonly PropIconAsset[]
   uiAssets: readonly UiAsset[]

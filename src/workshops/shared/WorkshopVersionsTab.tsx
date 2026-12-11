@@ -5,8 +5,8 @@ import { VersionPanel, type VersionPanelEntry } from '@/components/VersionPanel'
 export function toCharacterVersionPanelEntry(v: CharacterVersionInfo): VersionPanelEntry {
   const badges: string[] = []
   if (v.hasVideo) badges.push('含原视频')
-  if (v.walkEngine === 'nb3_mocap_strip') badges.push('NB3 动捕')
-  else if (v.walkEngine === 'video_omni') badges.push(`Omni ${v.videoResolution || '720p'}`)
+  if (v.actionEngine === 'nb3_mocap_strip') badges.push('NB3 动捕')
+  else if (v.actionEngine === 'video_omni') badges.push(`Omni ${v.videoResolution || '720p'}`)
   if (v.bakedProcessHash) badges.push('已烘焙')
   return {
     id: v.id,
@@ -25,7 +25,7 @@ export function toCharacterVersionPanelEntry(v: CharacterVersionInfo): VersionPa
     meta: {
       chromaSource: v.chromaSource,
       hasVideo: v.hasVideo,
-      walkEngine: v.walkEngine,
+      actionEngine: v.actionEngine,
       videoResolution: v.videoResolution,
     },
   }

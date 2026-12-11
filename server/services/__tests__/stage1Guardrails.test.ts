@@ -68,7 +68,7 @@ describe('Stage 1: Nano Banana 3 Thinking Tier & Guardrails', () => {
       'expression_variant',
       'palette_swap',
       'character_master',
-      'turnaround_anchor',
+      'anchor_generation',
       'scene_master',
       'scene_tile',
       'ui_raster',
@@ -82,7 +82,7 @@ describe('Stage 1: Nano Banana 3 Thinking Tier & Guardrails', () => {
       'scene_decompose',
       'scene_part_seg',
       'scene_extract',
-      'walk_mocap_strip',
+      'action_mocap_strip',
     ]
     const tiers: StudioQualityTier[] = ['preview_1k', 'production_2k']
     const allowed = new Set(['minimal', 'medium', 'high'])
@@ -109,7 +109,7 @@ describe('Stage 1: Nano Banana 3 Thinking Tier & Guardrails', () => {
     // High spatial complexity tasks remain high across tiers
     expect(resolveNb3ThinkingLevel('scene_decompose', 'preview_1k')).toBe('high')
     expect(resolveNb3ThinkingLevel('style_benchmark', 'preview_1k')).toBe('high')
-    expect(resolveNb3ThinkingLevel('walk_mocap_strip', 'preview_1k')).toBe('high')
+    expect(resolveNb3ThinkingLevel('action_mocap_strip', 'preview_1k')).toBe('high')
 
     // SVG layering stays capped at medium to prevent runaway thinking tokens
     expect(resolveNb3ThinkingLevel('ui_svg_layering', 'preview_1k')).toBe('medium')

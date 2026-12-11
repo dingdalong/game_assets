@@ -253,7 +253,7 @@ describe('Shared character slot helpers, immutable URLs & progress gating', () =
         perspective: 'topdown_34',
         spriteSize: 256,
         directionMode: 'mirror_5',
-        walkFrameCount: 6,
+        actionFrameCount: 6,
       } as CharacterConfig,
       bible: null,
       chromaHex: '#00FF00',

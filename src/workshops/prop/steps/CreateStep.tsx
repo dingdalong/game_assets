@@ -294,7 +294,7 @@ export function CreateStep({
               entries={activeSlotVersions}
               activeVersionId={activeSlotVersionId}
               triggerLabel={activeVariant ? `变体版本` : '主图版本'}
-              panelTitle={activeVariant ? `变体「${activeVariant.label}」历史版本` : '主图历史版本'}
+              panelTitle={activeVariant ? `变体「${activeVariant.label}」版本` : '主图版本'}
               showQuickCompare
               disabled={Boolean(generateJob || variantJob)}
               onActivate={onActivateVersion}
@@ -340,7 +340,7 @@ export function CreateStep({
           emptyText="生成道具主图后可一键执行 32px 剪影辨识度与风格一致性体检。"
           onReaudit={onTriggerAudit}
           reauditLabel={auditReport ? '重新体检' : 'AI 可读性体检'}
-          reauditBusy={Boolean(auditJob)}
+          isReauditRunning={Boolean(auditJob)}
           reauditCostUsd={0.001}
           reauditDisabled={Boolean(generateJob)}
           demoMode={demoMode}

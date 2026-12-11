@@ -1227,7 +1227,7 @@ export function PropWorkshop() {
           formatSlotLabel={formatPropVersionSlot}
           disabled={Boolean(jobsState.generateJob || jobsState.variantJob)}
           disabledReason="任务运行中，完成后可切换版本"
-          emptyText="当前道具暂无历史版本。生成主图、局部遮罩修改、上传底图或生成变体后会自动留存独立版本。"
+          emptyText="当前道具暂无版本。生成主图、局部遮罩修改、上传底图或生成变体后会自动留存独立版本。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}

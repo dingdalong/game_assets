@@ -18,7 +18,7 @@ import {
   type Direction8,
   type VersionEntry,
   type VersionMeta,
-  type WalkEngineMode,
+  type ActionEngineMode,
 } from '@shared/types'
 import type { CharacterVersionInfo } from '@shared/character'
 import { Badge } from '@/components/ui/badge'
@@ -54,7 +54,7 @@ export interface VersionPanelEntry {
   /** Top-level metadata fields from `CharacterVersionInfo` */
   hasVideo?: boolean
   videoUrl?: string
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   videoResolution?: string
   bakedUrl?: string
   bakedProcessHash?: string
@@ -251,13 +251,13 @@ function VersionRowCard<T extends VersionPanelEntry>({
   const hasBaked = Boolean(
     entry.bakedUrl || entry.bakedProcessHash || entry.meta?.baked?.processHash
   )
-  const walkEngine = entry.walkEngine ?? entry.meta?.walkEngine
+  const actionEngine = entry.actionEngine ?? entry.meta?.actionEngine
   const engineBadge =
-    walkEngine === 'video_omni'
+    actionEngine === 'video_omni'
       ? { text: 'AI 视频', cls: 'border-cyan-500/30 bg-cyan-500/15 text-cyan-200' }
-      : walkEngine === 'nb3_mocap_strip'
+      : actionEngine === 'nb3_mocap_strip'
         ? { text: 'NB3 动捕', cls: 'border-violet-500/30 bg-violet-500/15 text-violet-200' }
-        : walkEngine === 'keyframe_image'
+        : actionEngine === 'keyframe_image'
           ? { text: 'AI 静图', cls: 'border-sky-500/30 bg-sky-500/15 text-sky-200' }
           : null
   const dirCount = entry.directions?.length ?? 0

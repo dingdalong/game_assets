@@ -22,7 +22,7 @@ export interface BibleInlineEditorProps {
   onRegenerateBible: () => void
   hasMasterImage: boolean
   demoMode: boolean
-  regenerating: boolean
+  isJobRunning: boolean
   disabled?: boolean
 }
 
@@ -44,7 +44,7 @@ export function BibleInlineEditor({
   onRegenerateBible,
   hasMasterImage,
   demoMode,
-  regenerating,
+  isJobRunning,
   disabled = false,
 }: BibleInlineEditorProps) {
   const [expanded, setExpanded] = useState(Boolean(bible))
@@ -102,7 +102,7 @@ export function BibleInlineEditor({
 
         <button
           type="button"
-          disabled={disabled || regenerating || demoMode}
+          disabled={disabled || isJobRunning || demoMode}
           onClick={onRegenerateBible}
           title={
             demoMode
@@ -113,7 +113,7 @@ export function BibleInlineEditor({
           }
           className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/12 px-2 py-1 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
         >
-          {regenerating ? (
+          {isJobRunning ? (
             <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
           ) : (
             <RefreshCw className="h-3 w-3" aria-hidden="true" />

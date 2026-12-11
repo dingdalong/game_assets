@@ -29,7 +29,7 @@ export interface RealDemoManifest {
   files: {
     master: string
     anchors: Partial<Record<Direction8, string>>
-    walkStrips: Partial<
+    actionStrips: Partial<
       Record<Direction8, { file: string; cols: number; rows: number; frameCount: number }>
     >
   }
@@ -91,7 +91,7 @@ export async function loadRealAiDemoSuite(suiteId: string): Promise<LoadedDemoSu
   const rawWalkFrames: Partial<Record<Direction8, PixelBuffer[]>> = {}
   await Promise.all(
     DIRECTIONS_8.map(async (dir) => {
-      const entry = manifest.files.walkStrips[dir]
+      const entry = manifest.files.actionStrips[dir]
       if (!entry) return
       const stripUrl = await fetchImageAsDataUrl(`${base}/${entry.file}`)
       const stripBuf = await dataUrlToPixelBuffer(stripUrl)

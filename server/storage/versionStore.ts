@@ -35,7 +35,7 @@ export type { VersionBakedInfo, VersionEntry, VersionMeta }
  * Default unstarred retention limits per slot or slot prefix.
  * Starred versions, active versions, and versions referenced by kept batches are never evicted.
  */
-export const SLOT_HISTORY_LIMITS: Record<string, number> = {
+export const SLOT_VERSION_LIMITS: Record<string, number> = {
   master: 10,
   anchors: 6,
   anchor: 6,
@@ -67,7 +67,7 @@ function generateVersionId(): string {
 /**
  * Resolve the unstarred retention cap for a slot (exact match -> prefix before `:` -> default 6).
  */
-export function resolveSlotHistoryLimit(
+export function resolveSlotVersionLimit(
   slot: string,
   customLimits?: Record<string, number>
 ): number {
@@ -81,11 +81,11 @@ export function resolveSlotHistoryLimit(
       }
     }
   }
-  if (typeof SLOT_HISTORY_LIMITS[slot] === 'number') return SLOT_HISTORY_LIMITS[slot]
+  if (typeof SLOT_VERSION_LIMITS[slot] === 'number') return SLOT_VERSION_LIMITS[slot]
   const colonIdx = slot.indexOf(':')
   if (colonIdx > 0) {
     const prefix = slot.slice(0, colonIdx)
-    if (typeof SLOT_HISTORY_LIMITS[prefix] === 'number') return SLOT_HISTORY_LIMITS[prefix]
+    if (typeof SLOT_VERSION_LIMITS[prefix] === 'number') return SLOT_VERSION_LIMITS[prefix]
   }
   return DEFAULT_SLOT_LIMIT
 }
@@ -417,7 +417,7 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
         keptBatchIds.add(entry.id)
         continue
       }
-      const cap = resolveSlotHistoryLimit(entry.slot, options.limits)
+      const cap = resolveSlotVersionLimit(entry.slot, options.limits)
       const seen = batchSlotCounts.get(entry.slot) ?? 0
       if (seen < cap) {
         batchSlotCounts.set(entry.slot, seen + 1)
@@ -451,7 +451,7 @@ export function createVersionStore<TMeta extends VersionMeta = VersionMeta>(
         keptSingleIds.add(entry.id)
         continue
       }
-      const cap = resolveSlotHistoryLimit(entry.slot, options.limits)
+      const cap = resolveSlotVersionLimit(entry.slot, options.limits)
       const seen = singleSlotCounts.get(entry.slot) ?? 0
       if (seen < cap) {
         singleSlotCounts.set(entry.slot, seen + 1)

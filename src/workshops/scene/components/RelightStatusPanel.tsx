@@ -16,7 +16,7 @@ import {
   estimateImageUnitUsd,
   type GeminiImageSize,
   type RelightMoodId,
-  type SceneProject,
+  type SceneRecord,
 } from '@shared/types'
 import { adaptRelightAudit, AuditBanner, type RelightAuditReport } from '@/components/AuditBanner'
 import { GenerateButton } from '@/components/GenerateButton'
@@ -35,7 +35,7 @@ import {
 } from '../sceneHelpers'
 
 export interface RelightStatusPanelProps {
-  scene: SceneProject
+  scene: SceneRecord
   allowSceneRelight: boolean
   relightMood: RelightMoodId
   onRelightMoodChange: (mood: RelightMoodId) => void

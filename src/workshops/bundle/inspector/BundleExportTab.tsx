@@ -18,7 +18,7 @@ export interface BundleExportTabProps {
   activeStylePack: StylePack | null
   effectiveColorGrade: ColorGradeConfig
   totalAssetsCount: number
-  exportBusy: boolean
+  isExportRunning: boolean
   exportProgress: string
   demoMode: boolean
   subfolderSlug: string
@@ -35,7 +35,7 @@ export function BundleExportTab({
   activeStylePack,
   effectiveColorGrade,
   totalAssetsCount,
-  exportBusy,
+  isExportRunning,
   exportProgress,
   demoMode,
   subfolderSlug,
@@ -49,11 +49,11 @@ export function BundleExportTab({
       label: '打包下载整包工程 (.ZIP)',
       description: `包含当前项目 ${totalAssetsCount} 项全品类资产与引擎清单`,
       icon: 'zip',
-      disabled: exportBusy || totalAssetsCount === 0,
+      disabled: isExportRunning || totalAssetsCount === 0,
       disabledReason: totalAssetsCount === 0 ? '当前项目尚无本地资产可导出' : undefined,
       onExport: onDownloadZip,
     }),
-    [exportBusy, totalAssetsCount, onDownloadZip]
+    [isExportRunning, totalAssetsCount, onDownloadZip]
   )
 
   const actions = useMemo<ExportActionItem[]>(
@@ -135,7 +135,7 @@ export function BundleExportTab({
         hideSyncPresetSelector
         onSyncToDisk={onSyncToDisk}
         subfolderSlug={subfolderSlug}
-        syncDisabled={demoMode || exportBusy || totalAssetsCount === 0}
+        syncDisabled={demoMode || isExportRunning || totalAssetsCount === 0}
         syncDisabledReason={
           demoMode
             ? '演示模式不可写入本地磁盘'

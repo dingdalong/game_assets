@@ -6,7 +6,7 @@ import {
   type RelightMoodId,
   type SceneAutoTileMode,
   type SceneLayerAsset,
-  type SceneProject,
+  type SceneRecord,
   type SyncExportFilePayload,
 } from '@shared/types'
 import type { RelightAuditReport } from '@/components/AuditBanner'
@@ -511,7 +511,7 @@ export function formatSceneSlotLabel(
 // ============================================================================
 
 export function buildSceneRelightAuditReport(params: {
-  scene: SceneProject
+  scene: SceneRecord
   persistedRelightAudit?: RelightAuditReport | null
   latestRelightJob: JobRecord | null
   relightLayerUrls?: Readonly<Record<string, string>>
@@ -617,7 +617,7 @@ sources/0 = SubResource("TileSetAtlasSource_1")
 `
 }
 
-export function buildSceneManifestObject(scene: SceneProject) {
+export function buildSceneManifestObject(scene: SceneRecord) {
   return {
     id: scene.id,
     name: scene.name,
@@ -677,7 +677,7 @@ function slugifySceneSegment(raw: string, fallback: string): string {
  * shaders, and `scene_manifest.json`) into a unified payload array for ZIP download OR local sync.
  */
 export async function buildSceneExportFiles(
-  scene: SceneProject,
+  scene: SceneRecord,
   options: { targetEngine?: 'godot4' | 'unity_phaser' | 'all' } = {}
 ): Promise<SyncExportFilePayload[]> {
   const engine = options.targetEngine ?? 'all'

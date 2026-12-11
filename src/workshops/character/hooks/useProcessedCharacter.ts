@@ -383,7 +383,7 @@ export function useProcessedCharacter(
       const rawMap = rawActionFrames[action]
       if (rawMap) {
         const first = Object.values(rawMap).find((arr) => arr && arr.length > 0)
-        if (first && first.length !== config.walkFrameCount) {
+        if (first && first.length !== config.actionFrameCount) {
           // Preserve custom trimmed frame counts if user picked non-standard count
           return first.length
         }
@@ -391,13 +391,13 @@ export function useProcessedCharacter(
       const bakedMap = bakedActions[action]
       if (bakedMap) {
         const firstBaked = Object.values(bakedMap).find((entry) => entry && entry.frames.length > 0)
-        if (firstBaked && firstBaked.frames.length !== config.walkFrameCount) {
+        if (firstBaked && firstBaked.frames.length !== config.actionFrameCount) {
           return firstBaked.frames.length
         }
       }
-      return config.walkFrameCount
+      return config.actionFrameCount
     },
-    [rawActionFrames, bakedActions, config.walkFrameCount]
+    [rawActionFrames, bakedActions, config.actionFrameCount]
   )
 
   const computeActionDirBakedHash = useCallback(
@@ -702,10 +702,10 @@ export function useProcessedCharacter(
       fps: actionFps[state] ?? CORE_STUDIO_ACTION_FPS[state],
     })
     return {
-      projectId: view?.id ?? null,
+      characterId: view?.id ?? null,
       name: characterName || view?.name || '角色',
       frameSize: effectiveProcessConfig.targetSize,
-      frameCount: config.walkFrameCount,
+      frameCount: config.actionFrameCount,
       isHdSmooth: effectiveProcessConfig.outputMode === 'hd_smooth',
       footMarginPx: effectiveProcessConfig.footMarginPx,
       heightScale,
@@ -729,7 +729,7 @@ export function useProcessedCharacter(
     effectiveProcessConfig.targetSize,
     effectiveProcessConfig.outputMode,
     effectiveProcessConfig.footMarginPx,
-    config.walkFrameCount,
+    config.actionFrameCount,
     config.directionMode,
     heightScale,
     canonicalBodyPx,
@@ -751,7 +751,7 @@ export function useProcessedCharacter(
       const cfg = resolveActionProcessConfig(action)
       const rawMap = rawOverride ?? rawActionFrames[action] ?? {}
       const first = Object.values(rawMap).find((arr) => arr && arr.length > 0)
-      const fc = first ? first.length : config.walkFrameCount
+      const fc = first ? first.length : config.actionFrameCount
       const res = buildActionWithBakedCache(
         action,
         rawMap,
@@ -773,7 +773,7 @@ export function useProcessedCharacter(
       motionCatalog,
       resolveActionProcessConfig,
       rawActionFrames,
-      config.walkFrameCount,
+      config.actionFrameCount,
       buildActionWithBakedCache,
       bakedActions,
       processedWalk.palette,

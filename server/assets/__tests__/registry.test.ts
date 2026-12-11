@@ -166,7 +166,7 @@ function makeTestCharacterConfig(stylePackId: string): CharacterConfig {
     perspective: 'topdown_34',
     spriteSize: 256,
     directionMode: 'mirror_5',
-    walkFrameCount: 8,
+    actionFrameCount: 8,
     stylePackId,
   }
 }
@@ -306,7 +306,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
         name: '星钢头盔',
         slot: 'head',
         stylePackId: stylePack.id,
-        extractedFromProjectId: hero.id,
+        extractedFromCharacterId: hero.id,
         extractedFromCharacterName: hero.name,
       },
       { pngBuffer: makePngBuffer(32, 32, [0, 0, 0, 0]) }
@@ -817,7 +817,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
         name: '苍星长剑',
         slot: 'weapon_main',
         stylePackId: stylePack.id,
-        extractedFromProjectId: char.id,
+        extractedFromCharacterId: char.id,
         extractedFromCharacterName: char.name,
       },
       { pngBuffer: makePngBuffer(64, 64, [0, 0, 0, 0]) }

@@ -6,7 +6,7 @@ import {
   type Direction8,
   type MotionAmplitudeTier,
   type PixelProcessConfig,
-  type WalkFrameCount,
+  type ActionFrameCount,
 } from '@shared/types'
 import { processSpriteBatch, type PixelBuffer } from '@shared/pixelCore'
 import {
@@ -21,7 +21,7 @@ export interface VideoCycleTrimmerToolProps {
   amplitudeTier?: MotionAmplitudeTier
   fixedTargetBodyPx?: number
   videoUrl: string | null
-  initialFrameCount: WalkFrameCount
+  initialFrameCount: ActionFrameCount
   initialStartNorm?: number
   initialPeriodNorm?: number
   chromaHex: ChromaKeyColor

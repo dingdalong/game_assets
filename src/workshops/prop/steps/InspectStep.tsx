@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Contrast, Eye, Film, Grid } from 'lucide-react'
 import type { JobRecord } from '@shared/jobs'
+import type { CharacterSummary } from '@shared/character'
 import type {
   PropIconAsset,
-  SavedProjectSummary,
   StylePack,
   WorldMetricsSpec,
 } from '@shared/types'
@@ -26,7 +26,7 @@ export interface InspectStepProps {
   unifiedIcons: readonly UnifiedIconEntry[]
   sceneProps: readonly ScenePropSourceEntry[]
   backdropChoices: readonly ScaleBackdropChoice[]
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec
@@ -201,7 +201,7 @@ export function InspectStep({
           emptyText="可调用 Gemini 视觉质检评估 32px 小图剪影辨识度与画风契合度。"
           onReaudit={onTriggerAudit}
           reauditLabel={auditReport ? '重新体检' : '执行 AI 剪影体检'}
-          reauditBusy={Boolean(auditJob)}
+          isReauditRunning={Boolean(auditJob)}
           reauditCostUsd={0.001}
           reauditDisabled={Boolean(generateJob)}
           demoMode={demoMode}

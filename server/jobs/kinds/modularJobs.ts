@@ -717,7 +717,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
                     input.extraHint ||
                     `从${input.sourceLabel}提取的独立${slotMeta.shortLabel}`,
                   sourceSummary: `从${input.sourceLabel}拆件提取`,
-                  extractedFromProjectId: input.characterId,
+                  extractedFromCharacterId: input.characterId,
                   extractedFromCharacterName: input.sourceCharacterName,
                 },
                 {
@@ -1104,7 +1104,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
               chromaHex: verifiedChroma,
               recipe: rendered.recipe,
               audit,
-              linkedProjectId: input.sourceCharacterId,
+              linkedCharacterId: input.sourceCharacterId,
               sourceCharacterId: input.sourceCharacterId,
               sourceCharacterName: input.sourceCharacterName,
             },

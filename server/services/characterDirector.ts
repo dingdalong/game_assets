@@ -805,7 +805,7 @@ const MASTER_ENTRY_AUDIT_SCHEMA = {
   properties: {
     passed: { type: 'boolean' },
     artQualityScore: { type: 'number', description: '0 to 100 overall art craft & readability score' },
-    turnaroundReadinessScore: {
+    anchorReadinessScore: {
       type: 'number',
       description: '0 to 100 suitability for 8-direction turnaround and walk animation generation',
     },
@@ -838,7 +838,7 @@ const MASTER_ENTRY_AUDIT_SCHEMA = {
   required: [
     'passed',
     'artQualityScore',
-    'turnaroundReadinessScore',
+    'anchorReadinessScore',
     'framingScore',
     'issues',
     'summary',
@@ -893,10 +893,10 @@ export async function auditMasterEntry(params: {
         passed: strictPass,
         strictPass,
         artQualityScore: strictPass ? 85 : 68,
-        turnaroundReadinessScore: strictPass ? 86 : 64,
+        anchorReadinessScore: strictPass ? 86 : 64,
         framingScore,
         summary: strictPass
-          ? '本地像素入口体检通过（透明边界干净、四边留白安全），可直接进入 8 方位转向。'
+          ? '本地像素入口体检通过（透明边界干净、四边留白安全），可直接进入 8 向锚点。'
           : deterministicIssues[0]?.description || '检测到构图或透明边缘问题，建议先微调再进入转向。',
         issues: deterministicIssues,
         suggestedEditPrompt: stats.touchesCanvasEdge
@@ -935,7 +935,7 @@ Measured local pixel telemetry:
 Check EVERY shared pipeline rule strictly (any clear violation is a "major" or "blocker" issue):
 ${buildMasterEntryAuditChecklist()}
 
-Set passed=true ONLY if artQualityScore >= 75, turnaroundReadinessScore >= 72, framingScore >= 72, and ZERO blocker/major issues exist.
+Set passed=true ONLY if artQualityScore >= 75, anchorReadinessScore >= 72, framingScore >= 72, and ZERO blocker/major issues exist.
 Return strict JSON in concise Chinese.`,
         },
       ]),
@@ -955,7 +955,7 @@ Return strict JSON in concise Chinese.`,
   const clampScore = (v: unknown, def: number) =>
     Math.max(0, Math.min(100, Math.round(Number(v) || def)))
   const artQualityScore = clampScore(parsed.artQualityScore, 80)
-  const turnaroundReadinessScore = clampScore(parsed.turnaroundReadinessScore, 80)
+  const anchorReadinessScore = clampScore(parsed.anchorReadinessScore, 80)
   const framingScore = clampScore(parsed.framingScore, stats.touchesCanvasEdge ? 65 : 85)
 
   const vlmIssues: MasterEntryAuditIssue[] = Array.isArray(parsed.issues)
@@ -977,7 +977,7 @@ Return strict JSON in concise Chinese.`,
   const strictPass =
     Boolean(parsed.passed) &&
     artQualityScore >= 75 &&
-    turnaroundReadinessScore >= 72 &&
+    anchorReadinessScore >= 72 &&
     framingScore >= 72 &&
     !hasBlockerOrMajor
 
@@ -986,13 +986,13 @@ Return strict JSON in concise Chinese.`,
       passed: strictPass,
       strictPass,
       artQualityScore,
-      turnaroundReadinessScore,
+      anchorReadinessScore,
       framingScore,
       summary:
         String(parsed.summary || '').trim() ||
         (strictPass
-          ? '正面定妆构图端正、轮廓干净，满足 8 方位转向与动作管线标准。'
-          : '检测到构图、朝向或边缘隐患，建议先局部微调再进入 8 方位转向。'),
+          ? '正面定妆构图端正、轮廓干净，满足 8 向锚点与动作管线标准。'
+          : '检测到构图、朝向或边缘隐患，建议先局部微调再进入 8 向锚点。'),
       issues: mergedIssues,
       suggestedEditPrompt: String(parsed.suggestedEditPrompt || '').trim() || undefined,
       pixelStats: stats,

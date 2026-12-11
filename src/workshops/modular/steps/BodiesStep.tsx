@@ -30,7 +30,7 @@ export interface BodiesStepProps {
   selectedBody: ModularBodyItem | null
   activeStylePack: StylePack | null
   isPixelStyle: boolean
-  busy?: boolean
+  isJobRunning?: boolean
   uploading?: boolean
   onSelectBody: (id: string) => void
   onRenameBody: (id: string, name: string) => void | Promise<void>
@@ -52,7 +52,7 @@ export function BodiesStep({
   selectedBody,
   activeStylePack,
   isPixelStyle,
-  busy = false,
+  isJobRunning = false,
   uploading = false,
   onSelectBody,
   onRenameBody,
@@ -144,7 +144,7 @@ export function BodiesStep({
             type="button"
             size="xs"
             variant="outline"
-            disabled={busy}
+            disabled={isJobRunning}
             onClick={() =>
               void onPromoteStyleAnchor({
                 name: `${activeStylePack.name}·标准素体`,
@@ -257,7 +257,7 @@ export function BodiesStep({
                   triggerLabel="素体版本"
                   panelTitle={`${selectedBody.name} · 版本`}
                   showQuickCompare
-                  disabled={busy}
+                  disabled={isJobRunning}
                   onActivate={(entry) => onActivateVersion(selectedBody.id, entry.id)}
                   onToggleStar={(entry, starred) =>
                     onToggleStarVersion(selectedBody.id, entry.id, starred)
@@ -272,7 +272,7 @@ export function BodiesStep({
                     type="button"
                     variant="outline"
                     size="xs"
-                    disabled={busy || uploading}
+                    disabled={isJobRunning || uploading}
                     onClick={() => replaceFileInputRef.current?.click()}
                     className="border-slate-700 bg-[#0D111A] text-slate-200 hover:border-violet-400/50 hover:text-white"
                   >
@@ -344,7 +344,7 @@ export function BodiesStep({
               type="button"
               variant="outline"
               size="xs"
-              disabled={busy || uploading}
+              disabled={isJobRunning || uploading}
               onClick={() => newUploadFileInputRef.current?.click()}
               className="border-slate-700 bg-[#0D111A] text-slate-300 hover:border-violet-400/50 hover:text-white"
             >

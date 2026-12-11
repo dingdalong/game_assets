@@ -14,7 +14,7 @@ import {
   type PixelProcessConfig,
   type QAFrameReport,
   type SpriteCalibrationAnchor,
-  type WalkFrameCount,
+  type ActionFrameCount,
 } from '@shared/types'
 import type { PixelBuffer } from '@shared/pixelCore'
 import { AuditBanner, adaptActionQaAudit } from '@/components/AuditBanner'
@@ -57,7 +57,7 @@ export interface RefineStepProps {
   videoMetaByDir: Partial<
     Record<Direction8, { startNorm?: number; periodNorm?: number; amplitudeTier?: MotionAmplitudeTier }>
   >
-  actionFrameCount: WalkFrameCount
+  actionFrameCount: ActionFrameCount
   actionFps: number
   // QA Banner
   qaReport: QAFrameReport | null
@@ -65,7 +65,7 @@ export interface RefineStepProps {
   onRunQa?: () => void | Promise<void>
   // Mutations
   demoMode: boolean
-  aiCalibrateBusy?: boolean
+  isAiCalibrateRunning?: boolean
   onRunSingleAiCalibration?: (
     targetKind: RefineTargetKind,
     dir: Direction8
@@ -136,7 +136,7 @@ export function RefineStep({
   qaRunning = false,
   onRunQa,
   demoMode,
-  aiCalibrateBusy = false,
+  isAiCalibrateRunning = false,
   onRunSingleAiCalibration,
   onApplyCalibration,
   onApplyFrameEdit,
@@ -292,7 +292,7 @@ export function RefineStep({
       {qaBannerData && (
         <AuditBanner
           report={qaBannerData}
-          reauditBusy={qaRunning}
+          isReauditRunning={qaRunning}
           demoMode={demoMode}
           onReaudit={demoMode || !onRunQa ? undefined : () => void onRunQa()}
         />
@@ -588,7 +588,7 @@ export function RefineStep({
           standardBodyPx={standardBodyPx}
           existingCalibration={rulerTarget.existingCalibration}
           demoMode={demoMode}
-          aiBusy={aiCalibrateBusy}
+          isAiJobRunning={isAiCalibrateRunning}
           onRunSingleAi={
             onRunSingleAiCalibration
               ? () => onRunSingleAiCalibration(targetKind, rulerTarget.direction)

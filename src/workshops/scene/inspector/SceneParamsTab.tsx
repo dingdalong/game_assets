@@ -7,7 +7,7 @@ import {
   type GeminiImageSize,
   type SceneAspectRatio,
   type SceneAutoTileMode,
-  type SceneProject,
+  type SceneRecord,
   type StylePack,
 } from '@shared/types'
 import { GenerateButton } from '@/components/GenerateButton'
@@ -15,7 +15,7 @@ import { ResolutionPicker } from '@/components/ResolutionPicker'
 import { cn } from '@/lib/utils'
 
 export interface SceneParamsTabProps {
-  scene: SceneProject
+  scene: SceneRecord
   currentStep: SceneStepId
   activeStylePack: StylePack | null
   imageSize: GeminiImageSize
@@ -35,7 +35,7 @@ export interface SceneParamsTabProps {
   decomposeJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   submitting: boolean
-  onPatchDraft: (patch: Partial<SceneProject>) => void
+  onPatchDraft: (patch: Partial<SceneRecord>) => void
   onGenerateMaster: () => Promise<void>
   onGenerateTile: () => Promise<void>
   onGenerateAutotile: () => Promise<void>

@@ -186,8 +186,8 @@ function buildDefaultConfigForGame(
     perspective: ctx.stylePack.techSpecs.perspective,
     spriteSize: ctx.stylePack.techSpecs.defaultSpriteSize,
     directionMode: 'mirror_5',
-    walkFrameCount: 8,
-    walkEngine: 'video_omni',
+    actionFrameCount: 8,
+    actionEngine: 'video_omni',
     videoResolution: '720p',
     motionRenderStyle: 'openpose',
     useMultiViewVideoRef: true,
@@ -346,7 +346,7 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         if (linkedCompositeId) {
           try {
             ctx.stores.modular.updateComposite(linkedCompositeId, {
-              linkedProjectId: created.id,
+              linkedCharacterId: created.id,
             })
           } catch {
             // Non-fatal back-link failure
@@ -630,7 +630,7 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
           videoBuffer,
           startNorm,
           periodNorm,
-          walkEngine: sourceEntry?.meta.walkEngine ?? 'video_omni',
+          actionEngine: sourceEntry?.meta.actionEngine ?? 'video_omni',
           videoResolution: sourceEntry?.meta.videoResolution,
           framingProfile: sourceEntry?.meta.framingProfile,
           label: input.label || `视频裁剪 · ${input.direction} (${frameCount}帧)`,

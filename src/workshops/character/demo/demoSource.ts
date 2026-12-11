@@ -110,7 +110,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
 
     const basePath = `/demo/${manifest.id}`
     for (const dir of DIRECTIONS_8) {
-      const stripMeta = manifest.files.walkStrips[dir]
+      const stripMeta = manifest.files.actionStrips[dir]
       const frames = rawWalkFrames[dir]
       if (stripMeta && frames && frames.length > 0) {
         walkStripUrls[dir] = {
@@ -125,7 +125,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
       ...manifest.config,
       prompt: manifest.config.prompt || preset.prompt,
       spriteSize: manifest.config.spriteSize || preset.recommendedSize,
-      walkFrameCount: manifest.config.walkFrameCount || preset.recommendedFrames,
+      actionFrameCount: manifest.config.actionFrameCount || preset.recommendedFrames,
       scaleClass: manifest.config.scaleClass || 'standard',
       heightScale: manifest.config.heightScale ?? 1.0,
     }
@@ -157,8 +157,8 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
       perspective: 'topdown_34',
       spriteSize: preset.recommendedSize,
       directionMode: 'mirror_5',
-      walkFrameCount: preset.recommendedFrames,
-      walkEngine: preset.recommendedFrames === 8 ? 'video_omni' : 'keyframe_image',
+      actionFrameCount: preset.recommendedFrames,
+      actionEngine: preset.recommendedFrames === 8 ? 'video_omni' : 'keyframe_image',
       videoResolution: '720p',
       sourceRenderMode: 'native_pixel',
       useMultiViewVideoRef: true,
@@ -292,7 +292,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
       rows: strip.rows,
       frameCount: strip.frameCount,
       chromaSource: dirChroma,
-      walkEngine: resolvedConfig.walkEngine,
+      actionEngine: resolvedConfig.actionEngine,
       overrideUrls,
       createdAt: now,
     }
@@ -312,7 +312,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
       cols: strip.cols,
       rows: strip.rows,
       frameCount: strip.frameCount,
-      walkEngine: resolvedConfig.walkEngine,
+      actionEngine: resolvedConfig.actionEngine,
       directions: [dir],
     })
   }
@@ -416,7 +416,7 @@ export function runLocalDemoMasterAudit(buf: PixelBuffer): MasterEntryAuditRepor
     passed: !clipped,
     strictPass: !clipped,
     artQualityScore: 94,
-    turnaroundReadinessScore: 95,
+    anchorReadinessScore: 95,
     framingScore: clipped ? 76 : 96,
     pixelStats: {
       width: buf.width,

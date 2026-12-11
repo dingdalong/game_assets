@@ -14,7 +14,7 @@ import {
   type IdleMotionPreset,
   type MotionClipMeta,
   type MotionRenderStyle,
-  type WalkFrameCount,
+  type ActionFrameCount,
 } from '@shared/types'
 import type { JobRecord } from '@shared/jobs'
 import type { PixelBuffer } from '@shared/pixelCore'
@@ -71,10 +71,10 @@ export function ActionParamsTab({
   onGenerateDirections,
   onCancelJob,
 }: ActionParamsTabProps) {
-  const isNb3Mocap = config.walkEngine === 'nb3_mocap_strip'
+  const isNb3Mocap = config.actionEngine === 'nb3_mocap_strip'
   const isOmni =
     !isNb3Mocap &&
-    (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || activeAction !== 'walk')
+    (config.actionFrameCount === 8 || config.actionEngine === 'video_omni' || activeAction !== 'walk')
   const canonicalDirs: Direction8[] =
     config.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
   const readySet = new Set(readyCanonicalDirs)
@@ -106,7 +106,7 @@ export function ActionParamsTab({
       })
     : isNb3Mocap
       ? estimateImageUnitUsd(imageSize === '4K' ? '4K' : '2K')
-      : config.walkFrameCount === 4
+      : config.actionFrameCount === 4
         ? estimateImageUnitUsd(imageSize) * 2
         : estimateImageUnitUsd(imageSize)
 
@@ -125,28 +125,28 @@ export function ActionParamsTab({
             [
               {
                 key: 'omni_8',
-                count: 8 as WalkFrameCount,
+                count: 8 as ActionFrameCount,
                 engine: 'video_omni' as const,
                 label: '8 帧 · AI 生视频 (Omni)',
                 sub: '流畅自然，支持任意动作与视频重抽',
               },
               {
                 key: 'mocap_6',
-                count: 6 as WalkFrameCount,
+                count: 6 as ActionFrameCount,
                 engine: 'nb3_mocap_strip' as const,
                 label: '6 帧 · NB3 四色 3D 动捕条',
                 sub: '原生透明底直出，省 4× 费用',
               },
               {
                 key: 'mocap_8',
-                count: 8 as WalkFrameCount,
+                count: 8 as ActionFrameCount,
                 engine: 'nb3_mocap_strip' as const,
                 label: '8 帧 · NB3 四色 3D 动捕条',
                 sub: '原生透明底直出，适合大跨步动作',
               },
               {
                 key: 'kf_4',
-                count: 4 as WalkFrameCount,
+                count: 4 as ActionFrameCount,
                 engine: 'keyframe_image' as const,
                 label: '4 帧 · NB3 对比关键帧',
                 sub: '经典复古像素 4 帧行走',
@@ -154,7 +154,7 @@ export function ActionParamsTab({
             ] as const
           ).map((opt) => {
             const active =
-              config.walkFrameCount === opt.count &&
+              config.actionFrameCount === opt.count &&
               (opt.engine === 'video_omni'
                 ? isOmni
                 : opt.engine === 'nb3_mocap_strip'
@@ -169,8 +169,8 @@ export function ActionParamsTab({
                 onClick={() =>
                   onConfigChange({
                     ...config,
-                    walkFrameCount: opt.count,
-                    walkEngine: opt.engine,
+                    actionFrameCount: opt.count,
+                    actionEngine: opt.engine,
                   })
                 }
                 className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-left transition-colors disabled:opacity-50 ${
@@ -198,7 +198,7 @@ export function ActionParamsTab({
               options={VIDEO_RESOLUTION_OPTIONS}
               value={config.videoResolution || '720p'}
               onChange={(res) =>
-                onConfigChange({ ...config, videoResolution: res, walkEngine: 'video_omni' })
+                onConfigChange({ ...config, videoResolution: res, actionEngine: 'video_omni' })
               }
               disabled={isRunning}
             />

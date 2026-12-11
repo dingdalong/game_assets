@@ -6,7 +6,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import ffmpegStatic from 'ffmpeg-static'
 import { PNG } from 'pngjs'
-import type { Direction8, WalkFrameCount } from '../../shared/types.js'
+import type { Direction8, ActionFrameCount } from '../../shared/types.js'
 import { decodePngDataUrl } from './sceneLayerMetrics.js'
 
 const execFileAsync = promisify(execFile)
@@ -316,7 +316,7 @@ function drawLayeredMannequinCell(
  * Painter's depth order follows the true 2D cross product `rightVec = (-vy, +vx)` so near-camera vs
  * far-camera limbs are 100% physically accurate across all 8 compass angles (eliminates E/W/NW flips!).
  */
-function drawAnatomicalTurnaroundCell(
+function drawAnatomicalAnchorCell(
   png: PNG,
   cellX: number,
   cellY: number,
@@ -432,7 +432,7 @@ export function renderAnchorGuideBase64(directions: readonly Direction8[]): stri
   const png = createCanvas(width, height, GUIDE_BG)
 
   directions.forEach((dir, idx) => {
-    drawAnatomicalTurnaroundCell(png, idx * cellSize, 0, cellSize, dir)
+    drawAnatomicalAnchorCell(png, idx * cellSize, 0, cellSize, dir)
   })
 
   return PNG.sync.write(png).toString('base64')
@@ -445,7 +445,7 @@ export function renderAnchorGuideBase64(directions: readonly Direction8[]): stri
  */
 export function renderWalkGaitGuideBase64(
   direction: Direction8,
-  frameCount: WalkFrameCount
+  frameCount: ActionFrameCount
 ): string {
   const cellSize = 256
   const cols = frameCount === 4 ? 4 : 3

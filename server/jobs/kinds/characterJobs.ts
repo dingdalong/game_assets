@@ -53,7 +53,7 @@ import {
   type SpriteCalibrationAnchor,
   type StyleCapabilities,
   type StylePack,
-  type WalkEngineMode,
+  type ActionEngineMode,
 } from '../../../shared/types.js'
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
 import type { UploadStorageOptions } from '../../routes/uploadRoutes.js'
@@ -76,7 +76,7 @@ import { formatGeminiError, toDataUrl } from '../../services/geminiClient.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { calibrateSpritesWithGemini } from '../../services/spriteCalibrator.js'
 import {
-  editMasterConcept,
+  editMaster,
   editSingleDirectionAnchor,
   generateActionStrip,
   generateCharacterExpressionVariant,
@@ -125,7 +125,7 @@ export interface CharacterJobServices {
   auditMasterEntry: typeof auditMasterEntry
   evaluateSpriteSheetQA: typeof evaluateSpriteSheetQA
   generateMaster: typeof generateMaster
-  editMasterConcept: typeof editMasterConcept
+  editMaster: typeof editMaster
   generateSingleDirectionAnchor: typeof generateSingleDirectionAnchor
   editSingleDirectionAnchor: typeof editSingleDirectionAnchor
   generateActionStrip: typeof generateActionStrip
@@ -148,7 +148,7 @@ const DEFAULT_SERVICES: CharacterJobServices = {
   auditMasterEntry,
   evaluateSpriteSheetQA,
   generateMaster,
-  editMasterConcept,
+  editMaster,
   generateSingleDirectionAnchor,
   editSingleDirectionAnchor,
   generateActionStrip,
@@ -211,12 +211,12 @@ function resolveActionLabelZh(actionType: ActionType): string {
   return builtIn ? builtIn.split(' ')[0] : actionType
 }
 
-function resolveActionEngine(config: CharacterConfig, actionType: ActionType): WalkEngineMode {
-  if (config.walkEngine === 'nb3_mocap_strip') return 'nb3_mocap_strip'
-  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType !== 'walk') {
+function resolveActionEngine(config: CharacterConfig, actionType: ActionType): ActionEngineMode {
+  if (config.actionEngine === 'nb3_mocap_strip') return 'nb3_mocap_strip'
+  if (config.actionFrameCount === 8 || config.actionEngine === 'video_omni' || actionType !== 'walk') {
     return 'video_omni'
   }
-  return config.walkEngine || 'keyframe_image'
+  return config.actionEngine || 'keyframe_image'
 }
 
 function composeServerActionQaSheet(params: {
@@ -616,7 +616,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
 
         itemCtx.setProgress('正在修改正面定妆图…')
         const prevInteractionId = itemCtx.getRecordedInteraction('edit-master')
-        const result = await svc.editMasterConcept({
+        const result = await svc.editMaster({
           previousInteractionId:
             input.usePreviousInteraction !== false && !maskDataUrl && !markupDataUrl
               ? record.masterInteractionId
@@ -1461,7 +1461,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
               'strip'
             )
             if (existingHero) {
-              const cols = existingHero.entry.meta.cols ?? lockedConfig.walkFrameCount
+              const cols = existingHero.entry.meta.cols ?? lockedConfig.actionFrameCount
               const rows = existingHero.entry.meta.rows ?? 1
               const frameCount = existingHero.entry.meta.frameCount ?? cols
               const frames = sliceGridBuffer(
@@ -1519,7 +1519,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
               ? 'nb3-mocap-strip'
               : effectiveEngine === 'video_omni'
                 ? 'video'
-                : lockedConfig.walkFrameCount === 4
+                : lockedConfig.actionFrameCount === 4
                   ? 'kf-step-b'
                   : 'action-strip-6f'
           const prevId = itemCtx.getRecordedInteraction(prevCallLabel)
@@ -1572,7 +1572,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             videoBuffer,
             startNorm,
             periodNorm,
-            walkEngine: effectiveEngine,
+            actionEngine: effectiveEngine,
             videoResolution:
               effectiveEngine === 'video_omni' ? lockedConfig.videoResolution || '720p' : undefined,
             framingProfile: stripRes.framingProfile,

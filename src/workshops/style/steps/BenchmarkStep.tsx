@@ -452,7 +452,7 @@ export function BenchmarkStep({
                       entries={slotVersions}
                       activeVersionId={activeVersionId}
                       triggerLabel="版本"
-                      panelTitle={`${meta.labelZh} · 历史版本`}
+                      panelTitle={`${meta.labelZh} · 版本`}
                       compact
                       disabled={Boolean(benchmarkJob)}
                       onActivate={onActivateVersion}

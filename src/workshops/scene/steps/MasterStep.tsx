@@ -13,7 +13,7 @@ import type { JobRecord } from '@shared/jobs'
 import {
   estimateImageUnitUsd,
   type GeminiImageSize,
-  type SceneProject,
+  type SceneRecord,
 } from '@shared/types'
 import {
   CanvasMarkupMaskOverlay,
@@ -34,7 +34,7 @@ import { triggerUrlDownload } from '../sceneHelpers'
 export type MasterStageTab = 'master' | 'tile' | 'auto_tile' | 'objects'
 
 export interface MasterStepProps {
-  scene: SceneProject
+  scene: SceneRecord
   extractedObjects?: readonly SceneObjectItem[]
   activeTab: MasterStageTab
   onTabChange: (tab: MasterStageTab) => void

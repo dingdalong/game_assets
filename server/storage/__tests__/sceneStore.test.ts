@@ -672,8 +672,8 @@ describe('sceneStore', () => {
         perspective: 'topdown_34',
         spriteSize: 256,
         directionMode: 'mirror_5',
-        walkFrameCount: 6,
-        walkEngine: 'nb3_mocap_strip',
+        actionFrameCount: 6,
+        actionEngine: 'nb3_mocap_strip',
         sourceRenderMode: 'hd_2d_art',
       },
       lineage: [

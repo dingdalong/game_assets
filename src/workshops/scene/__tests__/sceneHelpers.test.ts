@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { JobRecord } from '@shared/jobs'
-import type { SceneProject } from '@shared/types'
+import type { SceneRecord } from '@shared/types'
 import { adaptRelightAudit } from '@/components/AuditBanner'
 import {
   BLOB_BIT_E,
@@ -38,7 +38,7 @@ function makeJob(overrides: Partial<JobRecord>): JobRecord {
   }
 }
 
-function makeScene(overrides: Partial<SceneProject> = {}): SceneProject {
+function makeScene(overrides: Partial<SceneRecord> = {}): SceneRecord {
   const now = '2026-12-11T10:00:00.000Z'
   return {
     version: 1,

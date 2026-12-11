@@ -25,7 +25,7 @@ import {
   type PixelArtStyle,
   type SourceRenderMode,
   type StylePack,
-  type WalkFrameCount,
+  type ActionFrameCount,
   type ActionStripResult,
 } from '../../shared/types.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
@@ -1568,7 +1568,7 @@ export async function generateOmniActionStrip(params: {
   direction: Direction8
   bible: CharacterBible
   chromaHex: ChromaKeyColor
-  targetFrameCount: WalkFrameCount
+  targetFrameCount: ActionFrameCount
   settings: ModelSettings
   durationSec?: number
   resolution?: '360p' | '720p' | '1080p'

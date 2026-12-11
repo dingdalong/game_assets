@@ -17,8 +17,8 @@
     "perspective": "topdown_34",
     "spriteSize": 96,
     "directionMode": "mirror_5",
-    "walkFrameCount": 8,
-    "walkEngine": "video_omni"
+    "actionFrameCount": 8,
+    "actionEngine": "video_omni"
   },
   "bible": {
     "name": "银翼绯羽女武神圣骑士 (Valkyrie Paladin of the Crystal Lance)",
@@ -55,7 +55,7 @@
       "NE": "anchor_NE.png",
       "N": "anchor_N.png"
     },
-    "walkStrips": {
+    "actionStrips": {
       "E": {
         "file": "walk_E.png",
         "cols": 8,

@@ -393,7 +393,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     ((searchParams.get('tab') as InspectorTabId | null) || persistedInspectorTab || 'params')
   const isExportTabActive = effectiveInspectorTab === 'export'
   const [lastSyncResult, setLastSyncResult] = useState<SyncExportResult | null>(null)
-  const [demoAuditBusy, setDemoAuditBusy] = useState(false)
+  const [demoAuditRunning, setDemoAuditRunning] = useState(false)
 
   // ---------------- Jobs (SSE-backed via React Query) ----------------
 
@@ -872,12 +872,12 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
   const handleRunMasterAudit = useCallback(async () => {
     if (isDemo) {
       if (!rawMasterBuf) return
-      setDemoAuditBusy(true)
+      setDemoAuditRunning(true)
       try {
         const report = runLocalDemoMasterAudit(rawMasterBuf)
         patchDemoEdits(demoPresetId, (prev) => ({ ...prev, masterEntryAudit: report }))
       } finally {
-        setDemoAuditBusy(false)
+        setDemoAuditRunning(false)
       }
       return
     }
@@ -1180,7 +1180,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         const decoded = await decodeCandidateFilmstripFromVideo(objectUrl, {
           count: 28,
           chromaHex: chroma,
-          targetPickCount: draftConfig.walkFrameCount,
+          targetPickCount: draftConfig.actionFrameCount,
         })
         const chosen = decoded.recommendedIndices
           .map((idx) => decoded.frames[idx]?.buffer)
@@ -1215,7 +1215,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         URL.revokeObjectURL(objectUrl)
       }
     },
-    [isDemo, gameId, routeAssetId, activeView?.chromaHex, draftConfig.walkFrameCount, activeAction, refreshCharacterView]
+    [isDemo, gameId, routeAssetId, activeView?.chromaHex, draftConfig.actionFrameCount, activeAction, refreshCharacterView]
   )
 
   const handleApplyVideoTrim = useCallback(
@@ -1396,7 +1396,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         bible: draftBible,
         masterSheet: activeMasterSheet,
         framesByDir: processed.processedActiveAction.framesByDir,
-        frameCount: draftConfig.walkFrameCount,
+        frameCount: draftConfig.actionFrameCount,
         frameSize: processed.activeActionFrameSize,
         fps: activeFps,
         actionType: activeAction,
@@ -1434,7 +1434,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
       draftBible,
       processed.processedActiveAction,
       processed.activeActionFrameSize,
-      draftConfig.walkFrameCount,
+      draftConfig.actionFrameCount,
     ]
   )
 
@@ -1962,7 +1962,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
                 isActiveLooping={isActiveLooping}
                 framesByDir={processed.processedActiveAction.framesByDir}
                 palette={processed.processedActiveAction.palette}
-                frameCount={draftConfig.walkFrameCount}
+                frameCount={draftConfig.actionFrameCount}
                 frameSize={processed.activeActionFrameSize}
                 fps={activeFps}
                 isHdSmooth={isHdSmooth}
@@ -2007,7 +2007,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           boundStylePack={boundStylePack}
           peerCharacters={peerCharacters}
           masterEntryAudit={effectiveMasterAudit}
-          auditBusy={isDemo ? demoAuditBusy : Boolean(jobsState.auditJob)}
+          isAuditRunning={isDemo ? demoAuditRunning : Boolean(jobsState.auditJob)}
           onRunAudit={handleRunMasterAudit}
           editJob={jobsState.masterJob?.kind === 'character.editMaster' ? jobsState.masterJob : null}
           masterJob={jobsState.masterJob}
@@ -2077,7 +2077,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           onSelectDir={setActiveDirection}
           framesByDir={processed.processedActiveAction.framesByDir}
           animatedDirs={processed.activeActionAnimatedDirs}
-          frameCount={draftConfig.walkFrameCount}
+          frameCount={draftConfig.actionFrameCount}
           frameSize={processed.activeActionFrameSize}
           fps={activeFps}
           onFpsChange={(fps) => setDraftActionFps(activeAction, fps)}
@@ -2177,13 +2177,13 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           calibrations={draftCalibrations}
           videoUrlByDir={videoUrlByDir}
           videoMetaByDir={videoMetaByDir}
-          actionFrameCount={draftConfig.walkFrameCount}
+          actionFrameCount={draftConfig.actionFrameCount}
           actionFps={activeFps}
           qaReport={activeView?.lastQaReport ?? null}
           qaRunning={Boolean(jobsState.qaJob)}
           onRunQa={handleRunQa}
           demoMode={isDemo}
-          aiCalibrateBusy={Boolean(jobsState.calibrateJob)}
+          isAiCalibrateRunning={Boolean(jobsState.calibrateJob)}
           onRunSingleAiCalibration={handleRunSingleAiCalibration}
           onApplyCalibration={handleApplyCalibration}
           onApplyFrameEdit={handleApplyFrameEdit}

@@ -36,7 +36,7 @@ export interface ExportStepProps {
   onSelectionChange: (next: FullGameBundleSelection) => void
   counts: BundleExportCounts
   exportProgress: string
-  exportBusy: boolean
+  isExportRunning: boolean
   demoMode: boolean
   onDownloadZip: () => Promise<void>
   onSyncToDisk: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
@@ -54,7 +54,7 @@ export function ExportStep({
   onSelectionChange,
   counts,
   exportProgress,
-  exportBusy,
+  isExportRunning,
   demoMode,
   onDownloadZip,
   onSyncToDisk,
@@ -85,11 +85,11 @@ export function ExportStep({
       label: '一键打包下载全品类工程 ZIP',
       description: '含 5 大工坊产物 + worldRuler + LUT/着色器 + Godot/Unity/Spine 清单',
       icon: 'zip',
-      disabled: exportBusy || !hasAnySelection,
+      disabled: isExportRunning || !hasAnySelection,
       disabledReason: !hasAnySelection ? '请至少勾选一个包含资产的模块' : undefined,
       onExport: onDownloadZip,
     }),
-    [exportBusy, hasAnySelection, onDownloadZip]
+    [isExportRunning, hasAnySelection, onDownloadZip]
   )
 
   const standaloneActions = useMemo<ExportActionItem[]>(
@@ -329,7 +329,7 @@ export function ExportStep({
             hideSyncPresetSelector
             onSyncToDisk={onSyncToDisk}
             subfolderSlug={subfolderSlug}
-            syncDisabled={demoMode || exportBusy || !hasAnySelection}
+            syncDisabled={demoMode || isExportRunning || !hasAnySelection}
             syncDisabledReason={
               demoMode
                 ? '演示模式不可写入本地磁盘'

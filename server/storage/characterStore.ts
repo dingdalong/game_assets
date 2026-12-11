@@ -64,7 +64,7 @@ import {
   type SyncExportResult,
   type VersionEntry,
   type VersionMeta,
-  type WalkEngineMode,
+  type ActionEngineMode,
 } from '../../shared/types.js'
 import {
   createAssetStoreBase,
@@ -218,7 +218,7 @@ export interface SaveActionDirVersionParams {
   videoBuffer?: Buffer
   startNorm?: number
   periodNorm?: number
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   videoResolution?: GeminiVideoResolution
   framingProfile?: ActionFramingProfile
   chromaSource?: AssetChromaSource
@@ -381,7 +381,7 @@ export function createCharacterStore(
     let videoUrl: string | undefined
     let bakedUrl: string | undefined
     let directions: Direction8[] | undefined
-    let walkEngine = entry.meta.walkEngine
+    let actionEngine = entry.meta.actionEngine
     let videoResolution = entry.meta.videoResolution
     let hasVideo = Boolean(entry.meta.hasVideo || entry.files.video)
     let cols = entry.meta.cols
@@ -415,7 +415,7 @@ export function createCharacterStore(
         const previewRel =
           pe.meta.baked?.file || pe.files.preview || pe.files.image || pe.files.strip
         if (previewRel) previewUrl = base.assetUrl(charId, pe.id, previewRel)
-        walkEngine ??= pe.meta.walkEngine
+        actionEngine ??= pe.meta.actionEngine
         videoResolution ??= pe.meta.videoResolution
         cols ??= pe.meta.cols
         rows ??= pe.meta.rows
@@ -461,7 +461,7 @@ export function createCharacterStore(
       ...(cols !== undefined ? { cols } : {}),
       ...(rows !== undefined ? { rows } : {}),
       ...(frameCount !== undefined ? { frameCount } : {}),
-      ...(walkEngine ? { walkEngine } : {}),
+      ...(actionEngine ? { actionEngine } : {}),
       ...(videoResolution ? { videoResolution } : {}),
       ...(entry.meta.startNorm !== undefined ? { startNorm: entry.meta.startNorm } : {}),
       ...(entry.meta.periodNorm !== undefined ? { periodNorm: entry.meta.periodNorm } : {}),
@@ -552,7 +552,7 @@ export function createCharacterStore(
           rows: entry.meta.rows ?? 1,
           frameCount: entry.meta.frameCount ?? entry.meta.cols ?? 4,
           chromaSource: entry.meta.chromaSource || record.chromaHex,
-          ...(entry.meta.walkEngine ? { walkEngine: entry.meta.walkEngine } : {}),
+          ...(entry.meta.actionEngine ? { actionEngine: entry.meta.actionEngine } : {}),
           ...(entry.meta.videoResolution ? { videoResolution: entry.meta.videoResolution } : {}),
           ...(entry.files.video ? { videoUrl: base.assetUrl(record.id, entry.id, entry.files.video) } : {}),
           ...(entry.meta.startNorm !== undefined ? { startNorm: entry.meta.startNorm } : {}),
@@ -681,7 +681,6 @@ export function createCharacterStore(
       progress: summarizeCharacterProgress(record, { activeSlots: activeMap, hasOverrides }),
       actionCounts,
       versionCount: allEntries.length,
-      historyCount: allEntries.length,
       previewUrl,
       masterUrl,
       lastSyncedAt: record.lastSyncedAt,
@@ -1148,9 +1147,9 @@ export function createCharacterStore(
       ...(params.videoBuffer ? { video: { filename: 'video.mp4', data: params.videoBuffer } } : {}),
     }
     const engineLabel =
-      params.walkEngine === 'nb3_mocap_strip'
+      params.actionEngine === 'nb3_mocap_strip'
         ? 'NB3 动捕'
-        : params.walkEngine === 'keyframe_image'
+        : params.actionEngine === 'keyframe_image'
           ? 'AI 静图'
           : 'AI 视频'
 
@@ -1166,7 +1165,7 @@ export function createCharacterStore(
         hasVideo: Boolean(params.videoBuffer),
         ...(params.startNorm !== undefined ? { startNorm: params.startNorm } : {}),
         ...(params.periodNorm !== undefined ? { periodNorm: params.periodNorm } : {}),
-        ...(params.walkEngine ? { walkEngine: params.walkEngine } : {}),
+        ...(params.actionEngine ? { actionEngine: params.actionEngine } : {}),
         ...(params.videoResolution ? { videoResolution: params.videoResolution } : {}),
         ...(params.framingProfile ? { framingProfile: params.framingProfile } : {}),
       },

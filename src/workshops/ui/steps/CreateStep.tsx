@@ -353,7 +353,7 @@ export function CreateStep({
           emptyText="运行 Gemini 4 视觉体检，量化正视平面度、承字对比度、九宫格拉伸安全边与画风契合度。"
           onReaudit={onAudit}
           reauditLabel="执行 UI 体检"
-          reauditBusy={Boolean(auditJob) || submitting}
+          isReauditRunning={Boolean(auditJob) || submitting}
           reauditCostUsd={0.001}
           demoMode={demoMode}
         />

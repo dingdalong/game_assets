@@ -129,8 +129,8 @@ const SAMPLE_CHAR_CONFIG: CharacterConfig = {
   perspective: 'topdown_34',
   spriteSize: 128,
   directionMode: 'mirror_5',
-  walkFrameCount: 8,
-  walkEngine: 'video_omni',
+  actionFrameCount: 8,
+  actionEngine: 'video_omni',
   sourceRenderMode: 'hd_2d_art',
 }
 

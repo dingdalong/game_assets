@@ -131,8 +131,8 @@ function makeTestCharConfig(stylePackId: string): CharacterConfig {
     perspective: 'topdown_34',
     spriteSize: 256,
     directionMode: 'mirror_5',
-    walkFrameCount: 6,
-    walkEngine: 'video_omni',
+    actionFrameCount: 6,
+    actionEngine: 'video_omni',
     sourceRenderMode: 'hd_2d_art',
     stylePackId,
   }
@@ -634,7 +634,7 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
     expect(partsAfterPartial).toHaveLength(2)
     expect(partsAfterPartial.map((p) => p.slot).sort()).toEqual(['head', 'outfit'])
     for (const part of partsAfterPartial) {
-      expect(part.extractedFromProjectId).toBe(charView.id)
+      expect(part.extractedFromCharacterId).toBe(charView.id)
       expect(part.lineage).toEqual([
         expect.objectContaining({
           ref: { kind: 'character', id: charView.id, slot: 'master' },
@@ -857,7 +857,7 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
         }),
       ])
     )
-    expect(h.modularStore.loadComposite(comp.id)?.linkedProjectId).toBe(createdChar.id)
+    expect(h.modularStore.loadComposite(comp.id)?.linkedCharacterId).toBe(createdChar.id)
 
     // Verify cross-asset lineage delete protection for body, part, AND composite!
     const scopeCtx = { scope: h.scope, gamesRootDir: h.gamesDir }

@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react'
 import { ArrowRight, Eye, Frame, Layers } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import type {
   NineSliceMargins,
-  SavedProjectSummary,
-  SceneProject,
-  SceneProjectSummary,
+  SceneRecord,
+  SceneSummary,
   StylePack,
   UiAsset,
   UiHudThemeBinding,
@@ -43,10 +43,10 @@ export interface PreviewStepProps {
   onStretchWChange: (w: number) => void
   onStretchHChange: (h: number) => void
   hotbarIcons: readonly HudHotbarIconItem[]
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
-  scenes: readonly SceneProjectSummary[]
-  activeScene: SceneProject | null
+  scenes: readonly SceneSummary[]
+  activeScene: SceneRecord | null
   selectedSceneId: string | null
   onSelectSceneId: (sceneId: string) => void
   hudBinding?: UiHudThemeBinding | null
@@ -176,7 +176,7 @@ export function PreviewStep({
         emptyText="尚未对该 UI 组件执行 AI 可读性与九宫格拉伸体检。"
         onReaudit={onAudit}
         reauditLabel="执行 UI 体检"
-        reauditBusy={Boolean(auditJob) || submitting}
+        isReauditRunning={Boolean(auditJob) || submitting}
         reauditCostUsd={0.001}
         demoMode={demoMode}
       />

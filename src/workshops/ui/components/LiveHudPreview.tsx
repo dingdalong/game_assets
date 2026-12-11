@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Heart, Layers, Moon, Sparkles } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import {
   UI_CATEGORY_META,
-  type SavedProjectSummary,
-  type SceneProject,
-  type SceneProjectSummary,
+  type SceneRecord,
+  type SceneSummary,
   type StylePack,
   type UiAsset,
   type UiHudThemeBinding,
@@ -23,10 +23,10 @@ export interface LiveHudPreviewProps {
   uiAssets: readonly UiAsset[]
   selectedAsset: UiAsset | null
   hotbarIcons: readonly HudHotbarIconItem[]
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
-  scenes: readonly SceneProjectSummary[]
-  activeScene: SceneProject | null
+  scenes: readonly SceneSummary[]
+  activeScene: SceneRecord | null
   selectedSceneId: string | null
   onSelectSceneId: (sceneId: string) => void
   hudBinding?: UiHudThemeBinding | null

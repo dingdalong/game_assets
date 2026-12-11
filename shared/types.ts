@@ -95,8 +95,8 @@ export const DIRECTION_MODE_LABELS_ZH: Record<DirectionMode, string> = {
   full_8: '独立 8 方向',
 }
 
-export type WalkFrameCount = 4 | 6 | 8
-export type WalkEngineMode = 'video_omni' | 'nb3_mocap_strip' | 'keyframe_image'
+export type ActionFrameCount = 4 | 6 | 8
+export type ActionEngineMode = 'video_omni' | 'nb3_mocap_strip' | 'keyframe_image'
 export type SourceRenderMode = 'native_pixel' | 'hd_cel' | 'hd_2d_art'
 export type MotionRenderStyle = 'clay_mannequin' | 'openpose'
 export type VerticalAlignMode = 'auto' | 'lock_feet' | 'preserve_arc'
@@ -292,7 +292,7 @@ export type Nb3TaskKind =
   | 'expression_variant'
   | 'palette_swap'
   | 'character_master'
-  | 'turnaround_anchor'
+  | 'anchor_generation'
   | 'ui_raster'
   | 'scene_master'
   | 'scene_tile'
@@ -306,7 +306,7 @@ export type Nb3TaskKind =
   | 'scene_decompose'
   | 'scene_part_seg'
   | 'scene_extract'
-  | 'walk_mocap_strip'
+  | 'action_mocap_strip'
 
 /**
  * Resolve optimal Nano Banana 3 thinking depth per task complexity & studio quality tier.
@@ -327,7 +327,7 @@ export function resolveNb3ThinkingLevel(
     taskKind === 'scene_decompose' ||
     taskKind === 'scene_part_seg' ||
     taskKind === 'scene_extract' ||
-    taskKind === 'walk_mocap_strip'
+    taskKind === 'action_mocap_strip'
   ) {
     return 'high'
   }
@@ -439,9 +439,9 @@ export interface CharacterConfig {
   perspective: PerspectiveMode
   spriteSize: SpriteSize
   directionMode: DirectionMode
-  walkFrameCount: WalkFrameCount
+  actionFrameCount: ActionFrameCount
   /** Optional walk generation engine override ('video_omni' uses Gemini Omni 1.2 Flash + SSM loop extractor) */
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   /** Output resolution when using Gemini Omni video engine ('360p' ~$0.07/dir, '720p' ~$0.21/dir, '1080p' ~$0.31/dir) */
   videoResolution?: GeminiVideoResolution
   /** Visual render mode before grid quantization: native pixel art (default) vs thick-lined cel-shaded anime -> pixel */
@@ -658,7 +658,7 @@ export interface ActionStripResult {
   stripDataUrl: string
   cols: number
   rows: number
-  frameCount: WalkFrameCount
+  frameCount: ActionFrameCount
   chromaHex: ChromaKeyColor
   estimatedCostUsd: number
   /** Original generated MP4 data URL when generated via Omni video engine (enables $0 timeline re-extraction) */
@@ -712,7 +712,7 @@ export interface MasterEntryAuditReport {
   passed: boolean
   strictPass: boolean
   artQualityScore: number
-  turnaroundReadinessScore: number
+  anchorReadinessScore: number
   framingScore: number
   summary: string
   issues: MasterEntryAuditIssue[]
@@ -796,7 +796,7 @@ export interface VersionMeta {
   cols?: number
   rows?: number
   frameCount?: number
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   videoResolution?: GeminiVideoResolution
   startNorm?: number
   periodNorm?: number
@@ -951,24 +951,6 @@ export const CHARACTER_PALETTE_SWAP_PRESETS: readonly CharacterVariantPreset[] =
     prompt: 'glacier ivory and royal sapphire garments/armor, frost-silver trim, crisp ice-cyan accents',
   },
 ] as const
-
-export interface SavedProjectSummary {
-  id: string
-  name: string
-  tags: string[]
-  createdAt: string
-  updatedAt: string
-  spriteSize: SpriteSize
-  directionMode: DirectionMode
-  stylePackId?: string | null
-  hasModularRecipe?: boolean
-  actionCounts: Record<string, number>
-  historyCount: number
-  previewUrl?: string
-  masterUrl?: string
-  lastSyncedAt?: string
-  lastSyncedDir?: string
-}
 
 // --- Game-Wide Art Style Pack (Phase 1: Style Lab & Cross-Asset Style Consistency) ---
 
@@ -2097,7 +2079,7 @@ export interface ModularEquipmentPart {
   prompt: string
   paletteNote?: string
   sourceSummary?: string
-  extractedFromProjectId?: string | null
+  extractedFromCharacterId?: string | null
   imageFile: string
   imageUrl?: string
   createdAt: string
@@ -2145,7 +2127,7 @@ export interface ModularCompositeRecord {
   chromaHex: ChromaKeyColor
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
-  linkedProjectId?: string | null
+  linkedCharacterId?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -2385,7 +2367,7 @@ export interface SceneAutoTileAsset {
   updatedAt: string
 }
 
-export interface SceneProject {
+export interface SceneRecord {
   version: 1
   id: string
   name: string
@@ -2426,7 +2408,7 @@ export interface SceneProject {
   updatedAt: string
 }
 
-export interface SceneProjectSummary {
+export interface SceneSummary {
   id: string
   name: string
   stylePackId: string | null

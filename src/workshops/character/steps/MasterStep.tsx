@@ -54,7 +54,7 @@ export interface MasterStepProps {
   boundStylePack: StylePack | null
   peerCharacters: readonly CharacterSummary[]
   masterEntryAudit: MasterEntryAuditReport | null
-  auditBusy: boolean
+  isAuditRunning: boolean
   onRunAudit: () => void | Promise<void>
   editJob: JobRecord | null
   masterJob: JobRecord | null
@@ -96,7 +96,7 @@ export function MasterStep({
   boundStylePack,
   peerCharacters,
   masterEntryAudit,
-  auditBusy,
+  isAuditRunning,
   onRunAudit,
   editJob,
   masterJob,
@@ -444,7 +444,7 @@ export function MasterStep({
               }
               onReaudit={onRunAudit}
               reauditLabel={masterEntryAudit ? '重新体检' : '入口体检'}
-              reauditBusy={auditBusy}
+              isReauditRunning={isAuditRunning}
               reauditCostUsd={demoMode ? 0 : 0.001}
               demoMode={demoMode}
               onApplySuggestedPrompt={

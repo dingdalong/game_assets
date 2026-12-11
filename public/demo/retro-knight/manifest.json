@@ -17,7 +17,7 @@
     "perspective": "rpg_classic",
     "spriteSize": 48,
     "directionMode": "mirror_5",
-    "walkFrameCount": 4
+    "actionFrameCount": 4
   },
   "bible": {
     "name": "银蓝轻甲游侠骑士 (Silver-Blue Ranger Knight) ",
@@ -54,7 +54,7 @@
       "NE": "anchor_NE.png",
       "N": "anchor_N.png"
     },
-    "walkStrips": {
+    "actionStrips": {
       "S": {
         "file": "walk_S.png",
         "cols": 4,

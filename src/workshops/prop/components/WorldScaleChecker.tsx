@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Loader2, Ruler, UserRound } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import {
   PROP_ICON_CATEGORY_META,
   WORLD_PROP_HEIGHT_PRESETS,
   type PropIconAsset,
-  type SavedProjectSummary,
   type StylePack,
   type WorldMetricsSpec,
 } from '@shared/types'
@@ -33,7 +33,7 @@ export interface WorldScaleCheckerProps {
   propsList: readonly PropIconAsset[]
   sceneProps: readonly ScenePropSourceEntry[]
   backdropChoices: readonly ScaleBackdropChoice[]
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec

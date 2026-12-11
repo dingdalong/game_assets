@@ -1,8 +1,8 @@
 import { Download, Layers, Sparkles } from 'lucide-react'
+import type { CharacterSummary } from '@shared/character'
 import type {
   RelightMoodId,
-  SavedProjectSummary,
-  SceneProject,
+  SceneRecord,
   StylePack,
   WorldMetricsSpec,
 } from '@shared/types'
@@ -10,10 +10,10 @@ import { ScenePlaytestStage } from '../components/ScenePlaytestStage'
 
 export interface PlaytestStepProps {
   gameId: string | null
-  scene: SceneProject
+  scene: SceneRecord
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   allowSceneRelight: boolean
   relightMood: RelightMoodId

@@ -28,7 +28,7 @@ import {
   type SpriteCalibrationAnchor,
   type SpriteSize,
   type StyleCapabilities,
-  type WalkEngineMode,
+  type ActionEngineMode,
 } from './types.js'
 import type { CharacterProgress } from './pipelines.js'
 
@@ -250,7 +250,7 @@ export interface CharacterActionDirAssetView {
   rows: number
   frameCount: number
   chromaSource: AssetChromaSource
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   videoResolution?: GeminiVideoResolution
   videoUrl?: string
   startNorm?: number
@@ -302,7 +302,7 @@ export interface CharacterVersionInfo {
   cols?: number
   rows?: number
   frameCount?: number
-  walkEngine?: WalkEngineMode
+  actionEngine?: ActionEngineMode
   videoResolution?: GeminiVideoResolution
   startNorm?: number
   periodNorm?: number
@@ -369,8 +369,6 @@ export interface CharacterSummary {
   progress: CharacterProgress
   actionCounts: Record<string, number>
   versionCount: number
-  /** Alias for `versionCount` kept structurally compatible with legacy Phase 2–5 summary lists */
-  historyCount: number
   previewUrl?: string
   masterUrl?: string
   lastSyncedAt?: string

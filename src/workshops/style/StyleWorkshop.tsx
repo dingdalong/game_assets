@@ -702,7 +702,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         if (updated) syncServerViewToCaches(updated as NonNullable<typeof serverView>)
       },
       activateSuccessMessage: (entry) => `已切换生效版本：${entry.label}`,
-      deleteSuccessMessage: () => '已删除历史版本',
+      deleteSuccessMessage: () => '已删除版本',
     })
 
   // ---------------- Derived View Data ----------------
@@ -970,7 +970,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       createDisabled={mutatingAction}
       onDelete={handleDeletePackById}
       deleteConfirmDescription={(item) =>
-        `确认删除风格包「${item.name.replace(/^·?\s*↳\s*/, '')}」？其全部试样历史版本与参考图将被永久移除，此操作无法撤销。`
+        `确认删除风格包「${item.name.replace(/^·?\s*↳\s*/, '')}」？其全部试样版本与参考图将被永久移除，此操作无法撤销。`
       }
       searchPlaceholder="搜索风格名、路线、题材…"
       loading={stylesListQuery.isLoading}
@@ -1154,7 +1154,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           formatSlotLabel={formatStyleVersionSlotLabel}
           disabled={hasRunningPackJob || mutatingAction}
           disabledReason={hasRunningPackJob ? '风格生成任务运行中' : undefined}
-          emptyText="暂无试样或参考图版本记录。在第 2 步生成风格试样后，每个槽位会自动保留独立历史版本，切换仅移动指针不丢图。"
+          emptyText="暂无试样或参考图版本记录。在第 2 步生成风格试样后，每个槽位会自动保留独立版本，切换仅移动指针不丢图。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}
@@ -1165,7 +1165,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           pack={activePack}
           canLock={resolvedSteps.find((s) => s.id === 'lock')?.state !== 'locked'}
           lockBlockedReason={resolvedSteps.find((s) => s.id === 'lock')?.lockedReason}
-          busy={mutatingAction || hasRunningPackJob}
+          isJobRunning={mutatingAction || hasRunningPackJob}
           onToggleLock={handleToggleLock}
           onCreateGameWithStyle={() =>
             navigate(`/games/new?stylePackId=${encodeURIComponent(activePack.id)}`)
@@ -1238,7 +1238,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           references={references}
           characterOptions={extractCharOptions}
           demoMode={aiDisabled}
-          busy={mutatingAction || hasRunningPackJob}
+          isJobRunning={mutatingAction || hasRunningPackJob}
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
           activeJobs={jobsState.activeJobs}
@@ -1311,7 +1311,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         <LockStep
           pack={activePack}
           characters={lineupCharacters}
-          busy={mutatingAction || hasRunningPackJob}
+          isJobRunning={mutatingAction || hasRunningPackJob}
           onToggleLock={handleToggleLock}
           onCreateGameWithStyle={() =>
             navigate(`/games/new?stylePackId=${encodeURIComponent(activePack.id)}`)

@@ -460,7 +460,7 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
       perspective: 'topdown_34',
       spriteSize: 256,
       directionMode: 'full_8',
-      walkFrameCount: 8,
+      actionFrameCount: 8,
       sourceRenderMode: 'hd_2d_art',
       stylePackId: hdStyle.id,
     }

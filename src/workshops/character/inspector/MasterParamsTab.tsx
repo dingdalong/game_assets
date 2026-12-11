@@ -472,7 +472,7 @@ export function MasterParamsTab({
           onRegenerateBible={() => void onRegenerateBible()}
           hasMasterImage={hasMasterImage}
           demoMode={demoMode}
-          regenerating={Boolean(bibleJob && bibleJob.state === 'running')}
+          isJobRunning={Boolean(bibleJob && bibleJob.state === 'running')}
           disabled={!config.prompt.trim() && !hasMasterImage}
         />
       </div>

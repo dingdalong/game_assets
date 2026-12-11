@@ -997,8 +997,8 @@ Frame Time: 0.1
           perspective: 'topdown_34',
           spriteSize: 96,
           directionMode: 'mirror_5',
-          walkFrameCount: 8,
-          walkEngine: 'video_omni',
+          actionFrameCount: 8,
+          actionEngine: 'video_omni',
           videoResolution: '720p',
           sourceRenderMode: 'native_pixel',
           useMultiViewVideoRef: true,
@@ -1419,8 +1419,8 @@ Frame Time: 0.1
           perspective: 'topdown_34',
           spriteSize: 256,
           directionMode: 'full_8',
-          walkFrameCount: 8,
-          walkEngine: 'video_omni',
+          actionFrameCount: 8,
+          actionEngine: 'video_omni',
           videoResolution: '720p',
           sourceRenderMode: 'hd_2d_art',
           useMultiViewVideoRef: true,
@@ -2070,7 +2070,7 @@ Frame Time: 0.1
           slot: 'weapon_main',
           stylePackId: 'style_a',
           prompt: 'crystal lance',
-          extractedFromProjectId: 'valkyrie_paladin',
+          extractedFromCharacterId: 'valkyrie_paladin',
         },
         { pngBuffer: tinyBuf }
       )
@@ -2264,9 +2264,9 @@ Frame Time: 0.1
     ]
 
     const runtime = buildPlayableCharacterRuntime({
-      projectId: 'hero_shared',
+      characterId: 'hero_shared',
       name: '共享动画测试角色',
-      config: { directionMode: 'mirror_5', walkFrameCount: 4 },
+      config: { directionMode: 'mirror_5', actionFrameCount: 4 },
       processConfig: {
         outputMode: 'hd_smooth',
         removeBackground: false,
@@ -2290,7 +2290,7 @@ Frame Time: 0.1
       rawActionFrames: { walk: { E: walkEFrames }, idle: {}, attack: {} },
     })
 
-    expect(runtime.projectId).toBe('hero_shared')
+    expect(runtime.characterId).toBe('hero_shared')
     expect(runtime.isHdSmooth).toBe(true)
     expect(runtime.frameCount).toBe(4)
     // mirror_5 automatically expands animated walk.E -> walk.W
@@ -2885,10 +2885,10 @@ Frame Time: 0.1
 
       const renamedComp = modStore.updateComposite(savedComp.id, {
         name: '翡翠游侠·定稿',
-        linkedProjectId: 'proj_ranger',
+        linkedCharacterId: 'proj_ranger',
       })
       expect(renamedComp.name).toBe('翡翠游侠·定稿')
-      expect(renamedComp.linkedProjectId).toBe('proj_ranger')
+      expect(renamedComp.linkedCharacterId).toBe('proj_ranger')
 
       modStore.saveAssetImageVersion(savedComp.id, { pngBuffer: v2Buf, label: '超分前版本' }, 'composite')
       const compVStore = modStore.getVersionStore(savedComp.id, 'composite')!
@@ -2934,8 +2934,8 @@ Frame Time: 0.1
           perspective: 'topdown_34',
           spriteSize: 256,
           directionMode: 'full_8',
-          walkFrameCount: 8,
-          walkEngine: 'video_omni',
+          actionFrameCount: 8,
+          actionEngine: 'video_omni',
           sourceRenderMode: 'hd_2d_art',
         },
         processConfig: {
@@ -3533,7 +3533,7 @@ Frame Time: 0.1
           perspective: 'topdown_34',
           spriteSize: 256,
           directionMode: 'full_8',
-          walkFrameCount: 8,
+          actionFrameCount: 8,
         },
         processConfig: {
           outputMode: 'hd_smooth',
@@ -3742,7 +3742,7 @@ Frame Time: 0.1
           perspective: 'topdown_34',
           spriteSize: 256,
           directionMode: 'full_8',
-          walkFrameCount: 8,
+          actionFrameCount: 8,
           motionRenderStyle: 'openpose',
         },
         processConfig: {

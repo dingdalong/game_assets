@@ -53,8 +53,8 @@ const SUITES: Record<string, SuiteSpec> = {
       perspective: 'topdown_34',
       spriteSize: 96,
       directionMode: 'mirror_5',
-      walkFrameCount: 8,
-      walkEngine: 'video_omni',
+      actionFrameCount: 8,
+      actionEngine: 'video_omni',
     },
   },
   'retro-knight': {
@@ -70,7 +70,7 @@ const SUITES: Record<string, SuiteSpec> = {
       perspective: 'rpg_classic',
       spriteSize: 32,
       directionMode: 'mirror_5',
-      walkFrameCount: 4,
+      actionFrameCount: 4,
     },
   },
 }
@@ -90,7 +90,7 @@ interface DemoManifest {
   files: {
     master: string
     anchors: Partial<Record<Direction8, string>>
-    walkStrips: Partial<
+    actionStrips: Partial<
       Record<Direction8, { file: string; cols: number; rows: number; frameCount: number }>
     >
   }
@@ -185,7 +185,7 @@ async function main() {
       files: {
         master: 'master.png',
         anchors: { S: 'anchor_S.png' },
-        walkStrips: {},
+        actionStrips: {},
       },
       totalEstimatedCostUsd: Number(totalCost.toFixed(4)),
     }
@@ -279,8 +279,8 @@ async function main() {
     // Build target config with updated frame-count from spec; only commit to manifest once generation succeeds
     const walkConfig: CharacterConfig = {
       ...manifest.config,
-      walkFrameCount: spec.config.walkFrameCount,
-      walkEngine: spec.config.walkEngine,
+      actionFrameCount: spec.config.actionFrameCount,
+      actionEngine: spec.config.actionEngine,
     }
     const masterDataUrl = readPngAsDataUrl(path.join(outDir, manifest.files.master))
     const canonicalDirs: Direction8[] =
@@ -311,7 +311,7 @@ async function main() {
       })
       const fname = `walk_${singleDir}.png`
       saveDataUrlPng(res.stripDataUrl, path.join(outDir, fname))
-      manifest.files.walkStrips[singleDir] = {
+      manifest.files.actionStrips[singleDir] = {
         file: fname,
         cols: res.cols,
         rows: res.rows,
@@ -321,7 +321,7 @@ async function main() {
       savedCount = 1
     } else {
       console.log(
-        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical action strips (${walkConfig.walkFrameCount} frames each) in parallel...`
+        `[${spec.id}] Step 3: Generating ${canonicalDirs.length} canonical action strips (${walkConfig.actionFrameCount} frames each) in parallel...`
       )
       const batch = await runGeminiBatch(canonicalDirs, (dir) =>
         generateActionStrip({
@@ -341,7 +341,7 @@ async function main() {
         const item = ok.value
         const fname = `walk_${item.direction}.png`
         saveDataUrlPng(item.stripDataUrl, path.join(outDir, fname))
-        manifest.files.walkStrips[item.direction] = {
+        manifest.files.actionStrips[item.direction] = {
           file: fname,
           cols: item.cols,
           rows: item.rows,
@@ -360,8 +360,8 @@ async function main() {
       throw new Error(`[${spec.id}] Walk strip generation failed for all requested directions; manifest left untouched.`)
     }
 
-    manifest.config.walkFrameCount = spec.config.walkFrameCount
-    manifest.config.walkEngine = spec.config.walkEngine
+    manifest.config.actionFrameCount = spec.config.actionFrameCount
+    manifest.config.actionEngine = spec.config.actionEngine
     manifest.badge = spec.badge
     manifest.recommendedMaxColors = spec.recommendedMaxColors
     manifest.totalEstimatedCostUsd = Number(totalCost.toFixed(4))

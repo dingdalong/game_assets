@@ -33,7 +33,7 @@ export interface PartsStepProps {
   retryingExtract?: boolean
   onRetryExtractJob?: (jobId: string) => void | Promise<void>
   onCancelJob?: (jobId: string) => void | Promise<void>
-  busy?: boolean
+  isJobRunning?: boolean
   uploading?: boolean
   onSelectPart: (id: string) => void
   onRenamePart: (id: string, name: string) => void | Promise<void>
@@ -63,7 +63,7 @@ export function PartsStep({
   retryingExtract = false,
   onRetryExtractJob,
   onCancelJob,
-  busy = false,
+  isJobRunning = false,
   uploading = false,
   onSelectPart,
   onRenamePart,
@@ -174,7 +174,7 @@ export function PartsStep({
             type="button"
             variant="outline"
             size="xs"
-            disabled={busy || uploading}
+            disabled={isJobRunning || uploading}
             onClick={() => newUploadFileInputRef.current?.click()}
             className="border-slate-700 bg-[#0D111A] text-slate-300 hover:border-cyan-400/50 hover:text-white"
           >
@@ -243,7 +243,7 @@ export function PartsStep({
                     triggerLabel="装备版本"
                     panelTitle={`${selectedPart.name} · 版本`}
                     showQuickCompare
-                    disabled={busy}
+                    disabled={isJobRunning}
                     onActivate={(entry) => onActivateVersion(selectedPart.id, entry.id)}
                     onToggleStar={(entry, starred) =>
                       onToggleStarVersion(selectedPart.id, entry.id, starred)
@@ -255,7 +255,7 @@ export function PartsStep({
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={busy || uploading}
+                  disabled={isJobRunning || uploading}
                   onClick={() => replaceFileInputRef.current?.click()}
                   className="border-slate-700 bg-[#0D111A] text-slate-300 hover:border-cyan-400/50 hover:text-white"
                 >

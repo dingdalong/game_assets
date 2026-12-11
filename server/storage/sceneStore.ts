@@ -34,8 +34,8 @@ import type {
   SceneDecompositionPlan,
   SceneLayerAsset,
   SceneLayerRole,
-  SceneProject,
-  SceneProjectSummary,
+  SceneRecord,
+  SceneSummary as BaseSceneSummary,
   ScenePropCutout,
   SceneReadabilityAudit,
   SeamlessTileSeamMetrics,
@@ -257,7 +257,7 @@ export interface SceneVersionInfo {
   meta?: VersionMeta
 }
 
-export interface SceneView extends Omit<SceneProject, 'layers' | 'props' | 'autoTile' | 'relightMaps'> {
+export interface SceneView extends Omit<SceneRecord, 'layers' | 'props' | 'autoTile' | 'relightMaps'> {
   masterChromaSource?: AssetChromaSource
   tileChromaSource?: AssetChromaSource
   activeMasterVersionId: string | null
@@ -269,7 +269,7 @@ export interface SceneView extends Omit<SceneProject, 'layers' | 'props' | 'auto
   layers: SceneLayerView[]
   /** Canonical Phase 3 extracted scene objects list */
   extractedObjects: SceneExtractedObjectView[]
-  /** Alias of `extractedObjects` satisfying `SceneProject` / legacy callers */
+  /** Alias of `extractedObjects` satisfying `SceneRecord` */
   props: SceneExtractedObjectView[]
   /** Currently active `relight:<layerId>` entry per layer (including `'master'` when present) */
   relightLayers: Record<string, SceneRelightView>
@@ -287,7 +287,7 @@ export interface SceneView extends Omit<SceneProject, 'layers' | 'props' | 'auto
   versions: SceneVersionInfo[]
 }
 
-export interface SceneSummary extends SceneProjectSummary {
+export interface SceneSummary extends BaseSceneSummary {
   perspective: PerspectiveMode
   extractedObjectCount: number
   relightCount: number
@@ -1452,7 +1452,7 @@ export function createSceneStore(
       const currentOrderKey = record.layers.map((l) => l.id).join(',')
       const matchingBatch = vStore.list(SCENE_LAYERS_BATCH_SLOT).find((entry) => {
         if (!entry.members || !sameStringRecord(entry.members, members)) return false
-        const snap = entry.meta.extra?.layersSnapshot as PersistedSceneLayerMeta[] | undefined
+        const snap = entry.meta.extra?.batchLayers as PersistedSceneLayerMeta[] | undefined
         return !Array.isArray(snap) || snap.map((l) => l.id).join(',') === currentOrderKey
       })
       if (matchingBatch) {
@@ -1479,7 +1479,7 @@ export function createSceneStore(
       meta: {
         extra: {
           archivedBeforeRedecompose: true,
-          layersSnapshot: record.layers.map((l) => ({ ...l })),
+          batchLayers: record.layers.map((l) => ({ ...l })),
           decompositionPlan: record.decompositionPlan ?? null,
           audit: record.lastAudit ?? null,
         },
@@ -1629,7 +1629,7 @@ export function createSceneStore(
       normalizedMembers[slot] = versionId
     }
 
-    const layersSnapshot: PersistedSceneLayerMeta[] =
+    const batchLayers: PersistedSceneLayerMeta[] =
       Array.isArray(params.layers) && params.layers.length > 0
         ? params.layers.map((item, idx) =>
             normalizePersistedLayer(
@@ -1673,11 +1673,11 @@ export function createSceneStore(
 
     const batch = vStore.addBatch({
       slot: SCENE_LAYERS_BATCH_SLOT,
-      label: params.label?.trim() || `场景拆层（${layersSnapshot.length} 层）`,
+      label: params.label?.trim() || `场景拆层（${batchLayers.length} 层）`,
       members: normalizedMembers,
       ...(Object.keys(batchFiles).length > 0 ? { files: batchFiles } : {}),
       meta: {
-        extra: { layersSnapshot, decompositionPlan: nextPlan ?? null, audit: nextAudit ?? null },
+        extra: { batchLayers, decompositionPlan: nextPlan ?? null, audit: nextAudit ?? null },
       },
       jobId: params.jobId,
       activate: params.activate,
@@ -1687,11 +1687,11 @@ export function createSceneStore(
       return { view: hydrateView(dir, record), batch }
     }
 
-    deactivateObsoleteLayerSlots(vStore, new Set(layersSnapshot.map((l) => l.id)))
+    deactivateObsoleteLayerSlots(vStore, new Set(batchLayers.map((l) => l.id)))
 
     const saved = base.writeRecordToDir(dir, {
       ...record,
-      layers: layersSnapshot,
+      layers: batchLayers,
       decompositionPlan: nextPlan ?? null,
       lastAudit: nextAudit ?? null,
       recompositeVersionId: null,
@@ -1725,7 +1725,7 @@ export function createSceneStore(
     const now = new Date().toISOString()
     const members: Record<string, string> = {}
     const layerVersions: Record<string, VersionEntry<VersionMeta>> = {}
-    const layersSnapshot: PersistedSceneLayerMeta[] = []
+    const batchLayers: PersistedSceneLayerMeta[] = []
 
     for (const [idx, item] of layersInput.entries()) {
       const layerId = sanitizeSceneLayerId(item.id || `layer_${item.index ?? idx}`)
@@ -1750,13 +1750,13 @@ export function createSceneStore(
       })
       members[slot] = ver.id
       layerVersions[layerId] = ver
-      layersSnapshot.push(layerMeta)
+      batchLayers.push(layerMeta)
     }
 
     const { view, batch } = createLayersBatch(record.id, {
       members,
-      layers: layersSnapshot,
-      label: batchOptions.label || `场景拆层（${layersSnapshot.length} 层）`,
+      layers: batchLayers,
+      label: batchOptions.label || `场景拆层（${batchLayers.length} 层）`,
       jobId: batchOptions.jobId,
       decompositionPlan: batchOptions.decompositionPlan,
       recompositedPngBuffer: batchOptions.recompositedPngBuffer,
@@ -2019,7 +2019,7 @@ export function createSceneStore(
     const nextRecord: PersistedSceneRecord = { ...record }
     if (parsed?.kind === 'layers') {
       const extra = entry.meta.extra || {}
-      const rawSnap = extra.layersSnapshot as Partial<PersistedSceneLayerMeta>[] | undefined
+      const rawSnap = extra.batchLayers as Partial<PersistedSceneLayerMeta>[] | undefined
       if (Array.isArray(rawSnap) && rawSnap.length > 0) {
         nextRecord.layers = rawSnap.map((l, idx) => normalizePersistedLayer(l, idx, now))
       } else if (entry.members) {

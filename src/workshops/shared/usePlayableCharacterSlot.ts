@@ -6,7 +6,8 @@
  */
 
 import { useEffect, useMemo, useState } from 'react'
-import type { SavedProjectSummary, StylePack, WorldMetricsSpec } from '@shared/types'
+import type { CharacterSummary } from '@shared/character'
+import type { StylePack, WorldMetricsSpec } from '@shared/types'
 import {
   buildPlayableCharacterRuntime,
   type PlayableCharacterRuntime,
@@ -18,7 +19,7 @@ export const DEMO_CHAR_VALUE_PREFIX = '__demo__:'
 
 export interface UsePlayableCharacterSlotOptions {
   gameId: string | null
-  characters: readonly SavedProjectSummary[]
+  characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec
@@ -26,7 +27,7 @@ export interface UsePlayableCharacterSlotOptions {
 }
 
 export interface UsePlayableCharacterSlotResult {
-  playableCharacters: SavedProjectSummary[]
+  playableCharacters: CharacterSummary[]
   selectedCharValue: string
   setSelectedCharValue: (next: string) => void
   isDemoSelection: boolean
@@ -85,11 +86,11 @@ export function usePlayableCharacterSlot({
     const preset = DEMO_PRESETS.find((p) => p.id === demoPresetId) ?? DEMO_PRESETS[0]
     const pack = generateDemoPack(preset.id, preset.recommendedFrames, preset.recommendedSize)
     return buildPlayableCharacterRuntime({
-      projectId: `demo:${preset.id}`,
+      characterId: `demo:${preset.id}`,
       name: `${preset.title}（${demoSuffixLabel}）`,
       config: {
         directionMode: 'mirror_5',
-        walkFrameCount: preset.recommendedFrames,
+        actionFrameCount: preset.recommendedFrames,
         heightScale: 1.0,
       },
       processConfig: {

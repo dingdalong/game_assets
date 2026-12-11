@@ -146,7 +146,7 @@ export interface CreateEquipmentPartInput {
   prompt?: string
   paletteNote?: string
   sourceSummary?: string
-  extractedFromProjectId?: string | null
+  extractedFromCharacterId?: string | null
   extractedFromCharacterName?: string
   lineage?: AssetLineageEntry[]
 }
@@ -170,7 +170,7 @@ export interface CreateModularCompositeInput {
   chromaHex: ChromaKeyColor
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
-  linkedProjectId?: string | null
+  linkedCharacterId?: string | null
   sourceCharacterId?: string | null
   sourceCharacterName?: string
   lineage?: AssetLineageEntry[]
@@ -179,7 +179,7 @@ export interface CreateModularCompositeInput {
 export interface UpdateModularCompositePatch {
   name?: string
   stylePackId?: string | null
-  linkedProjectId?: string | null
+  linkedCharacterId?: string | null
 }
 
 export interface SaveModularImageVersionParams {
@@ -203,7 +203,7 @@ export interface SaveCompositeVersionParams {
   chromaHex: ChromaKeyColor
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
-  linkedProjectId?: string | null
+  linkedCharacterId?: string | null
   sourceCharacterId?: string | null
   sourceCharacterName?: string
   label?: string
@@ -239,7 +239,7 @@ interface PersistedPartRecord {
   prompt: string
   paletteNote?: string
   sourceSummary?: string
-  extractedFromProjectId: string | null
+  extractedFromCharacterId: string | null
   lineage: AssetLineageEntry[]
   createdAt: string
   updatedAt: string
@@ -257,7 +257,7 @@ interface PersistedCompositeRecord {
   chromaHex: ChromaKeyColor
   recipe: ModularRecipe
   audit: ModularFusionAudit | null
-  linkedProjectId: string | null
+  linkedCharacterId: string | null
   lineage: AssetLineageEntry[]
   createdAt: string
   updatedAt: string
@@ -297,18 +297,18 @@ function subKindToPrefix(subKind: ModularAssetSubKind): 'body' | 'part' | 'compo
 }
 
 function buildPartLineage(
-  extractedFromProjectId: string | null | undefined,
+  extractedFromCharacterId: string | null | undefined,
   extractedFromCharacterName?: string,
   extra?: readonly AssetLineageEntry[]
 ): AssetLineageEntry[] {
   const entries: AssetLineageEntry[] = [...(extra || [])]
-  if (extractedFromProjectId) {
+  if (extractedFromCharacterId) {
     entries.push({
-      ref: { kind: 'character', id: extractedFromProjectId, slot: 'master' },
+      ref: { kind: 'character', id: extractedFromCharacterId, slot: 'master' },
       relation: 'extracted_from',
       label: extractedFromCharacterName
         ? `拆件自角色「${extractedFromCharacterName}」`
-        : `拆件自角色 ${extractedFromProjectId}`,
+        : `拆件自角色 ${extractedFromCharacterId}`,
     })
   }
   return deduplicateLineage(entries)
@@ -652,8 +652,8 @@ export function createModularStore(
       const rawSlot = String(parsed.slot || 'outfit')
       const slot: ModularPartSlot = VALID_SLOTS.has(rawSlot) ? (rawSlot as ModularPartSlot) : 'outfit'
       const now = new Date().toISOString()
-      const extractedFromProjectId = parsed.extractedFromProjectId
-        ? String(parsed.extractedFromProjectId)
+      const extractedFromCharacterId = parsed.extractedFromCharacterId
+        ? String(parsed.extractedFromCharacterId)
         : null
       return {
         version: 2,
@@ -665,8 +665,8 @@ export function createModularStore(
         prompt: String(parsed.prompt || ''),
         paletteNote: parsed.paletteNote ? String(parsed.paletteNote) : undefined,
         sourceSummary: parsed.sourceSummary ? String(parsed.sourceSummary) : undefined,
-        extractedFromProjectId,
-        lineage: buildPartLineage(extractedFromProjectId, undefined, parsed.lineage),
+        extractedFromCharacterId,
+        lineage: buildPartLineage(extractedFromCharacterId, undefined, parsed.lineage),
         createdAt: String(parsed.createdAt || now),
         updatedAt: String(parsed.updatedAt || now),
       }
@@ -688,7 +688,7 @@ export function createModularStore(
       prompt: rec.prompt,
       ...(rec.paletteNote ? { paletteNote: rec.paletteNote } : {}),
       ...(rec.sourceSummary ? { sourceSummary: rec.sourceSummary } : {}),
-      extractedFromProjectId: rec.extractedFromProjectId,
+      extractedFromCharacterId: rec.extractedFromCharacterId,
       ...img,
       lineage: rec.lineage,
       createdAt: rec.createdAt,
@@ -718,7 +718,7 @@ export function createModularStore(
         chromaHex: (parsed.chromaHex as ChromaKeyColor) || '#00FF00',
         recipe: parsed.recipe,
         audit: parsed.audit ?? null,
-        linkedProjectId: parsed.linkedProjectId ? String(parsed.linkedProjectId) : null,
+        linkedCharacterId: parsed.linkedCharacterId ? String(parsed.linkedCharacterId) : null,
         lineage: buildCompositeLineage(parsed.recipe, null, undefined, parsed.lineage),
         createdAt: String(parsed.createdAt || now),
         updatedAt: String(parsed.updatedAt || now),
@@ -751,7 +751,7 @@ export function createModularStore(
       chromaHex: rec.chromaHex,
       recipe: rec.recipe,
       audit: rec.audit,
-      linkedProjectId: rec.linkedProjectId,
+      linkedCharacterId: rec.linkedCharacterId,
       lineage: rec.lineage,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -935,7 +935,7 @@ export function createModularStore(
     fs.mkdirSync(dir, { recursive: true })
 
     const now = new Date().toISOString()
-    const extractedFromProjectId = input.extractedFromProjectId ?? null
+    const extractedFromCharacterId = input.extractedFromCharacterId ?? null
     const rec: PersistedPartRecord = {
       version: 2,
       subKind: 'part',
@@ -946,9 +946,9 @@ export function createModularStore(
       prompt: input.prompt || '',
       paletteNote: input.paletteNote?.trim() || undefined,
       sourceSummary: input.sourceSummary?.trim() || undefined,
-      extractedFromProjectId,
+      extractedFromCharacterId,
       lineage: buildPartLineage(
-        extractedFromProjectId,
+        extractedFromCharacterId,
         input.extractedFromCharacterName,
         input.lineage
       ),
@@ -1021,7 +1021,7 @@ export function createModularStore(
       chromaHex: input.chromaHex,
       recipe: input.recipe,
       audit: input.audit,
-      linkedProjectId: input.linkedProjectId ?? null,
+      linkedCharacterId: input.linkedCharacterId ?? null,
       lineage: buildCompositeLineage(
         input.recipe,
         input.sourceCharacterId,
@@ -1069,8 +1069,8 @@ export function createModularStore(
       chromaHex: params.chromaHex,
       recipe: params.recipe,
       audit: params.audit,
-      linkedProjectId:
-        params.linkedProjectId !== undefined ? params.linkedProjectId : rec.linkedProjectId,
+      linkedCharacterId:
+        params.linkedCharacterId !== undefined ? params.linkedCharacterId : rec.linkedCharacterId,
       lineage: buildCompositeLineage(
         params.recipe,
         params.sourceCharacterId,
@@ -1089,8 +1089,8 @@ export function createModularStore(
       ...rec,
       name: patch.name !== undefined ? patch.name.trim() || rec.name : rec.name,
       stylePackId: patch.stylePackId !== undefined ? patch.stylePackId : rec.stylePackId,
-      linkedProjectId:
-        patch.linkedProjectId !== undefined ? patch.linkedProjectId : rec.linkedProjectId,
+      linkedCharacterId:
+        patch.linkedCharacterId !== undefined ? patch.linkedCharacterId : rec.linkedCharacterId,
     })
   }
 

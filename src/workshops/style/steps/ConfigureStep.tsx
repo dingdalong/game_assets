@@ -61,7 +61,7 @@ export interface ConfigureStepProps {
   references: readonly StyleReferenceItem[]
   characterOptions: readonly ExtractCharacterOption[]
   demoMode: boolean
-  busy: boolean
+  isJobRunning: boolean
   uploadingRef: boolean
   extractJob: JobRecord | null
   activeJobs: readonly JobRecord[]
@@ -98,7 +98,7 @@ export function ConfigureStep({
   references,
   characterOptions,
   demoMode,
-  busy,
+  isJobRunning,
   uploadingRef,
   extractJob,
   activeJobs,
@@ -348,7 +348,7 @@ export function ConfigureStep({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={busy || uploadingRef || references.length >= 3}
+              disabled={isJobRunning || uploadingRef || references.length >= 3}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/50 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -455,7 +455,7 @@ export function ConfigureStep({
                   pack.overrides?.fusion?.mediumPrimaryWeight !== undefined ? (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={isJobRunning}
                       onClick={() => void onRevertOverrideSection('medium')}
                       className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                     >
@@ -591,7 +591,7 @@ export function ConfigureStep({
                   pack.overrides?.fusion?.genrePrimaryWeight !== undefined ? (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={isJobRunning}
                       onClick={() => void onRevertOverrideSection('genre')}
                       className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                     >
@@ -689,7 +689,7 @@ export function ConfigureStep({
                     pack.overrides?.fusion?.mood !== undefined) && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={isJobRunning}
                       onClick={() => void onRevertOverrideSection('mood_lighting')}
                       className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                     >
@@ -699,7 +699,7 @@ export function ConfigureStep({
                   {pack.overrides?.techSpecs && Object.keys(pack.overrides.techSpecs).length > 0 && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={isJobRunning}
                       onClick={() => void onRevertOverrideSection('techSpecs')}
                       className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                     >
@@ -948,7 +948,7 @@ export function ConfigureStep({
                   Object.keys(pack.overrides.bible).some((k) => k !== 'excludedContentTags') && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={isJobRunning}
                       onClick={() => void onRevertOverrideSection('bible')}
                       className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                     >
@@ -1070,7 +1070,7 @@ export function ConfigureStep({
               {isDerived && pack.overrides?.bible?.excludedContentTags !== undefined && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={isJobRunning}
                   onClick={() => void onRevertOverrideSection('blacklist')}
                   className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
                 >
@@ -1188,7 +1188,7 @@ export function ConfigureStep({
               <div className="border-t border-indigo-500/20 pt-3">
                 <StyleCapabilitiesTab
                   pack={pack}
-                  disabled={busy}
+                  disabled={isJobRunning}
                   onPatchCapabilities={onPatchCapabilities}
                   onResetRouteDefault={onResetCapabilitiesDefault}
                   onRevertOverride={

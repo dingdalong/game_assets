@@ -19,7 +19,7 @@ import {
   type RelightMoodId,
   type SceneAuditAutoAction,
   type SceneLayerAsset,
-  type SceneProject,
+  type SceneRecord,
 } from '@shared/types'
 import { adaptSceneLayersAudit, AuditBanner, type RelightAuditReport } from '@/components/AuditBanner'
 import { GenerateButton } from '@/components/GenerateButton'
@@ -32,7 +32,7 @@ import { RelightStatusPanel } from '../components/RelightStatusPanel'
 import { triggerUrlDownload } from '../sceneHelpers'
 
 export interface LayersStepProps {
-  scene: SceneProject
+  scene: SceneRecord
   isPixelStyle: boolean
   imageSize: GeminiImageSize
   demoMode: boolean
@@ -265,7 +265,7 @@ export function LayersStep({
           }
           reauditLabel="本地重算审计"
           reauditCostUsd={0}
-          reauditBusy={recomputingAudit}
+          isReauditRunning={recomputingAudit}
           demoMode={demoMode}
           extraActions={
             scene.layers.length > 0 && scene.masterUrl ? (
@@ -517,7 +517,7 @@ export function LayersStep({
                           entries={layerVersions}
                           activeVersionId={activeLayerVersionId}
                           triggerLabel="版本"
-                          panelTitle={`${layer.label} 历史版本`}
+                          panelTitle={`${layer.label} 版本`}
                           compact
                           onActivate={onActivateVersion}
                           onToggleStar={onToggleStarVersion}

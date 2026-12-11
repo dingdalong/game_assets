@@ -213,7 +213,7 @@ describe('Stage 5: Auto-Tile, Character Expressions/Palette Swaps & Soft-Alpha V
       perspective: 'topdown_34',
       spriteSize: 128,
       directionMode: 'mirror_5',
-      walkFrameCount: 6,
+      actionFrameCount: 6,
       sourceRenderMode: 'hd_2d_art',
     } as CharacterConfig
     const dummyProcess = {

@@ -940,8 +940,8 @@ export function ModularWorkshop() {
               : '全身融合',
           thumbnailUrl: c.imageUrl ?? null,
           pixelatedThumbnail: isPixelStyle,
-          badge: c.linkedProjectId ? '已入角色' : c.audit?.passed ? '通过' : undefined,
-          badgeVariant: c.linkedProjectId ? 'default' : c.audit?.passed ? 'success' : 'secondary',
+          badge: c.linkedCharacterId ? '已入角色' : c.audit?.passed ? '通过' : undefined,
+          badgeVariant: c.linkedCharacterId ? 'default' : c.audit?.passed ? 'success' : 'secondary',
           updatedAt: c.updatedAt,
           runningJobsCount: running?.count,
           runningJobLabel: running?.label,
@@ -1060,8 +1060,18 @@ export function ModularWorkshop() {
   }
 
   const apiUnconfigured = statusQuery.data !== undefined && !statusQuery.data.configured
-  const isAnyModularJobRunning =
-    Boolean(jobsState.bodyJob || jobsState.partJob || jobsState.extractJob || jobsState.composeJob)
+  const selectedBodyJob = selectedBody
+    ? rawJobs.findByLock(`modular:body:${selectedBody.id}`)
+    : null
+  const selectedPartJob = selectedPart
+    ? rawJobs.findByLock(`modular:part:${selectedPart.id}`)
+    : null
+  const activeCompositeJob = activeComposite
+    ? rawJobs.findByLock(`modular:composite:${activeComposite.id}`)
+    : null
+  const activeVersionJob = activeVersionContext.id
+    ? rawJobs.findByLock(`modular:${activeVersionContext.subKind}:${activeVersionContext.id}`)
+    : null
 
   return (
     <WorkshopShell
@@ -1207,7 +1217,8 @@ export function ModularWorkshop() {
                   ? { image: activeVersionContext.activeVersionId }
                   : undefined
               }
-              disabled={isAnyModularJobRunning || !activeVersionContext.id}
+              disabled={Boolean(activeVersionJob) || !activeVersionContext.id}
+              disabledReason={activeVersionJob ? '当前资产有任务运行中，完成后可切换版本' : undefined}
               onActivate={(entry) =>
                 activeVersionContext.id
                   ? handleActivateVersion(activeVersionContext.subKind, activeVersionContext.id, entry.id)
@@ -1228,7 +1239,7 @@ export function ModularWorkshop() {
                   ? handleDeleteVersion(activeVersionContext.subKind, activeVersionContext.id, entry.id)
                   : undefined
               }
-              emptyText="选中一个素体、装备件或融合定妆后，它的全部历史版本、底色与星标保护状态都会显示在这里。"
+              emptyText="选中一个素体、装备件或融合定妆后，它的全部版本、底色与星标保护状态都会显示在这里。"
             />
           }
           exportContent={
@@ -1266,7 +1277,7 @@ export function ModularWorkshop() {
           selectedBody={selectedBody}
           activeStylePack={activeStylePack}
           isPixelStyle={isPixelStyle}
-          busy={isAnyModularJobRunning}
+          isJobRunning={Boolean(selectedBodyJob)}
           uploading={uploadingBody}
           onSelectBody={(id) => {
             setSelectedBodyId(id)
@@ -1318,7 +1329,7 @@ export function ModularWorkshop() {
           retryingExtract={retryingExtract}
           onRetryExtractJob={handleRetryExtractJob}
           onCancelJob={jobsState.cancelJob}
-          busy={isAnyModularJobRunning}
+          isJobRunning={Boolean(selectedPartJob)}
           uploading={uploadingPart}
           onSelectPart={setSelectedPartId}
           onRenamePart={handleRenamePart}
@@ -1356,7 +1367,7 @@ export function ModularWorkshop() {
           savingPaperDoll={savingPaperDoll}
           onPaperDollRigChange={handlePaperDollRigChange}
           isPixelStyle={isPixelStyle}
-          busy={isAnyModularJobRunning}
+          isJobRunning={Boolean(activeCompositeJob)}
           onSelectComposite={(comp, opts) => {
             setSelectedCompositeId(comp.id)
             if (opts?.loadRecipe !== false) {

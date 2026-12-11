@@ -226,7 +226,7 @@ ${buildMasterEntryRulesPromptBlock()}
   }
 }
 
-export async function editMasterConcept(params: {
+export async function editMaster(params: {
   previousInteractionId?: string
   currentMasterDataUrl: string
   editInstruction: string
@@ -805,7 +805,7 @@ CRITICAL CONSISTENCY:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
-      generation_config: { thinking_level: getNb3ThinkingLevel('turnaround_anchor') },
+      generation_config: { thinking_level: getNb3ThinkingLevel('anchor_generation') },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
     { label: `character:anchor:${direction}`, callLabel: 'anchor-image', background: true }
@@ -916,7 +916,7 @@ ANATOMICAL CONSISTENCY:
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
       generation_config: {
-        thinking_level: getNb3ThinkingLevel(hasMask || hasMarkup ? 'turnaround_anchor' : 'quick_edit'),
+        thinking_level: getNb3ThinkingLevel(hasMask || hasMarkup ? 'anchor_generation' : 'quick_edit'),
       },
       response_format: transparentImageResponseFormat(anchorSize, '1:1'),
     },
@@ -1116,7 +1116,7 @@ STRICT RULES:
     {
       model: IMAGE_MODEL,
       input: toUserInput(inputParts),
-      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
+      generation_config: { thinking_level: getNb3ThinkingLevel('action_mocap_strip') },
       response_format: transparentImageResponseFormat(keyframeSize, '1:1'),
     },
     {
@@ -1172,7 +1172,7 @@ export async function generateNb3MocapStrip(params: {
   } = params
 
   const frameCount: 4 | 6 | 8 =
-    config.walkFrameCount === 4 || config.walkFrameCount === 6 ? config.walkFrameCount : 8
+    config.actionFrameCount === 4 || config.actionFrameCount === 6 ? config.actionFrameCount : 8
   const motionEntry = getMotionEntry(actionType) || getMotionEntry('walk')
   if (!motionEntry) {
     throw new Error(`未找到动作「${actionType}」对应的 3D 动捕骨骼模板，无法生成四色动捕连环条。`)
@@ -1238,7 +1238,7 @@ FINAL OUTPUT CHECK (MANDATORY BEFORE RETURNING):
         { type: 'text', text: prompt },
       ]),
       response_modalities: ['text', 'image'],
-      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
+      generation_config: { thinking_level: getNb3ThinkingLevel('action_mocap_strip') },
       response_format: transparentImageResponseFormat(stripImageSize, aspectRatio),
     },
     {
@@ -1336,7 +1336,7 @@ export async function generateActionStrip(params: {
   } = params
 
   // New NB3 4-Color 3D Mocap Strip Engine: works for ANY action & 4/6/8 frames with native transparent RGBA!
-  if (config.walkEngine === 'nb3_mocap_strip') {
+  if (config.actionEngine === 'nb3_mocap_strip') {
     return generateNb3MocapStrip({
       anchorDataUrl,
       direction,
@@ -1351,7 +1351,7 @@ export async function generateActionStrip(params: {
 
   // All non-walk actions (run / idle / attack / cast / roll / hit / death / custom 3D motions)
   // as well as 8-frame / explicit video_omni walk cycles use the Gemini Omni 1.2 Flash 3D puppet pipeline!
-  if (config.walkFrameCount === 8 || config.walkEngine === 'video_omni' || actionType !== 'walk') {
+  if (config.actionFrameCount === 8 || config.actionEngine === 'video_omni' || actionType !== 'walk') {
     const cellSize = config.sourceRenderMode === 'hd_2d_art' ? 512 : config.spriteSize >= 96 ? 384 : 256
     const omni = await generateOmniActionStrip({
       anchorDataUrl,
@@ -1373,7 +1373,7 @@ export async function generateActionStrip(params: {
       direction,
       bible,
       chromaHex,
-      targetFrameCount: config.walkFrameCount,
+      targetFrameCount: config.actionFrameCount,
       settings,
       durationSec: 3,
       resolution: config.videoResolution || '720p',
@@ -1401,7 +1401,7 @@ export async function generateActionStrip(params: {
   }
 
   // 4-frame walk cycle: Contrastive 1:1 Keyframe Synthesis -> [Step A, Anchor, Step B, Anchor]
-  if (config.walkFrameCount === 4) {
+  if (config.actionFrameCount === 4) {
     const stepA = await generateContrastiveActionKeyframe({
       anchorDataUrl,
       direction,
@@ -1472,7 +1472,7 @@ export async function generateActionStrip(params: {
   const master = await compactReferencePngBase64(rawMaster.data, rawMaster.mime_type, 512)
   const rawAnchor = parseDataUrl(anchorDataUrl)
   const anchor = await compactReferencePngBase64(rawAnchor.data, rawAnchor.mime_type, 512)
-  const gaitGuideBase64 = renderWalkGaitGuideBase64(direction, config.walkFrameCount)
+  const gaitGuideBase64 = renderWalkGaitGuideBase64(direction, config.actionFrameCount)
 
   const cols = 3
   const rows = 2
@@ -1517,7 +1517,7 @@ STRICT SPRITE SHEET RULES:
         { type: 'image', data: gaitGuideBase64, mime_type: 'image/png' },
         { type: 'text', text: prompt },
       ]),
-      generation_config: { thinking_level: getNb3ThinkingLevel('walk_mocap_strip') },
+      generation_config: { thinking_level: getNb3ThinkingLevel('action_mocap_strip') },
       response_format: transparentImageResponseFormat(stripSize, aspectRatio),
     },
     { label: `character:action-strip:${direction}`, callLabel: 'action-strip-6f', background: true }
@@ -1535,7 +1535,7 @@ STRICT SPRITE SHEET RULES:
     stripDataUrl: toDataUrl(img.data, img.mimeType),
     cols,
     rows,
-    frameCount: config.walkFrameCount,
+    frameCount: config.actionFrameCount,
     chromaHex,
     estimatedCostUsd: estimateImageCostUsd(stripSize),
   }

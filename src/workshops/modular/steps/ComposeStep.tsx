@@ -52,7 +52,7 @@ export interface ComposeStepProps {
   savingPaperDoll?: boolean
   onPaperDollRigChange: (next: PaperDollRigConfig) => void
   isPixelStyle: boolean
-  busy?: boolean
+  isJobRunning?: boolean
   onSelectComposite: (comp: ModularCompositeItem, opts?: { loadRecipe?: boolean; swapMode?: boolean }) => void
   onRenameComposite: (id: string, name: string) => void | Promise<void>
   onDeleteComposite: (id: string) => void | Promise<void>
@@ -85,7 +85,7 @@ export function ComposeStep({
   savingPaperDoll = false,
   onPaperDollRigChange,
   isPixelStyle,
-  busy = false,
+  isJobRunning = false,
   onSelectComposite,
   onRenameComposite,
   onDeleteComposite,
@@ -109,8 +109,8 @@ export function ComposeStep({
     ? adaptModularFusionAudit(activeComposite.audit)
     : null
 
-  const linkedChar = activeComposite?.linkedProjectId
-    ? characters.find((c) => c.id === activeComposite.linkedProjectId) ?? null
+  const linkedChar = activeComposite?.linkedCharacterId
+    ? characters.find((c) => c.id === activeComposite.linkedCharacterId) ?? null
     : null
 
   const commitRename = async (id: string) => {
@@ -181,7 +181,7 @@ export function ComposeStep({
                 triggerLabel="合成版本"
                 panelTitle={`${activeComposite.name} · 版本`}
                 showQuickCompare
-                disabled={busy}
+                disabled={isJobRunning}
                 onActivate={(entry) => onActivateVersion(activeComposite.id, entry.id)}
                 onToggleStar={(entry, starred) =>
                   onToggleStarVersion(activeComposite.id, entry.id, starred)
@@ -426,7 +426,7 @@ export function ComposeStep({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={busy}
+                  disabled={isJobRunning}
                   onClick={() => onSendToCharacterWorkshop(activeComposite)}
                   className="bg-cyan-400 font-bold text-slate-950 hover:bg-cyan-300"
                 >
@@ -459,8 +459,8 @@ export function ComposeStep({
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
                 {composites.map((comp) => {
                   const isViewing = activeComposite?.id === comp.id
-                  const linked = comp.linkedProjectId
-                    ? characters.find((c) => c.id === comp.linkedProjectId)
+                  const linked = comp.linkedCharacterId
+                    ? characters.find((c) => c.id === comp.linkedCharacterId)
                     : null
                   return (
                     <div
