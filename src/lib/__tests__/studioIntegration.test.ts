@@ -1927,7 +1927,8 @@ Frame Time: 0.1
         labelZh: '中立标杆角色',
         prompt: 'neutral traveler',
       })
-      expect(withBench.benchmarks.neutral_char?.imageUrl).toContain(`/api/style-packs/${created.id}/asset/benchmarks/neutral_char.png`)
+      expect(withBench.benchmarks.neutral_char?.imageUrl).toContain(`/api/assets/style/${created.id}/v/`)
+      expect(withBench.benchmarks.neutral_char?.imageUrl).toContain('scope=styles')
       expect(store.readStyleAnchorDataUrl(created.id, 'neutral_char')).toMatch(/^data:image\/png;base64,/)
 
       const locked = store.updateStylePack(created.id, { status: 'locked' })
@@ -2057,7 +2058,7 @@ Frame Time: 0.1
         },
         tinyDataUrl
       )
-      expect(body.imageUrl).toContain(`/api/modular/asset/bodies/${body.id}/body.png`)
+      expect(body.imageUrl).toContain(`/api/assets/modular/${body.id}/v/`)
       expect(store.listBaseBodies('style_a')).toHaveLength(1)
       expect(store.listBaseBodies('style_b')).toHaveLength(0)
       expect(store.readBaseBodyDataUrl(body.id)).toMatch(/^data:image\/png;base64,/)
@@ -2072,13 +2073,15 @@ Frame Time: 0.1
         },
         tinyDataUrl
       )
-      expect(part.imageUrl).toContain(`/api/modular/asset/parts/${part.id}/part.png`)
+      expect(part.imageUrl).toContain(`/api/assets/modular/${part.id}/v/`)
       expect(store.listEquipmentParts({ stylePackId: 'style_a', slot: 'weapon_main' })).toHaveLength(1)
       expect(store.listEquipmentParts({ slot: 'head' })).toHaveLength(0)
       expect(store.readEquipmentPartDataUrl(part.id)).toMatch(/^data:image\/png;base64,/)
 
       // Path traversal blocked
-      expect(store.resolveModularAssetPath('parts', part.id, '../../etc/passwd')).toBeNull()
+      expect(() =>
+        store.resolveVersionFile(part.id, part.activeVersionId || 'v_invalid', '../../etc/passwd')
+      ).toThrow(/越界/)
 
       expect(store.deleteBaseBody(body.id)).toBe(true)
       expect(store.deleteEquipmentPart(part.id)).toBe(true)
@@ -2879,7 +2882,7 @@ Frame Time: 0.1
       expect(renamedComp.linkedProjectId).toBe('proj_ranger')
 
       modStore.replaceCompositeImage(savedComp.id, v2Png, '超分前留档')
-      expect(modStore.countModularSnapshots('composites', savedComp.id)).toBe(1)
+      expect(modStore.countModularSnapshots('composites', savedComp.id)).toBe(2)
       expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v2Png)
       expect(modStore.restoreModularSnapshot('composites', savedComp.id)).toBe(true)
       expect(modStore.readCompositeDataUrl(savedComp.id)).toBe(v1Png)

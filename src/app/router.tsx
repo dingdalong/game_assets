@@ -3,6 +3,8 @@ import { EmptyState } from '@/components/EmptyState'
 import { AppShell, type AppShellContext } from '@/shell/AppShell'
 import { LegacyWorkshopHost, NewGameRoute } from '@/shell/LegacyWorkshopHost'
 import { CharacterWorkshop } from '@/workshops/character/CharacterWorkshop'
+import { ModularWorkshop } from '@/workshops/modular/ModularWorkshop'
+import { StyleWorkshop } from '@/workshops/style/StyleWorkshop'
 import { StartupRedirect } from './startupRedirect'
 
 function GameIndexRedirect() {
@@ -40,16 +42,19 @@ export const router = createBrowserRouter([
       { path: 'demo/character/:step?', element: <CharacterWorkshop demoMode /> },
       { path: 'demo/:workshop', element: <DemoOtherWorkshopEmptyState /> },
       { path: 'demo/:workshop/*', element: <DemoOtherWorkshopEmptyState /> },
+      { path: 'styles', element: <StyleWorkshop /> },
+      { path: 'styles/new', element: <StyleWorkshop /> },
+      { path: 'styles/:styleId/:step?', element: <StyleWorkshop /> },
       { path: 'g/:gameId', element: <GameIndexRedirect /> },
       { path: 'g/:gameId/character', element: <CharacterWorkshop /> },
       { path: 'g/:gameId/character/new', element: <CharacterWorkshop /> },
       { path: 'g/:gameId/character/:assetId/:step?', element: <CharacterWorkshop /> },
+      { path: 'g/:gameId/modular', element: <ModularWorkshop /> },
+      { path: 'g/:gameId/modular/:segment1', element: <ModularWorkshop /> },
+      { path: 'g/:gameId/modular/:assetId/:step', element: <ModularWorkshop /> },
       {
         element: <LegacyWorkshopHost />,
         children: [
-          { path: 'styles', element: null },
-          { path: 'styles/new', element: null },
-          { path: 'styles/:styleId/:step?', element: null },
           { path: 'g/:gameId/bundle/:step?', element: null },
           { path: 'g/:gameId/:workshop', element: null },
           { path: 'g/:gameId/:workshop/:assetId/:step?', element: null },

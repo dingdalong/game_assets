@@ -26,7 +26,16 @@ export interface AssetRoutesOptions {
 const IMMUTABLE_MAX_AGE_MS = 31_536_000 * 1000 // 365 days
 
 function hasUnsafePathChars(raw: string): boolean {
-  return raw.includes('..') || raw.includes('/') || raw.includes('\\') || raw.includes('\0')
+  return (
+    raw.includes('..') ||
+    raw.includes('/') ||
+    raw.includes('\\') ||
+    raw.includes('\0')
+  )
+}
+
+function hasUnsafeAssetId(raw: string): boolean {
+  return !raw || raw.startsWith('.') || raw.startsWith('_') || hasUnsafePathChars(raw)
 }
 
 function resolveScopeFromAssetRequest(
@@ -103,7 +112,7 @@ export function createAssetRouter(options: AssetRoutesOptions = {}): Router {
         return
       }
 
-      if (!id || hasUnsafePathChars(id) || !versionId || hasUnsafePathChars(versionId)) {
+      if (hasUnsafeAssetId(id) || !versionId || hasUnsafePathChars(versionId)) {
         res.status(400).json({ error: '访问路径越界，已拒绝操作。' })
         return
       }

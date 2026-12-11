@@ -142,8 +142,9 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
   const bodies = stores.modular.listBaseBodies()
   const bodyById = new Map(bodies.map((b) => [b.id, b]))
   for (const body of bodies) {
-    const abs = stores.modular.resolveModularAssetPath('bodies', body.id, body.imageFile)
-    if (!abs || !fs.existsSync(abs)) continue
+    const resolved = stores.modular.resolveActiveImageFile('body', body.id)
+    if (!resolved || !fs.existsSync(resolved.absPath)) continue
+    const abs = resolved.absPath
     const m = inspectPngFileMetrics(abs)
     registerItem(
       {
@@ -151,12 +152,10 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
         module: 'modular',
         id: body.id,
         name: body.name,
-        categoryLabel: '标准体模',
+        categoryLabel: '标准素体',
         stylePackId: stylePack.id,
         isPixelStyle,
-        imageUrl:
-          body.imageUrl ||
-          `/api/modular/asset/bodies/${encodeURIComponent(body.id)}/${body.imageFile}?gameId=${encodeURIComponent(game.id)}`,
+        imageUrl: body.imageUrl || '',
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
@@ -170,8 +169,9 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
   const parts = stores.modular.listEquipmentParts()
   const partById = new Map(parts.map((p) => [p.id, p]))
   for (const part of parts) {
-    const abs = stores.modular.resolveModularAssetPath('parts', part.id, part.imageFile)
-    if (!abs || !fs.existsSync(abs)) continue
+    const resolved = stores.modular.resolveActiveImageFile('part', part.id)
+    if (!resolved || !fs.existsSync(resolved.absPath)) continue
+    const abs = resolved.absPath
     const m = inspectPngFileMetrics(abs)
     registerItem(
       {
@@ -179,12 +179,10 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
         module: 'modular',
         id: part.id,
         name: part.name,
-        categoryLabel: getModularPartSlotMeta(part.slot)?.label || '装备散件',
+        categoryLabel: getModularPartSlotMeta(part.slot)?.label || '装备件',
         stylePackId: stylePack.id,
         isPixelStyle,
-        imageUrl:
-          part.imageUrl ||
-          `/api/modular/asset/parts/${encodeURIComponent(part.id)}/${part.imageFile}?gameId=${encodeURIComponent(game.id)}`,
+        imageUrl: part.imageUrl || '',
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,
@@ -197,8 +195,9 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
 
   const composites = stores.modular.listComposites()
   for (const comp of composites) {
-    const abs = stores.modular.resolveModularAssetPath('composites', comp.id, comp.imageFile)
-    if (!abs || !fs.existsSync(abs)) continue
+    const resolved = stores.modular.resolveActiveImageFile('composite', comp.id)
+    if (!resolved || !fs.existsSync(resolved.absPath)) continue
+    const abs = resolved.absPath
     const m = inspectPngFileMetrics(abs)
     registerItem(
       {
@@ -209,9 +208,7 @@ function collectBundleInventory(ctx: ResolvedGameContext): {
         categoryLabel: comp.mode === 'swap_slot' ? '局部换装定妆' : '融合定妆留档',
         stylePackId: stylePack.id,
         isPixelStyle,
-        imageUrl:
-          comp.imageUrl ||
-          `/api/modular/asset/composites/${encodeURIComponent(comp.id)}/${comp.imageFile}?gameId=${encodeURIComponent(game.id)}`,
+        imageUrl: comp.imageUrl || '',
         width: m.width,
         height: m.height,
         hasAlphaBorder: m.hasAlphaBorder,

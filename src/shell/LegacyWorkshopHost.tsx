@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { FolderPlus, Palette, Sparkles } from 'lucide-react'
-import { Navigate, useLocation, useNavigate, useOutletContext, useParams } from 'react-router'
+import {
+  Navigate,
+  useLocation,
+  useNavigate,
+  useOutletContext,
+  useParams,
+  useSearchParams,
+} from 'react-router'
 import App from '@/App'
 import { useTRPC } from '@/app/trpc'
 import { EmptyState } from '@/components/EmptyState'
@@ -9,38 +16,44 @@ import type { StudioModule } from '@/components/HeaderBar'
 import { Button } from '@/components/ui/button'
 import type { AppShellContext } from './AppShell'
 
-const VALID_GAME_WORKSHOPS = new Set<Exclude<StudioModule, 'style'>>([
-  'character',
-  'modular',
+type LegacyGameWorkshop = 'scene' | 'prop' | 'ui' | 'bundle'
+
+const VALID_LEGACY_WORKSHOPS = new Set<LegacyGameWorkshop>([
   'scene',
   'prop',
   'ui',
   'bundle',
 ])
 
-function isValidGameWorkshop(value: string | undefined): value is Exclude<StudioModule, 'style'> {
-  return Boolean(value && VALID_GAME_WORKSHOPS.has(value as Exclude<StudioModule, 'style'>))
+function isValidLegacyWorkshop(value: string | undefined): value is LegacyGameWorkshop {
+  return Boolean(value && VALID_LEGACY_WORKSHOPS.has(value as LegacyGameWorkshop))
 }
 
 /**
  * Onboarding route `/games/new` when API key is configured and user creates their first (or new) game.
- * Opens the global `GameDialog` in create mode and navigates to `/g/:gameId/character` upon creation.
+ * Supports `?stylePackId=<id>` from StyleWorkshop LockStep to preselect the chosen style pack.
  */
 export function NewGameRoute() {
   const trpc = useTRPC()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const { openGameDialog } = useOutletContext<AppShellContext>()
-  const stylePacksQuery = useQuery(trpc.stylePacks.list.queryOptions())
-  const autoOpenedRef = useRef(false)
+  const stylesQuery = useQuery(trpc.styles.list.queryOptions())
+  const preselectStyleId = searchParams.get('stylePackId')
+  const autoOpenedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (autoOpenedRef.current) return
-    autoOpenedRef.current = true
-    openGameDialog('create')
-  }, [openGameDialog])
+    const key = preselectStyleId ?? '__default__'
+    if (autoOpenedKeyRef.current === key) return
+    autoOpenedKeyRef.current = key
+    openGameDialog('create', preselectStyleId)
+  }, [openGameDialog, preselectStyleId])
 
   return (
-    <main id="studio-main" className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6">
+    <main
+      id="studio-main"
+      className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6"
+    >
       <section className="mx-auto max-w-2xl rounded-2xl border border-slate-800/90 bg-[#111622] p-8 text-center shadow-xl">
         <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-500/35 bg-cyan-500/12">
           <Sparkles className="h-6 w-6 text-cyan-300" aria-hidden="true" />
@@ -55,13 +68,13 @@ export function NewGameRoute() {
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <Button
             type="button"
-            onClick={() => openGameDialog('create')}
+            onClick={() => openGameDialog('create', preselectStyleId)}
             className="bg-cyan-400 px-5 text-xs font-semibold text-slate-950 hover:bg-cyan-300"
           >
             <FolderPlus className="h-4 w-4" aria-hidden="true" />
             <span>
               新建游戏项目
-              {stylePacksQuery.data ? `（内置 ${stylePacksQuery.data.length} 套风格可选）` : ''}
+              {stylesQuery.data ? `（内置 ${stylesQuery.data.length} 套风格可选）` : ''}
             </span>
           </Button>
           <Button
@@ -89,9 +102,8 @@ export function NewGameRoute() {
 }
 
 /**
- * Transitional Phase 0B layout host that keeps legacy `App.tsx` mounted across route transitions
- * so switching workshops/steps preserves hydrated frames & caches (L-020 / L-026 / L-027),
- * while keeping URL and `App` fully synchronized in both directions.
+ * Transitional layout host for unmigrated legacy workshops (`scene` / `prop` / `ui` / `bundle`).
+ * Character, Style Lab, and Modular workshops now run directly on their dedicated routes.
  */
 export function LegacyWorkshopHost() {
   const location = useLocation()
@@ -101,31 +113,20 @@ export function LegacyWorkshopHost() {
     useOutletContext<AppShellContext>()
 
   const isDemo = location.pathname.startsWith('/demo')
-  const isStyles = location.pathname.startsWith('/styles')
-  const isNewStyle = location.pathname === '/styles/new'
   const isBundleRoute =
     Boolean(params.gameId) &&
     (params.workshop === 'bundle' ||
       /^\/g\/[^/]+\/bundle(\/|$)/.test(location.pathname))
 
-  const routeGameId = !isDemo && !isStyles ? (params.gameId ?? null) : null
+  const routeGameId = !isDemo ? (params.gameId ?? null) : null
 
-  const routeModule: StudioModule = isStyles
-    ? 'style'
-    : isDemo
-      ? 'character'
-      : isBundleRoute
-        ? 'bundle'
-        : isValidGameWorkshop(params.workshop)
-          ? params.workshop
-          : 'character'
+  const routeModule: LegacyGameWorkshop = isBundleRoute
+    ? 'bundle'
+    : isValidLegacyWorkshop(params.workshop)
+      ? params.workshop
+      : 'scene'
 
-  const routeAssetId = isStyles
-    ? (params.styleId ?? null)
-    : !isDemo && !isBundleRoute
-      ? (params.assetId ?? null)
-      : null
-
+  const routeAssetId = !isDemo && !isBundleRoute ? (params.assetId ?? null) : null
   const routeStep = params.step ?? null
 
   const onNavigateModule = useCallback(
@@ -191,7 +192,6 @@ export function LegacyWorkshopHost() {
     navigate('/', { replace: true })
   }, [navigate])
 
-  // Demo mode only exposes the new CharacterWorkshop; other workshops guide API Key setup
   if (isDemo) {
     return (
       <main
@@ -213,7 +213,7 @@ export function LegacyWorkshopHost() {
     routeGameId &&
     !isBundleRoute &&
     params.workshop &&
-    !isValidGameWorkshop(params.workshop)
+    !isValidLegacyWorkshop(params.workshop)
   ) {
     return <Navigate to={`/g/${encodeURIComponent(routeGameId)}/character`} replace />
   }
@@ -225,7 +225,6 @@ export function LegacyWorkshopHost() {
       routeDemoMode={isDemo}
       routeAssetId={routeAssetId}
       routeStep={routeStep}
-      routeNewStyle={isNewStyle}
       settingsRevision={settingsRevision}
       onNavigateModule={onNavigateModule}
       onNavigateGame={onNavigateGame}

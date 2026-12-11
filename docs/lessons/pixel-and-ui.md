@@ -58,7 +58,7 @@ Verified · Seen: 1× (2026-12-08)
 1. 所有 `<canvas>` 一律按 `Math.round(logicalSize * dpr)` 建物理画布；
 2. 所有展示固定导出分辨率位图（如 `128/64/32px` 图标）的 `<img>` 默认按 `getRetinaPhysicalCssSize(px, dpr)` 显示真实 `1:1` 物理像素，放大检视必须切 `pixel-crisp` 整数倍；
 3. 模拟固定 CSS 槽位（如 `64px` RPG 背包格/聚焦体检框）的高清 `<img>` 必须按 `slotCss * dpr`（如 `128px`）出图，严禁拿 `32px/64px` 缩略图拉伸填充更大预览框。
-[PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [ModularWorkshopStage.tsx](../../src/components/ModularWorkshopStage.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
+[PixelCanvas.tsx](../../src/components/PixelCanvas.tsx) · [Puppet3DCanvas.tsx](../../src/components/Puppet3DCanvas.tsx) · [iconExport.ts](../../src/lib/iconExport.ts) · [uiExport.ts](../../src/lib/uiExport.ts) · [EquipmentIconInspector.tsx](../../src/workshops/modular/components/EquipmentIconInspector.tsx) · [PropIconWorkshopStage.tsx](../../src/components/PropIconWorkshopStage.tsx) · [UiWorkshopStage.tsx](../../src/components/UiWorkshopStage.tsx)
 
 Verified · Seen: 1× (2026-12-10)
 
@@ -107,5 +107,13 @@ Verified · Seen: 1× (2026-12-11)
 ### L-027 `hd_smooth` 全彩图禁止逐像素 `rgbToHex` 哈希统计调色板，且切工坊挂载期严禁预拼 67MB 导出总表
 
 `hd_smooth` 抗锯齿高清角色每帧有数万种 24-bit 过渡色，`processSpriteBatch` 若直接走 `extractUniquePalette` 对全部 64 帧逐像素做 `rgbToHex` 字符串拼接并塞进 `Map<string, number>`，单批就会白耗 `550ms+` 与海量短命字符串；同时 `extraExportActions` 在进入第 3 步挂载时同步调用 `composeSpriteSheet` 预拼其他动作总表（如 `512px × 8×8 = 4096×4096` 占 `67MB`），会导致每次从「场景工坊」切回「角色工坊」固定卡顿 `240–300ms`。正确做法是 `extractUniquePalette` 改用 24-bit 整型键 `Map<number, number>`（仅对前 32 胜出色转 hex）且 `hd_smooth` 模式仅抽样前 4 帧步长 4；`extraExportActions` 传空占位 `masterSheet`，推迟到用户点击导出 ZIP / 同步目录时再在 `exporters.ts` 现拼；`compileRuntimeCanvases` 用 `WeakMap<PixelBuffer, number | null>` 缓存脚底 `maxY`。 [pixelCore.ts](../../shared/pixelCore.ts) · [exporters.ts](../../src/lib/exporters.ts) · [characterRuntime.ts](../../src/lib/characterRuntime.ts) · [src/App.tsx](../../src/App.tsx)
+
+Verified · Seen: 1× (2026-12-11)
+
+<a id="l-031"></a>
+
+### L-031 `.gitignore` 未锚定根路径的数据目录（如 `modular/`）会同时导致 Git 漏追踪且 Tailwind v4 静默跳过 `src/` 同名子目录
+
+Tailwind CSS v4 的 Oxide 扫描器默认遵循 `.gitignore` 规则：当根目录 `.gitignore` 写了不带前导 `/` 的运行时数据目录（如 `modular/`、`styles/`、`scenes/`、`props/`、`ui_assets/`），不仅 `git status` 会把 `src/workshops/modular/**` 整体静默忽略导致漏提交，Tailwind v4 也会完全跳过该目录下的源码扫描——任何仅在该目录使用的原子类（如 `xl:col-span-6`、`size-60`、`h-80`）都会在开发态与生产包中零报错丢失，致使 `xl:grid-cols-12` 栅格面板在 1440px 屏塌缩成 1/12 窄条。根目录运行数据与产物目录在 `.gitignore` 中必须统一加前导 `/` 锚定根路径（如 `/modular/`、`/styles/`、`/scenes/`、`/props/`、`/ui_assets/`、`/games/`、`/projects/`），新增 `src/workshops/*` 后须用 `git check-ignore` 确认源码目录未被忽略并目检浏览器渲染。 [.gitignore](../../.gitignore) · [PaperDollRigEditor.tsx](../../src/workshops/modular/components/PaperDollRigEditor.tsx)
 
 Verified · Seen: 1× (2026-12-11)

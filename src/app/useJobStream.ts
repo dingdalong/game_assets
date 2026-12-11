@@ -161,12 +161,14 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
         const job = event.job
         // Invalidate relevant caches by scope / workshop
         void queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() })
-        if (stableScope.kind === 'styles' || job.target?.workshop === 'style') {
-          void queryClient.invalidateQueries({ queryKey: trpc.stylePacks.list.queryKey() })
+        if (stableScope.kind === 'styles' || job.target?.workshop === 'style' || job.kind.startsWith('style.')) {
+          void queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() })
           if (job.target?.assetId) {
             void queryClient.invalidateQueries({
-              queryKey: trpc.stylePacks.get.queryKey({ id: job.target.assetId }),
+              queryKey: trpc.styles.get.queryKey({ id: job.target.assetId }),
             })
+          } else {
+            void queryClient.invalidateQueries({ queryKey: trpc.styles.get.queryKey() })
           }
         } else {
           void queryClient.invalidateQueries({
@@ -183,6 +185,17 @@ export function useJobStream(scope: JobScope | null): UseJobStreamResult {
             })
             void queryClient.invalidateQueries({
               queryKey: trpc.character.get.queryKey(),
+            })
+          }
+          if (job.target?.workshop === 'modular' || job.kind.startsWith('modular.')) {
+            void queryClient.invalidateQueries({
+              queryKey: trpc.modular.overview.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.modular.list.queryKey({ gameId: stableScope.gameId }),
+            })
+            void queryClient.invalidateQueries({
+              queryKey: trpc.modular.get.queryKey(),
             })
           }
         }

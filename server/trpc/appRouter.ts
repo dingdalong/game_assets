@@ -2,16 +2,18 @@ import { createCallerFactory, router } from './trpc.js'
 import { characterRouter } from './routers/character.js'
 import { gamesRouter } from './routers/games.js'
 import { jobsRouter } from './routers/jobs.js'
+import { modularRouter } from './routers/modular.js'
 import { motionsRouter } from './routers/motions.js'
-import { stylePacksRouter } from './routers/stylePacks.js'
+import { stylesRouter } from './routers/styles.js'
 import { systemRouter } from './routers/system.js'
 
 export const appRouter = router({
   system: systemRouter,
   games: gamesRouter,
-  stylePacks: stylePacksRouter,
+  styles: stylesRouter,
   jobs: jobsRouter,
   character: characterRouter,
+  modular: modularRouter,
   motions: motionsRouter,
 })
 

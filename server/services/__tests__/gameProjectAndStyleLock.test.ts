@@ -1,7 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { PNG } from 'pngjs'
 import { afterEach, describe, expect, it } from 'vitest'
+import { resolveSteps, STYLE_STEPS } from '../../../shared/pipelines.js'
 import {
   clampProcessConfigToCapabilities,
   DEFAULT_HD_STYLE_CAPABILITIES,
@@ -13,11 +15,27 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
-import { createStylePackStore } from '../../storage/stylePackStore.js'
+import {
+  createStyleAssetRegistryEntry,
+  createStylePackStore,
+  styleBenchmarkSlot,
+  summarizeStyleProgress,
+} from '../../storage/stylePackStore.js'
 
 const TINY_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_B64}`
+
+function makeSolidPng(r: number, g: number, b: number, a = 255): Buffer {
+  const png = new PNG({ width: 8, height: 8 })
+  for (let i = 0; i < png.data.length; i += 4) {
+    png.data[i] = r
+    png.data[i + 1] = g
+    png.data[i + 2] = b
+    png.data[i + 3] = a
+  }
+  return PNG.sync.write(png)
+}
 
 const tmpDirs: string[] = []
 function makeTmpDir(): string {
@@ -147,12 +165,29 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       prompt: 'neutral traveler',
     })
 
+    const viewA = styleStore.getView(styleA.id)!
+    const benchVerA = viewA.benchmarks.neutral_char!
+    expect(benchVerA.versionId).toBeTruthy()
+    expect(benchVerA.imageUrl).toBe(
+      `/api/assets/style/${encodeURIComponent(styleA.id)}/v/${encodeURIComponent(benchVerA.versionId!)}/image.png?scope=styles`
+    )
+    expect(viewA.progress).toEqual({
+      hasConfig: true,
+      hasBenchmark: true,
+      isLocked: true,
+    })
+
     // Derive child Style B from A
     const styleB = styleStore.deriveStylePack(styleA.id, { name: '暗黑派生风格 B' })
     expect(styleB.parentStylePackId).toBe(styleA.id)
     expect(styleB.parentStylePackName).toBe('母版风格 A')
     expect(styleB.inheritedBenchmarkSlots).toContain('neutral_char')
+    expect(styleB.benchmarks.neutral_char?.imageUrl).toBe(benchVerA.imageUrl)
     expect(styleStore.readStyleAnchorDataUrl(styleB.id, 'neutral_char')).toBe(TINY_PNG_DATA_URL)
+    const viewB = styleStore.getView(styleB.id)!
+    expect(viewB.benchmarks.neutral_char?.inherited).toBe(true)
+    expect(viewB.benchmarks.neutral_char?.ownerStylePackId).toBe(styleA.id)
+    expect(viewB.benchmarks.neutral_char?.versionId).toBe(benchVerA.versionId)
 
     // Override only mood & narrow capabilities on B — must NOT affect A
     const updatedB = styleStore.updateStylePack(styleB.id, {
@@ -199,10 +234,14 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     ).toThrow(/不能切换/)
     expect(() => styleStore.deleteStylePack(styleA.id)).toThrow(/正被子风格/)
 
-    // Detach B -> copies inherited neutral_char anchor & cuts link from A
+    // Detach B -> materializes inherited neutral_char anchor into B's own versionStore & cuts link from A
     const detachedB = styleStore.detachStylePack(styleB.id)
     expect(detachedB.parentStylePackId).toBeNull()
     expect(detachedB.inheritedBenchmarkSlots).toEqual([])
+    expect(detachedB.benchmarks.neutral_char?.imageUrl).toContain(
+      `/api/assets/style/${encodeURIComponent(detachedB.id)}/v/`
+    )
+    expect(detachedB.benchmarks.neutral_char?.imageUrl).toContain('?scope=styles')
     expect(styleStore.readStyleAnchorDataUrl(detachedB.id, 'neutral_char')).toBe(TINY_PNG_DATA_URL)
 
     // Subsequent change on A no longer affects detached B
@@ -211,14 +250,104 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     })
     expect(styleStore.loadStylePack(detachedB.id)!.fusion.lightingAngle).toBe('top_right_45')
 
-    // Clone A -> brand new independent draft pack where artRoute CAN be switched freely
+    // Clone A -> brand new independent draft pack with its own versionStore benchmark copy
     const cloned = styleStore.cloneStylePack(styleA.id, { name: '像素实验副本' })
     expect(cloned.parentStylePackId).toBeNull()
+    expect(cloned.benchmarks.neutral_char?.imageUrl).toContain(
+      `/api/assets/style/${encodeURIComponent(cloned.id)}/v/`
+    )
     const switchedClone = styleStore.updateStylePack(cloned.id, {
       fusion: { ...cloned.fusion, artRoute: 'pixel', primaryMedium: 'pixel_hd2d' },
     })
     expect(switchedClone.fusion.artRoute).toBe('pixel')
     expect(switchedClone.capabilities?.outputMode).toBe('pixel')
+  })
+
+  it('stores benchmark & reference versions in versionStore with per-version chromaSource, registry lookup, and STYLE_STEPS progress', () => {
+    const tmp = makeTmpDir()
+    const stylesRoot = path.join(tmp, 'styles')
+    const styleStore = createStylePackStore(stylesRoot)
+
+    const created = styleStore.createStylePack({ name: '版本库试样风格' })
+    expect(summarizeStyleProgress(created)).toEqual({
+      hasConfig: true,
+      hasBenchmark: false,
+      isLocked: false,
+    })
+    expect(resolveSteps(STYLE_STEPS, summarizeStyleProgress(created)).map((s) => s.state)).toEqual([
+      'done',
+      'ready',
+      'locked',
+    ])
+
+    // Save two benchmark versions with distinct chroma backdrops (green vs transparent)
+    const greenPng = makeSolidPng(0, 255, 0, 255)
+    const transparentPng = makeSolidPng(0, 0, 0, 0)
+    const v1 = styleStore.saveBenchmarkVersion(created.id, {
+      slot: 'neutral_char',
+      pngBuffer: greenPng,
+      labelZh: '中立标杆 v1',
+      prompt: 'v1 traveler',
+    })
+    const v2 = styleStore.saveBenchmarkVersion(created.id, {
+      slot: 'neutral_char',
+      pngBuffer: transparentPng,
+      labelZh: '中立标杆 v2',
+      prompt: 'v2 traveler',
+    })
+
+    expect(v1.version.slot).toBe(styleBenchmarkSlot('neutral_char'))
+    expect(v1.version.meta.chromaSource).toBe('#00FF00')
+    expect(v2.version.meta.chromaSource).toBe('transparent')
+    expect(v2.view.benchmarks.neutral_char?.versionId).toBe(v2.version.id)
+    expect(v2.view.benchmarks.neutral_char?.chromaSource).toBe('transparent')
+    expect(v2.view.progress.hasBenchmark).toBe(true)
+
+    // Switch back to v1 -> immutable URL & chromaSource restore cleanly
+    const restored = styleStore.activateVersion(created.id, v1.version.id)
+    expect(restored.benchmarks.neutral_char?.versionId).toBe(v1.version.id)
+    expect(restored.benchmarks.neutral_char?.chromaSource).toBe('#00FF00')
+    expect(restored.benchmarks.neutral_char?.imageUrl).toContain(`/v/${v1.version.id}/image.png?scope=styles`)
+
+    // Attach and resolve reference image via versionStore & asset registry entry
+    const addedRef = styleStore.addReferenceImage(created.id, {
+      buffer: transparentPng,
+      mimeType: 'image/png',
+      label: '参考主视觉',
+    })
+    expect(addedRef.reference.imageUrl).toBe(
+      `/api/assets/style/${encodeURIComponent(created.id)}/v/${encodeURIComponent(addedRef.reference.versionId)}/image.png?scope=styles`
+    )
+    expect(styleStore.readReferenceDataUrl(created.id, addedRef.reference.refId)).toMatch(
+      /^data:image\/png;base64,/
+    )
+
+    const registryEntry = createStyleAssetRegistryEntry()
+    const resolvedBench = registryEntry.store.resolveVersionFile(
+      { scope: { kind: 'styles' }, stylesRootDir: stylesRoot },
+      created.id,
+      v1.version.id,
+      'image.png'
+    )
+    expect(resolvedBench?.mimeType).toBe('image/png')
+    expect(resolvedBench && fs.existsSync(resolvedBench.absPath)).toBe(true)
+
+    const resolvedRef = registryEntry.store.resolveVersionFile(
+      { scope: { kind: 'styles' }, stylesRootDir: stylesRoot },
+      created.id,
+      addedRef.reference.versionId,
+      'image.png'
+    )
+    expect(resolvedRef?.mimeType).toBe('image/png')
+    expect(resolvedRef && fs.existsSync(resolvedRef.absPath)).toBe(true)
+
+    // Path traversal is rejected by resolveAssetFile
+    expect(() => styleStore.resolveAssetFile('../escape', v1.version.id, 'image.png')).toThrow(/越界/)
+    expect(() => styleStore.resolveAssetFile(created.id, v1.version.id, '../../style.json')).toThrow(/越界/)
+
+    // Remove reference cleanly
+    const afterRemove = styleStore.removeReferenceImage(created.id, addedRef.reference.refId)
+    expect(afterRemove.references).toEqual([])
   })
 
   it('guards against accidental cycles in resolveEffectiveStylePack', () => {

@@ -17,21 +17,35 @@ export interface AppShellContext {
   openGameDialog: (tab?: 'create' | 'manage', preselectStyleId?: string | null) => void
 }
 
-function resolveActiveModule(pathname: string, workshopParam?: string): StudioModule | null {
+const GAME_WORKSHOP_MODULES = new Set<Exclude<StudioModule, 'style'>>([
+  'character',
+  'modular',
+  'scene',
+  'prop',
+  'ui',
+  'bundle',
+])
+
+function isGameWorkshopModule(value: string | undefined): value is Exclude<StudioModule, 'style'> {
+  return Boolean(value && GAME_WORKSHOP_MODULES.has(value as Exclude<StudioModule, 'style'>))
+}
+
+export function resolveActiveModule(
+  pathname: string,
+  workshopParam?: string
+): StudioModule | null {
   if (pathname.startsWith('/styles')) return 'style'
-  if (pathname.startsWith('/demo/character')) return 'character'
+  if (pathname.startsWith('/demo/')) {
+    const demoSegment = pathname.split('/')[2]
+    if (demoSegment === 'style') return 'style'
+    if (isGameWorkshopModule(demoSegment)) return demoSegment
+    return 'character'
+  }
   if (pathname.startsWith('/g/')) {
+    if (isGameWorkshopModule(workshopParam)) return workshopParam
+    const pathSegment = pathname.split('/')[3]
+    if (isGameWorkshopModule(pathSegment)) return pathSegment
     if (pathname.includes('/bundle')) return 'bundle'
-    if (
-      workshopParam === 'character' ||
-      workshopParam === 'modular' ||
-      workshopParam === 'scene' ||
-      workshopParam === 'prop' ||
-      workshopParam === 'ui' ||
-      workshopParam === 'bundle'
-    ) {
-      return workshopParam
-    }
     return 'character'
   }
   return null

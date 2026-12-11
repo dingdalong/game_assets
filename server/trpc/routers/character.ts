@@ -41,7 +41,6 @@ import {
   type CharacterJobKinds,
 } from '../../jobs/kinds/characterJobs.js'
 import { resolveUploadFilePath, type UploadStorageOptions } from '../../routes/uploadRoutes.js'
-import { parseDataUrl } from '../../services/geminiClient.js'
 import { getMotionEntry } from '../../services/motionLibrary.js'
 import { extractActionStripFromVideoBuffer } from '../../services/videoActionPipeline.js'
 import type { UpdateRulerPatch } from '../../storage/characterStore.js'
@@ -349,14 +348,14 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
                 message: `未找到体模融合产物 "${input.compositeId}"。`,
               })
             }
-            const compDataUrl = ctx.stores.modular.readCompositeDataUrl(comp.id)
-            if (!compDataUrl) {
+            const compBuf = ctx.stores.modular.readCompositeBuffer(comp.id)
+            if (!compBuf) {
               throw new TRPCError({
                 code: 'NOT_FOUND',
                 message: `体模融合产物 "${comp.name}" 的图片文件缺失。`,
               })
             }
-            initialMasterPngBuffer = Buffer.from(parseDataUrl(compDataUrl).data, 'base64')
+            initialMasterPngBuffer = compBuf.buffer
             initialMasterLabel = initialMasterLabel || `体模融合定妆 · ${comp.name}`
             initialMasterInteractionId = comp.interactionId
             linkedCompositeId = comp.id

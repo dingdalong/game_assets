@@ -15,8 +15,6 @@ import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
 import { cleanupStaleUploadsOnStartup, createUploadRouter } from './routes/uploadRoutes.js'
 import { createSystemRouter } from './routes/systemRoutes.js'
-import { createStyleRouter } from './routes/styleRoutes.js'
-import { createModularRouter } from './routes/modularRoutes.js'
 import { createSceneRouter } from './routes/sceneRoutes.js'
 import { createPropRouter } from './routes/propRoutes.js'
 import { createUiRouter } from './routes/uiRoutes.js'
@@ -50,10 +48,8 @@ app.use(createAssetRouter())
 app.use(createMotionAssetRouter())
 app.use(createCharacterDraftFlushRouter())
 
-// Modular Domain Routers (Sync Export / Style Lab / Modular / Scenes / Props / UI / Global Bundle)
+// Legacy Domain Routers pending Phase 3–5 migration (Sync Export / Scenes / Props / UI / Global Bundle)
 app.use(createSystemRouter())
-app.use(createStyleRouter())
-app.use(createModularRouter())
 app.use(createSceneRouter())
 app.use(createPropRouter())
 app.use(createUiRouter())

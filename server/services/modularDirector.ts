@@ -1,14 +1,19 @@
 /**
  * Phase 2: Modular Character Workshop Director
- * - Generates proportion-locked reusable Base Bodies (`体模`) anchored to our 3D front pose proxy
- *   and optional game-wide StylePack.
+ * - Generates proportion-locked reusable Base Bodies (`素体`) anchored to our 3D front pose proxy
+ *   and game-wide StylePack.
  * - Generates standalone native-transparent Equipment Parts (`服饰/护甲`, `主手武器`, `头饰/头盔`,
  *   `披风/副手`) that double directly as crisp RPG inventory icons (`32/64/128px` readable).
- * - Supports Nano Banana 3 Object Extraction (`从已有角色一键拆件`) to isolate clean equipment items
- *   from existing character portraits.
- * - Performs AI Secondary Fusion Composition (`二次融合穿戴`, both full dressing from Base Body and
+ * - Supports Nano Banana 3 Object Extraction (`从已有角色提取装备`) to isolate clean equipment items
+ *   from existing character portraits or uploaded references.
+ * - Performs AI Secondary Fusion Composition (`合成穿戴`, both full dressing from Base Body and
  *   localized single-slot swap) via Nano Banana 3 multi-image role binding + `thinking_level: 'high'`
- *   + native transparent RGBA, followed by automated Gemini 4 Vision fusion QA & CharacterBible lock.
+ *   + native transparent RGBA, reusing Character Master core functions (`buildCharacterBible`,
+ *   `syncBibleFromMasterImage`, `pickSafestChromaKeyFromPng`, `buildMasterEntryRulesPromptBlock`)
+ *   and automated Gemini 4 Vision fusion QA.
+ *
+ * All Gemini API requests go through unified `callGemini` with `background: true` (for images),
+ * `signal` propagation, and stable per-item `callLabel` for `$0` resume and remote cancellation.
  */
 
 import {
@@ -17,6 +22,7 @@ import {
   stylePackToLegacyCharacterStyle,
   type CharacterBible,
   type CharacterConfig,
+  type ChromaKeyColor,
   type GeminiImageSize,
   type ModelSettings,
   type ModularBaseBody,
@@ -37,29 +43,37 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
+import { isAbortError } from '../jobs/jobContext.js'
 import {
-  createGeminiClient,
+  buildCharacterBible,
+  pickSafestChromaKeyFromPng,
+  safeParseJsonObject,
+  syncBibleFromMasterImage,
+} from './characterDirector.js'
+import {
+  callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
   parseDataUrl,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
+import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
 import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
-import { compactReferencePngBase64 } from './templateRenderer.js'
 import {
-  buildCharacterBible,
-  syncBibleFromMasterImage,
-} from './characterDirector.js'
-import {
+  buildMasterEntryRulesPromptBlock,
   buildStyleGrammarPromptBlock,
   buildStyleOnlyReferenceInstruction,
   getPerspectivePromptText,
 } from './promptBlocks.js'
-import { applyLocalizedEditPatch } from './localizedPatchComposite.js'
+import { compactReferencePngBase64 } from './templateRenderer.js'
 
-/** Fallback visual style note when user works in Free Mode without a StylePack */
+function getInteractionId(interaction: unknown): string {
+  const id = (interaction as { id?: unknown } | null)?.id
+  return typeof id === 'string' ? id : ''
+}
+
+/** Fallback visual style note when user works without a StylePack */
 function buildFreeStyleBlock(
   style: PixelArtStyle,
   perspective: PerspectiveMode,
@@ -78,7 +92,7 @@ function buildFreeStyleBlock(
 }
 
 /**
- * Pure prompt builder for generating a reusable proportion-locked Standard Base Body (`体模`).
+ * Pure prompt builder for generating a reusable proportion-locked Standard Base Body (`素体`).
  */
 export function buildBaseBodyPrompt(params: {
   bodyType: ModularBodyType
@@ -199,7 +213,8 @@ CLEAN RECONSTRUCTION RULES:
 }
 
 /**
- * Pure prompt builder for Secondary AI Fusion Composition (`体模 + 装备件 → 无缝穿戴定妆` or `局部换件`).
+ * Pure prompt builder for Secondary AI Fusion Composition (`素体 + 装备件 → 无缝穿戴定妆` or `局部换件`).
+ * Shares upstream master readiness rules (`buildMasterEntryRulesPromptBlock`) with `generateMasterConcept`.
  */
 export function buildModularComposePrompt(params: {
   mode: ModularComposeMode
@@ -248,6 +263,8 @@ ${dressingNote?.trim() ? `- Fitting Note: ${dressingNote.trim()}` : ''}
 
 ${styleBlock}
 
+${buildMasterEntryRulesPromptBlock()}
+
 FRAMING & TRANSPARENCY:
 - Keep exact same 1:1 centering, vertical scale, and feet baseline as Image 1.
 - 100% pure native transparent RGBA background, ZERO floor/drop shadow, ZERO cropped weapon tips.`
@@ -273,28 +290,33 @@ ${dressingNote?.trim() ? `- Additional Dressing Guidance: ${dressingNote.trim()}
 
 ${styleBlock}
 
+${buildMasterEntryRulesPromptBlock()}
+
 FRAMING & TRANSPARENCY:
 - One single complete full-body character centered horizontally on 1:1 canvas, feet near 84% down from top edge, full weapon/headgear comfortably inside margins (zero clipped tips).
 - 100% pure native transparent RGBA background, ZERO floor shadow, ZERO text.`
 }
 
 /**
- * Generate a proportion-locked Standard Base Body (`体模`) with Nano Banana 3.
+ * Generate a proportion-locked Standard Base Body (`素体`) with Nano Banana 3 (background + cancel + $0 resume).
  */
 export async function generateBaseBody(params: {
   bodyType: ModularBodyType
   prompt?: string
   skinTone?: string
   hairStyle?: string
+  referenceImageDataUrl?: string | null
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
   const imageSize = params.imageSize || '1K'
-  const perspective = params.stylePack?.techSpecs.perspective || params.fallbackPerspective || 'topdown_34'
+  const perspective =
+    params.stylePack?.techSpecs.perspective || params.fallbackPerspective || 'topdown_34'
 
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
@@ -304,6 +326,15 @@ export async function generateBaseBody(params: {
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'character'))
+  }
+
+  if (params.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(params.referenceImageDataUrl)
+    const compactRef = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 768)
+    input.push({ type: 'image', data: compactRef.data, mime_type: compactRef.mime_type })
+    roleNotes.push(
+      `Image ${input.length} is the user base body visual reference (match its body build, skin tone, and hair inspiration while still wearing only plain neutral athletic basewear).`
+    )
   }
 
   const proxyB64 = renderTurnaroundMannequinProxyBase64({
@@ -328,29 +359,36 @@ export async function generateBaseBody(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('base_body') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('base_body') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: 'modular:body',
+      callLabel: params.callLabel ?? 'body-image',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
-    throw new Error('生成标准体模失败：模型未返回图像。')
+    throw new Error('生成标准素体失败：模型未返回图像。')
   }
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -362,13 +400,15 @@ export async function generateEquipmentPart(params: {
   slot: ModularPartSlot
   prompt: string
   paletteNote?: string
+  referenceImageDataUrl?: string | null
   stylePack?: StylePack | null
   styleAnchorDataUrl?: string | null
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
   const imageSize = params.imageSize || '1K'
 
   const input: Array<Record<string, unknown>> = []
@@ -379,6 +419,15 @@ export async function generateEquipmentPart(params: {
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
     roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'prop_item'))
+  }
+
+  if (params.referenceImageDataUrl) {
+    const rawRef = parseDataUrl(params.referenceImageDataUrl)
+    const compactRef = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 768)
+    input.push({ type: 'image', data: compactRef.data, mime_type: compactRef.mime_type })
+    roleNotes.push(
+      `Image ${input.length} is the user design reference for this equipment piece (keep its key silhouette, motif, and colors while rendering cleanly in isolation in the locked game style).`
+    )
   }
 
   const prompt = buildEquipmentPartPrompt({
@@ -392,21 +441,27 @@ export async function generateEquipmentPart(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('equipment_single') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('equipment_single') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: `modular:part:${params.slot}`,
+      callLabel: params.callLabel ?? 'part-image',
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -415,6 +470,7 @@ export async function generateEquipmentPart(params: {
   }
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -428,8 +484,9 @@ export async function extractEquipmentPartFromImage(params: {
   extraHint?: string
   stylePack?: StylePack | null
   imageSize?: GeminiImageSize
-}): Promise<{ imageDataUrl: string; estimatedCostUsd: number }> {
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; interactionId: string; estimatedCostUsd: number }> {
   const imageSize = params.imageSize || '1K'
 
   const raw = parseDataUrl(params.sourceImageDataUrl)
@@ -449,21 +506,27 @@ export async function extractEquipmentPartFromImage(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('scene_extract') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: false,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: `modular:extract:${params.slot}`,
+      callLabel: params.callLabel ?? `extract-${params.slot}`,
+      signal: params.signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -472,6 +535,7 @@ export async function extractEquipmentPartFromImage(params: {
   }
   return {
     imageDataUrl: toDataUrl(img.data, img.mimeType),
+    interactionId: getInteractionId(interaction),
     estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
 }
@@ -481,15 +545,18 @@ const MODULAR_AUDIT_SCHEMA = {
   properties: {
     proportionLockScore: {
       type: 'number',
-      description: '0-100 score for how closely the composed character preserves the Base Body proportion, height, and stance',
+      description:
+        '0-100 score for how closely the composed character preserves the Base Body proportion, height, and stance',
     },
     fusionNaturalnessScore: {
       type: 'number',
-      description: '0-100 score for seamless physical integration (natural cloth draping, believable hand grip on weapon, coherent shadows, zero sticker seams)',
+      description:
+        '0-100 score for seamless physical integration (natural cloth draping, believable hand grip on weapon, coherent shadows, zero sticker seams)',
     },
     partFidelityScore: {
       type: 'number',
-      description: '0-100 score for how faithfully every attached equipment piece (colors, shape, details) was transferred onto the character',
+      description:
+        '0-100 score for how faithfully every attached equipment piece (colors, shape, details) was transferred onto the character',
     },
     passed: {
       type: 'boolean',
@@ -498,7 +565,8 @@ const MODULAR_AUDIT_SCHEMA = {
     missingParts: {
       type: 'array',
       items: { type: 'string' },
-      description: 'List of any attached equipment names that were accidentally omitted or swapped to the wrong hand (empty array if all present)',
+      description:
+        'List of any attached equipment names that were accidentally omitted or swapped to the wrong hand (empty array if all present)',
     },
     summary: {
       type: 'string',
@@ -521,14 +589,14 @@ const MODULAR_AUDIT_SCHEMA = {
   ],
 }
 
-async function auditModularComposition(params: {
+export async function auditModularComposition(params: {
   baseImageDataUrl: string
   composedImageDataUrl: string
   parts: Array<{ slot: ModularPartSlot; name: string; imageDataUrl: string }>
   mode: ModularComposeMode
   settings: ModelSettings
+  signal?: AbortSignal
 }): Promise<{ audit: ModularFusionAudit; costUsd: number }> {
-  const ai = createGeminiClient()
   const input: Array<Record<string, unknown>> = []
 
   const addImg = async (dataUrl: string, maxPx = 512) => {
@@ -560,20 +628,27 @@ Return strict JSON with concise Chinese summary & suggestions.`
 
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: params.settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: MODULAR_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      lane: 'text',
+      background: false,
+      label: 'modular:compose-audit',
+      signal: params.signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(interaction)) as Partial<ModularFusionAudit>
+  const parsed =
+    safeParseJsonObject<Partial<ModularFusionAudit>>(extractTextFromInteraction(interaction)) || {}
   const proportionLockScore = Math.max(
     0,
     Math.min(100, Math.round(Number(parsed.proportionLockScore) || 85))
@@ -603,7 +678,7 @@ Return strict JSON with concise Chinese summary & suggestions.`
             partFidelityScore >= 75 &&
             missingParts.length === 0,
       missingParts,
-      summary: String(parsed.summary || '模块化融合体检完成。'),
+      summary: String(parsed.summary || '体模融合体检完成。'),
       suggestions: Array.isArray(parsed.suggestions)
         ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
         : [],
@@ -612,13 +687,7 @@ Return strict JSON with concise Chinese summary & suggestions.`
   }
 }
 
-/**
- * Secondary AI Fusion Composition:
- * Composes a Base Body + 1..4 Modular Equipment Parts into a seamless transparent master portrait,
- * automatically locks a ground-truth CharacterBible (ready for Step 2 8-dir turnaround & Step 3 Omni),
- * and runs a non-fatal Gemini 4 Vision fusion audit.
- */
-export async function composeModularCharacter(params: {
+export interface ComposeModularImageParams {
   mode: ModularComposeMode
   body: ModularBaseBody
   bodyDataUrl: string
@@ -633,7 +702,35 @@ export async function composeModularCharacter(params: {
   fallbackStyle?: PixelArtStyle
   fallbackPerspective?: PerspectiveMode
   settings: ModelSettings
-}): Promise<ModularComposeResult> {
+  signal?: AbortSignal
+  callLabel?: string
+}
+
+export interface ComposeModularImageOutput {
+  imageDataUrl: string
+  interactionId: string
+  recipe: ModularRecipe
+  syntheticConfig: CharacterConfig
+  indexedParts: Array<{
+    slot: ModularPartSlot
+    name: string
+    prompt: string
+    imageIndex: number
+    dataUrl: string
+  }>
+  baseImageUrlForPrompt: string
+  effectiveMode: ModularComposeMode
+  estimatedCostUsd: number
+}
+
+/**
+ * Multi-image Nano Banana 3 fusion image step for Modular Composition (`full_dress` or `swap_slot`).
+ * Produces the transparent master image + canonical `ModularRecipe` + `CharacterConfig`,
+ * ready to be finalized through Character Master core functions (`buildCharacterBible` + `syncBibleFromMasterImage`).
+ */
+export async function composeModularImage(
+  params: ComposeModularImageParams
+): Promise<ComposeModularImageOutput> {
   const {
     mode,
     body,
@@ -649,18 +746,19 @@ export async function composeModularCharacter(params: {
     fallbackStyle,
     fallbackPerspective,
     settings,
+    signal,
   } = params
 
   if (parts.length === 0) {
-    throw new Error('请至少勾选 1 件装备部件再进行二次融合穿戴。')
+    throw new Error('请至少勾选 1 件装备件再进行融合穿戴。')
   }
 
-  const ai = createGeminiClient()
   const imageSize: GeminiImageSize = settings.imageSize || '1K'
   const input: Array<Record<string, unknown>> = []
   const roleNotes: string[] = []
 
   const isSwap = mode === 'swap_slot' && Boolean(currentMasterDataUrl && swapSlot)
+  const effectiveMode: ModularComposeMode = isSwap ? 'swap_slot' : 'full_dress'
   const baseImageUrlForPrompt = isSwap ? currentMasterDataUrl! : bodyDataUrl
 
   // Image 1: Primary structural anchor (Base Body in full_dress; Current Master in swap_slot)
@@ -669,7 +767,7 @@ export async function composeModularCharacter(params: {
   input.push({ type: 'image', data: compactBase.data, mime_type: compactBase.mime_type })
   roleNotes.push(
     isSwap
-      ? `Image 1 is the CURRENT DRESSED CHARACTER to preserve (keep exact face, hair, body proportions, stance, and all un-swapped gear identical).`
+      ? 'Image 1 is the CURRENT DRESSED CHARACTER to preserve (keep exact face, hair, body proportions, stance, and all un-swapped gear identical).'
       : `Image 1 is the BASE BODY MANNEQUIN ("${body.name}") — LOCK its exact body proportions, height, foot baseline, straight-on 0-degree front stance, and head scale.`
   )
 
@@ -681,14 +779,7 @@ export async function composeModularCharacter(params: {
     throw new Error('局部换件模式下，请为目标槽位选择一件新装备。')
   }
 
-  const indexedParts: Array<{
-    slot: ModularPartSlot
-    name: string
-    prompt: string
-    imageIndex: number
-    dataUrl: string
-  }> = []
-
+  const indexedParts: ComposeModularImageOutput['indexedParts'] = []
   for (const item of activePartsForModel) {
     const rawPart = parseDataUrl(item.dataUrl)
     const compactPart = await compactReferencePngBase64(rawPart.data, rawPart.mime_type, 640)
@@ -728,7 +819,7 @@ export async function composeModularCharacter(params: {
   }
 
   const prompt = buildModularComposePrompt({
-    mode: isSwap ? 'swap_slot' : 'full_dress',
+    mode: effectiveMode,
     body,
     parts: indexedParts,
     swapSlot: isSwap ? swapSlot : null,
@@ -741,35 +832,39 @@ export async function composeModularCharacter(params: {
   })
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
-      generation_config: { thinking_level: getNb3ThinkingLevel('modular_fusion') } as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: { thinking_level: getNb3ThinkingLevel('modular_fusion') },
       response_format: {
         type: 'image',
         mime_type: 'image/png',
         aspect_ratio: '1:1',
         image_size: imageSize,
         background: 'transparent',
-      } as never,
-      store: true,
-    })
+      },
+    },
+    {
+      lane: 'image',
+      background: true,
+      label: 'modular:compose',
+      callLabel: params.callLabel ?? 'compose-image',
+      signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
   if (!img) {
-    throw new Error('AI 二次融合定妆失败：模型未返回图像。')
+    throw new Error('AI 融合定妆失败：模型未返回图像。')
   }
   let imageDataUrl = toDataUrl(img.data, img.mimeType)
   if (isSwap && currentMasterDataUrl && img.mimeType.toLowerCase().includes('png')) {
     try {
       const origBuf = Buffer.from(parseDataUrl(currentMasterDataUrl).data, 'base64')
       const editBuf = Buffer.from(img.data, 'base64')
-      const maskBuf = maskDataUrl
-        ? Buffer.from(parseDataUrl(maskDataUrl).data, 'base64')
-        : null
+      const maskBuf = maskDataUrl ? Buffer.from(parseDataUrl(maskDataUrl).data, 'base64') : null
       const patched = applyLocalizedEditPatch({
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
@@ -784,9 +879,7 @@ export async function composeModularCharacter(params: {
       // Non-fatal fallback to raw model output
     }
   }
-  let totalCost = estimateImageCostUsd(IMAGE_MODEL, imageSize)
 
-  // Build canonical modular recipe metadata so downstream Character Workshop & exports know every equipped piece
   const equippedPartIds: Partial<Record<ModularPartSlot, string>> = {}
   const equippedPartSummaries: ModularRecipe['equippedPartSummaries'] = {}
   for (const item of parts) {
@@ -807,12 +900,13 @@ export async function composeModularCharacter(params: {
     dressingNote: dressingNote?.trim() || undefined,
   }
 
-  // Synthesize CharacterConfig + visually locked CharacterBible so Step 2 (8-dir) & Step 3 (Omni) work seamlessly
   const partsDesc = parts
-    .map((p) => `${getModularPartSlotMeta(p.part.slot).shortLabel}：${p.part.name}（${p.part.prompt}）`)
+    .map(
+      (p) => `${getModularPartSlotMeta(p.part.slot).shortLabel}：${p.part.name}（${p.part.prompt}）`
+    )
     .join('；')
   const syntheticPrompt = [
-    `基于体模「${body.name}」穿戴组合`,
+    `基于素体「${body.name}」穿戴组合`,
     partsDesc,
     faceHairNote?.trim() ? `脸型发型：${faceHairNote.trim()}` : '',
     dressingNote?.trim() ? `穿戴细节：${dressingNote.trim()}` : '',
@@ -829,39 +923,109 @@ export async function composeModularCharacter(params: {
     walkFrameCount: 6,
     sourceRenderMode: stylePack?.techSpecs.sourceRenderMode || 'hd_2d_art',
     stylePackId: stylePack?.id ?? body.stylePackId ?? null,
+    scaleClass: body.scaleClass || 'standard',
+    heightScale: body.heightScale ?? 1.0,
     modularRecipe: recipe,
-  }
-
-  let bible: CharacterBible = await buildCharacterBible(syntheticConfig, settings, null, stylePack)
-  totalCost += estimateTextCostUsd()
-  try {
-    bible = await syncBibleFromMasterImage(bible, imageDataUrl, settings)
-    totalCost += estimateTextCostUsd()
-  } catch {
-    // non-fatal fallback to initial bible
-  }
-
-  let audit: ModularFusionAudit | null = null
-  try {
-    const qa = await auditModularComposition({
-      baseImageDataUrl: baseImageUrlForPrompt,
-      composedImageDataUrl: imageDataUrl,
-      parts: indexedParts.map((p) => ({ slot: p.slot, name: p.name, imageDataUrl: p.dataUrl })),
-      mode: isSwap ? 'swap_slot' : 'full_dress',
-      settings,
-    })
-    audit = qa.audit
-    totalCost += qa.costUsd
-  } catch {
-    // non-fatal QA skip
   }
 
   return {
     imageDataUrl,
-    interactionId: (interaction as { id?: string }).id || '',
-    bible,
-    chromaHex: '#FF00FF',
+    interactionId: getInteractionId(interaction),
     recipe,
+    syntheticConfig,
+    indexedParts,
+    baseImageUrlForPrompt,
+    effectiveMode,
+    estimatedCostUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
+  }
+}
+
+export interface ComposeCharacterMasterHooks {
+  buildCharacterBible?: typeof buildCharacterBible
+  syncBibleFromMasterImage?: typeof syncBibleFromMasterImage
+  pickSafestChromaKeyFromPng?: typeof pickSafestChromaKeyFromPng
+  auditModularComposition?: typeof auditModularComposition
+}
+
+/**
+ * Secondary AI Fusion Composition:
+ * Composes a Base Body + 1..4 Modular Equipment Parts into a seamless transparent master portrait,
+ * reuses Character Master core functions (`buildCharacterBible` + `syncBibleFromMasterImage` +
+ * `pickSafestChromaKeyFromPng`) to lock a ground-truth CharacterBible & chroma key ready for
+ * Character Workshop Step 2 (8-dir anchors) & Step 3 (actions), and runs non-fatal fusion QA.
+ */
+export async function composeModularCharacter(
+  params: ComposeModularImageParams & {
+    hooks?: ComposeCharacterMasterHooks
+  }
+): Promise<ModularComposeResult> {
+  const buildBibleFn = params.hooks?.buildCharacterBible ?? buildCharacterBible
+  const syncBibleFn = params.hooks?.syncBibleFromMasterImage ?? syncBibleFromMasterImage
+  const pickChromaFn = params.hooks?.pickSafestChromaKeyFromPng ?? pickSafestChromaKeyFromPng
+  const auditFn = params.hooks?.auditModularComposition ?? auditModularComposition
+
+  const rendered = await composeModularImage(params)
+  let totalCost = rendered.estimatedCostUsd
+
+  let bible: CharacterBible = await buildBibleFn(
+    rendered.syntheticConfig,
+    params.settings,
+    null,
+    params.stylePack
+  )
+  totalCost += estimateTextCostUsd()
+
+  try {
+    bible = await syncBibleFn(bible, rendered.imageDataUrl, params.settings)
+    totalCost += estimateTextCostUsd()
+  } catch (err) {
+    if (isAbortError(err) || params.signal?.aborted) throw err
+    try {
+      const pngBuf = Buffer.from(parseDataUrl(rendered.imageDataUrl).data, 'base64')
+      const picked = pickChromaFn(pngBuf, bible.recommendedChromaHex).chromaHex
+      bible = { ...bible, recommendedChromaHex: picked }
+    } catch {
+      // Keep initial bible chroma
+    }
+  }
+
+  let chromaHex: ChromaKeyColor = bible.recommendedChromaHex || '#00FF00'
+  if (!bible.recommendedChromaHex) {
+    try {
+      const pngBuf = Buffer.from(parseDataUrl(rendered.imageDataUrl).data, 'base64')
+      chromaHex = pickChromaFn(pngBuf, '#00FF00').chromaHex
+    } catch {
+      chromaHex = '#00FF00'
+    }
+  }
+
+  let audit: ModularFusionAudit | null = null
+  try {
+    const qa = await auditFn({
+      baseImageDataUrl: rendered.baseImageUrlForPrompt,
+      composedImageDataUrl: rendered.imageDataUrl,
+      parts: rendered.indexedParts.map((p) => ({
+        slot: p.slot,
+        name: p.name,
+        imageDataUrl: p.dataUrl,
+      })),
+      mode: rendered.effectiveMode,
+      settings: params.settings,
+      signal: params.signal,
+    })
+    audit = qa.audit
+    totalCost += qa.costUsd
+  } catch (err) {
+    if (isAbortError(err) || params.signal?.aborted) throw err
+    // Non-fatal QA skip
+  }
+
+  return {
+    imageDataUrl: rendered.imageDataUrl,
+    interactionId: rendered.interactionId,
+    bible,
+    chromaHex,
+    recipe: rendered.recipe,
     audit,
     estimatedCostUsd: Number(totalCost.toFixed(4)),
   }

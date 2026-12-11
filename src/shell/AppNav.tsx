@@ -119,7 +119,7 @@ export function AppNav({
 
   const statusQuery = useQuery(trpc.system.status.queryOptions())
   const gamesQuery = useQuery(trpc.games.list.queryOptions())
-  const stylePacksQuery = useQuery(trpc.stylePacks.list.queryOptions())
+  const stylePacksQuery = useQuery(trpc.styles.list.queryOptions())
   const costQuery = useQuery({
     ...trpc.jobs.costSummary.queryOptions({
       scope: activeJobScope ?? { kind: 'styles' },
@@ -165,10 +165,12 @@ export function AppNav({
 
   const handleSelectGame = (gameId: string) => {
     const currentWorkshop =
-      params.workshop &&
-      ['character', 'modular', 'scene', 'prop', 'ui', 'bundle'].includes(params.workshop)
-        ? params.workshop
-        : 'character'
+      activeModule && activeModule !== 'style'
+        ? activeModule
+        : params.workshop &&
+            ['character', 'modular', 'scene', 'prop', 'ui', 'bundle'].includes(params.workshop)
+          ? params.workshop
+          : 'character'
     navigate(`/g/${encodeURIComponent(gameId)}/${currentWorkshop}`)
   }
 

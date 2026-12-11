@@ -87,7 +87,7 @@ export function GameDialog({
     enabled: open,
   })
   const stylePacksQuery = useQuery({
-    ...trpcApi.stylePacks.list.queryOptions(),
+    ...trpcApi.styles.list.queryOptions(),
     enabled: open,
   })
 
@@ -180,7 +180,7 @@ export function GameDialog({
       })
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() }),
-        queryClient.invalidateQueries({ queryKey: trpc.stylePacks.list.queryKey() }),
+        queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() }),
       ])
       toast.success(`已创建游戏项目「${res.game.name}」`, {
         description: '已锁定所选风格包并初始化独立资产目录，可直接开始创作。',
@@ -215,7 +215,7 @@ export function GameDialog({
       const res = await deleteGameMutation.mutateAsync({ id })
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: trpc.games.list.queryKey() }),
-        queryClient.invalidateQueries({ queryKey: trpc.stylePacks.list.queryKey() }),
+        queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() }),
       ])
       setConfirmDeleteId(null)
       toast.info('已删除游戏项目', {

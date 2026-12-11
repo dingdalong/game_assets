@@ -44,7 +44,9 @@ import {
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
+import { isAbortError } from '../jobs/jobContext.js'
 import {
+  callGemini,
   createGeminiClient,
   extractImageFromInteraction,
   extractTextFromInteraction,
@@ -52,7 +54,6 @@ import {
   runGeminiBatch,
   toDataUrl,
   toUserInput,
-  withGeminiRetry,
 } from './geminiClient.js'
 import { renderTurnaroundMannequinProxyBase64 } from './mannequinRasterizer.js'
 import { compactReferencePngBase64 } from './templateRenderer.js'
@@ -224,6 +225,28 @@ function pickValid<T extends string>(val: unknown, valid: readonly T[], fallback
   return typeof val === 'string' && (valid as readonly string[]).includes(val) ? (val as T) : fallback
 }
 
+function parseJsonObjectSafe(rawText: string, contextLabel: string): Record<string, unknown> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim()
+  if (!cleaned) {
+    throw new Error(`${contextLabel}失败：模型未返回 JSON 内容。`)
+  }
+  try {
+    const parsed = JSON.parse(cleaned)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JSON 根节点不是对象')
+    }
+    return parsed as Record<string, unknown>
+  } catch (err) {
+    throw new Error(
+      `${contextLabel}失败：模型返回内容不是合法 JSON（${err instanceof Error ? err.message : String(err)}）。`
+    )
+  }
+}
+
 /**
  * Analyze 1-3 user-supplied reference images (or an existing character's master portrait)
  * to extract a pure, reusable, content-stripped StyleBible + explicit anti-copy blacklist.
@@ -233,13 +256,14 @@ export async function extractStyleFromReferences(params: {
   fusionNote?: string
   preferredArtRoute?: StyleArtRoute
   settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<StyleExtractResult> {
-  const { referenceImages, fusionNote, preferredArtRoute, settings } = params
+  const { referenceImages, fusionNote, preferredArtRoute, settings, signal, callLabel } = params
   if (!referenceImages || referenceImages.length === 0) {
     throw new Error('请至少上传 1 张风格参考图，或从已有角色选择定妆图。')
   }
 
-  const ai = createGeminiClient()
   const input: Array<Record<string, unknown>> = []
   for (const dataUrl of referenceImages.slice(0, 3)) {
     const raw = parseDataUrl(dataUrl)
@@ -261,20 +285,28 @@ ${fusionNote?.trim() ? `5. User Fusion / Emphasis Note: """${fusionNote.trim()}"
 
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: STYLE_EXTRACT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      client: createGeminiClient(),
+      lane: 'text',
+      label: 'style:extract',
+      callLabel: callLabel ?? 'style-extract',
+      background: false,
+      signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(interaction)) as Record<string, unknown>
+  const parsed = parseJsonObjectSafe(extractTextFromInteraction(interaction), '风格提取')
 
   const artRoute: StyleArtRoute =
     preferredArtRoute || (parsed.artRoute === 'pixel' ? 'pixel' : 'hd_2d')
@@ -413,9 +445,10 @@ export async function refineStyleBibleWithInstruction(params: {
   pack: StylePack
   instruction: string
   settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{ bible: StyleBible; estimatedCostUsd: number }> {
-  const { pack, instruction, settings } = params
-  const ai = createGeminiClient()
+  const { pack, instruction, settings, signal, callLabel } = params
 
   const prompt = `You are a Principal Game Art Director refining an existing game-wide Style Bible JSON based on the user's feedback.
 Keep EVERY rule strictly about visual craft ("HOW to draw") and NEVER inject concrete character outfits/hair/weapons into the visual grammar fields.
@@ -429,20 +462,31 @@ User Adjustment Request:
 
 Return the updated Style Bible JSON.`
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
-      input: toUserInput([{ type: 'text', text: prompt }]) as never,
+      input: toUserInput([{ type: 'text', text: prompt }]),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: STYLE_REFINE_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      client: createGeminiClient(),
+      lane: 'text',
+      label: 'style:refine',
+      callLabel: callLabel ?? 'style-refine',
+      background: false,
+      signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(interaction)) as Partial<StyleBible>
+  const parsed = parseJsonObjectSafe(
+    extractTextFromInteraction(interaction),
+    '风格精修'
+  ) as Partial<StyleBible>
   return {
     bible: {
       ...pack.bible,
@@ -455,16 +499,26 @@ Return the updated Style Bible JSON.`
   }
 }
 
-async function generateSingleBenchmarkImage(params: {
+export async function generateSingleBenchmarkImage(params: {
   pack: StylePack
   slot: StyleBenchmarkSlot
   subjectPrompt: string
   imageSize: GeminiImageSize
   styleAnchorDataUrl?: string | null
   sourceRefDataUrl?: string | null
-}): Promise<{ imageDataUrl: string; costUsd: number }> {
-  const { pack, slot, subjectPrompt, imageSize, styleAnchorDataUrl, sourceRefDataUrl } = params
-  const ai = createGeminiClient()
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; costUsd: number; interactionId: string }> {
+  const {
+    pack,
+    slot,
+    subjectPrompt,
+    imageSize,
+    styleAnchorDataUrl,
+    sourceRefDataUrl,
+    signal,
+    callLabel,
+  } = params
   const category: StyleAssetCategory =
     slot === 'scene_tile'
       ? 'scene_tile'
@@ -532,18 +586,25 @@ ${framingNote}`
     background: isSceneTile ? 'opaque' : 'transparent',
   }
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: IMAGE_MODEL,
-      input: toUserInput(input) as never,
-      response_modalities: ['text', 'image'] as never,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
       generation_config: {
         // Tier-aware thinking depth strengthens style-vs-content decoupling on Nano Banana 3
         thinking_level: getNb3ThinkingLevel('style_benchmark'),
-      } as never,
-      response_format: responseFormat as never,
-      store: false,
-    })
+      },
+      response_format: responseFormat,
+    },
+    {
+      client: createGeminiClient(),
+      lane: 'image',
+      label: `style:benchmark:${slot}`,
+      callLabel: callLabel ?? 'benchmark-image',
+      background: true,
+      signal,
+    }
   )
 
   const img = extractImageFromInteraction(interaction)
@@ -551,6 +612,7 @@ ${framingNote}`
     throw new Error(`生成风格试样（${slot}）失败：模型未返回图像。`)
   }
   return {
+    interactionId: (interaction as { id?: string })?.id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     costUsd: estimateImageCostUsd(IMAGE_MODEL, imageSize),
   }
@@ -584,9 +646,10 @@ export async function auditStyleBenchmarks(params: {
   pack: StylePack
   samples: { slot: StyleBenchmarkSlot; labelZh: string; imageDataUrl: string }[]
   settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
 }): Promise<{ audit: StyleBenchmarkQA; estimatedCostUsd: number }> {
-  const { pack, samples, settings } = params
-  const ai = createGeminiClient()
+  const { pack, samples, settings, signal, callLabel } = params
   const input: Array<Record<string, unknown>> = []
 
   for (const s of samples) {
@@ -614,20 +677,31 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
 
   input.push({ type: 'text', text: prompt })
 
-  const interaction = await withGeminiRetry(() =>
-    ai.interactions.create({
+  const interaction = await callGemini(
+    {
       model: settings.textModel,
-      input: toUserInput(input) as never,
+      input: toUserInput(input),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: STYLE_AUDIT_SCHEMA,
-      } as never,
+      },
       store: false,
-    })
+    },
+    {
+      client: createGeminiClient(),
+      lane: 'text',
+      label: 'style:audit',
+      callLabel: callLabel ?? 'style-audit',
+      background: false,
+      signal,
+    }
   )
 
-  const parsed = JSON.parse(extractTextFromInteraction(interaction)) as Partial<StyleBenchmarkQA>
+  const parsed = parseJsonObjectSafe(
+    extractTextFromInteraction(interaction),
+    '风格试样视觉审计'
+  ) as Partial<StyleBenchmarkQA>
   const styleConsistencyScore = Math.max(0, Math.min(100, Math.round(Number(parsed.styleConsistencyScore) || 80)))
   const antiBleedScore = Math.max(0, Math.min(100, Math.round(Number(parsed.antiBleedScore) || 85)))
   return {
@@ -665,6 +739,7 @@ export async function generateStyleBenchmarkBoard(params: {
   existingNeutralAnchorDataUrl?: string | null
   imageSize?: GeminiImageSize
   settings: ModelSettings
+  signal?: AbortSignal
 }): Promise<{
   images: { slot: StyleBenchmarkSlot; labelZh: string; prompt: string; imageDataUrl: string }[]
   failedSlots: {
@@ -687,6 +762,7 @@ export async function generateStyleBenchmarkBoard(params: {
     existingNeutralAnchorDataUrl = null,
     imageSize = '1K',
     settings,
+    signal,
   } = params
 
   const slots: StyleBenchmarkSlot[] =
@@ -713,6 +789,8 @@ export async function generateStyleBenchmarkBoard(params: {
       subjectPrompt: neutralMeta.prompt,
       imageSize,
       sourceRefDataUrl,
+      signal,
+      callLabel: 'benchmark-neutral_char',
     })
     totalCost += neutralRes.costUsd
     neutralAnchorUrl = neutralRes.imageDataUrl
@@ -731,6 +809,8 @@ export async function generateStyleBenchmarkBoard(params: {
         subjectPrompt: meta.prompt,
         imageSize,
         styleAnchorDataUrl: neutralAnchorUrl,
+        signal,
+        callLabel: `benchmark-${slot}`,
       })
       return { ...meta, imageDataUrl: res.imageDataUrl, costUsd: res.costUsd }
     }
@@ -773,10 +853,13 @@ export async function generateStyleBenchmarkBoard(params: {
           imageDataUrl: r.imageDataUrl,
         })),
         settings,
+        signal,
+        callLabel: 'style-audit',
       })
       audit = auditRes.audit
       totalCost += auditRes.estimatedCostUsd
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err
       console.warn('[styleDirector] auditStyleBenchmarks skipped (non-fatal):', err)
     }
   }

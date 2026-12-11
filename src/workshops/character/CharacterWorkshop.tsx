@@ -172,7 +172,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const stylePackId = gameQuery.data?.game.stylePackId ?? null
   const stylePackQuery = useQuery({
-    ...trpcApi.stylePacks.get.queryOptions({ id: stylePackId ?? '__none__' }),
+    ...trpcApi.styles.get.queryOptions({ id: stylePackId ?? '__none__' }),
     enabled: Boolean(stylePackId),
     staleTime: 30_000,
   })

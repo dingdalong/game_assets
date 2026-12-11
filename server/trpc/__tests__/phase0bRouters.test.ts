@@ -18,7 +18,7 @@ import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import { createStylePackStore } from '../../storage/stylePackStore.js'
 import { createAppCaller } from '../appRouter.js'
 import { createGamesRouter } from '../routers/games.js'
-import { createStylePacksRouter } from '../routers/stylePacks.js'
+import { createStylesRouter } from '../routers/styles.js'
 import { createSystemRouter } from '../routers/system.js'
 import { createCallerFactory, router } from '../trpc.js'
 
@@ -334,7 +334,7 @@ describe('Phase 0B tRPC system router', () => {
   })
 })
 
-describe('Phase 0B tRPC games & stylePacks routers', () => {
+describe('Phase 0B/2 tRPC games & styles routers', () => {
   function createIsolatedWorkspaceHarness() {
     const tmp = makeTmpDir()
     const gamesRootDir = path.join(tmp, 'games')
@@ -345,9 +345,12 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
 
     const testRouter = router({
       games: createGamesRouter({ gameStore, styleStore, engine }),
-      stylePacks: createStylePacksRouter({
+      styles: createStylesRouter({
         styleStore,
         findGamesReferencingStylePack: gameStore.findGamesReferencingStylePack,
+        getStudioConfig: gameStore.getStudioConfig,
+        updateStudioConfig: gameStore.updateStudioConfig,
+        engine,
       }),
     })
     const caller = createCallerFactory(testRouter)({})
@@ -363,15 +366,20 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
     }
   }
 
-  it('lists and reads starter & derived stylePacks read-only with inheritance and reference counts', async () => {
+  it('lists and reads starter & derived styles with inheritance, progress, and reference counts', async () => {
     const { caller, styleStore, gameStore } = createIsolatedWorkspaceHarness()
 
-    const packs = await caller.stylePacks.list()
+    const packs = await caller.styles.list()
     expect(packs.length).toBe(2)
     const hdStarter = packs.find((p) => p.artRoute === 'hd_2d')!
     const pxStarter = packs.find((p) => p.artRoute === 'pixel')!
     expect(hdStarter).toBeTruthy()
     expect(pxStarter).toBeTruthy()
+    expect(hdStarter.progress).toEqual({
+      hasConfig: true,
+      hasBenchmark: false,
+      isLocked: true,
+    })
 
     // Derive a child pack and bind a game to parent
     const derived = styleStore.deriveStylePack(hdStarter.id, {
@@ -383,34 +391,36 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
       stylePackId: hdStarter.id,
     })
 
-    const refreshedList = await caller.stylePacks.list()
+    const refreshedList = await caller.styles.list()
     const hdSummary = refreshedList.find((p) => p.id === hdStarter.id)!
     expect(hdSummary.referencedGameCount).toBe(1)
     expect(hdSummary.childStyleCount).toBe(1)
 
-    // stylePacks.get resolves inheritance and remains strictly read-only (no lastOpenedStylePackId write)
+    // styles.get resolves inheritance and remains strictly read-only by default (no lastOpenedStylePackId write)
     const beforeCfg = gameStore.getStudioConfig()
     expect(beforeCfg.lastOpenedStylePackId).toBeNull()
 
-    const fullDerived = await caller.stylePacks.get({ id: derived.id })
+    const fullDerived = await caller.styles.get({ id: derived.id })
     expect(fullDerived.id).toBe(derived.id)
     expect(fullDerived.parentStylePackId).toBe(hdStarter.id)
     expect(fullDerived.parentStylePackName).toBe(hdStarter.name)
     expect(fullDerived.fusion.mood).toBe('dark_grim')
+    expect(fullDerived.isChassisLocked).toBe(true)
 
-    const fullParent = await caller.stylePacks.get({ id: hdStarter.id })
+    const fullParent = await caller.styles.get({ id: hdStarter.id })
     expect(fullParent.referencedGames?.map((g) => g.id)).toEqual([created.game.id])
     expect(fullParent.childStylePacks?.map((c) => c.id)).toEqual([derived.id])
+    expect(fullParent.isChassisLocked).toBe(true)
 
     expect(gameStore.getStudioConfig().lastOpenedStylePackId).toBeNull()
 
-    // Traversal and nonexistent stylePack IDs
+    // Traversal and nonexistent style IDs
     for (const badId of ['../etc', 'foo/bar', 'foo\\bar', '.hidden', '_jobs', '!!!', 'a\0b']) {
-      await expect(caller.stylePacks.get({ id: badId })).rejects.toMatchObject({
+      await expect(caller.styles.get({ id: badId })).rejects.toMatchObject({
         code: 'BAD_REQUEST',
       })
     }
-    await expect(caller.stylePacks.get({ id: 'nonexistent_style_pack_99' })).rejects.toMatchObject({
+    await expect(caller.styles.get({ id: 'nonexistent_style_pack_99' })).rejects.toMatchObject({
       code: 'NOT_FOUND',
     })
   })
@@ -418,7 +428,7 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
   it('supports games CRUD, immutable stylePackId lock, recordLastOpened, and traversal guards', async () => {
     const { caller, gameStore, gamesRootDir } = createIsolatedWorkspaceHarness()
 
-    const packs = await caller.stylePacks.list()
+    const packs = await caller.styles.list()
     const hdStyle = packs.find((p) => p.artRoute === 'hd_2d')!
     const pxStyle = packs.find((p) => p.artRoute === 'pixel')!
 
@@ -544,7 +554,7 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
   it('purges jobEngine scope before removing disk directory on games.delete and updates lastOpenedGameId', async () => {
     const { caller, engine, gameStore, gamesRootDir } = createIsolatedWorkspaceHarness()
 
-    const packs = await caller.stylePacks.list()
+    const packs = await caller.styles.list()
     const hdStyle = packs.find((p) => p.artRoute === 'hd_2d')!
     const pxStyle = packs.find((p) => p.artRoute === 'pixel')!
 
@@ -650,7 +660,7 @@ describe('Phase 0B tRPC games & stylePacks routers', () => {
 })
 
 describe('appRouter registration & trimmed Express systemRoutes', () => {
-  it('exposes system, games, stylePacks, and jobs namespaces on appRouter', async () => {
+  it('exposes system, games, styles, and jobs namespaces on appRouter', async () => {
     const caller = createAppCaller({})
     const status = await caller.system.status()
     expect(typeof status.configured).toBe('boolean')
@@ -662,7 +672,7 @@ describe('appRouter registration & trimmed Express systemRoutes', () => {
     const games = await caller.games.list()
     expect(Array.isArray(games)).toBe(true)
 
-    const styles = await caller.stylePacks.list()
+    const styles = await caller.styles.list()
     expect(Array.isArray(styles)).toBe(true)
 
     const styleJobs = await caller.jobs.list({ scope: { kind: 'styles' } })

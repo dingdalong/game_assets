@@ -10,6 +10,9 @@ import type { JobScope } from '../../shared/jobs.js'
 import type { WorkshopKind } from '../../shared/pipelines.js'
 import type { AssetKind, AssetLineageEntry, AssetRef, VersionMeta } from '../../shared/types.js'
 import { createCharacterStore, type CharacterStore } from '../storage/characterStore.js'
+import { findGamesReferencingStylePack } from '../storage/gameProjectStore.js'
+import { createModularStore, type ModularStore } from '../storage/modularStore.js'
+import { createStyleAssetRegistryEntry } from '../storage/stylePackStore.js'
 import { assertInsideDir, sanitizeId } from '../storage/fsUtils.js'
 import type { VersionStore } from '../storage/versionStore.js'
 
@@ -159,3 +162,68 @@ registerAssetKind({
     },
   },
 })
+
+// ============================================================================
+// Phase 2 Registration: Modular (`games/<gameId>/modular/`)
+// ============================================================================
+
+function getModularStoreForContext(ctx: AssetScopeContext): ModularStore {
+  if (ctx.scope.kind !== 'game') {
+    throw new Error('体模装备资产必须指定游戏项目作用域（gameId）。')
+  }
+  const gamesRoot = path.resolve(ctx.gamesRootDir ?? DEFAULT_GAMES_DIR)
+  const safeGameId = sanitizeId(ctx.scope.gameId, 'game', 48)
+  const gameDir = assertInsideDir(gamesRoot, path.join(gamesRoot, safeGameId), {
+    errorMessage: '非法游戏项目目录路径。',
+  })
+  const modularDir = assertInsideDir(gameDir, path.join(gameDir, 'modular'), {
+    errorMessage: '非法体模装备目录路径。',
+  })
+  return createModularStore(modularDir, { gameId: safeGameId })
+}
+
+registerAssetKind({
+  kind: 'modular',
+  workshop: 'modular',
+  label: '体模装备',
+  scopeKind: 'game',
+  primarySlot: 'image',
+  exportSlots: ['image'],
+  store: {
+    list(ctx) {
+      const store = getModularStoreForContext(ctx)
+      return store.listAllAssets().map((asset) => ({
+        id: asset.id,
+        name: asset.name,
+        updatedAt: asset.updatedAt,
+        previewUrl: asset.imageUrl,
+        lineage: asset.lineage || [],
+      }))
+    },
+    exists(ctx, id) {
+      return Boolean(getModularStoreForContext(ctx).locateAsset(id))
+    },
+    rename(ctx, id, name) {
+      return getModularStoreForContext(ctx).renameAsset(id, name)
+    },
+    remove(ctx, id) {
+      return getModularStoreForContext(ctx).deleteAsset(id)
+    },
+    resolveVersionFile(ctx, id, versionId, relPath) {
+      return getModularStoreForContext(ctx).resolveVersionFile(id, versionId, relPath)
+    },
+    getVersionStore(ctx, id) {
+      return getModularStoreForContext(ctx).getVersionStore(id)
+    },
+  },
+})
+
+// ============================================================================
+// Phase 2 Registration: Style (`styles/<styleId>/`)
+// ============================================================================
+
+registerAssetKind(
+  createStyleAssetRegistryEntry({
+    findGamesReferencingStylePack,
+  })
+)
