@@ -1,6 +1,10 @@
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import { findLockConflict, type JobScope } from '../../../shared/jobs.js'
+import {
+  findLockConflict,
+  isStylePackEditBlockingJob,
+  type JobScope,
+} from '../../../shared/jobs.js'
 import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import type {
   StudioWorkspaceConfig,
@@ -140,12 +144,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
   const assertNoConflictingStyleJob = (safeId: string, actionLabel: string): void => {
     const conflict = engine
       .list(STYLES_SCOPE, { includeHidden: true })
-      .find(
-        (job) =>
-          job.state === 'running' &&
-          job.kind !== 'style.pitch' &&
-          findLockConflict([`style:${safeId}`], job.locks) !== null
-      )
+      .find((job) => isStylePackEditBlockingJob(job, safeId))
     if (conflict) {
       throw new TRPCError({
         code: 'CONFLICT',

@@ -61,6 +61,7 @@ export interface BenchmarkStepProps {
   slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>>
   apiKeyMissing: boolean
   isStyleLocked?: boolean
+  hasActiveStyleJob?: boolean
   csdEnabled: boolean
   benchmarkJob: JobRecord | null
   refineJob: JobRecord | null
@@ -95,6 +96,7 @@ export function BenchmarkStep({
   slotJobStates,
   apiKeyMissing,
   isStyleLocked = false,
+  hasActiveStyleJob = false,
   csdEnabled,
   benchmarkJob,
   refineJob,
@@ -154,22 +156,11 @@ export function BenchmarkStep({
     return map
   }, [pack.lastAudit?.csdScores])
 
-  const hasActiveStyleMutationJob = useMemo(() => {
-    if (benchmarkJob || refineJob) return true
-    const lockPrefix = `style:${pack.id}`
-    return activeJobs.some(
-      (j) =>
-        j.state === 'running' &&
-        j.kind !== 'style.pitch' &&
-        j.locks.some((l) => l === lockPrefix || l.startsWith(`${lockPrefix}/`))
-    )
-  }, [benchmarkJob, refineJob, activeJobs, pack.id])
-
   const auditReport = useMemo<UnifiedAuditReport | null>(() => {
     if (!pack.lastAudit) return null
     // Suppress duplicate CSD error inside AuditBanner since BenchmarkStep renders a dedicated CSD alert bar when enabled
     const base = adaptStyleBenchmarkAudit(pack.lastAudit, { includeCsdError: false })
-    const disableFix = isStyleLocked || hasActiveStyleMutationJob
+    const disableFix = isStyleLocked || hasActiveStyleJob
     return {
       ...base,
       issues: base.issues.map((iss) => ({
@@ -178,7 +169,7 @@ export function BenchmarkStep({
         onFix: disableFix ? undefined : () => onAddBlacklistTag(iss.message),
       })),
     }
-  }, [pack.lastAudit, isStyleLocked, hasActiveStyleMutationJob, onAddBlacklistTag])
+  }, [pack.lastAudit, isStyleLocked, hasActiveStyleJob, onAddBlacklistTag])
 
   const modeSlots: readonly StyleBenchmarkSlot[] =
     benchmarkMode === 'character_pair'

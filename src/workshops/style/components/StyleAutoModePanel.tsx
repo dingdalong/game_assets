@@ -20,7 +20,7 @@ import {
   type StylePack,
   type StyleReferenceCategory,
 } from '@shared/types'
-import type { JobRecord } from '@shared/jobs'
+import { isStylePackEditBlockingJob, type JobRecord } from '@shared/jobs'
 import { GenerateButton } from '@/components/GenerateButton'
 import { Button } from '@/components/ui/button'
 import { useStudioPricing } from '@/hooks/useStudioPricing'
@@ -461,16 +461,13 @@ export function StyleAutoModePanel({
   const rounds = pack.iterations ?? []
   const lastAuto = pack.lastAutoLoop ?? null
   const isRunning = Boolean(autoIterateJob && autoIterateJob.state === 'running')
-  const hasConflictingPackJob = useMemo(() => {
-    const packLock = `style:${pack.id}`
-    return activeJobs.some(
-      (j) =>
-        j.state === 'running' &&
-        j.id !== autoIterateJob?.id &&
-        j.kind !== 'style.pitch' &&
-        j.locks.some((l) => l === packLock || l.startsWith(`${packLock}/`))
-    )
-  }, [activeJobs, pack.id, autoIterateJob?.id])
+  const hasConflictingPackJob = useMemo(
+    () =>
+      activeJobs.some(
+        (j) => j.id !== autoIterateJob?.id && isStylePackEditBlockingJob(j, pack.id)
+      ),
+    [activeJobs, pack.id, autoIterateJob?.id]
+  )
   const controlsDisabled = isStyleLocked || isRunning || submitting || hasConflictingPackJob
 
   // Input handlers (clear error on valid typing; validate strictly on blur/submit)

@@ -73,7 +73,7 @@ export interface IterateStepProps {
   apiKeyMissing: boolean
   isStyleLocked?: boolean
   isJobRunning: boolean
-  isTagMutatingJobRunning: boolean
+  hasActiveStyleJob: boolean
   iterateJob: JobRecord | null
   exploreJob: JobRecord | null
   autoIterateJob: JobRecord | null
@@ -88,7 +88,6 @@ export interface IterateStepProps {
   }) => Promise<void>
   onRunAutoIterate: (params: {
     config: StyleAutoLoopConfig
-    preferredArtRoute?: StylePack['techSpecs']['artRoute']
     customSubjects?: Record<string, string>
   }) => Promise<void>
   onRunExplore: (params: {
@@ -139,7 +138,7 @@ export function IterateStep({
   apiKeyMissing,
   isStyleLocked = false,
   isJobRunning,
-  isTagMutatingJobRunning,
+  hasActiveStyleJob,
   iterateJob,
   exploreJob,
   autoIterateJob,
@@ -992,14 +991,7 @@ export function IterateStep({
             csdEnabled={csdEnabled}
             autoIterateJob={autoIterateJob}
             activeJobs={activeJobs}
-            onRunAutoIterate={(payload) =>
-              onRunAutoIterate({
-                ...payload,
-                preferredArtRoute: payload.config.autoExtractFirst
-                  ? pack.techSpecs.artRoute
-                  : undefined,
-              })
-            }
+            onRunAutoIterate={onRunAutoIterate}
             onCancelJob={onCancelJob}
             onJumpToStep={(step) => {
               if (step === 'start' || step === 'benchmark') onJumpToStep(step)
@@ -1574,7 +1566,7 @@ export function IterateStep({
             <TagBoard
               pack={pack}
               compact
-              lockedForJob={isTagMutatingJobRunning || isStyleLocked}
+              lockedForJob={hasActiveStyleJob || isStyleLocked}
               onAddTag={onAddTag}
               onUpdateTag={onUpdateTag}
               onRemoveTag={onRemoveTag}

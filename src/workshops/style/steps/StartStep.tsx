@@ -70,7 +70,7 @@ export interface StartStepProps {
   apiKeyMissing: boolean
   isStyleLocked?: boolean
   isJobRunning: boolean
-  isTagMutatingJobRunning: boolean
+  hasActiveStyleJob: boolean
   uploadingRef: boolean
   extractJob: JobRecord | null
   brainstormJob: JobRecord | null
@@ -109,7 +109,6 @@ export interface StartStepProps {
     sourceGameId?: string
     sourceCharacterId?: string
     extractNote?: string
-    preferredArtRoute?: StyleArtRoute
     customSubjects?: Record<string, string>
   }) => Promise<void>
   onApplyBrainstormProposal: (proposalId: string) => Promise<void>
@@ -133,7 +132,7 @@ export function StartStep({
   apiKeyMissing,
   isStyleLocked = false,
   isJobRunning,
-  isTagMutatingJobRunning,
+  hasActiveStyleJob,
   uploadingRef,
   extractJob,
   brainstormJob,
@@ -327,7 +326,7 @@ export function StartStep({
             <input
               id="style-pack-name"
               type="text"
-              disabled={isStyleLocked || isTagMutatingJobRunning}
+              disabled={isStyleLocked || hasActiveStyleJob}
               value={pack.name}
               onChange={(e) => onNameChange(e.target.value)}
               placeholder="输入本游戏风格包名称，如：东方水墨仙侠 v1"
@@ -956,9 +955,6 @@ export function StartStep({
                     : undefined,
                 extractNote:
                   payload.config.autoExtractFirst ? extractNote.trim() || undefined : undefined,
-                preferredArtRoute: payload.config.autoExtractFirst
-                  ? pack.techSpecs.artRoute
-                  : undefined,
               })
             }
             onCancelJob={onCancelJob}
@@ -976,7 +972,7 @@ export function StartStep({
       <section className="rounded-xl border border-slate-800/90 bg-[#111622] p-4">
         <TagBoard
           pack={pack}
-          lockedForJob={isTagMutatingJobRunning || isStyleLocked}
+          lockedForJob={hasActiveStyleJob || isStyleLocked}
           onAddTag={onAddTag}
           onUpdateTag={onUpdateTag}
           onRemoveTag={onRemoveTag}

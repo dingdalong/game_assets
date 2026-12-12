@@ -16,6 +16,7 @@ import {
   useParams,
 } from 'react-router'
 import { toast } from 'sonner'
+import { isStylePackEditBlockingJob } from '@shared/jobs'
 import {
   PERSPECTIVE_LABELS_ZH,
   type StyleArtRoute,
@@ -348,26 +349,21 @@ export function StyleWorkshop() {
     }),
   })
 
-  // When a non-pitch style job (including benchmark) is running, lock edits in sync with server
-  // `assertNoConflictingStyleJob` and accept fresh server state cleanly once it finishes.
-  const hasActiveTagMutatingJob = Boolean(
-    jobsState.extractJob ||
-      jobsState.brainstormJob ||
-      jobsState.refineJob ||
-      jobsState.iterateJob ||
-      jobsState.exploreJob ||
-      jobsState.autoIterateJob ||
-      jobsState.benchmarkJob
+  // Single source of truth (shared with server `assertNoConflictingStyleJob`): when any non-pitch
+  // job holds a conflicting lock on this style pack, lock edits and accept fresh server state once it finishes.
+  const hasActiveStyleJob = Boolean(
+    routeStyleId &&
+      jobsState.activeJobs.some((job) => isStylePackEditBlockingJob(job, routeStyleId))
   )
   useEffect(() => {
-    if (prevAiJobActiveRef.current && !hasActiveTagMutatingJob) {
+    if (prevAiJobActiveRef.current && !hasActiveStyleJob) {
       clearPendingDirty()
       if (serverView) {
         resetFromServer(serverView)
       }
     }
-    prevAiJobActiveRef.current = hasActiveTagMutatingJob
-  }, [hasActiveTagMutatingJob, serverView, resetFromServer, clearPendingDirty])
+    prevAiJobActiveRef.current = hasActiveStyleJob
+  }, [hasActiveStyleJob, serverView, resetFromServer, clearPendingDirty])
 
   const activePack: StylePack | null =
     draftPack && (!serverView || draftPack.id === serverView.id) ? draftPack : serverView
@@ -951,7 +947,6 @@ export function StyleWorkshop() {
       sourceGameId?: string
       sourceCharacterId?: string
       extractNote?: string
-      preferredArtRoute?: StyleArtRoute
       customSubjects?: Record<string, string>
     }) => {
       if (!activePack) return
@@ -964,9 +959,9 @@ export function StyleWorkshop() {
           sourceGameId: payload.sourceGameId,
           sourceCharacterId: payload.sourceCharacterId,
           extractNote: payload.extractNote,
-          preferredArtRoute:
-            payload.preferredArtRoute ??
-            (payload.config.autoExtractFirst ? activePack.techSpecs.artRoute : undefined),
+          preferredArtRoute: payload.config.autoExtractFirst
+            ? activePack.techSpecs.artRoute
+            : undefined,
           customSubjects: payload.customSubjects,
           imageSize: '1K',
         })
@@ -1555,31 +1550,31 @@ export function StyleWorkshop() {
 
   const tagHandlers = {
     onAddTag: (tag: StylePack['tags'][number]) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyTagAdd(prev, tag))
     },
     onUpdateTag: (tagId: string, patch: Partial<Omit<StylePack['tags'][number], 'id'>>) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyTagUpdate(prev, tagId, patch))
     },
     onRemoveTag: (tagId: string) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyTagRemove(prev, tagId))
     },
     onToggleTagLock: (tagId: string) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyTagToggleLock(prev, tagId))
     },
     onSetAllTagsLocked: (locked: boolean) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applySetAllTagsLocked(prev, locked))
     },
     onAddBlacklistTag: (tag: string) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
     },
     onRemoveBlacklistTag: (tag: string) => {
-      if (isStyleLocked || hasActiveTagMutatingJob) return
+      if (isStyleLocked || hasActiveStyleJob) return
       updateDraftLocal((prev) => applyBlacklistTagRemove(prev, tag))
     },
   }
@@ -1621,7 +1616,7 @@ export function StyleWorkshop() {
           apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
-          isTagMutatingJobRunning={hasActiveTagMutatingJob}
+          hasActiveStyleJob={hasActiveStyleJob}
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
           brainstormJob={jobsState.brainstormJob}
@@ -1629,7 +1624,7 @@ export function StyleWorkshop() {
           activeJobs={jobsState.activeJobs}
           csdEnabled={csdEnabled}
           onNameChange={(name) => {
-            if (isStyleLocked || hasActiveTagMutatingJob) return
+            if (isStyleLocked || hasActiveStyleJob) return
             updateDraftLocal((prev) => ({ ...prev, name }))
           }}
           {...tagHandlers}
@@ -1658,7 +1653,7 @@ export function StyleWorkshop() {
           apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
-          isTagMutatingJobRunning={hasActiveTagMutatingJob}
+          hasActiveStyleJob={hasActiveStyleJob}
           iterateJob={jobsState.iterateJob}
           exploreJob={jobsState.exploreJob}
           autoIterateJob={jobsState.autoIterateJob}
@@ -1690,6 +1685,7 @@ export function StyleWorkshop() {
           slotJobStates={jobsState.slotJobStates}
           apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
+          hasActiveStyleJob={hasActiveStyleJob}
           csdEnabled={csdEnabled}
           benchmarkJob={jobsState.benchmarkJob}
           refineJob={jobsState.refineJob}
@@ -1698,7 +1694,7 @@ export function StyleWorkshop() {
           onRefineStyle={handleRefineStyle}
           onUnlockPack={handleToggleLock}
           onAddBlacklistTag={(tag) => {
-            if (isStyleLocked || hasActiveTagMutatingJob) return
+            if (isStyleLocked || hasActiveStyleJob) return
             updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
             toast.success(`已将「${tag}」加入内容防抄黑名单`)
           }}

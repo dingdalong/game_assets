@@ -318,3 +318,18 @@ export function hasLockConflict(
 ): boolean {
   return findLockConflict(requestedLocks, activeLocks) !== null
 }
+
+/**
+ * Single source of truth for whether a running job blocks mutations on a StylePack
+ * (`style:<id>` and any non-pitch sub-locks such as `/iterate` or `/benchmarks`).
+ */
+export function isStylePackEditBlockingJob(
+  job: Pick<JobRecord, 'state' | 'kind' | 'locks'>,
+  stylePackId: string
+): boolean {
+  return (
+    job.state === 'running' &&
+    job.kind !== 'style.pitch' &&
+    hasLockConflict([`style:${stylePackId}`], job.locks)
+  )
+}
