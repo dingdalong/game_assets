@@ -154,6 +154,33 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
     }
   }
 
+  const assertNoConflictingVersionMutation = (
+    safeId: string,
+    versionId: string,
+    actionLabel: string
+  ): void => {
+    const slot = styleStore.getVersionStore(safeId)?.get(versionId)?.slot
+    if (slot?.startsWith('pitch:')) {
+      const pitchSlot = slot.slice('pitch:'.length)
+      const pitchConflict = engine
+        .list(STYLES_SCOPE, { includeHidden: true })
+        .find(
+          (job) =>
+            job.state === 'running' &&
+            job.kind === 'style.pitch' &&
+            findLockConflict([`style:${safeId}/pitch/${pitchSlot}`], job.locks) !== null
+        )
+      if (pitchConflict) {
+        throw new TRPCError({
+          code: 'CONFLICT',
+          message: `无法${actionLabel}：该立项样张槽位正在运行「${pitchConflict.title}」，请等待完成或先取消该任务。`,
+        })
+      }
+      return
+    }
+    assertNoConflictingStyleJob(safeId, actionLabel)
+  }
+
   return router({
     list: publicProcedure.query((): StylePackSummaryWithProgress[] =>
       styleStore.listStylePacks(findReferencingGames)
@@ -264,6 +291,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .input(z.object({ id: styleIdInputSchema }))
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '脱离继承')
         const detached = styleStore.detachStylePack(safeId, findReferencingGames)
         return loadViewOrThrow(detached.id)
       }),
@@ -433,11 +461,9 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
     activateVersion: publicProcedure
       .input(z.object({ id: styleIdInputSchema, versionId: versionIdSchema }))
       .mutation(({ input }): StylePackView => {
-        return styleStore.activateVersion(
-          assertSafeStylePackId(input.id),
-          input.versionId,
-          findReferencingGames
-        )
+        const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingVersionMutation(safeId, input.versionId, '切换生效版本')
+        return styleStore.activateVersion(safeId, input.versionId, findReferencingGames)
       }),
 
     starVersion: publicProcedure
@@ -449,8 +475,10 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         })
       )
       .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingVersionMutation(safeId, input.versionId, '标记星标版本')
         return styleStore.starVersion(
-          assertSafeStylePackId(input.id),
+          safeId,
           input.versionId,
           input.starred,
           findReferencingGames
@@ -460,11 +488,9 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
     deleteVersion: publicProcedure
       .input(z.object({ id: styleIdInputSchema, versionId: versionIdSchema }))
       .mutation(({ input }): StylePackView => {
-        return styleStore.deleteVersion(
-          assertSafeStylePackId(input.id),
-          input.versionId,
-          findReferencingGames
-        )
+        const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingVersionMutation(safeId, input.versionId, '删除历史版本')
+        return styleStore.deleteVersion(safeId, input.versionId, findReferencingGames)
       }),
 
     extract: publicProcedure

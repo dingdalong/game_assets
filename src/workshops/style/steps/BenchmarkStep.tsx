@@ -154,19 +154,31 @@ export function BenchmarkStep({
     return map
   }, [pack.lastAudit?.csdScores])
 
+  const hasActiveStyleMutationJob = useMemo(() => {
+    if (benchmarkJob || refineJob) return true
+    const lockPrefix = `style:${pack.id}`
+    return activeJobs.some(
+      (j) =>
+        j.state === 'running' &&
+        j.kind !== 'style.pitch' &&
+        j.locks.some((l) => l === lockPrefix || l.startsWith(`${lockPrefix}/`))
+    )
+  }, [benchmarkJob, refineJob, activeJobs, pack.id])
+
   const auditReport = useMemo<UnifiedAuditReport | null>(() => {
     if (!pack.lastAudit) return null
     // Suppress duplicate CSD error inside AuditBanner since BenchmarkStep renders a dedicated CSD alert bar when enabled
     const base = adaptStyleBenchmarkAudit(pack.lastAudit, { includeCsdError: false })
+    const disableFix = isStyleLocked || hasActiveStyleMutationJob
     return {
       ...base,
       issues: base.issues.map((iss) => ({
         ...iss,
-        fixLabel: isStyleLocked ? undefined : '拉黑防抄',
-        onFix: isStyleLocked ? undefined : () => onAddBlacklistTag(iss.message),
+        fixLabel: disableFix ? undefined : '拉黑防抄',
+        onFix: disableFix ? undefined : () => onAddBlacklistTag(iss.message),
       })),
     }
-  }, [pack.lastAudit, isStyleLocked, onAddBlacklistTag])
+  }, [pack.lastAudit, isStyleLocked, hasActiveStyleMutationJob, onAddBlacklistTag])
 
   const modeSlots: readonly StyleBenchmarkSlot[] =
     benchmarkMode === 'character_pair'

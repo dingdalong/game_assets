@@ -88,6 +88,7 @@ export interface IterateStepProps {
   }) => Promise<void>
   onRunAutoIterate: (params: {
     config: StyleAutoLoopConfig
+    preferredArtRoute?: StylePack['techSpecs']['artRoute']
     customSubjects?: Record<string, string>
   }) => Promise<void>
   onRunExplore: (params: {
@@ -991,7 +992,14 @@ export function IterateStep({
             csdEnabled={csdEnabled}
             autoIterateJob={autoIterateJob}
             activeJobs={activeJobs}
-            onRunAutoIterate={onRunAutoIterate}
+            onRunAutoIterate={(payload) =>
+              onRunAutoIterate({
+                ...payload,
+                preferredArtRoute: payload.config.autoExtractFirst
+                  ? pack.techSpecs.artRoute
+                  : undefined,
+              })
+            }
             onCancelJob={onCancelJob}
             onJumpToStep={(step) => {
               if (step === 'start' || step === 'benchmark') onJumpToStep(step)

@@ -1319,6 +1319,20 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     })
     const caller = router.createCaller({})
 
+    // Seed a reference version & a pitch version BEFORE launching Auto so we can verify version lock guards
+    const addedRef = store.addReferenceImage(derived.id, {
+      buffer: Buffer.from(makeTestPngDataUrl(12, 34, 56).split(',')[1], 'base64'),
+      mimeType: 'image/png',
+      label: '受保护参考图',
+      category: 'character',
+    })
+    const pitchVer = store.savePitchVersion(derived.id, {
+      slot: 'mockup_16_9',
+      pngBuffer: Buffer.from(makeTestPngDataUrl(22, 44, 66).split(',')[1], 'base64'),
+      labelZh: '16:9 游戏效果图',
+      prompt: 'gameplay mockup',
+    })
+
     // Start Auto job on derived pack; wait until it enters Stage 2
     const runningJob = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
       stylePackId: derived.id,
@@ -1333,10 +1347,24 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     })
     await generateEntered
 
-    // While running, styles.update MUST throw CONFLICT
+    // While running, styles.update, detach, and non-pitch version mutations MUST throw CONFLICT
     await expect(
       caller.update({ id: derived.id, name: '竞态改名' })
     ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(caller.detach({ id: derived.id })).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(
+      caller.deleteVersion({ id: derived.id, versionId: addedRef.reference.versionId })
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(
+      caller.activateVersion({ id: derived.id, versionId: addedRef.reference.versionId })
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(
+      caller.starVersion({ id: derived.id, versionId: addedRef.reference.versionId, starred: true })
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    // Pitch version mutations remain allowed while non-pitch style.autoIterate is running
+    await expect(
+      caller.starVersion({ id: derived.id, versionId: pitchVer.version.id, starred: true })
+    ).resolves.toBeTruthy()
 
     // Cancel mid-flight -> wait for draining teardown to settle & verify lastAutoLoop reflects cancellation
     engine.cancel(STYLES_SCOPE, runningJob.id)
@@ -1378,6 +1406,153 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     expect(restoredView.parentStylePackId).toBe(parent.id)
     expect(restoredView.tags.some((t) => t.label === '薄雾清晨')).toBe(false)
     expect(restoredView.tags.map((t) => t.id)).toEqual(BASE_TAGS.map((t) => t.id))
+
+    // Explicit boolean persistence: autoExtractFirst: false & autoRunBenchmark: false MUST be stored as false (never omitted)
+    expect(afterRound1.lastAutoLoop?.config.autoExtractFirst).toBe(false)
+    expect(afterRound1.lastAutoLoop?.config.autoRunBenchmark).toBe(false)
+  })
+
+  it('scopes character refs by game+char, refreshes bytes on re-master, and skips Stage 3 benchmark when final round is worse than bestRound', async () => {
+    const pack = store.createStylePack({ name: '角色刷新与防低分试样包', tags: [] })
+    const longCharId = 'very_long_character_identifier_exceeding_forty_chars_hero'
+    let gameAMaster = makeTestPngDataUrl(200, 30, 30)
+    const gameBMaster = makeTestPngDataUrl(30, 30, 200)
+
+    const benchSpy = vi.fn<typeof generateSingleBenchmarkImage>(async (params) => ({
+      interactionId: `int_skip_b_${params.slot}`,
+      imageDataUrl: makeTestPngDataUrl(10, 200, 10),
+      costUsd: 0.05,
+    }))
+    let scoreIdx = 0
+    // Run 1 (1r: 90), Run 2 (1r: 90), Run 3 (3r: 88 -> 79 -> 76 stale stop)
+    const scoreSeq = [90, 90, 88, 79, 76]
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      readCharacterMasterDataUrl: vi.fn((gid: string) =>
+        gid === 'game_alpha' ? gameAMaster : gameBMaster
+      ),
+      services: {
+        extractStyleFromReferences: vi.fn<typeof extractStyleFromReferences>(async () => ({
+          suggestedName: '角色风',
+          techSpecs: pack.techSpecs,
+          tags: BASE_TAGS,
+          excludedContentTags: [],
+          referenceCategories: [{ refIndex: 0, category: 'character' }],
+          estimatedCostUsd: 0.01,
+        })),
+        generateIterationSampleImage: vi.fn(async (params) => ({
+          interactionId: `int_s3guard_${params.callLabel}_${Date.now()}`,
+          imageDataUrl: makeTestPngDataUrl(100, 100, 100),
+          costUsd: 0.04,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          const s = scoreSeq[scoreIdx] ?? 75
+          scoreIdx += 1
+          return {
+            overallScore: s,
+            dimensionScores: [{ dimension: 'medium', score: s, gap: 'ok' }],
+            summary: `score ${s}`,
+            suggestions: [
+              {
+                id: `sug_g_${scoreIdx}`,
+                action: 'add',
+                dimension: 'mood',
+                reason: '微调',
+                proposedTag: {
+                  label: `标签_${scoreIdx}`,
+                  promptEn: `tag_${scoreIdx}`,
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.01,
+          }
+        }),
+        generateSingleBenchmarkImage: benchSpy,
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: 80,
+          refCount: 1,
+          status: 'scored' as const,
+        })),
+      },
+    })
+
+    // Run 1: game_alpha + longCharId
+    const j1 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      sourceGameId: 'game_alpha',
+      sourceCharacterId: longCharId,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 85,
+        targetCsdScore: null,
+        maxRounds: 1,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+        autoExtractFirst: true,
+        autoRunBenchmark: false,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, j1.id)).state).toBe('succeeded')
+    const refsAfter1 = store.listReferences(pack.id)
+    expect(refsAfter1).toHaveLength(1)
+    const alphaRefId = refsAfter1[0].refId
+    expect(store.readReferenceDataUrl(pack.id, alphaRefId)).toBe(gameAMaster)
+
+    // Run 2: regenerate game_alpha's master image -> MUST replace active reference bytes in-place (still 1 ref slot!)
+    gameAMaster = makeTestPngDataUrl(250, 220, 10)
+    const j2 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      sourceGameId: 'game_alpha',
+      sourceCharacterId: longCharId,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 85,
+        targetCsdScore: null,
+        maxRounds: 1,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+        autoExtractFirst: true,
+        autoRunBenchmark: false,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, j2.id)).state).toBe('succeeded')
+    expect(store.listReferences(pack.id)).toHaveLength(1)
+    expect(store.readReferenceDataUrl(pack.id, alphaRefId)).toBe(gameAMaster)
+
+    // Run 3: switch to game_beta with the EXACT same longCharId + enable autoRunBenchmark + maxStaleRounds=2
+    // - MUST persist a distinct second reference for game_beta (no 48-char truncation collision!)
+    // - MUST stop on max_stale_rounds (88 -> 79 -> 76) AND skip Stage 3 paid benchmark because final round (76) < bestRound (88)!
+    const j3 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      sourceGameId: 'game_beta',
+      sourceCharacterId: longCharId,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        targetCsdScore: null,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: 2,
+        autoExtractFirst: true,
+        autoRunBenchmark: true,
+        benchmarkMode: 'character_pair',
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, j3.id)).state).toBe('succeeded')
+    const refsAfter3 = store.listReferences(pack.id)
+    expect(refsAfter3).toHaveLength(2)
+    const betaRef = refsAfter3.find((r) => r.refId !== alphaRefId)!
+    expect(store.readReferenceDataUrl(pack.id, betaRef.refId)).toBe(gameBMaster)
+
+    expect(benchSpy).not.toHaveBeenCalled()
+    const view3 = store.getView(pack.id)!
+    expect(view3.lastAutoLoop?.stopReason).toBe('max_stale_rounds')
+    expect(view3.lastAutoLoop?.benchmarkCompleted).toBeFalsy()
+    expect(view3.lastAutoLoop?.message).toContain('跳过自动试样')
+    expect(view3.lastAutoLoop?.message).toContain('恢复最高分轮')
   })
 
   it('skips regenerating already disk-recovered variants in style.explore when crashed before item succeeded', async () => {

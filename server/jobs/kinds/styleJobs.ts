@@ -757,8 +757,17 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       } else if (entry.source === 'saved' && entry.refId && entry.category === 'auto') {
         categoryUpdates[entry.refId] = resolvedCategory
       } else if (entry.source === 'character' && params.persistCharacterRef) {
-        const charRefId = sanitizeId(`char_${params.sourceCharacterId || 'master'}`, 'ref', 48)
-        if (!existingRefIds.has(charRefId)) {
+        const gameScopeKey = `${params.sourceGameId || 'game'}::${params.sourceCharacterId || 'master'}`
+        const scopeHash = crypto.createHash('sha1').update(gameScopeKey).digest('hex').slice(0, 8)
+        const charSlug = sanitizeId(params.sourceCharacterId || 'master', 'master', 30)
+        const charRefId = sanitizeId(`char_${scopeHash}_${charSlug}`, 'ref', 48)
+        const charBuffer = dataUrlToBuffer(entry.dataUrl)
+        const existingDataUrl = existingRefIds.has(charRefId)
+          ? styleStore.readReferenceDataUrl(targetPackId, charRefId)
+          : null
+        const existingBuffer = existingDataUrl ? dataUrlToBuffer(existingDataUrl) : null
+        const needsWrite = !existingBuffer || !existingBuffer.equals(charBuffer)
+        if (needsWrite) {
           const mimeMatch = entry.dataUrl.match(/^data:([^;]+);base64,/i)
           const mimeType = mimeMatch?.[1] || 'image/png'
           const extension =
@@ -771,7 +780,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             targetPackId,
             {
               refId: charRefId,
-              buffer: dataUrlToBuffer(entry.dataUrl),
+              buffer: charBuffer,
               mimeType,
               extension,
               label: entry.label || '角色定妆参考',
@@ -2219,8 +2228,9 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           input.config.maxStaleRounds == null
             ? null
             : Math.max(1, Math.round(input.config.maxStaleRounds)),
-        ...(autoExtractFirst ? { autoExtractFirst: true } : {}),
-        ...(autoRunBenchmark ? { autoRunBenchmark: true, benchmarkMode } : {}),
+        autoExtractFirst,
+        autoRunBenchmark,
+        ...(autoRunBenchmark ? { benchmarkMode } : {}),
       }
 
       // Guard against unmeetable CSD stop criteria that would cause an infinite paid loop
@@ -2871,7 +2881,44 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             })
             const spentBeforeBenchUsd = getCurrentTotalCostUsd()
 
-            if (
+            const latestPackForBench = styleStore.loadStylePack(
+              input.stylePackId,
+              findReferencingGames
+            )
+            if (!latestPackForBench) {
+              throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+            }
+            const latestRound =
+              latestPackForBench.iterations && latestPackForBench.iterations.length > 0
+                ? latestPackForBench.iterations[latestPackForBench.iterations.length - 1]
+                : null
+            const finalRoundWorseThanBest = Boolean(
+              stopReason !== 'target_reached' &&
+                bestRoundId &&
+                latestRound &&
+                bestRoundId !== latestRound.id &&
+                (pureCsdMode
+                  ? typeof bestRoundCsdScore === 'number' &&
+                    (typeof latestRound.csdAvgScore !== 'number' ||
+                      latestRound.csdAvgScore < bestRoundCsdScore ||
+                      (latestRound.csdAvgScore === bestRoundCsdScore &&
+                        typeof bestRoundScore === 'number' &&
+                        latestRound.overallScore < bestRoundScore))
+                  : typeof bestRoundScore === 'number' &&
+                    (latestRound.overallScore < bestRoundScore ||
+                      (latestRound.overallScore === bestRoundScore &&
+                        typeof bestRoundCsdScore === 'number' &&
+                        (typeof latestRound.csdAvgScore !== 'number' ||
+                          latestRound.csdAvgScore < bestRoundCsdScore))))
+            )
+
+            if (finalRoundWorseThanBest) {
+              const latestScoreDesc =
+                pureCsdMode && typeof latestRound?.csdAvgScore === 'number'
+                  ? `CSD ${latestRound.csdAvgScore}`
+                  : `${latestRound?.overallScore ?? '-'} 分`
+              stopMessage = `${stopMessage} 当前最后一轮（第 #${latestRound?.roundNumber ?? '-'} 轮 · ${latestScoreDesc}）低于本次最高分轮（${formatBestRoundHint()}），为避免用较低分标签浪费试样费用已跳过自动试样，请先回看历史并一键恢复最高分轮标签后再生成试样。`
+            } else if (
               input.config.maxBudgetUsd !== null &&
               spentBeforeBenchUsd + estBenchmarkUsd > input.config.maxBudgetUsd + 1e-6
             ) {
@@ -2881,13 +2928,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                   : ` ${benchSlots.length} 槽`
               }试样（预估约 $${estBenchmarkUsd.toFixed(2)}），已跳过自动试样。`
             } else {
-              const latestPackForBench = styleStore.loadStylePack(
-                input.stylePackId,
-                findReferencingGames
-              )
-              if (!latestPackForBench) {
-                throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
-              }
               assertStylePackEditable(latestPackForBench, 'Auto 模式自动生成试样')
 
               // Checkpoint loop completion BEFORE Stage 3 so a Stage-3 retry skips Stage 1 & Stage 2

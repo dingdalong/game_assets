@@ -348,14 +348,16 @@ export function StyleWorkshop() {
     }),
   })
 
-  // When a tag-mutating AI job finishes, accept fresh server tags/iterations/proposals cleanly
+  // When a non-pitch style job (including benchmark) is running, lock edits in sync with server
+  // `assertNoConflictingStyleJob` and accept fresh server state cleanly once it finishes.
   const hasActiveTagMutatingJob = Boolean(
     jobsState.extractJob ||
       jobsState.brainstormJob ||
       jobsState.refineJob ||
       jobsState.iterateJob ||
       jobsState.exploreJob ||
-      jobsState.autoIterateJob
+      jobsState.autoIterateJob ||
+      jobsState.benchmarkJob
   )
   useEffect(() => {
     if (prevAiJobActiveRef.current && !hasActiveTagMutatingJob) {
@@ -962,7 +964,9 @@ export function StyleWorkshop() {
           sourceGameId: payload.sourceGameId,
           sourceCharacterId: payload.sourceCharacterId,
           extractNote: payload.extractNote,
-          preferredArtRoute: payload.preferredArtRoute,
+          preferredArtRoute:
+            payload.preferredArtRoute ??
+            (payload.config.autoExtractFirst ? activePack.techSpecs.artRoute : undefined),
           customSubjects: payload.customSubjects,
           imageSize: '1K',
         })
