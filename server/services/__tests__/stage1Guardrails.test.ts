@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PNG } from 'pngjs'
+import { createStarterPixelHd2dTags } from '../../../shared/styleTagPresets.js'
 import {
-  buildStyleBibleFromFusion,
-  DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
   estimateImageUnitUsd,
   estimateSvgLayeringUnitUsd,
@@ -43,16 +42,20 @@ function decodeDataUrlPng(dataUrl: string): PNG {
 }
 
 function makePixelStylePack(): StylePack {
-  const fusion = { ...DEFAULT_STYLE_FUSION, artRoute: 'pixel' as const, primaryMedium: 'pixel_hd2d' as const }
-  const techSpecs = { ...DEFAULT_STYLE_TECH_SPECS, sourceRenderMode: 'native_pixel' as const }
+  const techSpecs = {
+    ...DEFAULT_STYLE_TECH_SPECS,
+    artRoute: 'pixel' as const,
+    portraitRoute: 'match_game' as const,
+    sourceRenderMode: 'native_pixel' as const,
+  }
   return {
-    version: 1,
+    version: 2,
     id: 'style_pixel_test',
     name: '测试像素画风',
     status: 'draft',
-    fusion,
     techSpecs,
-    bible: buildStyleBibleFromFusion(fusion, techSpecs),
+    tags: createStarterPixelHd2dTags(),
+    excludedContentTags: [],
     benchmarks: {},
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),

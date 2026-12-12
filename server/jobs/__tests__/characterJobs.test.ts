@@ -151,41 +151,50 @@ function makeActionStripPngWithDistinctPeak(
 function makeTestStylePack(): StylePack {
   const now = new Date().toISOString()
   return {
-    version: 1,
+    version: 2,
     id: 'style_test_hd',
     name: 'Test HD Style',
     createdAt: now,
     updatedAt: now,
     status: 'locked',
-    fusion: {
-      artRoute: 'hd_2d',
-      primaryMedium: 'hand_painted',
-      secondaryAccent: 'none',
-      mediumPrimaryWeight: 100,
-      primaryGenre: 'medieval_fantasy',
-      secondaryGenre: 'none',
-      genrePrimaryWeight: 100,
-      lightingAngle: 'top_left_45',
-      mood: 'warm_cozy',
-    },
     techSpecs: {
+      artRoute: 'hd_2d',
+      portraitRoute: 'match_game',
       perspective: 'topdown_34',
       sourceRenderMode: 'hd_2d_art',
       defaultSpriteSize: 128,
       tileUnitPx: 64,
     },
-    bible: {
-      renderingCraft: 'Crisp hand-painted 2D RPG cel illustration',
-      lineworkRules: 'Clean dark tapered ink linework',
-      lightingAndShading: 'Top-left warm daylight with soft rim highlights',
-      proportionAndScale: 'Heroic 3/4 top-down RPG proportions',
-      materialLanguage: 'Painted steel armor and matte woven cloth',
-      valueHierarchy: 'Bright upper focal torso and grounded darker boots',
-      colorDiscipline: 'Cohesive medieval blue and bronze palette',
-      worldMotifs: 'Fantasy adventurer gear',
-      negativeStyleRules: 'blurry, photorealistic, text, watermark',
-      excludedContentTags: [],
-    },
+    tags: [
+      {
+        id: 't_med',
+        dimension: 'medium',
+        label: '厚涂手绘',
+        promptEn: 'Crisp hand-painted 2D RPG cel illustration',
+        strength: 'dominant',
+        locked: false,
+        source: 'preset',
+      },
+      {
+        id: 't_line',
+        dimension: 'linework',
+        label: '利落墨线',
+        promptEn: 'Clean dark tapered ink linework',
+        strength: 'dominant',
+        locked: false,
+        source: 'preset',
+      },
+      {
+        id: 't_light',
+        dimension: 'lighting',
+        label: '左上暖光',
+        promptEn: 'Top-left warm daylight with soft rim highlights',
+        strength: 'notable',
+        locked: false,
+        source: 'preset',
+      },
+    ],
+    excludedContentTags: [],
     capabilities: normalizeStyleCapabilities('hd_2d', undefined, 128),
     benchmarks: {},
   }
@@ -255,7 +264,7 @@ function createHarness(tmpRoot: string): TestHarness {
   const stylePack = makeTestStylePack()
   const game = makeTestGame(stylePack.id)
   const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
+    stylePack.techSpecs.artRoute,
     stylePack.capabilities,
     stylePack.techSpecs.defaultSpriteSize
   )

@@ -543,7 +543,7 @@ export function createSceneRouter(deps: SceneRouterDeps = {}) {
           paletteNote: `升格自场景「${scene.name}」(${scene.id})`,
           stylePackId: ctx.stylePack.id,
           perspective: ctx.stylePack.techSpecs.perspective,
-          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+          isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
           pngBuffer: imageRead.buffer,
           imageLabel: `升格自场景「${scene.name}」物件「${target.name}」`,
           lineage: [

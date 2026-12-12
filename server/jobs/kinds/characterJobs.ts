@@ -2075,7 +2075,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           throw new Error('未找到正面定妆图文件，无法生成差分。')
         }
 
-        const isPixelStyle = ctx.stylePack.fusion.artRoute === 'pixel'
+        const isPixelStyle = ctx.stylePack.techSpecs.artRoute === 'pixel'
         const variantCallLabel =
           input.kind === 'palette_swap' ? 'variant-palette-swap' : 'variant-expression'
         const prevVariantId = itemCtx.getRecordedInteraction(variantCallLabel)

@@ -301,6 +301,7 @@ export type Nb3TaskKind =
   | 'relight_map'
   | 'vfx_sheet'
   | 'ui_svg_layering'
+  | 'style_iterate'
   | 'style_benchmark'
   | 'modular_fusion'
   | 'scene_decompose'
@@ -757,8 +758,23 @@ export interface StudioWorkspaceConfig {
   qualityTier?: StudioQualityTier
   /** Auto-run 1 cheap (~$0.002) Gemini 4 visual calibration immediately after generating Master, 8-dir Anchors, or Action directions (never on page load/refresh; default true) */
   autoCalibrateOnGenerate?: boolean
+  /** Enable local CSD (Contrastive Style Descriptor) ONNX visual style similarity scoring in Style Lab (default true) */
+  csdScoringEnabled?: boolean
   /** Keyed by StylePack ID (or `'__all__'` for mixed-style workspace) */
   styleProfiles?: Record<string, StylePackWorkspaceProfile>
+}
+
+export type CsdModelState = 'not_downloaded' | 'downloading' | 'ready' | 'failed'
+
+export interface CsdModelStatus {
+  enabled: boolean
+  state: CsdModelState
+  modelPath: string
+  fileSizeBytes?: number
+  downloadedBytes?: number
+  totalBytes?: number
+  error?: string | null
+  updatedAt: string
 }
 
 export type AssetKind = 'character' | 'scene' | 'prop' | 'ui' | 'modular' | 'style'
@@ -952,315 +968,126 @@ export const CHARACTER_PALETTE_SWAP_PRESETS: readonly CharacterVariantPreset[] =
   },
 ] as const
 
-// --- Game-Wide Art Style Pack (Phase 1: Style Lab & Cross-Asset Style Consistency) ---
+// --- Game-Wide Art Style Pack (Tag-based Style Lab & Cross-Asset Style Consistency) ---
 
 export type StylePackStatus = 'draft' | 'locked'
 export type StyleArtRoute = 'hd_2d' | 'pixel'
+export type StylePortraitRoute = 'match_game' | 'hd_illustration'
 
-export type StyleMediumId =
-  | 'anime_cel'
-  | 'hand_painted'
-  | 'ink_wuxia'
-  | 'realistic_stylized'
-  | 'chibi_vector'
-  | 'pixel_hd2d'
-  | 'pixel_16bit'
-  | 'pixel_retro'
+export type StyleAssetCategory = 'portrait' | 'character' | 'scene' | 'prop' | 'icon' | 'ui'
+export type StyleReferenceCategory = StyleAssetCategory | 'auto'
 
-export type StyleMediumAccentId =
-  | 'none'
-  | 'ink_brush'
-  | 'painterly_texture'
-  | 'crisp_cel_lines'
-  | 'subtle_pixel_grain'
-  | 'metallic_luster'
+export type StyleScoredDimensionId =
+  | 'medium'
+  | 'linework'
+  | 'lighting'
+  | 'color'
+  | 'proportion'
+  | 'texture'
+  | 'world'
+  | 'mood'
 
-export type StyleGenreId =
-  | 'eastern_xianxia'
-  | 'ancient_historical'
-  | 'medieval_fantasy'
-  | 'modern_urban'
-  | 'cyberpunk_scifi'
-  | 'wasteland_scifi'
-  | 'cozy_pastoral'
+export type StyleDimensionId = StyleScoredDimensionId | 'avoid'
 
-export type StyleLightingAngle = 'top_left_45' | 'top_down' | 'top_right_45'
+export type StyleTagStrength = 'dominant' | 'notable' | 'subtle'
+export type StyleTagSource = 'extracted' | 'preset' | 'user' | 'iteration'
 
-export type StyleMoodId =
-  | 'vibrant_heroic'
-  | 'grounded_realistic'
-  | 'dark_grim'
-  | 'mineral_elegant'
-  | 'neon_contrast'
-  | 'warm_cozy'
+export interface StyleTag {
+  id: string
+  dimension: StyleDimensionId
+  label: string
+  promptEn: string
+  strength: StyleTagStrength
+  locked: boolean
+  source: StyleTagSource
+  /** Omitted or empty = applies to all asset categories; non-empty = applies only to these categories */
+  categories?: StyleAssetCategory[]
+}
 
-export type StyleBenchmarkMode = 'character_pair' | 'full_4_panel'
+export interface StyleTagOverrides {
+  added?: StyleTag[]
+  updated?: Record<string, Partial<Omit<StyleTag, 'id'>>>
+  removedIds?: string[]
+}
+
+export type StyleBenchmarkMode = 'character_pair' | 'full_7_panel'
 
 export type StyleBenchmarkSlot =
+  | 'portrait'
   | 'neutral_char'
   | 'contrast_char'
   | 'scene_tile'
   | 'prop_item'
+  | 'icon_item'
   | 'ui_frame'
 
-export interface StyleOptionMeta<T extends string> {
-  id: T
-  label: string
-  desc: string
-  promptEn: string
+export type StyleCsdScoreStatus = 'scored' | 'no_category_refs' | 'disabled' | 'failed'
+
+export interface StyleBenchmarkCsdScore {
+  slot: StyleBenchmarkSlot
+  category: StyleAssetCategory
+  /** 0-100 cosine similarity against same-category reference images, or null if unavailable */
+  score: number | null
+  refCount: number
+  status: StyleCsdScoreStatus
+  error?: string | null
 }
 
-export const STYLE_MEDIUM_OPTIONS: readonly (StyleOptionMeta<StyleMediumId> & {
-  route: StyleArtRoute
-  legacyStyle: PixelArtStyle
-  defaultRenderMode: SourceRenderMode
-})[] = [
-  {
-    id: 'anime_cel',
-    route: 'hd_2d',
-    legacyStyle: 'anime_cel',
-    defaultRenderMode: 'hd_2d_art',
-    label: '日系赛璐璐',
-    desc: '利落墨线 + 2 阶硬边着色',
-    promptEn:
-      'crisp 2D hand-drawn Japanese anime cel-shaded game art with clean uniform dark tinted ink contours and vibrant 2-tone cel shading',
-  },
-  {
-    id: 'hand_painted',
-    route: 'hd_2d',
-    legacyStyle: 'hand_painted',
-    defaultRenderMode: 'hd_2d_art',
-    label: '厚涂手绘',
-    desc: '立体笔触 + 丰富材质光影',
-    promptEn:
-      'stylized hand-painted 2D fantasy game art with tactile painterly brushwork, rich volumetric shading, and clean readable outer silhouette',
-  },
-  {
-    id: 'ink_wuxia',
-    route: 'hd_2d',
-    legacyStyle: 'ink_wuxia',
-    defaultRenderMode: 'hd_2d_art',
-    label: '国风水墨设色',
-    desc: '毛笔顿挫勾线 + 矿石淡彩',
-    promptEn:
-      'refined Chinese ink-wash and mineral-pigment 2D game art with expressive calligraphic ink linework, layered washes, and crisp outer silhouette',
-  },
-  {
-    id: 'realistic_stylized',
-    route: 'hd_2d',
-    legacyStyle: 'hand_painted',
-    defaultRenderMode: 'hd_2d_art',
-    label: '半写实精绘',
-    desc: '写实比例 + 细腻材质与克制光影',
-    promptEn:
-      'semi-realistic stylized 2D RPG game illustration with grounded anatomical proportions, nuanced material speculars, restrained fine edge outlines, and crisp silhouette separation',
-  },
-  {
-    id: 'chibi_vector',
-    route: 'hd_2d',
-    legacyStyle: 'chibi_vector',
-    defaultRenderMode: 'hd_2d_art',
-    label: 'Q版圆润插画',
-    desc: '2.5~3 头身 + 饱满流畅曲线',
-    promptEn:
-      'polished 2.5-to-3-head cute chibi 2D game art with smooth bold curved outlines, clean glossy accents, and charming readable silhouette',
-  },
-  {
-    id: 'pixel_hd2d',
-    route: 'pixel',
-    legacyStyle: 'hd_2d',
-    defaultRenderMode: 'native_pixel',
-    label: 'HD-2D 高精像素',
-    desc: '细腻多阶色阶 + 清晰 1px 轮廓',
-    promptEn:
-      'high-definition HD-2D 32-bit pixel art (Octopath Traveler / Sea of Stars craft) with crisp 1px dark colored outlines, multi-tone hue-shifted ramps, and sharp pixel clusters',
-  },
-  {
-    id: 'pixel_16bit',
-    route: 'pixel',
-    legacyStyle: 'snes_16bit',
-    defaultRenderMode: 'native_pixel',
-    label: '16-bit 经典像素',
-    desc: '经典 RPG 明快色块与稳健轮廓',
-    promptEn:
-      'authentic 16-bit SNES/GBA RPG pixel art with clean selective-outline clusters, crisp readable pixel forms, and vibrant hue-shifted shading',
-  },
-  {
-    id: 'pixel_retro',
-    route: 'pixel',
-    legacyStyle: 'gameboy_retro',
-    defaultRenderMode: 'native_pixel',
-    label: '复古限色像素',
-    desc: '精炼色数 + 紧凑强剪影',
-    promptEn:
-      'compact retro handheld pixel art with tight limited color ramps, bold iconic silhouette, and crisp zero-blur hard pixel edges',
-  },
-] as const
-
-export const STYLE_ACCENT_OPTIONS: readonly StyleOptionMeta<StyleMediumAccentId>[] = [
-  { id: 'none', label: '无叠加', desc: '纯正单一画法', promptEn: '' },
-  {
-    id: 'ink_brush',
-    label: '轻水墨笔意',
-    desc: '线条带微微飞白与毛笔韵味',
-    promptEn: 'subtle tapered calligraphic brush inflection on outer ink strokes',
-  },
-  {
-    id: 'painterly_texture',
-    label: '轻厚涂颗粒',
-    desc: '色块内含细微画布笔触质感',
-    promptEn: 'subtle tactile painterly brush grain inside shadow transitions',
-  },
-  {
-    id: 'crisp_cel_lines',
-    label: '锐利赛璐璐切面',
-    desc: '暗部交界更干脆利落',
-    promptEn: 'crisp graphic cel-shaded shadow terminators with clean geometric folds',
-  },
-  {
-    id: 'subtle_pixel_grain',
-    label: '轻复古颗粒',
-    desc: '带克制的像素/网点复古质感',
-    promptEn: 'subtle restrained retro pixel/stipple texture nuance on highlights',
-  },
-  {
-    id: 'metallic_luster',
-    label: '高光工艺质感',
-    desc: '金属/玉石边缘更强阶梯高光',
-    promptEn: 'refined crisp stepped specular highlights on hard surfaces and trims',
-  },
-] as const
-
-export const STYLE_GENRE_OPTIONS: readonly StyleOptionMeta<StyleGenreId>[] = [
-  {
-    id: 'eastern_xianxia',
-    label: '东方仙侠',
-    desc: '云纹、玉佩、飘逸衣袂与灵气器物',
-    promptEn: 'Eastern xianxia martial-fantasy worldbuilding motifs (cloud scrollwork, jade/bronze fittings, layered flowing tailoring, carved stone and timber architecture)',
-  },
-  {
-    id: 'ancient_historical',
-    label: '古代历史',
-    desc: '考据甲胄、麻布织锦、古建木石',
-    promptEn: 'grounded ancient historical worldbuilding motifs (authentic lamellar/woven fabrics, forged iron and lacquered wood, weathered stone and tilework)',
-  },
-  {
-    id: 'medieval_fantasy',
-    label: '中世纪奇幻',
-    desc: '雕纹板甲、皮带纹章、石堡与符文',
-    promptEn: 'classic medieval high-fantasy worldbuilding motifs (engraved plate/leather craft, heraldic trim, carved stonework and arcane filigree)',
-  },
-  {
-    id: 'modern_urban',
-    label: '现代都市',
-    desc: '机能工装、街头服饰、柏油与玻璃金属',
-    promptEn: 'contemporary modern urban worldbuilding motifs (tailored everyday streetwear/tactical gear, matte synthetics, brushed alloy, concrete and signage details)',
-  },
-  {
-    id: 'cyberpunk_scifi',
-    label: '赛博朋克',
-    desc: '碳纤义体、光学接缝、全息细线',
-    promptEn: 'sleek cyberpunk sci-fi worldbuilding motifs (paneled carbon/polymer armor, micro-optics, recessed neon trim lines, modular industrial hardware)',
-  },
-  {
-    id: 'wasteland_scifi',
-    label: '废土末世',
-    desc: '拼接护具、风化锈迹、实用旧物',
-    promptEn: 'weathered post-apocalyptic wasteland motifs (salvaged stitched canvas, scuffed enameled metal, practical straps, desert-worn utilitarian craft)',
-  },
-  {
-    id: 'cozy_pastoral',
-    label: '治愈田园',
-    desc: '手工针织、原木藤编、温暖自然细节',
-    promptEn: 'cozy pastoral storybook motifs (soft woven knitwear, warm carved oak, botanical ornaments, handcrafted pottery and brass accents)',
-  },
-] as const
-
-export const STYLE_LIGHTING_OPTIONS: readonly StyleOptionMeta<StyleLightingAngle>[] = [
-  {
-    id: 'top_left_45',
-    label: '左上 45° 主光',
-    desc: '经典 RPG 立体光影，最稳妥',
-    promptEn: 'consistent top-left 45-degree primary key light with soft cool-tinted occlusion shadows on the lower right',
-  },
-  {
-    id: 'top_down',
-    label: '正顶均匀光',
-    desc: '左右对称光影，适合 5 向镜像',
-    promptEn: 'clean overhead top-down studio key light casting symmetrical subtle shadows under chin, hems, and overhangs',
-  },
-  {
-    id: 'top_right_45',
-    label: '右上 45° 主光',
-    desc: '右侧受光戏剧层次',
-    promptEn: 'consistent top-right 45-degree primary key light with soft occlusion shadows falling cleanly toward the lower left',
-  },
-] as const
-
-export const STYLE_MOOD_OPTIONS: readonly StyleOptionMeta<StyleMoodId>[] = [
-  {
-    id: 'vibrant_heroic',
-    label: '明快英雄',
-    desc: '高清晰度、亮部温暖、暗部微冷',
-    promptEn: 'vibrant heroic color harmony with warm sunlit highlights, crisp midtones, and cool indigo-slate tinted shadows (never muddy pure black)',
-  },
-  {
-    id: 'grounded_realistic',
-    label: '克制写实',
-    desc: '自然低饱和、高级电影级色阶',
-    promptEn: 'grounded restrained natural saturation with nuanced desaturated neutrals, realistic atmospheric value separation, and controlled accent pops',
-  },
-  {
-    id: 'dark_grim',
-    label: '暗黑史诗',
-    desc: '深沉暗部 + 锐利高光反差',
-    promptEn: 'moody dark-fantasy value contrast with deep cool obsidian-slate shadows, weathered desaturated bases, and sharp focal rim highlights',
-  },
-  {
-    id: 'mineral_elegant',
-    label: '青绿矿石淡雅',
-    desc: '古画岩彩感、温润留白与朱砂点缀',
-    promptEn: 'refined mineral-pigment harmony (celadon, indigo, warm ochre, ivory neutrals) with restrained vermilion/gold accents and gentle ink shadows',
-  },
-  {
-    id: 'neon_contrast',
-    label: '夜色霓虹对比',
-    desc: '冷暗基底 + 高纯度局部荧光点缀',
-    promptEn: 'high-contrast nocturnal dark-slate shadows punctuated by tightly controlled high-chroma neon cyan/amber focal accents',
-  },
-  {
-    id: 'warm_cozy',
-    label: '温暖治愈',
-    desc: '奶油暖光、柔和暗部、亲和通透',
-    promptEn: 'warm inviting daylight harmony with sunlit cream highlights, soft violet-brown tinted shadows, and gentle cohesive saturation',
-  },
-] as const
-
-export interface StyleFusionSpec {
-  artRoute: StyleArtRoute
-  primaryMedium: StyleMediumId
-  secondaryAccent: StyleMediumAccentId
-  mediumPrimaryWeight: number
-  primaryGenre: StyleGenreId
-  secondaryGenre: StyleGenreId | 'none'
-  genrePrimaryWeight: number
-  lightingAngle: StyleLightingAngle
-  mood: StyleMoodId
-  fusionNote?: string
+export interface StyleIterationSample {
+  key: string
+  category: StyleAssetCategory
+  labelZh: string
+  subjectPrompt: string
+  versionId: string
+  slot: string
+  imageUrl: string
+  csdScore?: number | null
+  csdDelta?: number | null
+  csdRefCount?: number
+  csdStatus?: StyleCsdScoreStatus
+  csdError?: string | null
 }
 
-export interface StyleBible {
-  renderingCraft: string
-  lineworkRules: string
-  lightingAndShading: string
-  proportionAndScale: string
-  materialLanguage: string
-  valueHierarchy: string
-  colorDiscipline: string
-  worldMotifs: string
-  negativeStyleRules: string
-  /** Concrete source-image content elements strictly banned from bleeding into newly generated assets */
-  excludedContentTags: string[]
+export type StyleTagSuggestionAction = 'add' | 'update' | 'remove'
+
+export interface StyleTagSuggestion {
+  id: string
+  action: StyleTagSuggestionAction
+  dimension: StyleDimensionId
+  targetTagId?: string
+  reason: string
+  proposedTag?: {
+    label: string
+    promptEn: string
+    strength: StyleTagStrength
+    categories?: StyleAssetCategory[]
+  }
+  status: 'pending' | 'accepted' | 'rejected'
+}
+
+export interface StyleIterationDimensionScore {
+  dimension: StyleScoredDimensionId
+  score: number
+  gap: string
+}
+
+export interface StyleIterationRound {
+  id: string
+  roundNumber: number
+  createdAt: string
+  categories: StyleAssetCategory[]
+  tagsSnapshot: StyleTag[]
+  excludedContentSnapshot: string[]
+  samples: StyleIterationSample[]
+  overallScore: number
+  dimensionScores: StyleIterationDimensionScore[]
+  summary: string
+  suggestions: StyleTagSuggestion[]
+  csdAvgScore?: number | null
+  csdDelta?: number | null
+  csdStatus?: StyleCsdScoreStatus
+  csdError?: string | null
+  costUsd: number
 }
 
 export type CharacterScaleClass = 'tiny' | 'small' | 'standard' | 'tall' | 'boss'
@@ -1342,6 +1169,8 @@ export const DEFAULT_PIXEL_WORLD_METRICS: WorldMetricsSpec = {
 }
 
 export interface StyleTechSpecs {
+  artRoute: StyleArtRoute
+  portraitRoute: StylePortraitRoute
   perspective: PerspectiveMode
   sourceRenderMode: SourceRenderMode
   defaultSpriteSize: SpriteSize
@@ -1351,10 +1180,10 @@ export interface StyleTechSpecs {
 }
 
 export function resolveWorldMetrics(
-  stylePack?: Pick<StylePack, 'fusion' | 'techSpecs'> | null,
+  stylePack?: Pick<StylePack, 'techSpecs'> | null,
   isPixelFallback = false
 ): WorldMetricsSpec {
-  const isPixel = stylePack ? stylePack.fusion.artRoute === 'pixel' : isPixelFallback
+  const isPixel = stylePack ? stylePack.techSpecs.artRoute === 'pixel' : isPixelFallback
   const base = isPixel ? DEFAULT_PIXEL_WORLD_METRICS : DEFAULT_HD_WORLD_METRICS
   const wm = stylePack?.techSpecs?.worldMetrics
   const tileUnitPx = Math.max(
@@ -1411,6 +1240,8 @@ export interface StyleBenchmarkQA {
   summary: string
   leakedElements: string[]
   suggestions: string[]
+  csdScores?: StyleBenchmarkCsdScore[]
+  csdError?: string | null
 }
 
 export type StyleUpscaleMode = 'ai_hd' | 'pixel_nearest'
@@ -1580,11 +1411,14 @@ export function clampProcessConfigToCapabilities(
  * Structural chassis (`artRoute`, `perspective`, `sourceRenderMode`) is always inherited from root parent.
  */
 export interface StylePackOverrides {
-  fusion?: Partial<Omit<StyleFusionSpec, 'artRoute'>>
-  techSpecs?: Partial<Omit<StyleTechSpecs, 'perspective' | 'sourceRenderMode' | 'worldMetrics'>> & {
+  techSpecs?: Partial<
+    Omit<StyleTechSpecs, 'artRoute' | 'perspective' | 'sourceRenderMode' | 'worldMetrics'>
+  > & {
     worldMetrics?: Partial<WorldMetricsSpec>
   }
-  bible?: Partial<StyleBible>
+  tags?: StyleTagOverrides
+  excludedContentTags?: string[]
+  categoryRuleOverrides?: Partial<Record<StyleAssetCategory, string>>
   capabilities?: Partial<Omit<StyleCapabilities, 'outputMode' | 'upscaleMode'>>
 }
 
@@ -1594,7 +1428,7 @@ export interface StylePackRefInfo {
 }
 
 export interface StylePack {
-  version: 1
+  version: 2
   id: string
   name: string
   status: StylePackStatus
@@ -1604,9 +1438,15 @@ export interface StylePack {
   parentStylePackId?: string | null
   /** Sparse diff overrides stored on derived child styles */
   overrides?: StylePackOverrides
-  fusion: StyleFusionSpec
   techSpecs: StyleTechSpecs
-  bible: StyleBible
+  /** Open editable style tags grouped by 8 visual dimensions + `avoid` (rendering bans) */
+  tags: StyleTag[]
+  /** Concrete source-image content elements strictly banned from bleeding into newly generated assets */
+  excludedContentTags: string[]
+  /** Optional user-edited supplementary rules per asset category */
+  categoryRuleOverrides?: Partial<Record<StyleAssetCategory, string>>
+  /** Restoration iteration loop history (chronological) */
+  iterations?: StyleIterationRound[]
   /** Post-processing & output capabilities controlled by this style */
   capabilities?: StyleCapabilities
   benchmarks: Partial<Record<StyleBenchmarkSlot, StyleBenchmarkSample>>
@@ -1627,8 +1467,10 @@ export interface StylePackSummary {
   parentStylePackId?: string | null
   parentStylePackName?: string | null
   artRoute: StyleArtRoute
-  primaryMedium: StyleMediumId
-  primaryGenre: StyleGenreId
+  portraitRoute: StylePortraitRoute
+  mediumLabels: string[]
+  tagCount: number
+  iterationCount: number
   perspective: PerspectiveMode
   defaultSpriteSize: SpriteSize
   capabilities?: StyleCapabilities
@@ -1638,6 +1480,112 @@ export interface StylePackSummary {
   hasNeutralAnchor: boolean
   benchmarkCount: number
   previewUrl?: string
+}
+
+function cloneStyleTag(tag: StyleTag): StyleTag {
+  return {
+    ...tag,
+    ...(tag.categories && tag.categories.length > 0 ? { categories: [...tag.categories] } : {}),
+  }
+}
+
+/**
+ * Pure deterministic helper applying sparse tag overrides (`removedIds` -> `updated` -> `added`)
+ * on top of an ancestor tag list.
+ */
+export function applyStyleTagOverrides(
+  baseTags: readonly StyleTag[],
+  overrides?: StyleTagOverrides | null
+): StyleTag[] {
+  const removed = new Set(overrides?.removedIds || [])
+  const updated = overrides?.updated || {}
+  const out: StyleTag[] = []
+  const indexById = new Map<string, number>()
+
+  for (const raw of baseTags) {
+    if (removed.has(raw.id)) continue
+    const patch = updated[raw.id]
+    const merged: StyleTag = patch
+      ? cloneStyleTag({
+          ...raw,
+          ...patch,
+          id: raw.id,
+          categories:
+            'categories' in patch
+              ? patch.categories && patch.categories.length > 0
+                ? [...patch.categories]
+                : undefined
+              : raw.categories,
+        })
+      : cloneStyleTag(raw)
+    indexById.set(merged.id, out.length)
+    out.push(merged)
+  }
+
+  for (const added of overrides?.added || []) {
+    if (!added || !added.id || removed.has(added.id)) continue
+    const copy = cloneStyleTag(added)
+    const existingIdx = indexById.get(copy.id)
+    if (existingIdx !== undefined) {
+      out[existingIdx] = copy
+    } else {
+      indexById.set(copy.id, out.length)
+      out.push(copy)
+    }
+  }
+
+  return out
+}
+
+function normalizeTagCategoriesKey(cats?: readonly StyleAssetCategory[]): string {
+  if (!cats || cats.length === 0) return ''
+  return [...new Set(cats)].sort().join(',')
+}
+
+/**
+ * Compute minimal sparse `StyleTagOverrides` representing `nextTags` relative to `parentTags`.
+ */
+export function computeStyleTagOverrides(
+  parentTags: readonly StyleTag[],
+  nextTags: readonly StyleTag[]
+): StyleTagOverrides | undefined {
+  const parentById = new Map(parentTags.map((t) => [t.id, t]))
+  const nextById = new Map(nextTags.map((t) => [t.id, t]))
+
+  const removedIds: string[] = []
+  for (const p of parentTags) {
+    if (!nextById.has(p.id)) removedIds.push(p.id)
+  }
+
+  const updated: Record<string, Partial<Omit<StyleTag, 'id'>>> = {}
+  const added: StyleTag[] = []
+
+  for (const n of nextTags) {
+    const p = parentById.get(n.id)
+    if (!p) {
+      added.push(cloneStyleTag(n))
+      continue
+    }
+    const diff: Partial<Omit<StyleTag, 'id'>> = {}
+    if (n.dimension !== p.dimension) diff.dimension = n.dimension
+    if (n.label !== p.label) diff.label = n.label
+    if (n.promptEn !== p.promptEn) diff.promptEn = n.promptEn
+    if (n.strength !== p.strength) diff.strength = n.strength
+    if (n.locked !== p.locked) diff.locked = n.locked
+    if (n.source !== p.source) diff.source = n.source
+    if (normalizeTagCategoriesKey(n.categories) !== normalizeTagCategoriesKey(p.categories)) {
+      diff.categories = n.categories && n.categories.length > 0 ? [...n.categories] : []
+    }
+    if (Object.keys(diff).length > 0) {
+      updated[n.id] = diff
+    }
+  }
+
+  const out: StyleTagOverrides = {}
+  if (added.length > 0) out.added = added
+  if (Object.keys(updated).length > 0) out.updated = updated
+  if (removedIds.length > 0) out.removedIds = removedIds
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /**
@@ -1664,15 +1612,17 @@ export function resolveEffectiveStylePack(
 
   // Merge top-down from root ancestor -> ... -> target
   const root = chain[chain.length - 1]
-  const artRoute = root.fusion.artRoute
-  let effFusion: StyleFusionSpec = { ...root.fusion }
+  const artRoute = root.techSpecs.artRoute
   let effTech: StyleTechSpecs = {
     ...root.techSpecs,
+    artRoute,
+    portraitRoute: root.techSpecs.portraitRoute ?? 'match_game',
     worldMetrics: resolveWorldMetrics(root, artRoute === 'pixel'),
   }
-  let effBible: StyleBible = {
-    ...root.bible,
-    excludedContentTags: [...(root.bible.excludedContentTags || [])],
+  let effTags: StyleTag[] = (root.tags || []).map(cloneStyleTag)
+  let effExcluded: string[] = [...(root.excludedContentTags || [])]
+  let effCatRules: Partial<Record<StyleAssetCategory, string>> = {
+    ...(root.categoryRuleOverrides || {}),
   }
   let effCaps: StyleCapabilities = normalizeStyleCapabilities(
     artRoute,
@@ -1690,17 +1640,10 @@ export function resolveEffectiveStylePack(
     const child = chain[i]
     const ov = child.overrides || {}
 
-    if (ov.fusion) {
-      effFusion = {
-        ...effFusion,
-        ...ov.fusion,
-        artRoute, // Chassis artRoute always stays locked to root ancestor
-      }
-    }
     if (ov.techSpecs) {
       const { worldMetrics: wmOv, ...restTech } = ov.techSpecs
       const mergedWm: WorldMetricsSpec = {
-        ...resolveWorldMetrics({ fusion: effFusion, techSpecs: effTech }, artRoute === 'pixel'),
+        ...resolveWorldMetrics({ techSpecs: effTech }, artRoute === 'pixel'),
         ...(wmOv || {}),
       }
       if (typeof restTech.tileUnitPx === 'number') {
@@ -1709,20 +1652,21 @@ export function resolveEffectiveStylePack(
       effTech = {
         ...effTech,
         ...restTech,
+        artRoute, // Chassis artRoute always stays locked to root ancestor
         perspective: root.techSpecs.perspective, // Chassis perspective stays locked to root ancestor
         sourceRenderMode: root.techSpecs.sourceRenderMode,
         tileUnitPx: mergedWm.tileUnitPx,
         worldMetrics: mergedWm,
       }
     }
-    if (ov.bible) {
-      effBible = {
-        ...effBible,
-        ...ov.bible,
-        excludedContentTags: ov.bible.excludedContentTags
-          ? [...ov.bible.excludedContentTags]
-          : [...effBible.excludedContentTags],
-      }
+    if (ov.tags) {
+      effTags = applyStyleTagOverrides(effTags, ov.tags)
+    }
+    if (ov.excludedContentTags !== undefined) {
+      effExcluded = [...ov.excludedContentTags]
+    }
+    if (ov.categoryRuleOverrides) {
+      effCatRules = { ...effCatRules, ...ov.categoryRuleOverrides }
     }
     if (ov.capabilities) {
       effCaps = normalizeStyleCapabilities(
@@ -1760,9 +1704,10 @@ export function resolveEffectiveStylePack(
 
   return {
     ...target,
-    fusion: effFusion,
     techSpecs: effTech,
-    bible: effBible,
+    tags: effTags,
+    excludedContentTags: effExcluded,
+    ...(Object.keys(effCatRules).length > 0 ? { categoryRuleOverrides: effCatRules } : {}),
     capabilities: effCaps,
     benchmarks: effBenchmarks,
     parentStylePackName: directParent ? directParent.name : null,
@@ -1812,20 +1757,9 @@ export interface GameProjectSummary {
   updatedAt: string
 }
 
-export const DEFAULT_STYLE_FUSION: StyleFusionSpec = {
-  artRoute: 'hd_2d',
-  primaryMedium: 'anime_cel',
-  secondaryAccent: 'none',
-  mediumPrimaryWeight: 80,
-  primaryGenre: 'medieval_fantasy',
-  secondaryGenre: 'none',
-  genrePrimaryWeight: 75,
-  lightingAngle: 'top_left_45',
-  mood: 'vibrant_heroic',
-  fusionNote: '',
-}
-
 export const DEFAULT_STYLE_TECH_SPECS: StyleTechSpecs = {
+  artRoute: 'hd_2d',
+  portraitRoute: 'match_game',
   perspective: 'topdown_34',
   sourceRenderMode: 'hd_2d_art',
   defaultSpriteSize: 256,
@@ -1833,84 +1767,54 @@ export const DEFAULT_STYLE_TECH_SPECS: StyleTechSpecs = {
   worldMetrics: { ...DEFAULT_HD_WORLD_METRICS },
 }
 
-export function getStyleMediumMeta(id: StyleMediumId) {
-  return STYLE_MEDIUM_OPTIONS.find((m) => m.id === id) || STYLE_MEDIUM_OPTIONS[0]
+export function extractStyleMediumLabels(tags: readonly StyleTag[], max = 3): string[] {
+  const mediums = tags
+    .filter((t) => t.dimension === 'medium' && (!t.categories || t.categories.length === 0))
+    .map((t) => t.label.trim())
+    .filter(Boolean)
+  if (mediums.length > 0) return mediums.slice(0, max)
+  return tags
+    .filter((t) => t.dimension === 'medium')
+    .map((t) => t.label.trim())
+    .filter(Boolean)
+    .slice(0, max)
 }
 
-/** Deterministic local compiler turning orthogonal 3-layer fusion selections into a baseline pure StyleBible */
-export function buildStyleBibleFromFusion(
-  fusion: StyleFusionSpec,
-  techSpecs: StyleTechSpecs,
-  existingExcludedTags: string[] = []
-): StyleBible {
-  const med = getStyleMediumMeta(fusion.primaryMedium)
-  const accent = STYLE_ACCENT_OPTIONS.find((a) => a.id === fusion.secondaryAccent)
-  const g1 = STYLE_GENRE_OPTIONS.find((g) => g.id === fusion.primaryGenre) || STYLE_GENRE_OPTIONS[0]
-  const g2 =
-    fusion.secondaryGenre !== 'none'
-      ? STYLE_GENRE_OPTIONS.find((g) => g.id === fusion.secondaryGenre)
-      : undefined
-  const light =
-    STYLE_LIGHTING_OPTIONS.find((l) => l.id === fusion.lightingAngle) || STYLE_LIGHTING_OPTIONS[0]
-  const mood = STYLE_MOOD_OPTIONS.find((m) => m.id === fusion.mood) || STYLE_MOOD_OPTIONS[0]
+export function stylePackToLegacyCharacterStyle(
+  pack: Pick<StylePack, 'techSpecs' | 'tags'>
+): PixelArtStyle {
+  const joined = (pack.tags || [])
+    .filter((t) => t.dimension === 'medium' || t.dimension === 'proportion')
+    .map((t) => `${t.label} ${t.promptEn}`.toLowerCase())
+    .join(' ')
 
-  const isPixel = fusion.artRoute === 'pixel'
-  const wMed = Math.max(55, Math.min(100, Math.round(fusion.mediumPrimaryWeight || 80)))
-  const wGen = Math.max(55, Math.min(100, Math.round(fusion.genrePrimaryWeight || 75)))
-
-  const renderingCraft =
-    accent && accent.id !== 'none' && wMed < 100
-      ? `Primary (${wMed}%): ${med.promptEn}; Secondary nuance (${100 - wMed}%): ${accent.promptEn}.${fusion.fusionNote?.trim() ? ` Fusion note: ${fusion.fusionNote.trim()}.` : ''}`
-      : `${med.promptEn}.${fusion.fusionNote?.trim() ? ` Fusion note: ${fusion.fusionNote.trim()}.` : ''}`
-
-  const lineworkRules = isPixel
-    ? 'Crisp 1px selective dark-tinted pixel outlines around outer silhouettes; internal folds use hue-shifted shadow pixels rather than heavy black lines; zero soft anti-aliased blur.'
-    : fusion.primaryMedium === 'realistic_stylized' || fusion.primaryMedium === 'hand_painted'
-      ? 'Restrained fine dark-tinted outer edge definition for game readability; internal forms modeled primarily by painterly value and color-hold lines rather than heavy black outlines.'
-      : 'Clean dark-tinted outer contour (strongest on outer silhouette, thinner on internal anatomy/folds, color-hold on minor seams; avoid flat harsh pure #000000).'
-
-  const proportionAndScale =
-    fusion.primaryMedium === 'chibi_vector'
-      ? `Consistent 2.5-to-3 head chibi game proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with bold readable limbs and silhouette.`
-      : fusion.primaryMedium === 'realistic_stylized'
-        ? `Grounded 5.5-to-6.5 head semi-realistic RPG proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with crisp game-camera readability.`
-        : isPixel
-          ? `Consistent 3.5-to-4.5 head heroic pixel RPG proportions targeting ${techSpecs.defaultSpriteSize}px sprite grid (${techSpecs.tileUnitPx}px world tile unit) with identical texel density across all assets.`
-          : `Consistent 5-to-5.5 head heroic 2D game proportions targeting ${techSpecs.defaultSpriteSize}px character height (${techSpecs.tileUnitPx}px world tile scale) with crisp limb separation.`
-
-  const worldMotifs =
-    g2 && g2.id !== g1.id && wGen < 100
-      ? `Primary world flavor (${wGen}%): ${g1.promptEn}; Blended secondary world flavor (${100 - wGen}%): ${g2.promptEn}.`
-      : g1.promptEn
-
-  return {
-    renderingCraft,
-    lineworkRules,
-    lightingAndShading: light.promptEn,
-    proportionAndScale,
-    materialLanguage: isPixel
-      ? 'Distinct material read via pixel ramp spacing: tight bright specular pixels for metal/gems, soft 2-step hue-shifted bands for cloth/leather, matte textured clusters for stone/wood.'
-      : 'Clear material contrast through rendering craft only: crisp stepped specular highlights on metal/jade, layered fold planes on fabric/leather, matte organic grain on wood/stone — independent of specific costume colors.',
-    valueHierarchy:
-      'Strict gameplay readability hierarchy: characters & interactive pickups use full value contrast and crispest outer contours; environment tiles/backgrounds recede with 20-35% lower contrast/saturation and soft/no heavy outer outlines; UI elements stay flat orthographic and low-noise.',
-    colorDiscipline: `${mood.promptEn}. Each individual character or biome chooses its own distinct 60-30-10 local palette while sharing this universal shadow temperature and contrast envelope.`,
-    worldMotifs,
-    negativeStyleRules: isPixel
-      ? 'blurry painterly gradients, mixels of inconsistent pixel size, photographic noise, ground shadow, fake checkerboard, watermark, text labels'
-      : 'pixel blocks, retro pixelation, photorealistic photography, inconsistent brushwork, sketchy rough lines, ground shadow, fake checkerboard, watermark, text labels',
-    excludedContentTags: [...existingExcludedTags],
+  if (pack.techSpecs.artRoute === 'pixel') {
+    if (joined.includes('retro') || joined.includes('复古') || joined.includes('限色')) {
+      return 'gameboy_retro'
+    }
+    if (joined.includes('16-bit') || joined.includes('snes') || joined.includes('16bit')) {
+      return 'snes_16bit'
+    }
+    return 'hd_2d'
   }
-}
-
-export function stylePackToLegacyCharacterStyle(pack: StylePack): PixelArtStyle {
-  return getStyleMediumMeta(pack.fusion.primaryMedium).legacyStyle
+  if (joined.includes('ink') || joined.includes('水墨') || joined.includes('国风')) {
+    return 'ink_wuxia'
+  }
+  if (joined.includes('chibi') || joined.includes('q版') || joined.includes('q 版') || joined.includes('2.5')) {
+    return 'chibi_vector'
+  }
+  if (joined.includes('hand-painted') || joined.includes('painterly') || joined.includes('厚涂') || joined.includes('半写实')) {
+    return 'hand_painted'
+  }
+  return 'anime_cel'
 }
 
 export interface StyleExtractResult {
   suggestedName: string
-  fusion: StyleFusionSpec
   techSpecs: StyleTechSpecs
-  bible: StyleBible
+  tags: StyleTag[]
+  excludedContentTags: string[]
+  referenceCategories: Array<{ refIndex: number; category: StyleAssetCategory }>
   estimatedCostUsd: number
 }
 

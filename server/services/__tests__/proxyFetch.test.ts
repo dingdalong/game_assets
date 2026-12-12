@@ -261,4 +261,61 @@ describe('createProxyAwareFetch abort and lifecycle handling', () => {
     await connectClosed
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
   })
+
+  it('follows 302 redirects (including relative Location) and cleans up listeners', async () => {
+    const seenPaths: string[] = []
+    const { baseUrl } = await listenLocalServer((req, res) => {
+      seenPaths.push(req.url || '/')
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/hop-2' })
+        res.end('redirecting')
+        return
+      }
+      if (req.url === '/hop-2') {
+        res.writeHead(307, { location: `${baseUrl}/final` })
+        res.end('')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('downloaded-payload')
+    })
+
+    const proxyFetch = createProxyAwareFetch({ proxyUrl: null })
+    const controller = new AbortController()
+    const response = await proxyFetch(`${baseUrl}/start`, { signal: controller.signal })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('downloaded-payload')
+    expect(seenPaths).toEqual(['/start', '/hop-2', '/final'])
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('strips Authorization header on cross-origin redirect and respects maxRedirects', async () => {
+    let finalAuthHeader: string | undefined
+    const targetServer = await listenLocalServer((req, res) => {
+      finalAuthHeader = req.headers.authorization
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('ok')
+    })
+
+    const originServer = await listenLocalServer((req, res) => {
+      if (req.url === '/loop') {
+        res.writeHead(302, { location: '/loop' })
+        res.end()
+        return
+      }
+      res.writeHead(302, { location: `${targetServer.baseUrl}/file` })
+      res.end()
+    })
+
+    const proxyFetch = createProxyAwareFetch({ proxyUrl: null, maxRedirects: 2 })
+    const res = await proxyFetch(`${originServer.baseUrl}/auth-redirect`, {
+      headers: { Authorization: 'Bearer secret-token' },
+    })
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('ok')
+    expect(finalAuthHeader).toBeUndefined()
+
+    await expect(proxyFetch(`${originServer.baseUrl}/loop`)).rejects.toThrow(/TOO_MANY_REDIRECTS/)
+  })
 })

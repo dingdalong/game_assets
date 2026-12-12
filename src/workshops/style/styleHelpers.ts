@@ -1,93 +1,64 @@
 import {
-  buildStyleBibleFromFusion,
+  STYLE_BENCHMARK_META_BY_SLOT,
+  STYLE_BENCHMARK_SLOT_METAS,
+  STYLE_BENCHMARK_SLOTS as SHARED_STYLE_BENCHMARK_SLOTS,
+  STYLE_CATEGORY_BY_ID,
+  type StyleBenchmarkSlotMeta,
+} from '@shared/styleTagPresets'
+import {
   DEFAULT_HD_STYLE_CAPABILITIES,
+  DEFAULT_HD_WORLD_METRICS,
   DEFAULT_PIXEL_STYLE_CAPABILITIES,
-  getStyleMediumMeta,
+  DEFAULT_PIXEL_WORLD_METRICS,
   normalizeStyleCapabilities,
   type PerspectiveMode,
   type StyleArtRoute,
+  type StyleAssetCategory,
   type StyleBenchmarkSlot,
-  type StyleBible,
   type StyleCapabilities,
-  type StyleFusionSpec,
+  type StyleDimensionId,
   type StylePack,
   type StylePackOverrides,
+  type StyleTag,
+  type StyleTagStrength,
   type StyleTechSpecs,
   type WorldMetricsSpec,
 } from '@shared/types'
 
 export type OverrideRevertSection =
-  | 'medium'
-  | 'genre'
-  | 'mood_lighting'
-  | 'techSpecs'
-  | 'bible'
-  | 'capabilities'
+  | 'tags'
   | 'blacklist'
+  | 'techSpecs'
+  | 'capabilities'
+  | 'categoryRules'
 
-export interface BenchmarkSlotMeta {
-  slot: StyleBenchmarkSlot
-  labelZh: string
-  shortLabel: string
-  badge: string
+export interface BenchmarkSlotUiMeta extends StyleBenchmarkSlotMeta {
   badgeCls: string
-  promptLabel: string
-  placeholder: string
 }
 
-export const STYLE_BENCHMARK_SLOTS: readonly BenchmarkSlotMeta[] = [
-  {
-    slot: 'neutral_char',
-    labelZh: '中立标杆角色',
-    shortLabel: '中立角色',
-    badge: '角色画风锚点',
-    badgeCls: 'border-cyan-500/35 bg-cyan-500/12 text-cyan-200',
-    promptLabel: '中立标杆角色（建议保持素朴无特色）',
-    placeholder: '朴素中性灰褐旅人（短棕发、素布外衣与简朴皮靴，无华丽配色或标志装备）',
-  },
-  {
-    slot: 'contrast_char',
-    labelZh: '反差防抄检验',
-    shortLabel: '反差角色',
-    badge: '防抄反差测试',
-    badgeCls: 'border-amber-500/35 bg-amber-500/12 text-amber-200',
-    promptLabel: '反差防抄测试角色（越不像原图越能测出是否串味）',
-    placeholder: '戴圆框铜眼镜的绿皮矮人炼金术士（补丁橄榄色马甲，手持琥珀药瓶）',
-  },
-  {
-    slot: 'scene_tile',
-    labelZh: '无缝场景地砖',
-    shortLabel: '场景地砖',
-    badge: '场景降对比地砖',
-    badgeCls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-200',
-    promptLabel: '无缝地面切片描述',
-    placeholder: '风化石板路与细碎青苔无缝地面贴图',
-  },
-  {
-    slot: 'prop_item',
-    labelZh: '道具与拾取物',
-    shortLabel: '道具材质',
-    badge: '道具材质样本',
-    badgeCls: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-200',
-    promptLabel: '道具 / 拾取物描述',
-    placeholder: '铁箍木箱与密封玻璃药水瓶',
-  },
-  {
-    slot: 'ui_frame',
-    labelZh: 'UI 弹窗边框',
-    shortLabel: 'UI 边框',
-    badge: 'UI 平视九宫格',
-    badgeCls: 'border-violet-500/35 bg-violet-500/12 text-violet-200',
-    promptLabel: 'UI 弹窗边框描述',
-    placeholder: '对称花纹空矩形九宫格状态窗边框（内部留空无文字）',
-  },
-] as const
+const BENCHMARK_SLOT_BADGE_CLS: Readonly<Record<StyleBenchmarkSlot, string>> = {
+  portrait: 'border-pink-500/35 bg-pink-500/12 text-pink-200',
+  neutral_char: 'border-cyan-500/35 bg-cyan-500/12 text-cyan-200',
+  contrast_char: 'border-amber-500/35 bg-amber-500/12 text-amber-200',
+  scene_tile: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-200',
+  prop_item: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-200',
+  icon_item: 'border-sky-500/35 bg-sky-500/12 text-sky-200',
+  ui_frame: 'border-violet-500/35 bg-violet-500/12 text-violet-200',
+}
 
-export const BENCHMARK_SLOT_BY_ID: Readonly<Record<StyleBenchmarkSlot, BenchmarkSlotMeta>> =
+export const STYLE_BENCHMARK_SLOTS: readonly BenchmarkSlotUiMeta[] =
+  STYLE_BENCHMARK_SLOT_METAS.map((meta) => ({
+    ...meta,
+    badgeCls: BENCHMARK_SLOT_BADGE_CLS[meta.slot],
+  }))
+
+export const BENCHMARK_SLOT_BY_ID: Readonly<Record<StyleBenchmarkSlot, BenchmarkSlotUiMeta>> =
   Object.fromEntries(STYLE_BENCHMARK_SLOTS.map((m) => [m.slot, m])) as Record<
     StyleBenchmarkSlot,
-    BenchmarkSlotMeta
+    BenchmarkSlotUiMeta
   >
+
+export const STYLE_BENCHMARK_SLOT_IDS: readonly StyleBenchmarkSlot[] = SHARED_STYLE_BENCHMARK_SLOTS
 
 export const PERSPECTIVE_OPTIONS: readonly PerspectiveMode[] = [
   'topdown_34',
@@ -95,25 +66,64 @@ export const PERSPECTIVE_OPTIONS: readonly PerspectiveMode[] = [
   'rpg_classic',
 ] as const
 
-export const BIBLE_ADVANCED_FIELDS: readonly {
-  id: Exclude<keyof StyleBible, 'excludedContentTags'>
-  label: string
-}[] = [
-  { id: 'proportionAndScale', label: '头身比例与颗粒尺度' },
-  { id: 'materialLanguage', label: '材质高光画法' },
-  { id: 'valueHierarchy', label: '角色 vs 场景 vs UI 明度分层' },
-  { id: 'colorDiscipline', label: '色彩饱和度与阴影色温纪律' },
-  { id: 'negativeStyleRules', label: '画风禁止项' },
+export const TAG_STRENGTH_LABELS_ZH: Readonly<Record<StyleTagStrength, string>> = {
+  dominant: '主导',
+  notable: '明显',
+  subtle: '点缀',
+}
+
+export const TAG_STRENGTH_ORDER: readonly StyleTagStrength[] = [
+  'dominant',
+  'notable',
+  'subtle',
 ] as const
+
+export function nextTagStrength(cur: StyleTagStrength): StyleTagStrength {
+  const idx = TAG_STRENGTH_ORDER.indexOf(cur)
+  return TAG_STRENGTH_ORDER[(idx + 1) % TAG_STRENGTH_ORDER.length]
+}
+
+export function isPixelCategoryRender(
+  pack: Pick<StylePack, 'techSpecs'>,
+  category: StyleAssetCategory
+): boolean {
+  if (pack.techSpecs.artRoute !== 'pixel') return false
+  if (category === 'portrait' && pack.techSpecs.portraitRoute === 'hd_illustration') {
+    return false
+  }
+  return true
+}
+
+export function isPixelBenchmarkSlot(
+  pack: Pick<StylePack, 'techSpecs'>,
+  slot: StyleBenchmarkSlot
+): boolean {
+  const meta = STYLE_BENCHMARK_META_BY_SLOT[slot]
+  return isPixelCategoryRender(pack, meta.category)
+}
 
 export function countPackOverrides(ov?: StylePackOverrides | null): number {
   if (!ov) return 0
   let total = 0
-  if (ov.fusion) total += Object.keys(ov.fusion).length
+  if (ov.tags) {
+    total += ov.tags.added?.length ?? 0
+    total += ov.tags.updated ? Object.keys(ov.tags.updated).length : 0
+    total += ov.tags.removedIds?.length ?? 0
+  }
+  if (ov.excludedContentTags) total += 1
   if (ov.techSpecs) total += Object.keys(ov.techSpecs).length
-  if (ov.bible) total += Object.keys(ov.bible).length
+  if (ov.categoryRuleOverrides) total += Object.keys(ov.categoryRuleOverrides).length
   if (ov.capabilities) total += Object.keys(ov.capabilities).length
   return total
+}
+
+export function hasTagOverrides(ov?: StylePackOverrides | null): boolean {
+  if (!ov?.tags) return false
+  return Boolean(
+    (ov.tags.added && ov.tags.added.length > 0) ||
+      (ov.tags.updated && Object.keys(ov.tags.updated).length > 0) ||
+      (ov.tags.removedIds && ov.tags.removedIds.length > 0)
+  )
 }
 
 export function isStyleChassisLocked(pack: StylePack): boolean {
@@ -129,22 +139,32 @@ export function isStyleReferenced(pack: StylePack): boolean {
 }
 
 /**
- * Format `benchmark:<slot>` or `reference:<id>` version slots into concise Chinese labels
- * for `VersionPanel` and `VersionQuickPopover`.
+ * Format `benchmark:<slot>`, `reference:<id>`, or `iteration:<key>` version slots into
+ * concise Chinese labels for `VersionPanel` and `VersionQuickPopover`.
  */
 export function formatStyleVersionSlotLabel(slot: string): string {
   if (slot.startsWith('benchmark:')) {
     const key = slot.slice('benchmark:'.length)
     const meta = BENCHMARK_SLOT_BY_ID[key as StyleBenchmarkSlot]
     if (meta) return `试样 · ${meta.labelZh}`
-    if (key === 'character') return '试样 · 中立标杆角色'
-    if (key === 'scene') return '试样 · 无缝场景地砖'
-    if (key === 'prop') return '试样 · 道具与拾取物'
+    if (key === 'character') return '试样 · 小人 · 中立标杆'
+    if (key === 'scene') return '试样 · 场景无缝地砖'
+    if (key === 'prop') return '试样 · 场景道具样本'
     if (key === 'ui') return '试样 · UI 弹窗边框'
     return `试样 · ${key}`
   }
   if (slot.startsWith('reference:')) {
     return `参考图 · ${slot.slice('reference:'.length)}`
+  }
+  if (slot.startsWith('iteration:')) {
+    const key = slot.slice('iteration:'.length)
+    const catMatch = (Object.keys(STYLE_CATEGORY_BY_ID) as StyleAssetCategory[]).find((c) =>
+      key.includes(`_${c}_`)
+    )
+    const roundMatch = key.match(/^r(\d+)_/)
+    const roundText = roundMatch ? `第 ${roundMatch[1]} 轮` : '打磨'
+    const catText = catMatch ? ` · ${STYLE_CATEGORY_BY_ID[catMatch].shortLabel}` : ''
+    return `打磨样本 · ${roundText}${catText}`
   }
   return slot
 }
@@ -187,81 +207,183 @@ export function orderStylePacksAsTree<
   return ordered
 }
 
-/**
- * Pure update for 3-layer fusion & techSpecs, automatically maintaining sparse `overrides`
- * on derived child StylePacks and enforcing structural chassis lock on `artRoute`/`perspective`.
- */
-export function applyFusionAndTechPatch(
+// ============================================================================
+// Pure Tag & TechSpecs Draft Patch Helpers
+// ============================================================================
+
+export function createStyleTagId(dimension: StyleDimensionId): string {
+  const rand = Math.random().toString(36).slice(2, 7)
+  return `tag_${dimension}_${Date.now().toString(36)}_${rand}`
+}
+
+export function createCustomStyleTag(params: {
+  id?: string
+  dimension: StyleDimensionId
+  label: string
+  promptEn?: string
+  strength?: StyleTagStrength
+  categories?: StyleAssetCategory[]
+  source?: StyleTag['source']
+  locked?: boolean
+}): StyleTag | null {
+  const label = params.label.trim()
+  if (!label) return null
+  const promptEn = (params.promptEn || '').trim() || label
+  const categories =
+    params.categories && params.categories.length > 0
+      ? Array.from(new Set(params.categories))
+      : undefined
+  return {
+    id: params.id || createStyleTagId(params.dimension),
+    dimension: params.dimension,
+    label,
+    promptEn,
+    strength: params.strength ?? 'notable',
+    ...(categories ? { categories } : {}),
+    locked: Boolean(params.locked),
+    source: params.source ?? 'user',
+  }
+}
+
+export function applyTagAdd(prev: StylePack, tag: StyleTag): StylePack {
+  const exists = prev.tags.some(
+    (t) =>
+      t.id === tag.id ||
+      (t.dimension === tag.dimension && t.label.trim().toLowerCase() === tag.label.trim().toLowerCase())
+  )
+  if (exists) return prev
+  return {
+    ...prev,
+    tags: [...prev.tags, tag],
+  }
+}
+
+export function applyTagUpdate(
   prev: StylePack,
-  fusionPatch: Partial<StyleFusionSpec>,
-  techPatch?: Partial<StyleTechSpecs>,
-  forceRecompileAllBible = false
+  tagId: string,
+  patch: Partial<Omit<StyleTag, 'id'>>
 ): StylePack {
-  const derived = Boolean(prev.parentStylePackId)
+  let changed = false
+  const nextTags = prev.tags.map((t) => {
+    if (t.id !== tagId) return t
+    changed = true
+    const nextCats =
+      'categories' in patch
+        ? patch.categories && patch.categories.length > 0
+          ? Array.from(new Set(patch.categories))
+          : undefined
+        : t.categories
+    const updated: StyleTag = {
+      ...t,
+      ...patch,
+      id: t.id,
+      label: patch.label !== undefined ? patch.label.trim() || t.label : t.label,
+      promptEn: patch.promptEn !== undefined ? patch.promptEn.trim() || t.promptEn : t.promptEn,
+    }
+    if (nextCats) {
+      updated.categories = nextCats
+    } else {
+      delete updated.categories
+    }
+    return updated
+  })
+  return changed ? { ...prev, tags: nextTags } : prev
+}
+
+export function applyTagRemove(prev: StylePack, tagId: string): StylePack {
+  const target = prev.tags.find((t) => t.id === tagId)
+  if (!target || target.locked) return prev
+  return {
+    ...prev,
+    tags: prev.tags.filter((t) => t.id !== tagId),
+  }
+}
+
+export function applyTagToggleLock(prev: StylePack, tagId: string): StylePack {
+  return applyTagUpdate(prev, tagId, {
+    locked: !prev.tags.find((t) => t.id === tagId)?.locked,
+  })
+}
+
+export function applySetAllTagsLocked(prev: StylePack, locked: boolean): StylePack {
+  return {
+    ...prev,
+    tags: prev.tags.map((t) => ({ ...t, locked })),
+  }
+}
+
+export function applyTechSpecsPatch(
+  prev: StylePack,
+  techPatch: Partial<StyleTechSpecs>
+): StylePack {
   const locked = isStyleChassisLocked(prev)
-  const safeFusionPatch: Partial<StyleFusionSpec> = { ...fusionPatch }
-  const safeTechPatch: Partial<StyleTechSpecs> = { ...(techPatch || {}) }
+  const safePatch: Partial<StyleTechSpecs> = { ...techPatch }
   if (locked) {
-    delete safeFusionPatch.artRoute
-    delete safeTechPatch.perspective
+    delete safePatch.artRoute
+    delete safePatch.perspective
+    delete safePatch.sourceRenderMode
   }
 
-  const nextFusion: StyleFusionSpec = { ...prev.fusion, ...safeFusionPatch }
-  if (
-    safeFusionPatch.artRoute &&
-    getStyleMediumMeta(nextFusion.primaryMedium).route !== safeFusionPatch.artRoute
-  ) {
-    nextFusion.primaryMedium = safeFusionPatch.artRoute === 'pixel' ? 'pixel_hd2d' : 'anime_cel'
-  }
+  const routeChanged =
+    safePatch.artRoute !== undefined && safePatch.artRoute !== prev.techSpecs.artRoute
+  const nextArtRoute: StyleArtRoute = safePatch.artRoute ?? prev.techSpecs.artRoute
+  const isPixel = nextArtRoute === 'pixel'
 
   const nextTech: StyleTechSpecs = {
     ...prev.techSpecs,
-    ...(safeFusionPatch.artRoute
+    ...(routeChanged
       ? {
-          sourceRenderMode: safeFusionPatch.artRoute === 'pixel' ? 'native_pixel' : 'hd_2d_art',
-          defaultSpriteSize: safeFusionPatch.artRoute === 'pixel' ? 96 : 256,
-          tileUnitPx: safeFusionPatch.artRoute === 'pixel' ? 32 : 64,
+          artRoute: nextArtRoute,
+          portraitRoute: isPixel ? prev.techSpecs.portraitRoute : 'match_game',
+          sourceRenderMode: isPixel ? 'native_pixel' : 'hd_2d_art',
+          defaultSpriteSize: isPixel ? 96 : 256,
+          tileUnitPx: isPixel ? 32 : 64,
+          worldMetrics: isPixel
+            ? { ...DEFAULT_PIXEL_WORLD_METRICS }
+            : { ...DEFAULT_HD_WORLD_METRICS },
         }
       : {}),
-    ...safeTechPatch,
+    ...safePatch,
+  }
+
+  if (safePatch.worldMetrics) {
+    nextTech.worldMetrics = {
+      ...(nextTech.worldMetrics || (isPixel ? DEFAULT_PIXEL_WORLD_METRICS : DEFAULT_HD_WORLD_METRICS)),
+      ...safePatch.worldMetrics,
+    }
+    if (safePatch.worldMetrics.tileUnitPx !== undefined) {
+      nextTech.tileUnitPx = safePatch.worldMetrics.tileUnitPx
+    }
+  } else if (safePatch.tileUnitPx !== undefined && nextTech.worldMetrics) {
+    nextTech.worldMetrics = {
+      ...nextTech.worldMetrics,
+      tileUnitPx: safePatch.tileUnitPx,
+    }
   }
 
   const nextCaps = normalizeStyleCapabilities(
-    nextFusion.artRoute,
-    safeFusionPatch.artRoute ? undefined : prev.capabilities,
+    nextArtRoute,
+    routeChanged ? undefined : prev.capabilities,
     nextTech.defaultSpriteSize
   )
   if (!nextCaps.allowedSpriteSizes.includes(nextTech.defaultSpriteSize)) {
     nextTech.defaultSpriteSize = nextCaps.allowedSpriteSizes[0]
   }
 
-  const compiledBible = buildStyleBibleFromFusion(
-    nextFusion,
-    nextTech,
-    prev.bible.excludedContentTags
-  )
-
-  if (!derived) {
+  if (!prev.parentStylePackId) {
     return {
       ...prev,
-      fusion: nextFusion,
       techSpecs: nextTech,
       capabilities: nextCaps,
-      bible: compiledBible,
     }
   }
 
   const prevOv = prev.overrides || {}
-  const nextFusionOv: Partial<Omit<StyleFusionSpec, 'artRoute'>> = { ...(prevOv.fusion || {}) }
-  for (const [k, v] of Object.entries(safeFusionPatch)) {
-    if (k !== 'artRoute' && v !== undefined) {
-      ;(nextFusionOv as Record<string, unknown>)[k] = v
-    }
-  }
-
   const nextTechOv: StylePackOverrides['techSpecs'] = { ...(prevOv.techSpecs || {}) }
-  for (const [k, v] of Object.entries(safeTechPatch)) {
-    if (k === 'perspective' || k === 'sourceRenderMode' || v === undefined) continue
+  for (const [k, v] of Object.entries(safePatch)) {
+    if (k === 'artRoute' || k === 'perspective' || k === 'sourceRenderMode' || v === undefined) {
+      continue
+    }
     if (k === 'worldMetrics' && v && typeof v === 'object') {
       nextTechOv.worldMetrics = {
         ...(nextTechOv.worldMetrics || {}),
@@ -272,61 +394,14 @@ export function applyFusionAndTechPatch(
     }
   }
 
-  const nextBible: StyleBible = forceRecompileAllBible ? compiledBible : { ...prev.bible }
-  const nextBibleOv: Partial<StyleBible> = { ...(prevOv.bible || {}) }
-  if (forceRecompileAllBible) {
-    for (const k of Object.keys(compiledBible) as (keyof StyleBible)[]) {
-      if (k === 'excludedContentTags') continue
-      ;(nextBibleOv as Record<string, unknown>)[k] = compiledBible[k]
-    }
-  } else {
-    const affectedBibleKeys = new Set<keyof StyleBible>()
-    if (
-      'primaryMedium' in safeFusionPatch ||
-      'secondaryAccent' in safeFusionPatch ||
-      'mediumPrimaryWeight' in safeFusionPatch
-    ) {
-      affectedBibleKeys.add('renderingCraft')
-      affectedBibleKeys.add('lineworkRules')
-      affectedBibleKeys.add('materialLanguage')
-      affectedBibleKeys.add('negativeStyleRules')
-    }
-    if (
-      'primaryGenre' in safeFusionPatch ||
-      'secondaryGenre' in safeFusionPatch ||
-      'genrePrimaryWeight' in safeFusionPatch
-    ) {
-      affectedBibleKeys.add('worldMotifs')
-    }
-    if ('lightingAngle' in safeFusionPatch) affectedBibleKeys.add('lightingAndShading')
-    if ('mood' in safeFusionPatch) affectedBibleKeys.add('colorDiscipline')
-    if (
-      'defaultSpriteSize' in safeTechPatch ||
-      'tileUnitPx' in safeTechPatch ||
-      'worldMetrics' in safeTechPatch
-    ) {
-      affectedBibleKeys.add('proportionAndScale')
-    }
-    for (const bk of affectedBibleKeys) {
-      ;(nextBible as unknown as Record<string, unknown>)[bk] = compiledBible[bk]
-      ;(nextBibleOv as unknown as Record<string, unknown>)[bk] = compiledBible[bk]
-    }
-  }
-
-  const nextOverrides: StylePackOverrides = {
-    ...prevOv,
-    ...(Object.keys(nextFusionOv).length > 0 ? { fusion: nextFusionOv } : {}),
-    ...(Object.keys(nextTechOv).length > 0 ? { techSpecs: nextTechOv } : {}),
-    ...(Object.keys(nextBibleOv).length > 0 ? { bible: nextBibleOv } : {}),
-  }
-
   return {
     ...prev,
-    fusion: nextFusion,
     techSpecs: nextTech,
     capabilities: nextCaps,
-    bible: nextBible,
-    overrides: nextOverrides,
+    overrides: {
+      ...prevOv,
+      ...(Object.keys(nextTechOv).length > 0 ? { techSpecs: nextTechOv } : {}),
+    },
   }
 }
 
@@ -334,13 +409,14 @@ export function applyCapabilitiesPatch(
   prev: StylePack,
   capPatch: Partial<Omit<StyleCapabilities, 'outputMode' | 'upscaleMode'>>
 ): StylePack {
+  const artRoute = prev.techSpecs.artRoute
   const curCaps = normalizeStyleCapabilities(
-    prev.fusion.artRoute,
+    artRoute,
     prev.capabilities,
     prev.techSpecs.defaultSpriteSize
   )
   const nextCaps = normalizeStyleCapabilities(
-    prev.fusion.artRoute,
+    artRoute,
     { ...curCaps, ...capPatch },
     prev.techSpecs.defaultSpriteSize
   )
@@ -394,99 +470,49 @@ export function buildRevertedOverrides(
 ): StylePackOverrides {
   const prevOv = pack.overrides || {}
   const nextOv: StylePackOverrides = {
-    fusion: prevOv.fusion ? { ...prevOv.fusion } : undefined,
+    tags: prevOv.tags ? { ...prevOv.tags } : undefined,
+    excludedContentTags: prevOv.excludedContentTags ? [...prevOv.excludedContentTags] : undefined,
     techSpecs: prevOv.techSpecs ? { ...prevOv.techSpecs } : undefined,
-    bible: prevOv.bible ? { ...prevOv.bible } : undefined,
+    categoryRuleOverrides: prevOv.categoryRuleOverrides
+      ? { ...prevOv.categoryRuleOverrides }
+      : undefined,
     capabilities: prevOv.capabilities ? { ...prevOv.capabilities } : undefined,
   }
 
-  if (section === 'medium' && nextOv.fusion) {
-    delete nextOv.fusion.primaryMedium
-    delete nextOv.fusion.secondaryAccent
-    delete nextOv.fusion.mediumPrimaryWeight
-    if (nextOv.bible) {
-      delete nextOv.bible.renderingCraft
-      delete nextOv.bible.lineworkRules
-      delete nextOv.bible.materialLanguage
-      delete nextOv.bible.negativeStyleRules
-    }
-  } else if (section === 'genre' && nextOv.fusion) {
-    delete nextOv.fusion.primaryGenre
-    delete nextOv.fusion.secondaryGenre
-    delete nextOv.fusion.genrePrimaryWeight
-    if (nextOv.bible) delete nextOv.bible.worldMotifs
-  } else if (section === 'mood_lighting' && nextOv.fusion) {
-    delete nextOv.fusion.lightingAngle
-    delete nextOv.fusion.mood
-    if (nextOv.bible) {
-      delete nextOv.bible.lightingAndShading
-      delete nextOv.bible.colorDiscipline
-    }
+  if (section === 'tags') {
+    delete nextOv.tags
+  } else if (section === 'blacklist') {
+    delete nextOv.excludedContentTags
   } else if (section === 'techSpecs') {
     delete nextOv.techSpecs
-    if (nextOv.bible) delete nextOv.bible.proportionAndScale
-  } else if (section === 'bible') {
-    if (nextOv.bible?.excludedContentTags) {
-      nextOv.bible = { excludedContentTags: nextOv.bible.excludedContentTags }
-    } else {
-      delete nextOv.bible
-    }
-  } else if (section === 'blacklist' && nextOv.bible) {
-    delete nextOv.bible.excludedContentTags
+  } else if (section === 'categoryRules') {
+    delete nextOv.categoryRuleOverrides
   } else if (section === 'capabilities') {
     delete nextOv.capabilities
   }
 
-  if (nextOv.fusion && Object.keys(nextOv.fusion).length === 0) delete nextOv.fusion
   if (nextOv.techSpecs && Object.keys(nextOv.techSpecs).length === 0) delete nextOv.techSpecs
-  if (nextOv.bible && Object.keys(nextOv.bible).length === 0) delete nextOv.bible
-  if (nextOv.capabilities && Object.keys(nextOv.capabilities).length === 0) delete nextOv.capabilities
-  return nextOv
-}
-
-export function applyBibleFieldPatch<K extends keyof StyleBible>(
-  prev: StylePack,
-  key: K,
-  value: StyleBible[K]
-): StylePack {
-  return {
-    ...prev,
-    bible: {
-      ...prev.bible,
-      [key]: value,
-    },
-    ...(prev.parentStylePackId
-      ? {
-          overrides: {
-            ...(prev.overrides || {}),
-            bible: {
-              ...(prev.overrides?.bible || {}),
-              [key]: value,
-            },
-          },
-        }
-      : {}),
+  if (nextOv.categoryRuleOverrides && Object.keys(nextOv.categoryRuleOverrides).length === 0) {
+    delete nextOv.categoryRuleOverrides
   }
+  if (nextOv.capabilities && Object.keys(nextOv.capabilities).length === 0) {
+    delete nextOv.capabilities
+  }
+  return nextOv
 }
 
 export function applyBlacklistTagAdd(prev: StylePack, raw: string): StylePack {
   const tag = raw.trim()
-  if (!tag || prev.bible.excludedContentTags.includes(tag)) return prev
-  const nextTags = [...prev.bible.excludedContentTags, tag]
+  if (!tag || prev.excludedContentTags.includes(tag)) return prev
+  const nextTags = [...prev.excludedContentTags, tag]
   return {
     ...prev,
-    bible: {
-      ...prev.bible,
-      excludedContentTags: nextTags,
-    },
+    excludedContentTags: nextTags,
     ...(prev.parentStylePackId
       ? {
           overrides: {
             ...(prev.overrides || {}),
-            bible: {
-              ...(prev.overrides?.bible || {}),
-              excludedContentTags: nextTags,
-            },
+            excludedContentTags: nextTags,
           },
         }
       : {}),
@@ -494,21 +520,15 @@ export function applyBlacklistTagAdd(prev: StylePack, raw: string): StylePack {
 }
 
 export function applyBlacklistTagRemove(prev: StylePack, tag: string): StylePack {
-  const nextTags = prev.bible.excludedContentTags.filter((t) => t !== tag)
+  const nextTags = prev.excludedContentTags.filter((t) => t !== tag)
   return {
     ...prev,
-    bible: {
-      ...prev.bible,
-      excludedContentTags: nextTags,
-    },
+    excludedContentTags: nextTags,
     ...(prev.parentStylePackId
       ? {
           overrides: {
             ...(prev.overrides || {}),
-            bible: {
-              ...(prev.overrides?.bible || {}),
-              excludedContentTags: nextTags,
-            },
+            excludedContentTags: nextTags,
           },
         }
       : {}),

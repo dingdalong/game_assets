@@ -937,7 +937,7 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
       }),
       checkGame: gameProcedure.query(({ ctx }) => ({
         gameId: ctx.gameId,
-        artRoute: ctx.stylePack.fusion.artRoute,
+        artRoute: ctx.stylePack.techSpecs.artRoute,
         allowUiSvgLayering: ctx.capabilities.allowUiSvgLayering,
       })),
     })

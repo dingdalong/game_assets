@@ -112,7 +112,7 @@ export function createBundleRouter(deps: BundleRouterDeps = {}) {
         gameName: ctx.game.name,
         stylePackId: ctx.stylePack.id,
         stylePackName: ctx.stylePack.name,
-        isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+        isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
         upscaleMode: ctx.capabilities.upscaleMode,
         items,
         orphanCharacters,

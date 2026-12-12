@@ -149,7 +149,7 @@ export function createGameProjectStore(
           if (!pack) return null
           return {
             capabilities: normalizeStyleCapabilities(
-              pack.fusion.artRoute,
+              pack.techSpecs.artRoute,
               pack.capabilities,
               pack.techSpecs.defaultSpriteSize
             ),
@@ -219,7 +219,7 @@ export function createGameProjectStore(
       description: game.description,
       stylePackId: game.stylePackId,
       stylePackName: stylePack?.name || game.stylePackId,
-      styleArtRoute: stylePack?.fusion.artRoute || 'hd_2d',
+      styleArtRoute: stylePack?.techSpecs.artRoute || 'hd_2d',
       stylePerspective: stylePack?.techSpecs.perspective || 'topdown_34',
       styleParentName: stylePack?.parentStylePackName ?? null,
       counts: {
@@ -341,6 +341,7 @@ export function createGameProjectStore(
       lastOpenedSceneId: null,
       qualityTier: 'preview_1k',
       autoCalibrateOnGenerate: true,
+      csdScoringEnabled: true,
     }
     if (!fs.existsSync(studioConfigPath)) return defaults
     try {
@@ -355,6 +356,7 @@ export function createGameProjectStore(
         lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
         qualityTier: parsed.qualityTier === 'production_2k' ? 'production_2k' : 'preview_1k',
         autoCalibrateOnGenerate: parsed.autoCalibrateOnGenerate !== false,
+        csdScoringEnabled: parsed.csdScoringEnabled !== false,
       }
     } catch (err) {
       console.error(`[gameProjectStore] Failed to parse studio config ${studioConfigPath}:`, err)
@@ -388,6 +390,10 @@ export function createGameProjectStore(
         patch.autoCalibrateOnGenerate !== undefined
           ? Boolean(patch.autoCalibrateOnGenerate)
           : current.autoCalibrateOnGenerate !== false,
+      csdScoringEnabled:
+        patch.csdScoringEnabled !== undefined
+          ? Boolean(patch.csdScoringEnabled)
+          : current.csdScoringEnabled !== false,
     }
     atomicWriteJson(studioConfigPath, next)
     return next

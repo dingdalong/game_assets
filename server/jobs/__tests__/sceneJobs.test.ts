@@ -248,7 +248,7 @@ function createHarness(
   })
   const stores = gameStore.getScopedStores(game.id)
   const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
+    stylePack.techSpecs.artRoute,
     stylePack.capabilities,
     stylePack.techSpecs.defaultSpriteSize
   )

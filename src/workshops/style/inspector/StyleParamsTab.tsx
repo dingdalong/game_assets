@@ -1,30 +1,49 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   GitBranch,
   ImagePlus,
   Loader2,
   Lock,
+  RotateCcw,
+  Sliders,
   Sparkles,
   Trash2,
   Unlink,
   Wand2,
   X,
 } from 'lucide-react'
-import { estimateImageUnitUsd, type StylePack } from '@shared/types'
+import {
+  computeCanonicalBodyPx,
+  estimateImageUnitUsd,
+  normalizeStyleCapabilities,
+  PERSPECTIVE_LABELS_ZH,
+  resolveWorldMetrics,
+  type PerspectiveMode,
+  type SpriteSize,
+  type StylePack,
+  type StylePortraitRoute,
+  type StyleTechSpecs,
+  type WorldMetricsSpec,
+} from '@shared/types'
 import type { JobRecord } from '@shared/jobs'
 import type { StyleStepId } from '@shared/pipelines'
 import { GenerateButton } from '@/components/GenerateButton'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { isStyleReferenced } from '../styleHelpers'
+import { cn } from '@/lib/utils'
+import {
+  isStyleChassisLocked,
+  isStyleReferenced,
+  PERSPECTIVE_OPTIONS,
+  type OverrideRevertSection,
+} from '../styleHelpers'
+import { MAX_STYLE_REFERENCES, type StyleReferenceItem } from '../steps/StartStep'
 
-export interface StyleReferenceItem {
-  id: string
-  url: string
-  label?: string
-}
+export type { StyleReferenceItem }
 
 export interface StyleParamsTabProps {
   pack: StylePack
@@ -37,8 +56,11 @@ export interface StyleParamsTabProps {
   uploadingReference: boolean
   refineJob: JobRecord | null
   extractJob: JobRecord | null
+  iterateJob: JobRecord | null
   benchmarkJob: JobRecord | null
   activeJobs: readonly JobRecord[]
+  onPatchTechSpecs: (patch: Partial<StyleTechSpecs>) => void
+  onRevertOverrideSection?: (section: OverrideRevertSection) => Promise<void>
   onSavePack: () => Promise<void>
   onDerivePack: () => Promise<void>
   onClonePack: () => Promise<void>
@@ -61,8 +83,11 @@ export function StyleParamsTab({
   uploadingReference,
   refineJob,
   extractJob,
+  iterateJob,
   benchmarkJob,
   activeJobs,
+  onPatchTechSpecs,
+  onRevertOverrideSection,
   onSavePack,
   onDerivePack,
   onClonePack,
@@ -76,14 +101,37 @@ export function StyleParamsTab({
   const [refineInput, setRefineInput] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [submittingRefine, setSubmittingRefine] = useState(false)
+  const [metricsExpanded, setMetricsExpanded] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const isDerived = Boolean(pack.parentStylePackId)
+  const isChassisLocked = isStyleChassisLocked(pack)
   const isReferenced = isStyleReferenced(pack)
   const referencedGames = pack.referencedGames ?? []
   const childStylePacks = pack.childStylePacks ?? []
-  const hasRunningPackJob = Boolean(refineJob || extractJob || benchmarkJob)
+  const hasRunningPackJob = Boolean(refineJob || extractJob || iterateJob || benchmarkJob)
   const styleLockPath = `style:${pack.id}`
+  const isPixel = pack.techSpecs.artRoute === 'pixel'
+
+  const resolvedCaps = useMemo(
+    () =>
+      normalizeStyleCapabilities(
+        pack.techSpecs.artRoute,
+        pack.capabilities,
+        pack.techSpecs.defaultSpriteSize
+      ),
+    [pack.techSpecs.artRoute, pack.capabilities, pack.techSpecs.defaultSpriteSize]
+  )
+  const tileUnitOptions = isPixel ? [16, 32, 48, 64] : [32, 64, 128]
+  const wm = resolveWorldMetrics(pack, isPixel)
+  const stdBodyPx = computeCanonicalBodyPx(pack.techSpecs.defaultSpriteSize, wm, 1.0)
+  const hasTechOverride =
+    isDerived && Boolean(pack.overrides?.techSpecs && Object.keys(pack.overrides.techSpecs).length > 0)
+
+  const patchWm = (partial: Partial<WorldMetricsSpec>) => {
+    const nextWm: WorldMetricsSpec = { ...wm, ...partial }
+    onPatchTechSpecs({ tileUnitPx: nextWm.tileUnitPx, worldMetrics: nextWm })
+  }
 
   const deleteReason = hasRunningPackJob
     ? '当前风格包有后台任务运行中，请先取消后再删除'
@@ -116,6 +164,226 @@ export function StyleParamsTab({
           e.target.value = ''
         }}
       />
+
+      {/* Technical Settings (Art Route, Portrait Route, Perspective, Sprite/Tile Sizes) */}
+      <section className="space-y-3 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+            <Sliders className="size-3.5 text-cyan-300" aria-hidden="true" />
+            <span>技术底盘与规格</span>
+          </div>
+          {hasTechOverride && onRevertOverrideSection && (
+            <button
+              type="button"
+              disabled={mutatingAction || hasRunningPackJob}
+              onClick={() => void onRevertOverrideSection('techSpecs')}
+              className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/22"
+            >
+              <RotateCcw className="size-2.5" aria-hidden="true" />
+              <span>恢复继承</span>
+            </button>
+          )}
+        </div>
+
+        {/* Art Route */}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-slate-400">
+            <span>美术渲染路线</span>
+            {isChassisLocked && (
+              <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-300">
+                <Lock className="size-2.5" aria-hidden="true" />
+                <span>底盘锁定</span>
+              </span>
+            )}
+          </div>
+          <div
+            role="group"
+            aria-label="美术渲染路线"
+            className="grid grid-cols-2 gap-1 rounded-md border border-slate-800 bg-[#111622] p-0.5 text-[11px]"
+          >
+            {(
+              [
+                { id: 'hd_2d', label: '高清 2D' },
+                { id: 'pixel', label: '像素艺术' },
+              ] as const
+            ).map((opt) => {
+              const active = pack.techSpecs.artRoute === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={isChassisLocked || mutatingAction}
+                  onClick={() => onPatchTechSpecs({ artRoute: opt.id })}
+                  className={cn(
+                    'rounded py-1 font-medium transition-colors',
+                    active
+                      ? opt.id === 'pixel'
+                        ? 'bg-cyan-500/20 text-cyan-200'
+                        : 'bg-amber-500/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200',
+                    isChassisLocked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
+                  )}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Dual-route Portrait Route (only meaningful for pixel route) */}
+        {isPixel && (
+          <div className="space-y-1">
+            <label htmlFor="style-portrait-route" className="text-[11px] text-slate-400">
+              立绘与对话插画路线
+            </label>
+            <select
+              id="style-portrait-route"
+              disabled={mutatingAction}
+              value={pack.techSpecs.portraitRoute}
+              onChange={(e) =>
+                onPatchTechSpecs({ portraitRoute: e.target.value as StylePortraitRoute })
+              }
+              className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1.5 text-xs text-slate-200 outline-none focus-visible:border-cyan-400"
+            >
+              <option value="match_game">跟随像素路线（全像素风格）</option>
+              <option value="hd_illustration">像素小人 + 高清手绘立绘（经典 JRPG）</option>
+            </select>
+          </div>
+        )}
+
+        {/* Perspective */}
+        <div className="space-y-1">
+          <label htmlFor="style-perspective" className="text-[11px] text-slate-400">
+            标准镜头视角
+          </label>
+          <select
+            id="style-perspective"
+            disabled={isChassisLocked || mutatingAction}
+            value={pack.techSpecs.perspective}
+            onChange={(e) =>
+              onPatchTechSpecs({ perspective: e.target.value as PerspectiveMode })
+            }
+            className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1.5 text-xs text-slate-200 outline-none focus-visible:border-amber-400 disabled:cursor-not-allowed disabled:opacity-65"
+          >
+            {PERSPECTIVE_OPTIONS.map((p) => (
+              <option key={p} value={p}>
+                {PERSPECTIVE_LABELS_ZH[p]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Default Sprite Size & Tile Unit */}
+        <div className="grid grid-cols-2 gap-2">
+          <div className="space-y-1">
+            <label htmlFor="style-default-size" className="text-[11px] text-slate-400">
+              默认角色尺寸
+            </label>
+            <select
+              id="style-default-size"
+              disabled={mutatingAction}
+              value={pack.techSpecs.defaultSpriteSize}
+              onChange={(e) =>
+                onPatchTechSpecs({ defaultSpriteSize: Number(e.target.value) as SpriteSize })
+              }
+              className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus-visible:border-amber-400"
+            >
+              {resolvedCaps.allowedSpriteSizes.map((sz) => (
+                <option key={sz} value={sz}>
+                  {sz}×{sz}px
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="style-tile-unit" className="text-[11px] text-slate-400">
+              地砖基准 PPU
+            </label>
+            <select
+              id="style-tile-unit"
+              disabled={mutatingAction}
+              value={pack.techSpecs.tileUnitPx}
+              onChange={(e) => patchWm({ tileUnitPx: Number(e.target.value) })}
+              className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus-visible:border-amber-400"
+            >
+              {tileUnitOptions.map((u) => (
+                <option key={u} value={u}>
+                  {u}px
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Collapsible World Metrics Ruler */}
+        <div className="border-t border-slate-800/80 pt-2">
+          <button
+            type="button"
+            aria-expanded={metricsExpanded}
+            onClick={() => setMetricsExpanded((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between text-[11px] text-slate-400 hover:text-slate-200"
+          >
+            <span>世界比例尺（标准人高 ≈ {stdBodyPx}px）</span>
+            {metricsExpanded ? (
+              <ChevronUp className="size-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="size-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          {metricsExpanded && (
+            <div className="mt-2 space-y-2 text-[11px]">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-0.5">
+                  <label htmlFor="wm-hero-tiles" className="text-[10px] text-slate-400">
+                    主角身高（格）
+                  </label>
+                  <input
+                    id="wm-hero-tiles"
+                    type="number"
+                    min={1}
+                    max={4}
+                    step={0.1}
+                    value={wm.heroHeightTiles}
+                    onChange={(e) =>
+                      patchWm({ heroHeightTiles: Math.max(1, Math.min(4, Number(e.target.value) || 2)) })
+                    }
+                    className="w-full rounded border border-slate-800 bg-[#111622] px-2 py-1 font-mono text-xs text-slate-100"
+                  />
+                </div>
+                <div className="space-y-0.5">
+                  <label htmlFor="wm-scene-heroes" className="text-[10px] text-slate-400">
+                    场景屏高（人高）
+                  </label>
+                  <input
+                    id="wm-scene-heroes"
+                    type="number"
+                    min={2.5}
+                    max={9}
+                    step={0.5}
+                    value={wm.sceneHeightHeroes}
+                    onChange={(e) =>
+                      patchWm({
+                        sceneHeightHeroes: Math.max(2.5, Math.min(9, Number(e.target.value) || 4.5)),
+                      })
+                    }
+                    className="w-full rounded border border-slate-800 bg-[#111622] px-2 py-1 font-mono text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>UI 基准分辨率</span>
+                <span className="font-mono text-slate-300 tabular-nums">
+                  {wm.uiRefWidth}×{wm.uiRefHeight}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Quick Save & Style Lineage Actions */}
       <section className="space-y-2.5 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
@@ -153,7 +421,7 @@ export function StyleParamsTab({
             variant="outline"
             disabled={mutatingAction || hasRunningPackJob}
             onClick={() => void onDerivePack()}
-            title="基于当前风格派生子风格（实时继承，仅存差异）"
+            title="基于当前风格派生子风格（实时继承，仅存标签与规格差量）"
             className="w-full justify-center border-violet-500/40 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20"
           >
             <GitBranch className="size-3 shrink-0" aria-hidden="true" />
@@ -181,7 +449,7 @@ export function StyleParamsTab({
             variant="outline"
             disabled={mutatingAction || hasRunningPackJob}
             onClick={() => void onDetachPack()}
-            title="拍平当前继承后的完整参数为独立风格，不再随父风格联动"
+            title="拍平当前继承后的完整标签与样板为独立风格，不再随父风格联动"
             className="w-full justify-center border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
           >
             <Unlink className="size-3 shrink-0" aria-hidden="true" />
@@ -210,7 +478,7 @@ export function StyleParamsTab({
           </Tooltip>
         ) : confirmDelete ? (
           <div className="space-y-1.5 rounded-md border border-rose-500/40 bg-rose-950/25 p-2 text-[11px]">
-            <p className="text-rose-200">确认永久删除「{pack.name}」及其全部试样版本？</p>
+            <p className="text-rose-200">确认永久删除「{pack.name}」及其全部试样与打磨记录？</p>
             <div className="flex items-center gap-1.5">
               <Button
                 type="button"
@@ -251,25 +519,25 @@ export function StyleParamsTab({
         )}
       </section>
 
-      {/* AI Natural-Language Style Bible Refinement */}
+      {/* AI Natural-Language Style Tag Refinement */}
       <section className="space-y-2 rounded-lg border border-amber-500/25 bg-[#0D111A] p-3">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
           <Wand2 className="size-3.5 shrink-0" aria-hidden="true" />
-          <span>AI 自然语言精修圣经</span>
+          <span>AI 自然语言微调标签</span>
         </div>
         <p className="text-[11px] leading-relaxed text-slate-400">
-          一句话调整笔触、描边、饱和度或光影语法，系统会自动保留防抄黑名单。
+          一句话调整笔触、描边、饱和度或光影标签；已锁定标签 🔒 和防抄黑名单会自动保留。
         </p>
         <textarea
           rows={3}
           value={refineInput}
           onChange={(e) => setRefineInput(e.target.value)}
           placeholder="例：外轮廓墨线再细 30%，暗部改用青灰冷阴影，降低高饱和荧光感"
-          aria-label="风格精修指令"
+          aria-label="风格标签精修指令"
           className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 outline-none focus-visible:border-amber-400"
         />
         <GenerateButton
-          label="AI 精修风格圣经"
+          label="AI 微调风格标签"
           icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
           estimatedCostUsd={0.001}
           demoMode={demoMode}
@@ -278,7 +546,7 @@ export function StyleParamsTab({
           requestedLocks={[styleLockPath]}
           activeJobs={activeJobs}
           disabled={!refineInput.trim()}
-          disabledReason={!refineInput.trim() ? '请先输入精修指令' : undefined}
+          disabledReason={!refineInput.trim() ? '请先输入微调指令' : undefined}
           onClick={handleSubmitRefine}
           onCancel={refineJob ? () => onCancelJob(refineJob.id) : undefined}
           variant="secondary"
@@ -287,15 +555,19 @@ export function StyleParamsTab({
         />
       </section>
 
-      {/* Persisted Reference Images Library */}
+      {/* Persisted Reference Images Compact Library */}
       <section className="space-y-2 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-100">风格参考图 ({references.length})</span>
+          <span className="text-xs font-semibold text-slate-100">
+            参考图库 ({references.length}/{MAX_STYLE_REFERENCES})
+          </span>
           <Button
             type="button"
             variant="outline"
             size="xs"
-            disabled={uploadingReference || mutatingAction}
+            disabled={
+              uploadingReference || mutatingAction || references.length >= MAX_STYLE_REFERENCES
+            }
             onClick={() => fileRef.current?.click()}
             className="border-slate-700 bg-[#111622] text-[11px] text-slate-200 hover:border-amber-400/50 hover:text-amber-200"
           >
@@ -310,7 +582,7 @@ export function StyleParamsTab({
 
         {references.length === 0 ? (
           <p className="text-[11px] leading-relaxed text-slate-500">
-            尚未上传持久化参考图。上传后可用于 AI 风格反推（第 1 步）或留作画风归档参考。
+            尚未上传参考图。建议在第 1 步「起点」批量上传并标品类，用于反推和 CSD 相似度打分。
           </p>
         ) : (
           <div className="grid grid-cols-3 gap-1.5">
@@ -342,14 +614,20 @@ export function StyleParamsTab({
 
       {/* Step Quick Context Hint */}
       <section className="rounded-lg border border-slate-800/80 bg-[#0D111A]/80 p-3 text-[11px] leading-relaxed text-slate-400">
-        {currentStep === 'configure' && (
+        {currentStep === 'start' && (
           <p>
-            提示：先在中间工作区配置三层画风或上传参考图反推；右侧「能力」页可精细控制绑定项目的尺寸与后期开关。
+            提示：先传 1 个品类的参考图反推出标签，也可以直接点标签板预设手工拼装；锁定标签 🔒 后再补传新品类会自动增量反推。
+          </p>
+        )}
+        {currentStep === 'iterate' && (
+          <p>
+            提示：打磨阶段只发文字标签不发参考图，单品类专注每轮画 2 张固定测试题（约 $
+            {(estimateImageUnitUsd('1K') * 2 + 0.002).toFixed(3)}），便于对照改进。
           </p>
         )}
         {currentStep === 'benchmark' && (
           <p>
-            提示：单张 1K 试样约 ${estimateImageUnitUsd('1K').toFixed(3)}，每完成一槽立刻落盘版本库；可在「版本」页对比或星标保护。
+            提示：单张 1K 样板约 ${estimateImageUnitUsd('1K').toFixed(3)}，每个样板槽激活的版本直接供下游工坊复用；可在「版本」页切换或星标保护。
           </p>
         )}
         {currentStep === 'lock' && (

@@ -375,7 +375,8 @@ describe('Phase 0B/2 tRPC games & styles routers', () => {
     expect(hdStarter).toBeTruthy()
     expect(pxStarter).toBeTruthy()
     expect(hdStarter.progress).toEqual({
-      hasConfig: true,
+      hasStart: true,
+      hasIterated: false,
       hasBenchmark: false,
       isLocked: true,
     })
@@ -383,7 +384,21 @@ describe('Phase 0B/2 tRPC games & styles routers', () => {
     // Derive a child pack and bind a game to parent
     const derived = styleStore.deriveStylePack(hdStarter.id, {
       name: '暗影奇幻派生',
-      overrides: { fusion: { mood: 'dark_grim' } },
+      overrides: {
+        tags: {
+          added: [
+            {
+              id: 'tag_dark_mood',
+              dimension: 'mood',
+              label: '暗黑哥特氛围',
+              promptEn: 'brooding dark gothic fantasy atmosphere',
+              strength: 'dominant',
+              locked: false,
+              source: 'user',
+            },
+          ],
+        },
+      },
     })
     const created = await caller.games.create({
       name: '星辉传说',
@@ -403,7 +418,7 @@ describe('Phase 0B/2 tRPC games & styles routers', () => {
     expect(fullDerived.id).toBe(derived.id)
     expect(fullDerived.parentStylePackId).toBe(hdStarter.id)
     expect(fullDerived.parentStylePackName).toBe(hdStarter.name)
-    expect(fullDerived.fusion.mood).toBe('dark_grim')
+    expect(fullDerived.tags.some((t) => t.id === 'tag_dark_mood')).toBe(true)
     expect(fullDerived.isChassisLocked).toBe(true)
 
     const fullParent = await caller.styles.get({ id: hdStarter.id })

@@ -3,11 +3,21 @@
  * Extracted to eliminate the circular dependency between `characterDirector.ts` and `styleDirector.ts`.
  */
 
+import {
+  STYLE_CATEGORY_BY_ID,
+  STYLE_DIMENSIONS,
+} from '../../shared/styleTagPresets.js'
 import type {
   CharacterConfig,
   MasterEntryAuditIssue,
+  StyleAssetCategory,
+  StyleDimensionId,
   StylePack,
+  StyleTag,
+  StyleTagStrength,
 } from '../../shared/types.js'
+
+export type { StyleAssetCategory }
 
 /**
  * Single Source of Truth for front-facing master character pipeline readiness rules.
@@ -107,54 +117,143 @@ export function getPerspectivePromptText(perspective: CharacterConfig['perspecti
   return PERSPECTIVE_LABELS[perspective]
 }
 
-export type StyleAssetCategory = 'character' | 'scene_tile' | 'prop_item' | 'ui_frame'
+const STRENGTH_RANK: Record<StyleTagStrength, number> = {
+  dominant: 0,
+  notable: 1,
+  subtle: 2,
+}
+
+const DIMENSION_PROMPT_LABEL: Record<StyleDimensionId, string> = {
+  medium: 'Rendering Medium & Craft',
+  linework: 'Linework & Contours',
+  lighting: 'Lighting & Shading',
+  color: 'Color Discipline & Palette Behavior',
+  proportion: 'Silhouette & Proportions',
+  texture: 'Texture, Brushwork & Material Detail',
+  world: 'Worldbuilding Motifs (Soft Flavor)',
+  mood: 'Emotional Atmosphere & Mood',
+  avoid: 'Rendering Craft Avoid List (Strictly Forbidden Techniques)',
+}
+
+function formatTagFragment(tag: StyleTag): string {
+  const en = tag.promptEn.trim()
+  if (tag.strength === 'dominant') return `[PRIMARY] ${en}`
+  if (tag.strength === 'subtle') return `[subtle] ${en}`
+  return en
+}
 
 /**
- * Compile universal, category-aware style rules from a StylePack.
- * Enforces "lock HOW to draw, free WHAT is drawn" + explicit anti-copy content firewall.
+ * Filter a StylePack's tags to those active for `category`:
+ * global tags (`!categories?.length`) + tags specifically scoped to `category`.
+ */
+export function selectStyleTagsForCategory(
+  tags: readonly StyleTag[],
+  category: StyleAssetCategory
+): { globalTags: StyleTag[]; categoryTags: StyleTag[] } {
+  const globalTags: StyleTag[] = []
+  const categoryTags: StyleTag[] = []
+  for (const tag of tags) {
+    if (!tag.categories || tag.categories.length === 0) {
+      globalTags.push(tag)
+    } else if (tag.categories.includes(category)) {
+      categoryTags.push(tag)
+    }
+  }
+  const sortByStrength = (a: StyleTag, b: StyleTag) =>
+    STRENGTH_RANK[a.strength] - STRENGTH_RANK[b.strength]
+  globalTags.sort(sortByStrength)
+  categoryTags.sort(sortByStrength)
+  return { globalTags, categoryTags }
+}
+
+/**
+ * Compile universal, category-aware style rules from a tag-based StylePack ($0 local deterministic compiler).
+ * Enforces "lock HOW to draw, free WHAT is drawn" + separate rendering-avoid vs content-anti-copy firewall.
+ * Automatically disables Pixel Fidelity Lock for `portrait` when `techSpecs.portraitRoute === 'hd_illustration'`.
  */
 export function buildStyleGrammarPromptBlock(
-  pack: Pick<StylePack, 'fusion' | 'techSpecs' | 'bible'>,
+  pack: Pick<StylePack, 'techSpecs' | 'tags' | 'excludedContentTags' | 'categoryRuleOverrides'>,
   category: StyleAssetCategory
 ): string {
-  const { bible, techSpecs, fusion } = pack
-  const isPixel = fusion.artRoute === 'pixel'
+  const { techSpecs } = pack
+  const isPixelGame = techSpecs.artRoute === 'pixel'
+  const isHdPortraitOverride =
+    category === 'portrait' && isPixelGame && techSpecs.portraitRoute === 'hd_illustration'
+  const applyPixelLock = isPixelGame && !isHdPortraitOverride
   const perspText = getPerspectivePromptText(techSpecs.perspective)
+  const { globalTags, categoryTags } = selectStyleTagsForCategory(pack.tags || [], category)
 
-  const categorySubRule: Record<StyleAssetCategory, string> = {
-    character:
-      'ASSET CATEGORY RULE (PLAYABLE CHARACTER / NPC): Occupy the highest gameplay readability tier — crispest outer silhouette separation, full value range from deep tinted darks to bright focal highlights, clear limb separation, 100% native transparent RGBA background with ZERO floor/drop shadow. Give this character its OWN distinct 60-30-10 local color palette while sharing the exact global shadow temperature and rendering craft.',
-    scene_tile:
-      'ASSET CATEGORY RULE (SEAMLESS ENVIRONMENT GROUND TILE): Recede behind characters — compress contrast and saturation 20–35% softer than characters, use soft internal shading/color-hold lines with ZERO heavy dark outer borders, fill 100% edge-to-edge as a seamlessly tileable top-down ground texture with even diffuse lighting and ZERO characters, props, borders, or text.',
-    prop_item:
-      'ASSET CATEGORY RULE (GAME PROP / PICKUP): Match the exact material specular language, brushwork/pixel density, and camera angle of the Style Pack with clean readable outer contour, centered on 100% native transparent RGBA background with ZERO cast shadow or ground plane.',
-    ui_frame:
-      'ASSET CATEGORY RULE (2D FLAT GAME UI FRAME): Strict flat orthographic 2D front view (ZERO 3D camera perspective), symmetrical clean 9-slice stretchable border geometry inheriting ONLY the worldbuilding ornamental trim and material craft of the Style Pack, calm low-noise interior ready for text overlay, ZERO letters/numbers/text inside, 100% native transparent RGBA outside the frame.',
-  }
-
-  const lines = [
-    'LOCKED GAME-WIDE ART DIRECTION (STYLE BIBLE — APPLY VISUAL CRAFT ONLY):',
-    `- Rendering Craft & Medium: ${bible.renderingCraft}`,
-    `- Linework & Contours: ${bible.lineworkRules}`,
-    `- Lighting & Shading: ${bible.lightingAndShading}`,
-    `- Proportion & Texel Scale: ${bible.proportionAndScale}`,
-    `- Material Rendering Grammar: ${bible.materialLanguage}`,
-    `- Gameplay Value Hierarchy: ${bible.valueHierarchy}`,
-    `- Color Discipline: ${bible.colorDiscipline}`,
-    `- Worldbuilding Motifs: ${bible.worldMotifs}`,
-    category === 'ui_frame'
-      ? '- Camera: Strict flat 2D orthographic UI view (zero perspective tilt).'
-      : `- Camera Perspective: ${perspText}`,
-    `- ${categorySubRule[category]}`,
-    `- Craft Avoid List: ${bible.negativeStyleRules}`,
-    isPixel
-      ? `- Pixel Fidelity Lock: Authentic hard-edged pixel clusters targeting ${techSpecs.defaultSpriteSize}px character scale (${techSpecs.tileUnitPx}px tile grid), zero soft blur or mixed pixel sizes.`
-      : `- High-Res 2D Fidelity Lock: Crisp smooth non-pixel 2D game art targeting ${techSpecs.defaultSpriteSize}px scale (${techSpecs.tileUnitPx}px tile grid), zero pixelation or photographic blur.`,
+  const lines: string[] = [
+    'LOCKED GAME-WIDE ART DIRECTION (TAG-BASED STYLE GRAMMAR — APPLY VISUAL CRAFT ONLY):',
   ]
 
-  if (bible.excludedContentTags.length > 0) {
+  // Group active craft/world tags by fixed dimension order
+  for (const dim of STYLE_DIMENSIONS) {
+    if (dim.id === 'avoid') continue
+    const dimGlobal = globalTags.filter((t) => t.dimension === dim.id)
+    const dimCat = categoryTags.filter((t) => t.dimension === dim.id)
+    if (dimGlobal.length === 0 && dimCat.length === 0) continue
+
+    const parts: string[] = []
+    if (dimGlobal.length > 0) {
+      parts.push(dimGlobal.map(formatTagFragment).join('; '))
+    }
+    if (dimCat.length > 0) {
+      parts.push(
+        `Category-specific (${category}): ${dimCat.map(formatTagFragment).join('; ')}`
+      )
+    }
+    lines.push(`- ${DIMENSION_PROMPT_LABEL[dim.id]}: ${parts.join(' | ')}`)
+  }
+
+  // Camera / presentation line per category
+  if (category === 'ui') {
+    lines.push('- Camera: Strict flat 2D orthographic UI view (zero 3D perspective tilt).')
+  } else if (category === 'icon') {
     lines.push(
-      `- ANTI-COPY CONTENT FIREWALL (STRICTLY FORBIDDEN FROM SOURCE REFERENCE): NEVER copy, inherit, or bleed ANY of these unrelated source-subject elements into the new artwork: ${bible.excludedContentTags.join(', ')}. Transfer ONLY drawing craft, line weight, brushwork/pixel clusters, lighting angle, and shading grammar.`
+      '- Camera: Iconic front or 3/4 inventory display angle optimizing 32px–128px silhouette clarity.'
+    )
+  } else if (category === 'portrait') {
+    lines.push(
+      '- Camera: Expressive character illustration framing (bust-to-thigh or full-body dynamic pose, clear facial focus).'
+    )
+  } else {
+    lines.push(`- Camera Perspective: ${perspText}`)
+  }
+
+  // Category supplementary rule (user override or default)
+  const categoryRule =
+    pack.categoryRuleOverrides?.[category]?.trim() || STYLE_CATEGORY_BY_ID[category].defaultRuleEn
+  lines.push(`- ${categoryRule}`)
+
+  // Fidelity lock (respects pixel-game + HD-portrait dual route!)
+  if (applyPixelLock) {
+    lines.push(
+      `- Pixel Fidelity Lock: Authentic hard-edged pixel clusters targeting ${techSpecs.defaultSpriteSize}px character scale (${techSpecs.tileUnitPx}px tile grid), zero soft blur or mixed pixel sizes.`
+    )
+  } else if (isHdPortraitOverride) {
+    lines.push(
+      '- High-Res Portrait Dual-Route Lock: Render this character portrait as crisp smooth high-resolution 2D illustration (NOT pixelated), while preserving the exact color harmony, lighting mood, line aesthetic, and worldbuilding motifs of the pixel game.'
+    )
+  } else {
+    lines.push(
+      `- High-Res 2D Fidelity Lock: Crisp smooth non-pixel 2D game art targeting ${techSpecs.defaultSpriteSize}px scale (${techSpecs.tileUnitPx}px tile grid), zero pixelation or photographic blur.`
+    )
+  }
+
+  // Rendering technique bans (`avoid` dimension)
+  const avoidTags = [...globalTags, ...categoryTags].filter((t) => t.dimension === 'avoid')
+  if (avoidTags.length > 0) {
+    lines.push(
+      `- ${DIMENSION_PROMPT_LABEL.avoid}: ${avoidTags.map((t) => t.promptEn.trim()).join('; ')}.`
+    )
+  }
+
+  // Source-content anti-copy firewall (`excludedContentTags` — strictly separated from `avoid`)
+  const excluded = (pack.excludedContentTags || []).map((t) => t.trim()).filter(Boolean)
+  if (excluded.length > 0) {
+    lines.push(
+      `- ANTI-COPY CONTENT FIREWALL (STRICTLY FORBIDDEN FROM SOURCE REFERENCE): NEVER copy, inherit, or bleed ANY of these unrelated source-subject elements into the new artwork: ${excluded.join(', ')}. Transfer ONLY drawing craft, line weight, brushwork/pixel clusters, lighting angle, and shading grammar.`
     )
   }
 
@@ -166,21 +265,62 @@ export function buildStyleGrammarPromptBlock(
 }
 
 /**
- * Natural-language role binding for Nano Banana 3 multi-image generation so a Neutral Style Anchor
- * locks visual craft without contaminating the new asset's subject, silhouette, or local colors.
+ * Compact 1-line summary of core visual craft tags (medium + linework + lighting) for prompts
+ * that already reference a master/anchor image (e.g., turnaround angles, walk frames, video).
+ */
+export function summarizeStylePackCraftEn(
+  pack: Pick<StylePack, 'tags'>,
+  category: StyleAssetCategory = 'character'
+): string {
+  const { globalTags, categoryTags } = selectStyleTagsForCategory(pack.tags || [], category)
+  const combined = [...globalTags, ...categoryTags]
+  const pick = (dim: StyleDimensionId) =>
+    combined
+      .filter((t) => t.dimension === dim)
+      .map((t) => t.promptEn.trim())
+      .filter(Boolean)
+      .join(', ')
+  const parts: string[] = []
+  const medium = pick('medium')
+  const linework = pick('linework')
+  const lighting = pick('lighting')
+  if (medium) parts.push(medium)
+  if (linework) parts.push(`Linework: ${linework}`)
+  if (lighting) parts.push(`Lighting: ${lighting}`)
+  return parts.join(' | ')
+}
+
+/** Compact 1-line summary of rendering craft avoid tags (`avoid` dimension) for a category. */
+export function summarizeStylePackAvoidEn(
+  pack: Pick<StylePack, 'tags'>,
+  category: StyleAssetCategory = 'character'
+): string {
+  const { globalTags, categoryTags } = selectStyleTagsForCategory(pack.tags || [], category)
+  return [...globalTags, ...categoryTags]
+    .filter((t) => t.dimension === 'avoid')
+    .map((t) => t.promptEn.trim())
+    .filter(Boolean)
+    .join(', ')
+}
+
+/**
+ * Natural-language role binding for Nano Banana 3 multi-image generation so a Style Anchor
+ * or category reference locks visual craft without contaminating the new asset's subject,
+ * silhouette, or local colors.
  */
 export function buildStyleOnlyReferenceInstruction(
   imageIndex: number,
-  pack: Pick<StylePack, 'name' | 'bible'>,
+  pack: Pick<StylePack, 'name' | 'excludedContentTags'>,
   category: StyleAssetCategory
 ): string {
+  const excluded = (pack.excludedContentTags || []).map((t) => t.trim()).filter(Boolean)
   const antiCopy =
-    pack.bible.excludedContentTags.length > 0
-      ? ` NEVER copy the reference image's outfit, hairstyle, colors, or banned elements (${pack.bible.excludedContentTags.join(', ')}).`
+    excluded.length > 0
+      ? ` NEVER copy the reference image's outfit, hairstyle, colors, or banned content elements (${excluded.join(', ')}).`
       : ` NEVER copy the reference image's specific outfit, face, hair, or local color palette.`
   const scopeNote =
-    category === 'character'
-      ? 'Match ONLY its exact rendering medium, line thickness, shading transitions, lighting direction, head-to-body scale, and brushwork/pixel craft while drawing a 100% NEW character design.'
+    category === 'character' || category === 'portrait'
+      ? 'Match ONLY its exact rendering medium, line thickness, shading transitions, lighting direction, and brushwork/pixel craft while drawing a 100% NEW character design.'
       : `Match ONLY its exact rendering medium, brushwork/pixel density, lighting direction, and material finish while following the ${category} category rules.`
-  return `Image ${imageIndex} is the STYLE-ONLY ANCHOR for game style pack "${pack.name}". ${scopeNote}${antiCopy}`
+  return `Image ${imageIndex} is a STYLE-ONLY REFERENCE for game style pack "${pack.name}". ${scopeNote}${antiCopy}`
 }

@@ -31,9 +31,9 @@ export function StyleCapabilitiesTab({
   className,
 }: StyleCapabilitiesTabProps) {
   const isDerived = Boolean(pack.parentStylePackId)
-  const isPixel = pack.fusion.artRoute === 'pixel'
+  const isPixel = pack.techSpecs.artRoute === 'pixel'
   const caps = normalizeStyleCapabilities(
-    pack.fusion.artRoute,
+    pack.techSpecs.artRoute,
     pack.capabilities,
     pack.techSpecs.defaultSpriteSize
   )

@@ -137,3 +137,11 @@ Verified · Seen: 1× (2026-12-11)
 `@google/genai@3.7.0` 在 `sdk._do()` 每次发包前会调用 `request.clone()`；而在 Node v26（Undici）中，`Request.prototype.clone()` 为克隆请求的 `signal` 创建的内部 `AbortController` 仅以 `WeakRef` 保存在 `dependentControllerMap` 且缺少强引用保活，跨事件循环后只要发生任意 V8 GC 就会导致 `cloned.signal` 永远收不到 `abort`，使 `proxyFetch` 仅依赖 `input.signal` 时在响应头前或长连接中途取消卡死。`createGeminiClient` 必须通过模块级 `activeFetchSignalStorage`（`AsyncLocalStorage`）分别包裹 `interactions.create/get/cancel`（其中 `cancel()` 严禁继承已中止的 job signal），并在自定义 `fetch` 包装中合并原始活信号传给 `createProxyAwareFetch`；同时 `isAbortError` 须兼容 SDK 包装的 `APIUserAbortError` / `RequestAbortedError` 及 `cause` 链，改动后用 `NODE_OPTIONS=--expose-gc` 下的本地挂起服务预响应头取消单测核验。 [geminiClient.ts](../../server/services/geminiClient.ts) · [jobContext.ts](../../server/jobs/jobContext.ts) · [geminiBatch.test.ts](../../server/services/__tests__/geminiBatch.test.ts)
 
 Verified · Seen: 1× (2026-12-11)
+
+<a id="l-032"></a>
+
+### L-032 Node 26 下 `onnxruntime-node` N-API v6 拒收原生 `Float16Array` 且 `proxyFetch` 须处理 302 跳转
+
+在 Node v26 中，V8 已原生暴露 `globalThis.Float16Array`，`onnxruntime-common` 执行 `new ort.Tensor('float16', u16, dims)` 时会自动将 `Uint16Array` 包装成 `Float16Array`；但 `onnxruntime-node@1.31.1` 的原生绑定基于 N-API v6 编译，无法识别 `Float16Array` 字节视图，推理时会直接报错 `Error: not enough space: expected 301056, got 0`。同时，HuggingFace 等模型分发站通过 302 跳转到签名 CDN 地址，自定义 `proxyFetch` 若未跟随 301/302/303/307/308（并在跨源跳转时剥离 `Authorization`/`Cookie` 等敏感头）会直接失败。构造 ONNX `float16` 输入张量时，须用 IEEE-754 半精度 `Uint16Array` 编码后通过 `Object.defineProperty(tensor, 'data', { value: u16, enumerable: true, configurable: true })` 恢复 `Uint16Array` 视图（且 CPU provider 较 CoreML 更稳、无 `Slice_2` 形状警告），改动后须用真实 ONNX 模型推理单测（`cos(A,A) = 100`）和 `proxyFetch` 重定向单测双核验。 [styleSimilarity.ts](../../server/services/styleSimilarity.ts) · [proxyFetch.ts](../../server/services/proxyFetch.ts) · [styleV2AndCsd.test.ts](../../server/services/__tests__/styleV2AndCsd.test.ts) · [proxyFetch.test.ts](../../server/services/__tests__/proxyFetch.test.ts)
+
+Verified · Seen: 1× (2026-12-12)

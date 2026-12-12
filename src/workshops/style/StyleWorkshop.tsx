@@ -15,19 +15,16 @@ import {
   useNavigate,
   useOutletContext,
   useParams,
-  useSearchParams,
 } from 'react-router'
 import { toast } from 'sonner'
 import {
   PERSPECTIVE_LABELS_ZH,
   type StyleArtRoute,
+  type StyleAssetCategory,
   type StyleBenchmarkMode,
   type StyleBenchmarkSlot,
-  type StyleBible,
-  type StyleCapabilities,
-  type StyleFusionSpec,
   type StylePack,
-  type StyleTechSpecs,
+  type StyleReferenceCategory,
 } from '@shared/types'
 import {
   getFirstAccessibleStep,
@@ -36,7 +33,6 @@ import {
   STYLE_STEPS,
   type StyleStepId,
 } from '@shared/pipelines'
-import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
@@ -56,17 +52,27 @@ import { useNewAssetAutoCreate } from '@/workshops/shared/useWorkshopRouteGuards
 import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import { StyleBindingTab } from './inspector/StyleBindingTab'
 import { StyleCapabilitiesTab } from './inspector/StyleCapabilitiesTab'
-import { StyleParamsTab, type StyleReferenceItem } from './inspector/StyleParamsTab'
+import { StyleParamsTab } from './inspector/StyleParamsTab'
 import { BenchmarkStep, type BenchmarkSlotJobStatus } from './steps/BenchmarkStep'
-import { ConfigureStep, type ExtractCharacterOption } from './steps/ConfigureStep'
+import { IterateStep } from './steps/IterateStep'
 import { LockStep, type LineupCharacterOption } from './steps/LockStep'
 import {
-  BENCHMARK_SLOT_BY_ID,
-  applyBibleFieldPatch,
+  MAX_STYLE_REFERENCES,
+  StartStep,
+  type ExtractCharacterOption,
+  type StyleReferenceItem,
+} from './steps/StartStep'
+import {
   applyBlacklistTagAdd,
   applyBlacklistTagRemove,
   applyCapabilitiesPatch,
-  applyFusionAndTechPatch,
+  applySetAllTagsLocked,
+  applyTagAdd,
+  applyTagRemove,
+  applyTagToggleLock,
+  applyTagUpdate,
+  applyTechSpecsPatch,
+  BENCHMARK_SLOT_BY_ID,
   buildRevertedOverrides,
   countPackOverrides,
   downscaleImageFileToPngBlob,
@@ -81,22 +87,32 @@ const STYLES_SCOPE = { kind: 'styles' } as const
 type RouteFilter = 'all' | StyleArtRoute
 
 function buildStyleUpdatePayload(snapshot: StylePack) {
-  return snapshot.parentStylePackId
-    ? {
-        id: snapshot.id,
-        name: snapshot.name.trim() || '未命名风格包',
-        sourceSummary: snapshot.sourceSummary,
-        overrides: snapshot.overrides || {},
-      }
-    : {
-        id: snapshot.id,
-        name: snapshot.name.trim() || '未命名风格包',
-        fusion: snapshot.fusion,
-        techSpecs: snapshot.techSpecs,
-        bible: snapshot.bible,
-        capabilities: snapshot.capabilities,
-        sourceSummary: snapshot.sourceSummary,
-      }
+  const base = {
+    id: snapshot.id,
+    name: snapshot.name.trim() || '未命名风格包',
+    techSpecs: snapshot.techSpecs,
+    tags: snapshot.tags,
+    excludedContentTags: snapshot.excludedContentTags,
+    ...(snapshot.categoryRuleOverrides
+      ? { categoryRuleOverrides: snapshot.categoryRuleOverrides }
+      : {}),
+    sourceSummary: snapshot.sourceSummary,
+  }
+
+  if (snapshot.parentStylePackId) {
+    const capOverrides = snapshot.overrides?.capabilities
+    return {
+      ...base,
+      ...(capOverrides && Object.keys(capOverrides).length > 0
+        ? { capabilities: capOverrides }
+        : {}),
+    }
+  }
+
+  return {
+    ...base,
+    capabilities: snapshot.capabilities,
+  }
 }
 
 export interface StyleWorkshopProps {
@@ -105,10 +121,10 @@ export interface StyleWorkshopProps {
 }
 
 /**
- * Full 3-Step Style Lab Workbench (① 设定 → ② 试样 → ③ 锁定).
+ * Full 4-Step Style Lab Workbench (① 起点 → ② 打磨(可选) → ③ 试样 → ④ 锁定).
  * Handles `/styles`, `/styles/new`, and `/styles/:styleId/:step?` with unified three-column
  * `WorkshopShell`, `StepRail` gating, hierarchical `AssetList`, `InspectorTabs`,
- * `styles/_jobs/` SSE task tracking, and `versionStore`-backed benchmark versions.
+ * `styles/_jobs/` SSE task tracking, and `versionStore`-backed benchmark/reference/iteration versions.
  */
 export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopProps = {}) {
   const trpcApi = useTRPC()
@@ -116,9 +132,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const location = useLocation()
   const navigate = useNavigate()
   const params = useParams()
-  const [, setSearchParams] = useSearchParams()
   const { openSettings } = useOutletContext<AppShellContext>()
-  const setStoredInspectorTab = usePrefsStore((s) => s.setInspectorTab)
 
   const isDemoRoute = Boolean(demoModeProp || location.pathname.startsWith('/demo'))
   const isNewRoute = !isDemoRoute && /^\/styles\/new\/?$/.test(location.pathname)
@@ -159,6 +173,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
   const isApiConfigured = Boolean(statusQuery.data?.configured)
   const aiDisabled = isDemoRoute || !isApiConfigured
+  const csdEnabled = studioConfigQuery.data?.csdScoringEnabled !== false
 
   // ---------------- Background Jobs (`{ kind: 'styles' }`) ----------------
 
@@ -189,6 +204,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       runningJobsByStyleId: rawJobs.runningJobsByAssetId,
       extractJob: rawJobs.findActive('style.extract'),
       refineJob: rawJobs.findActive('style.refine'),
+      iterateJob: rawJobs.findActive('style.iterate'),
       benchmarkJob,
       slotJobStates,
       cancelJob: rawJobs.cancelJob,
@@ -211,7 +227,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         created
       )
       toast.success(`已新建风格包「${created.name}」`)
-      navigate(`/styles/${encodeURIComponent(created.id)}/configure`, { replace: true })
+      navigate(`/styles/${encodeURIComponent(created.id)}/start`, { replace: true })
     },
   })
 
@@ -268,7 +284,11 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     flushPendingDraft: flushDraftNow,
     clearPendingDirty,
     resetFromServer,
-  } = useDebouncedDraftAutosave<StylePack, NonNullable<typeof serverView>, ReturnType<typeof buildStyleUpdatePayload>>({
+  } = useDebouncedDraftAutosave<
+    StylePack,
+    NonNullable<typeof serverView>,
+    ReturnType<typeof buildStyleUpdatePayload>
+  >({
     serverView,
     resolvedId: routeStyleId,
     debounceMs: 650,
@@ -278,7 +298,9 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     buildKeepaliveFallback: (snap) => ({
       id: snap.id,
       name: snap.name.trim() || '未命名风格包',
-      ...(snap.parentStylePackId ? {} : { fusion: snap.fusion, techSpecs: snap.techSpecs }),
+      tags: snap.tags,
+      excludedContentTags: snap.excludedContentTags,
+      techSpecs: snap.techSpecs,
     }),
     persist: persistPackSnapshot,
     onPersistError: (err) => {
@@ -287,6 +309,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     mergeOnRefresh: (server, dirty) => ({
       ...dirty,
       status: server.status,
+      iterations: server.iterations,
       benchmarks: server.benchmarks,
       lastAudit: server.lastAudit,
       referencedGames: server.referencedGames,
@@ -297,18 +320,19 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     }),
   })
 
-  // When an extract or refine job finishes, accept fresh server Bible/Fusion immediately
-  const hasActiveTextMutatingJob = Boolean(jobsState.extractJob || jobsState.refineJob)
+  // When an extract, refine, or iterate job finishes, accept fresh server tags/iterations cleanly
+  const hasActiveTagMutatingJob = Boolean(
+    jobsState.extractJob || jobsState.refineJob || jobsState.iterateJob
+  )
   useEffect(() => {
-    if (prevAiJobActiveRef.current && !hasActiveTextMutatingJob) {
+    if (prevAiJobActiveRef.current && !hasActiveTagMutatingJob) {
+      clearPendingDirty()
       if (serverView) {
         resetFromServer(serverView)
-      } else {
-        clearPendingDirty()
       }
     }
-    prevAiJobActiveRef.current = hasActiveTextMutatingJob
-  }, [hasActiveTextMutatingJob, serverView, resetFromServer, clearPendingDirty])
+    prevAiJobActiveRef.current = hasActiveTagMutatingJob
+  }, [hasActiveTagMutatingJob, serverView, resetFromServer, clearPendingDirty])
 
   const activePack: StylePack | null =
     draftPack && (!serverView || draftPack.id === serverView.id) ? draftPack : serverView
@@ -318,7 +342,8 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const styleProgress = useMemo(
     () =>
       serverView?.progress ?? {
-        hasConfig: Boolean(activePack?.name.trim() && activePack?.bible.renderingCraft.trim()),
+        hasStart: Boolean(activePack?.name.trim() && (activePack?.tags?.length ?? 0) > 0),
+        hasIterated: (activePack?.iterations?.length ?? 0) > 0,
         hasBenchmark: Boolean(
           activePack &&
             Object.values(activePack.benchmarks || {}).some((s) => Boolean(s?.imageUrl))
@@ -340,7 +365,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         return matched.id
       }
     }
-    return getFirstAccessibleStep(resolvedSteps)?.id ?? 'configure'
+    return getFirstAccessibleStep(resolvedSteps)?.id ?? 'start'
   }, [routeStepRaw, resolvedSteps])
 
   const buildStepHref = useCallback(
@@ -363,14 +388,14 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       if (nextStyleId === routeStyleId) return
       await flushDraftNow({ silent: true })
       const summary = stylesListQuery.data?.find((s) => s.id === nextStyleId)
-      let targetStep: StyleStepId = 'configure'
+      let targetStep: StyleStepId = 'start'
       if (summary) {
         const targetResolved = resolveSteps(STYLE_STEPS, summary.progress)
         const keepSame = targetResolved.find((s) => s.id === currentStep && s.state !== 'locked')
         if (keepSame) {
           targetStep = keepSame.id
         } else {
-          targetStep = getFirstAccessibleStep(targetResolved)?.id ?? 'configure'
+          targetStep = getFirstAccessibleStep(targetResolved)?.id ?? 'start'
         }
       }
       navigate(buildStepHref(nextStyleId, targetStep))
@@ -390,7 +415,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       })
       syncServerViewToCaches(created)
       toast.success(`已新建风格包「${created.name}」`)
-      navigate(buildStepHref(created.id, 'configure'))
+      navigate(buildStepHref(created.id, 'start'))
     } catch (err) {
       toast.error('新建风格包失败', { description: formatErrorMessage(err) })
     } finally {
@@ -417,9 +442,9 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       const derived = await trpcClient.styles.derive.mutate({ parentId: activePack.id })
       syncServerViewToCaches(derived)
       toast.success(`已派生子风格「${derived.name}」`, {
-        description: '当前 100% 实时继承父风格与标杆图，只修改差异项即可。',
+        description: '当前 100% 实时继承父风格标签与样板图，只修改差异项即可。',
       })
-      navigate(buildStepHref(derived.id, 'configure'))
+      navigate(buildStepHref(derived.id, 'start'))
     } catch (err) {
       toast.error('派生子风格失败', { description: formatErrorMessage(err) })
     } finally {
@@ -437,7 +462,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       toast.success(`已独立复制「${cloned.name}」`, {
         description: '已切断继承关系，可自由切换高清 2D / 像素路线与视角。',
       })
-      navigate(buildStepHref(cloned.id, 'configure'))
+      navigate(buildStepHref(cloned.id, 'start'))
     } catch (err) {
       toast.error('独立复制失败', { description: formatErrorMessage(err) })
     } finally {
@@ -454,7 +479,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       resetFromServer(detached)
       syncServerViewToCaches(detached)
       toast.success(`「${detached.name}」已脱离继承`, {
-        description: '完整参数与继承标杆图已固化为独立风格。',
+        description: '完整标签与继承样板图已固化为独立风格。',
       })
     } catch (err) {
       toast.error('脱离继承失败', { description: formatErrorMessage(err) })
@@ -479,7 +504,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       }
     },
     invalidate: () => queryClient.invalidateQueries({ queryKey: trpc.styles.list.queryKey() }),
-    buildFallbackPath: (next) => (next ? buildStepHref(next.id, 'configure') : '/styles'),
+    buildFallbackPath: (next) => (next ? buildStepHref(next.id, 'start') : '/styles'),
     navigate,
     successToast: () => '已删除风格包',
     successToastKind: 'info',
@@ -533,7 +558,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     }
   }, [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches])
 
-  // ---------------- Reference Upload / Remove ----------------
+  // ---------------- Reference Upload / Category / Remove ----------------
 
   const handleUploadSingleReference = useCallback(
     async (file: File) => {
@@ -549,6 +574,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           id: activePack.id,
           uploadId: uploaded.uploadId,
           label: filename,
+          category: 'auto',
         })
         syncServerViewToCaches(res.view)
         toast.success(`已上传参考图「${res.reference.label}」`)
@@ -565,10 +591,12 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     async (files: FileList) => {
       if (!activePack) return
       const existingCount = serverView?.references.length ?? 0
-      const allowed = Math.max(0, 3 - existingCount)
+      const allowed = Math.max(0, MAX_STYLE_REFERENCES - existingCount)
       const list = Array.from(files).slice(0, allowed)
       if (list.length === 0) {
-        toast.info('每个风格包最多保留 3 张参考图用于反推，请先移除旧图后再上传。')
+        toast.info(
+          `每个风格包最多保留 ${MAX_STYLE_REFERENCES} 张参考图，请先移除旧图后再上传。`
+        )
         return
       }
       for (const file of list) {
@@ -576,6 +604,26 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       }
     },
     [activePack, serverView?.references.length, handleUploadSingleReference]
+  )
+
+  const handleUpdateReferenceCategory = useCallback(
+    async (refId: string, category: StyleReferenceCategory) => {
+      if (!activePack) return
+      setMutatingAction(true)
+      try {
+        const updated = await trpcClient.styles.updateReferenceCategory.mutate({
+          id: activePack.id,
+          refId,
+          category,
+        })
+        syncServerViewToCaches(updated)
+      } catch (err) {
+        toast.error('更新参考图品类失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, syncServerViewToCaches]
   )
 
   const handleRemoveReference = useCallback(
@@ -598,13 +646,14 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     [activePack, syncServerViewToCaches]
   )
 
-  // ---------------- AI Background Job Triggers ----------------
+  // ---------------- AI Background Job Triggers & Suggestions ----------------
 
   const handleExtractStyle = useCallback(
     async (payload: {
       referenceIds?: string[]
       characterRef?: { gameId: string; characterId: string }
-      fusionNote?: string
+      note?: string
+      incremental?: boolean
       preferredArtRoute?: StyleArtRoute
     }) => {
       if (!activePack) return
@@ -615,12 +664,16 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           referenceIds: payload.referenceIds,
           sourceGameId: payload.characterRef?.gameId,
           sourceCharacterId: payload.characterRef?.characterId,
-          fusionNote: payload.fusionNote,
+          note: payload.note,
+          incremental: payload.incremental,
           preferredArtRoute: payload.preferredArtRoute,
         })
-        toast.info('已提交 AI 纯画风反推任务', {
-          description: '可在底部任务托盘实时查看进度或取消。',
-        })
+        toast.info(
+          payload.incremental ? '已提交增量反推任务（保留锁定标签）' : '已提交 AI 风格标签反推任务',
+          {
+            description: '可在底部任务托盘实时查看进度或取消。',
+          }
+        )
       } catch (err) {
         toast.error('启动风格反推失败', { description: formatErrorMessage(err) })
       }
@@ -637,12 +690,60 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           stylePackId: activePack.id,
           instruction,
         })
-        toast.info('已提交 AI 风格精修任务')
+        toast.info('已提交 AI 标签微调任务（自动保留锁定标签）')
       } catch (err) {
-        toast.error('启动风格精修失败', { description: formatErrorMessage(err) })
+        toast.error('启动风格微调失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, flushDraftNow]
+  )
+
+  const handleRunIterate = useCallback(
+    async (payload: {
+      categories: StyleAssetCategory[]
+      customSubjects?: Record<string, string>
+    }) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      try {
+        await trpcClient.styles.iterate.mutate({
+          stylePackId: activePack.id,
+          categories: payload.categories,
+          customSubjects: payload.customSubjects,
+          imageSize: '1K',
+        })
+        toast.info('已提交本轮还原打磨任务', {
+          description: '先仅用文字标签出图，完成后自动执行 8 维度打分与 CSD 相似度评估。',
+        })
+      } catch (err) {
+        toast.error('启动还原打磨失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [activePack, flushDraftNow]
+  )
+
+  const handleDecideSuggestion = useCallback(
+    async (roundId: string, suggestionId: string, decision: 'accepted' | 'rejected') => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      setMutatingAction(true)
+      try {
+        const updated = await trpcClient.styles.decideSuggestion.mutate({
+          id: activePack.id,
+          roundId,
+          suggestionId,
+          decision,
+        })
+        resetFromServer(updated)
+        syncServerViewToCaches(updated)
+        toast.success(decision === 'accepted' ? '已采纳建议并更新风格标签' : '已忽略该建议')
+      } catch (err) {
+        toast.error('处理标签建议失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches]
   )
 
   const handleRunBenchmark = useCallback(
@@ -654,27 +755,25 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     }) => {
       if (!activePack) return
       await flushDraftNow({ silent: true })
-      const firstRefId = serverView?.references[0]?.refId
       try {
         await trpcClient.styles.runBenchmark.mutate({
           stylePackId: activePack.id,
           mode: payload.mode,
           slots: payload.slots,
           customPrompts: payload.customPrompts,
-          sourceReferenceId: firstRefId,
           reuseExistingNeutral: payload.reuseExistingNeutral,
           imageSize: '1K',
         })
         toast.info(
           payload.slots?.length === 1
-            ? '已提交单槽试样重跑任务'
-            : '已提交风格试样与防抄体检任务'
+            ? '已提交单槽样板重跑任务'
+            : '已提交 7 槽风格样板与防抄体检任务'
         )
       } catch (err) {
         toast.error('启动试样生成失败', { description: formatErrorMessage(err) })
       }
     },
-    [activePack, flushDraftNow, serverView?.references]
+    [activePack, flushDraftNow]
   )
 
   // ---------------- Version Store Operations ----------------
@@ -701,7 +800,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       onAfterMutate: (_action, updated) => {
         if (updated) syncServerViewToCaches(updated as NonNullable<typeof serverView>)
       },
-      activateSuccessMessage: (entry) => `已切换生效版本：${entry.label}`,
+      activateSuccessMessage: (entry) => `已切换生效样板版本：${entry.label}`,
       deleteSuccessMessage: () => '已删除版本',
     })
 
@@ -713,6 +812,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         id: ref.refId,
         url: ref.imageUrl,
         label: ref.label,
+        category: ref.category,
       })),
     [serverView?.references]
   )
@@ -771,7 +871,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       const routeLabel = s.artRoute === 'pixel' ? '像素' : '高清2D'
       const perspShort = PERSPECTIVE_LABELS_ZH[s.perspective].split(' ')[0]
 
-      const subtitleParts: string[] = [routeLabel, perspShort]
+      const subtitleParts: string[] = [routeLabel, perspShort, `${s.tagCount}标签`]
       if (s.parentStylePackName) {
         subtitleParts.push(`继承 ${s.parentStylePackName}`)
       }
@@ -812,8 +912,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         tags: [
           routeLabel,
           s.artRoute,
-          s.primaryMedium,
-          s.primaryGenre,
+          ...s.mediumLabels,
           s.parentStylePackName ?? '',
         ].filter(Boolean),
         steps: resolveSteps(STYLE_STEPS, s.progress),
@@ -828,18 +927,6 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     })
   }, [stylesListQuery.data, routeFilter, jobsState.runningJobsByStyleId])
 
-  const openCapabilitiesInspector = useCallback(() => {
-    setStoredInspectorTab('post')
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev)
-        next.set('tab', 'post')
-        return next
-      },
-      { replace: true }
-    )
-  }, [setStoredInspectorTab, setSearchParams])
-
   // ---------------- Route Guards & Empty / Loading States ----------------
 
   // 0. Explicit Demo Mode Route (`/demo/style`)
@@ -852,7 +939,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         <EmptyState
           variant="demo-key-guide"
           title="配置 Gemini API Key 后解锁风格实验室 AI 能力"
-          description="当前处于免 Key 演示模式，仅角色工坊支持完整离线精灵演示；配置本地 API Key 后即可在风格实验室进行参考图反推、多品类试样与防抄体检，也可前往 /styles 本地编辑与管理风格包。"
+          description="当前处于免 Key 演示模式，仅角色工坊支持完整离线精灵演示；配置本地 API Key 后即可在风格实验室进行参考图反推、分品类打磨、7 槽样板生成与防抄体检，也可前往 /styles 本地编辑风格标签。"
           onAction={openSettings}
           secondaryActionLabel="返回角色工坊演示"
           onSecondaryAction={() => navigate('/demo/character/master')}
@@ -897,14 +984,14 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       const savedLast = studioConfigQuery.data?.lastOpenedStylePackId
       const preferred =
         (savedLast && list.find((s) => s.id === savedLast)) || list[0]
-      return <Navigate to={buildStepHref(preferred.id, 'configure')} replace />
+      return <Navigate to={buildStepHref(preferred.id, 'start')} replace />
     }
     return (
       <div className="flex flex-1 items-center justify-center p-6">
         <EmptyState
           icon={<Palette className="size-6 text-amber-300" aria-hidden="true" />}
           title="风格实验室还没有风格包"
-          description="创建第一套全局画风基准：按 ① 设定 → ② 试样 → ③ 锁定 三步沉淀统一美术规范与后期能力契约。"
+          description="创建第一套全局画风基准：按 ① 起点 → ② 打磨 → ③ 试样 → ④ 锁定 四步沉淀开放标签与全品类样板图。"
           actionLabel="新建第一个风格包"
           onAction={() => void handleCreateStylePack()}
         />
@@ -941,7 +1028,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     const valid = routeStepRaw ? isValidStepId(STYLE_STEPS, routeStepRaw) : false
     const matched = valid ? resolvedSteps.find((s) => s.id === routeStepRaw) : null
     if (!valid || !matched || matched.state === 'locked') {
-      const fallback = getFirstAccessibleStep(resolvedSteps)?.id ?? 'configure'
+      const fallback = getFirstAccessibleStep(resolvedSteps)?.id ?? 'start'
       const targetHref = buildStepHref(activePack.id, fallback)
       if (location.pathname !== targetHref) {
         return <Navigate to={targetHref} replace />
@@ -956,7 +1043,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const totalVersionsCount = serverView?.versions.length ?? 0
   const boundGamesCount = activePack.referencedGames?.length ?? 0
   const hasRunningPackJob = Boolean(
-    jobsState.extractJob || jobsState.refineJob || jobsState.benchmarkJob
+    jobsState.extractJob || jobsState.refineJob || jobsState.iterateJob || jobsState.benchmarkJob
   )
 
   const assetListNode = (
@@ -970,9 +1057,9 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       createDisabled={mutatingAction}
       onDelete={handleDeletePackById}
       deleteConfirmDescription={(item) =>
-        `确认删除风格包「${item.name.replace(/^·?\s*↳\s*/, '')}」？其全部试样版本与参考图将被永久移除，此操作无法撤销。`
+        `确认删除风格包「${item.name.replace(/^·?\s*↳\s*/, '')}」？其全部样板版本、打磨记录与参考图将被永久移除，此操作无法撤销。`
       }
-      searchPlaceholder="搜索风格名、路线、题材…"
+      searchPlaceholder="搜索风格名、路线、媒介标签…"
       loading={stylesListQuery.isLoading}
       emptyText="暂无风格包，点击上方「+ 新建」创建"
       headerExtra={
@@ -1115,8 +1202,15 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           uploadingReference={uploadingRef}
           refineJob={jobsState.refineJob}
           extractJob={jobsState.extractJob}
+          iterateJob={jobsState.iterateJob}
           benchmarkJob={jobsState.benchmarkJob}
           activeJobs={jobsState.activeJobs}
+          onPatchTechSpecs={(patch) =>
+            updateDraftLocal((prev) => applyTechSpecsPatch(prev, patch))
+          }
+          onRevertOverrideSection={
+            activePack.parentStylePackId ? handleRevertOverrideSection : undefined
+          }
           onSavePack={handleSaveManual}
           onDerivePack={handleDerivePack}
           onClonePack={handleClonePack}
@@ -1137,7 +1231,10 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           }
           onResetRouteDefault={() =>
             updateDraftLocal((prev) =>
-              applyCapabilitiesPatch(prev, getEditableRouteDefaultCapabilities(prev.fusion.artRoute))
+              applyCapabilitiesPatch(
+                prev,
+                getEditableRouteDefaultCapabilities(prev.techSpecs.artRoute)
+              )
             )
           }
           onRevertOverride={
@@ -1154,7 +1251,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           formatSlotLabel={formatStyleVersionSlotLabel}
           disabled={hasRunningPackJob || mutatingAction}
           disabledReason={hasRunningPackJob ? '风格生成任务运行中' : undefined}
-          emptyText="暂无试样或参考图版本记录。在第 2 步生成风格试样后，每个槽位会自动保留独立版本，切换仅移动指针不丢图。"
+          emptyText="暂无样板、打磨样本或参考图版本记录。在第 3 步生成 7 槽样板后，切换激活版本会立即成为下游工坊样板图。"
           onActivate={handleActivateVersion}
           onToggleStar={handleToggleStarVersion}
           onDelete={handleDeleteVersion}
@@ -1184,7 +1281,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         <div className="flex min-w-0 items-center gap-2 text-amber-200">
           <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
           <span className="truncate">
-            当前未配置 Gemini API Key：可本地免费编辑、派生、克隆风格与配置能力契约（$0）；配置 Key 后解锁 AI 反推、精修与多槽试样。
+            当前未配置 Gemini API Key：可本地免费编辑标签、派生、克隆风格与配置能力契约（$0）；配置 Key 后解锁 AI 反推、分品类打磨与 7 槽样板。
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -1210,9 +1307,26 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       </div>
     ) : undefined
 
+  const tagHandlers = {
+    onAddTag: (tag: StylePack['tags'][number]) =>
+      updateDraftLocal((prev) => applyTagAdd(prev, tag)),
+    onUpdateTag: (tagId: string, patch: Partial<Omit<StylePack['tags'][number], 'id'>>) =>
+      updateDraftLocal((prev) => applyTagUpdate(prev, tagId, patch)),
+    onRemoveTag: (tagId: string) =>
+      updateDraftLocal((prev) => applyTagRemove(prev, tagId)),
+    onToggleTagLock: (tagId: string) =>
+      updateDraftLocal((prev) => applyTagToggleLock(prev, tagId)),
+    onSetAllTagsLocked: (locked: boolean) =>
+      updateDraftLocal((prev) => applySetAllTagsLocked(prev, locked)),
+    onAddBlacklistTag: (tag: string) =>
+      updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag)),
+    onRemoveBlacklistTag: (tag: string) =>
+      updateDraftLocal((prev) => applyBlacklistTagRemove(prev, tag)),
+  }
+
   return (
     <WorkshopShell
-      layoutId="pf-style-workshop-v1"
+      layoutId="pf-style-workshop-v2"
       leftPanelLabel="风格包列表"
       rightPanelLabel="风格检视器"
       stepRailProps={{
@@ -1232,55 +1346,47 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       inspector={inspectorNode}
       stageToolbar={noKeyBanner}
     >
-      {currentStep === 'configure' && (
-        <ConfigureStep
+      {currentStep === 'start' && (
+        <StartStep
           pack={activePack}
           references={references}
           characterOptions={extractCharOptions}
           demoMode={aiDisabled}
           isJobRunning={mutatingAction || hasRunningPackJob}
+          isTagMutatingJobRunning={hasActiveTagMutatingJob}
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
           activeJobs={jobsState.activeJobs}
           onNameChange={(name) => updateDraftLocal((prev) => ({ ...prev, name }))}
-          onFusionNoteChange={(fusionNote) =>
-            updateDraftLocal((prev) => ({
-              ...prev,
-              fusion: { ...prev.fusion, fusionNote },
-            }))
-          }
-          onPatchFusionAndTech={(fusionPatch, techPatch, forceRecompile) =>
-            updateDraftLocal((prev) =>
-              applyFusionAndTechPatch(prev, fusionPatch, techPatch, forceRecompile)
-            )
-          }
-          onPatchBibleField={(key, value) =>
-            updateDraftLocal((prev) => applyBibleFieldPatch(prev, key, value))
-          }
-          onAddBlacklistTag={(tag) =>
-            updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
-          }
-          onRemoveBlacklistTag={(tag) =>
-            updateDraftLocal((prev) => applyBlacklistTagRemove(prev, tag))
-          }
-          onPatchCapabilities={(patch) =>
-            updateDraftLocal((prev) => applyCapabilitiesPatch(prev, patch))
-          }
-          onResetCapabilitiesDefault={() =>
-            updateDraftLocal((prev) =>
-              applyCapabilitiesPatch(
-                prev,
-                getEditableRouteDefaultCapabilities(prev.fusion.artRoute)
-              )
-            )
-          }
+          {...tagHandlers}
           onRevertOverrideSection={handleRevertOverrideSection}
           onSelectStylePack={(sid) => void handleSelectStylePack(sid)}
           onUploadReferenceFiles={handleUploadReferenceFiles}
+          onUpdateReferenceCategory={handleUpdateReferenceCategory}
           onRemoveReference={handleRemoveReference}
           onExtractStyle={handleExtractStyle}
           onCancelJob={jobsState.cancelJob}
-          onOpenCapabilitiesInspector={openCapabilitiesInspector}
+          onJumpToStep={(step) => void handleSelectStep(step)}
+        />
+      )}
+
+      {currentStep === 'iterate' && (
+        <IterateStep
+          pack={activePack}
+          references={references}
+          demoMode={aiDisabled}
+          isJobRunning={mutatingAction || hasRunningPackJob}
+          isTagMutatingJobRunning={hasActiveTagMutatingJob}
+          iterateJob={jobsState.iterateJob}
+          activeJobs={jobsState.activeJobs}
+          csdEnabled={csdEnabled}
+          onRunIterate={handleRunIterate}
+          onDecideSuggestion={handleDecideSuggestion}
+          {...tagHandlers}
+          onRevertOverrideSection={handleRevertOverrideSection}
+          onCancelJob={jobsState.cancelJob}
+          onOpenSettings={openSettings}
+          onJumpToStep={(step) => void handleSelectStep(step)}
         />
       )}
 
@@ -1291,6 +1397,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           activeVersionIdBySlot={serverView?.activeVersions ?? {}}
           slotJobStates={jobsState.slotJobStates}
           demoMode={aiDisabled}
+          csdEnabled={csdEnabled}
           benchmarkJob={jobsState.benchmarkJob}
           refineJob={jobsState.refineJob}
           activeJobs={jobsState.activeJobs}
@@ -1298,12 +1405,13 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           onRefineStyle={handleRefineStyle}
           onAddBlacklistTag={(tag) => {
             updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
-            toast.success(`已将「${tag}」加入防抄内容黑名单`)
+            toast.success(`已将「${tag}」加入内容防抄黑名单`)
           }}
           onActivateVersion={handleActivateVersion}
           onToggleStarVersion={handleToggleStarVersion}
           onDeleteVersion={handleDeleteVersion}
           onCancelJob={jobsState.cancelJob}
+          onOpenSettings={openSettings}
         />
       )}
 

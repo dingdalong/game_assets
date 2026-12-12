@@ -168,7 +168,7 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
           throw new TRPCError({
             code: 'BAD_REQUEST',
             message:
-              ctx.stylePack.fusion.artRoute === 'pixel'
+              ctx.stylePack.techSpecs.artRoute === 'pixel'
                 ? '像素画风不支持矢量分层 SVG，请使用「透明光栅 PNG」管线。'
                 : `当前项目风格「${ctx.stylePack.name}」未开放 UI 分层 SVG 能力。`,
           })
@@ -202,7 +202,7 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
           prompt: input.prompt,
           paletteNote: input.paletteNote,
           stylePackId: ctx.stylePack.id,
-          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+          isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
           suiteRefAssetId: input.suiteRefAssetId,
           pngBuffer,
           svgText,
@@ -238,7 +238,7 @@ export function createUiRouter(deps: UiRouterDeps = {}) {
           throw new TRPCError({
             code: 'BAD_REQUEST',
             message:
-              ctx.stylePack.fusion.artRoute === 'pixel'
+              ctx.stylePack.techSpecs.artRoute === 'pixel'
                 ? '像素画风不支持矢量分层 SVG，请使用「透明光栅 PNG」管线。'
                 : `当前项目风格「${ctx.stylePack.name}」未开放 UI 分层 SVG 能力。`,
           })

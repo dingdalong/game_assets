@@ -14,7 +14,7 @@ import {
   Users,
 } from 'lucide-react'
 import {
-  getStyleMediumMeta,
+  extractStyleMediumLabels,
   PERSPECTIVE_LABELS_ZH,
   type StylePack,
 } from '@shared/types'
@@ -43,7 +43,7 @@ export interface LockStepProps {
   onCreateGameWithStyle: () => void
   onOpenGame: (gameId: string) => void
   onSelectStylePack: (styleId: string) => void
-  onJumpToStep: (step: 'configure' | 'benchmark') => void
+  onJumpToStep: (step: 'start' | 'iterate' | 'benchmark') => void
 }
 
 export function LockStep({
@@ -72,7 +72,15 @@ export function LockStep({
 
   const referencedGames = pack.referencedGames ?? []
   const childStylePacks = pack.childStylePacks ?? []
-  const mediumMeta = getStyleMediumMeta(pack.fusion.primaryMedium)
+  const mediumLabels = useMemo(() => extractStyleMediumLabels(pack.tags), [pack.tags])
+  const mediumSummary = mediumLabels.join(' · ') || '自定义标签风格'
+  const isPixel = pack.techSpecs.artRoute === 'pixel'
+  const routeSummary =
+    isPixel && pack.techSpecs.portraitRoute === 'hd_illustration'
+      ? '像素小人 + 高清立绘'
+      : isPixel
+        ? '像素艺术'
+        : '高清 2D'
 
   const readyBenchmarkCount = useMemo(
     () => STYLE_BENCHMARK_SLOTS.filter((m) => Boolean(pack.benchmarks[m.slot]?.imageUrl)).length,
@@ -93,15 +101,15 @@ export function LockStep({
     if (pack.benchmarks.neutral_char?.imageUrl) {
       items.push({
         id: '__neutral__',
-        name: '中立标杆角色',
-        tag: '画风基准',
+        name: '小人 · 中立标杆',
+        tag: '角色样板图',
         imageUrl: pack.benchmarks.neutral_char.imageUrl,
       })
     }
     if (pack.benchmarks.contrast_char?.imageUrl) {
       items.push({
         id: '__contrast__',
-        name: '反差检验样本',
+        name: '小人 · 反差防抄',
         tag: '防抄样本',
         imageUrl: pack.benchmarks.contrast_char.imageUrl,
       })
@@ -138,21 +146,36 @@ export function LockStep({
     [pack.lastAudit]
   )
 
+  const iterationsCount = pack.iterations?.length ?? 0
+  const latestRound = iterationsCount > 0 ? pack.iterations![iterationsCount - 1] : null
+
   const readinessItems = [
     {
-      id: 'config',
-      label: '风格设定与视觉语法',
-      ok: Boolean(pack.name.trim() && pack.bible.renderingCraft.trim()),
-      detail: `${pack.fusion.artRoute === 'pixel' ? '像素艺术' : '高清 2D'} · ${mediumMeta.label} · ${PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective].split(' ')[0]}`,
-      actionLabel: '调整设定',
-      onAction: () => onJumpToStep('configure'),
+      id: 'start',
+      label: '① 风格标签与技术路线',
+      ok: Boolean(pack.name.trim() && pack.tags.length > 0),
+      detail: `${routeSummary} · ${mediumSummary} · ${pack.tags.length} 条标签 · ${PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective].split(' ')[0]}`,
+      actionLabel: '调整标签',
+      onAction: () => onJumpToStep('start'),
+    },
+    {
+      id: 'iterate',
+      label: '② 还原打磨验证（可选）',
+      ok: iterationsCount > 0,
+      detail: latestRound
+        ? `已打磨 ${iterationsCount} 轮 · 最新综合 ${latestRound.overallScore}/100${
+            typeof latestRound.csdAvgScore === 'number' ? ` · CSD ${latestRound.csdAvgScore}` : ''
+          }`
+        : '未跑还原打磨（可跳过，或返回第 2 步精细打磨标签）',
+      actionLabel: '去打磨',
+      onAction: () => onJumpToStep('iterate'),
     },
     {
       id: 'benchmarks',
-      label: '多品类试样覆盖',
+      label: '③ 7 槽多品类样板覆盖',
       ok: readyBenchmarkCount > 0,
-      detail: `已就绪 ${readyBenchmarkCount}/${STYLE_BENCHMARK_SLOTS.length} 个试样槽位`,
-      actionLabel: '补全试样',
+      detail: `已就绪 ${readyBenchmarkCount}/${STYLE_BENCHMARK_SLOTS.length} 个样板槽位（激活版本即下游工坊样板）`,
+      actionLabel: '补全样板',
       onAction: () => onJumpToStep('benchmark'),
     },
     {
@@ -162,13 +185,13 @@ export function LockStep({
       warn: Boolean(pack.lastAudit && !pack.lastAudit.passed),
       detail: pack.lastAudit
         ? `风格一致 ${pack.lastAudit.styleConsistencyScore}/100 · 防抄纯净 ${pack.lastAudit.antiBleedScore}/100`
-        : '尚未运行自动体检（可跳过或回第 2 步重跑）',
+        : '尚未运行自动体检（可跳过或回第 3 步重跑）',
       actionLabel: '查看试样',
       onAction: () => onJumpToStep('benchmark'),
     },
     {
       id: 'lock',
-      label: '正式基准锁定',
+      label: '④ 正式基准锁定',
       ok: pack.status === 'locked',
       detail:
         pack.status === 'locked'
@@ -218,7 +241,7 @@ export function LockStep({
               alt="中立画风锚点"
               className={cn(
                 'size-14 shrink-0 rounded-lg border border-slate-700 object-contain pixel-checker-sm',
-                pack.fusion.artRoute === 'pixel' && 'pixel-crisp'
+                isPixel && 'pixel-crisp'
               )}
             />
           ) : (
@@ -248,9 +271,10 @@ export function LockStep({
               </Badge>
             </div>
             <p className="font-mono text-[11px] text-slate-400 tabular-nums">
-              {mediumMeta.label} · {PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective].split(' ')[0]}{' '}
-              · 标准人高 {pack.techSpecs.defaultSpriteSize}px · 地砖 {pack.techSpecs.tileUnitPx}px ·
-              已绑定 {referencedGames.length} 个游戏项目
+              {routeSummary} · {mediumSummary} ·{' '}
+              {PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective].split(' ')[0]} · 标准人高{' '}
+              {pack.techSpecs.defaultSpriteSize}px · 地砖 {pack.techSpecs.tileUnitPx}px · 已绑定{' '}
+              {referencedGames.length} 个游戏项目
             </p>
           </div>
         </div>
@@ -355,7 +379,7 @@ export function LockStep({
 
             {referencedGames.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-800 bg-[#0D111A] p-3 text-xs text-slate-400">
-                还没有游戏项目绑定这套风格。点击上方「基于此风格新建游戏」即可锁定该风格开始批量制作角色与场景。
+                还没有游戏项目绑定这套风格。点击上方「基于此风格新建游戏」即可锁定该风格开始批量制作角色、场景、道具、图标与 UI。
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -493,7 +517,7 @@ export function LockStep({
 
           {lineupMembers.length === 0 ? (
             <div className="my-auto text-center text-xs text-slate-400">
-              先在第 2 步生成试样样本，或用本风格包新建游戏与角色，它们就会按统一脚底基线排成一排供你肉眼验收。
+              先在第 3 步生成试样样本，或用本风格包新建游戏与角色，它们就会按统一脚底基线排成一排供你肉眼验收。
             </div>
           ) : (
             lineupMembers.map((member) => {
@@ -506,7 +530,7 @@ export function LockStep({
                     style={{ height: pxH, width: pxH }}
                     className={cn(
                       'object-contain drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)]',
-                      pack.fusion.artRoute === 'pixel' && 'pixel-crisp'
+                      isPixel && 'pixel-crisp'
                     )}
                   />
                   <div className="mt-2 flex h-11 flex-col items-center justify-center rounded-md border border-slate-800/90 bg-slate-950/85 px-2.5 text-center backdrop-blur-xs">

@@ -56,7 +56,7 @@ export function resolveBaseGameJobContext(
     throw new Error(`游戏项目「${game.name}」绑定的风格包 "${game.stylePackId}" 缺失。`)
   }
   const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
+    stylePack.techSpecs.artRoute,
     stylePack.capabilities,
     stylePack.techSpecs.defaultSpriteSize
   )

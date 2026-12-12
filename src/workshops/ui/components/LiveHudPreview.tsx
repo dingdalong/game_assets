@@ -50,7 +50,7 @@ export function LiveHudPreview({
   onHudBindingChange,
   active,
 }: LiveHudPreviewProps) {
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
   const [stageMode, setStageMode] = useState<'dark_hud' | 'playable_scene'>('playable_scene')
   const [hpPct, setHpPct] = useState(82)
   const [hpTrailPct, setHpTrailPct] = useState(82)

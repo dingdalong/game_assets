@@ -703,12 +703,68 @@ export async function encodePngBufferToLosslessWebp(pngBuf: Buffer): Promise<Buf
   }
 }
 
+async function compactNonPngBufferViaFfmpeg(
+  rawBuf: Buffer,
+  mimeType: string,
+  maxSide: number,
+  preferWebp: boolean
+): Promise<{ data: string; mime_type: string } | null> {
+  const bin = resolveFfmpegBinary()
+  if (!bin) return null
+  const ext = mimeType.includes('webp')
+    ? '.webp'
+    : mimeType.includes('gif')
+      ? '.gif'
+      : '.jpg'
+  const token = `pf_ref_any_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const tmpIn = path.join(os.tmpdir(), `${token}${ext}`)
+  const tmpOut = path.join(os.tmpdir(), `${token}.png`)
+  try {
+    await fs.promises.writeFile(tmpIn, rawBuf)
+    await execFileAsync(
+      bin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-i',
+        tmpIn,
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale='min(${maxSide},iw)':'min(${maxSide},ih)':force_original_aspect_ratio=decrease`,
+        tmpOut,
+      ],
+      { maxBuffer: 4 * 1024 * 1024, timeout: 12_000 }
+    )
+    const scaledPng = await fs.promises.readFile(tmpOut)
+    if (preferWebp) {
+      const webpBuf = await encodePngBufferToLosslessWebp(scaledPng)
+      if (webpBuf && webpBuf.length < scaledPng.length && webpBuf.length < rawBuf.length) {
+        return { data: webpBuf.toString('base64'), mime_type: 'image/webp' }
+      }
+    }
+    if (scaledPng.length < rawBuf.length || rawBuf.length > 350 * 1024) {
+      return { data: scaledPng.toString('base64'), mime_type: 'image/png' }
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    await Promise.all([
+      fs.promises.unlink(tmpIn).catch(() => {}),
+      fs.promises.unlink(tmpOut).catch(() => {}),
+    ])
+  }
+}
+
 /**
- * Downscale a large PNG base64 reference image to <= maxSide pixels and compress losslessly
- * to RGBA WebP (`image/webp`, ~30-60% smaller than PNG with pixel-identical alpha) whenever
- * WebP is smaller than PNG, falling back gracefully to PNG. Cached in an in-memory LRU map
- * (with in-flight deduplication) so multi-layer / 8-direction batch calls only encode each
- * shared reference once without blocking the event loop.
+ * Downscale a large PNG/JPEG/WebP/GIF base64 reference image to <= maxSide pixels and compress
+ * losslessly to RGBA WebP (`image/webp`, ~30-60% smaller than PNG with pixel-identical alpha)
+ * whenever WebP is smaller, falling back gracefully to PNG/original. Cached in an in-memory LRU
+ * map (with in-flight deduplication) so multi-layer / 8-direction / 10-ref extraction calls stay
+ * compact and never trip L-003 inline payload timeouts.
  */
 export async function compactReferencePngBase64(
   base64Data: string,
@@ -719,11 +775,9 @@ export async function compactReferencePngBase64(
   data: string
   mime_type: string
 }> {
-  if (mimeType !== 'image/png') {
-    return { data: base64Data, mime_type: mimeType }
-  }
+  const normalizedMime = (mimeType || 'image/png').toLowerCase()
   const preferWebp = options?.preferWebp ?? true
-  const cacheKey = `${crypto.createHash('sha1').update(base64Data).digest('hex')}:${maxSide}:${preferWebp ? 'w' : 'p'}`
+  const cacheKey = `${crypto.createHash('sha1').update(base64Data).digest('hex')}:${normalizedMime}:${maxSide}:${preferWebp ? 'w' : 'p'}`
   const cached = compactRefCache.get(cacheKey)
   if (cached) {
     // Refresh LRU order
@@ -739,26 +793,38 @@ export async function compactReferencePngBase64(
   const work = (async () => {
     try {
       const raw = Buffer.from(base64Data, 'base64')
-      const src = PNG.sync.read(raw)
-      let workingPngBuf: Buffer = raw
-      if (src.width > maxSide || src.height > maxSide) {
-        const scale = maxSide / Math.max(src.width, src.height)
-        const dstW = Math.max(1, Math.round(src.width * scale))
-        const dstH = Math.max(1, Math.round(src.height * scale))
-        const dst = resizePngPremultipliedArea(src, dstW, dstH)
-        workingPngBuf = PNG.sync.write(dst)
+      let result: { data: string; mime_type: string } = {
+        data: base64Data,
+        mime_type: normalizedMime,
       }
 
-      let result: { data: string; mime_type: string } = {
-        data: workingPngBuf === raw ? base64Data : workingPngBuf.toString('base64'),
-        mime_type: 'image/png',
-      }
-      if (preferWebp) {
-        const webpBuf = await encodePngBufferToLosslessWebp(workingPngBuf)
-        if (webpBuf && webpBuf.length < workingPngBuf.length) {
-          result = {
-            data: webpBuf.toString('base64'),
-            mime_type: 'image/webp',
+      if (normalizedMime !== 'image/png') {
+        const compacted = await compactNonPngBufferViaFfmpeg(raw, normalizedMime, maxSide, preferWebp)
+        if (compacted) {
+          result = compacted
+        }
+      } else {
+        const src = PNG.sync.read(raw)
+        let workingPngBuf: Buffer = raw
+        if (src.width > maxSide || src.height > maxSide) {
+          const scale = maxSide / Math.max(src.width, src.height)
+          const dstW = Math.max(1, Math.round(src.width * scale))
+          const dstH = Math.max(1, Math.round(src.height * scale))
+          const dst = resizePngPremultipliedArea(src, dstW, dstH)
+          workingPngBuf = PNG.sync.write(dst)
+        }
+
+        result = {
+          data: workingPngBuf === raw ? base64Data : workingPngBuf.toString('base64'),
+          mime_type: 'image/png',
+        }
+        if (preferWebp) {
+          const webpBuf = await encodePngBufferToLosslessWebp(workingPngBuf)
+          if (webpBuf && webpBuf.length < workingPngBuf.length) {
+            result = {
+              data: webpBuf.toString('base64'),
+              mime_type: 'image/webp',
+            }
           }
         }
       }
@@ -770,7 +836,7 @@ export async function compactReferencePngBase64(
       compactRefCache.set(cacheKey, result)
       return result
     } catch {
-      return { data: base64Data, mime_type: mimeType }
+      return { data: base64Data, mime_type: normalizedMime }
     } finally {
       compactRefInFlight.delete(cacheKey)
     }

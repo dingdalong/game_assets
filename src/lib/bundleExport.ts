@@ -239,7 +239,7 @@ export function buildGameBundleManifest(params: {
   files: string[]
 }): GameBundleManifest {
   const lutSlug = slugifySegment(params.stylePack?.name || 'game', 'game')
-  const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
+  const isPixel = params.stylePack?.techSpecs.artRoute === 'pixel'
   const wm = resolveWorldMetrics(params.stylePack, isPixel)
   const defaultSpriteSize = params.stylePack?.techSpecs.defaultSpriteSize ?? (isPixel ? 96 : 256)
   return {
@@ -250,7 +250,7 @@ export function buildGameBundleManifest(params: {
     stylePack: {
       id: params.stylePack?.id ?? null,
       name: params.stylePack?.name ?? '全项目混合画风',
-      artRoute: params.stylePack?.fusion.artRoute,
+      artRoute: params.stylePack?.techSpecs.artRoute,
       perspective: params.stylePack?.techSpecs.perspective,
     },
     worldRuler: {
@@ -740,9 +740,9 @@ export async function buildFullGameBundleFiles(params: {
   let exportedPropCount = 0
   if (selection.includeProps && params.props.length > 0) {
     params.onProgress?.(`正在打包 ${params.props.length} 个道具与图标资产…`)
-    const bundleWm = resolveWorldMetrics(stylePack, stylePack?.fusion.artRoute === 'pixel')
+    const bundleWm = resolveWorldMetrics(stylePack, stylePack?.techSpecs.artRoute === 'pixel')
     const stdBodyPx = computeCanonicalBodyPx(
-      stylePack?.techSpecs.defaultSpriteSize ?? (stylePack?.fusion.artRoute === 'pixel' ? 96 : 256),
+      stylePack?.techSpecs.defaultSpriteSize ?? (stylePack?.techSpecs.artRoute === 'pixel' ? 96 : 256),
       bundleWm,
       1.0
     )

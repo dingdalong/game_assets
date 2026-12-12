@@ -236,11 +236,11 @@ export function UiWorkshop() {
   const demoMode = !isApiConfigured
 
   const activeStylePack = stylePackQuery.data ?? null
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
   const effectiveCapabilities = useMemo(() => {
     if (activeStylePack) {
       return normalizeStyleCapabilities(
-        activeStylePack.fusion.artRoute,
+        activeStylePack.techSpecs.artRoute,
         activeStylePack.capabilities,
         activeStylePack.techSpecs.defaultSpriteSize
       )

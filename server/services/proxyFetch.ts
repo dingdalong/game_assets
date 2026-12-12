@@ -551,16 +551,46 @@ function sendNodeRequest(params: {
   })
 }
 
+const MAX_REDIRECTS = 10
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase()
+    if (lower === 'authorization' || lower === 'cookie' || lower === 'x-goog-api-key') {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase()
+    if (lower === 'content-length' || lower === 'content-type' || lower === 'transfer-encoding') {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
 /**
  * Create a Fetch-compatible transport backed by pure Node `http`/`https` that supports
- * automatic/manual HTTP(S) proxy tunneling via CONNECT and a fast connect/TLS timeout
- * while allowing unlimited response duration for slow Gemini image/video generations.
+ * automatic/manual HTTP(S) proxy tunneling via CONNECT, HTTP 301/302/303/307/308 redirects,
+ * and a fast connect/TLS timeout while allowing unlimited response duration for slow Gemini
+ * image/video generations and large model downloads.
  */
 export function createProxyAwareFetch(options?: {
   proxyUrl?: string | null
   connectTimeoutMs?: number
+  maxRedirects?: number
 }): typeof fetch {
   const connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+  const maxRedirects = options?.maxRedirects ?? MAX_REDIRECTS
   const proxy = options?.proxyUrl ? new URL(options.proxyUrl) : null
 
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -570,55 +600,98 @@ export function createProxyAwareFetch(options?: {
         : input instanceof URL
           ? input.toString()
           : input.url
-    const target = new URL(rawUrl)
-    const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase()
+    let currentTarget = new URL(rawUrl)
+    let currentMethod = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase()
+    const redirectMode = init?.redirect || (input instanceof Request ? input.redirect : 'follow')
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     if (signal?.aborted) {
       throw createAbortError(signal)
     }
-    const bodyBuf =
-      method === 'GET' || method === 'HEAD' ? null : await readBodyBuffer(input, init)
+    let currentBodyBuf =
+      currentMethod === 'GET' || currentMethod === 'HEAD' ? null : await readBodyBuffer(input, init)
     if (signal?.aborted) {
       throw createAbortError(signal)
     }
-    const headers = collectRequestHeaders(input, init, bodyBuf)
+    let currentHeaders = collectRequestHeaders(input, init, currentBodyBuf)
 
-    if (proxy && target.protocol === 'https:') {
-      const targetPort = Number(target.port) || 443
-      const { socket, head } = await openHttpConnectTunnel(
-        proxy,
-        target.hostname,
-        targetPort,
-        connectTimeoutMs,
-        signal
-      )
-      if (signal?.aborted) {
-        destroySocketSafely(socket)
-        throw createAbortError(signal)
+    for (let hops = 0; ; hops++) {
+      let response: Response
+      if (proxy && currentTarget.protocol === 'https:') {
+        const targetPort = Number(currentTarget.port) || 443
+        const { socket, head } = await openHttpConnectTunnel(
+          proxy,
+          currentTarget.hostname,
+          targetPort,
+          connectTimeoutMs,
+          signal
+        )
+        if (signal?.aborted) {
+          destroySocketSafely(socket)
+          throw createAbortError(signal)
+        }
+        if (head && head.length > 0) {
+          socket.unshift(head)
+        }
+        response = await sendNodeRequest({
+          target: currentTarget,
+          method: currentMethod,
+          headers: currentHeaders,
+          bodyBuf: currentBodyBuf,
+          proxy,
+          tunnelSocket: socket,
+          connectTimeoutMs,
+          signal,
+        })
+      } else {
+        response = await sendNodeRequest({
+          target: currentTarget,
+          method: currentMethod,
+          headers: currentHeaders,
+          bodyBuf: currentBodyBuf,
+          proxy,
+          connectTimeoutMs,
+          signal,
+        })
       }
-      if (head && head.length > 0) {
-        socket.unshift(head)
+
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        return response
       }
-      return sendNodeRequest({
-        target,
-        method,
-        headers,
-        bodyBuf,
-        proxy,
-        tunnelSocket: socket,
-        connectTimeoutMs,
-        signal,
-      })
+
+      const location = response.headers.get('location')
+      if (!location || redirectMode === 'manual') {
+        return response
+      }
+      // Drain/cancel the redirect body so sockets and abort listeners are released cleanly
+      try {
+        await response.body?.cancel()
+      } catch {
+        // Ignore stream cancel errors on redirect hops
+      }
+      if (redirectMode === 'error') {
+        throw new Error(`REDIRECT_BLOCKED: 请求被重定向至 ${location}`)
+      }
+      if (hops >= maxRedirects) {
+        throw new Error(`TOO_MANY_REDIRECTS: 重定向次数超过上限 (${maxRedirects})`)
+      }
+
+      const nextTarget = new URL(location, currentTarget)
+      if (nextTarget.protocol !== 'http:' && nextTarget.protocol !== 'https:') {
+        throw new Error(`UNSUPPORTED_REDIRECT_PROTOCOL: 不支持的重定向协议 ${nextTarget.protocol}`)
+      }
+
+      if (nextTarget.origin !== currentTarget.origin) {
+        currentHeaders = stripCrossOriginHeaders(currentHeaders)
+      }
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET'
+        currentBodyBuf = null
+        currentHeaders = stripBodyHeaders(currentHeaders)
+      }
+      currentTarget = nextTarget
     }
-
-    return sendNodeRequest({
-      target,
-      method,
-      headers,
-      bodyBuf,
-      proxy,
-      connectTimeoutMs,
-      signal,
-    })
   }) as typeof fetch
 }

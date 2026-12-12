@@ -14,7 +14,7 @@ import {
 import { toast } from 'sonner'
 import { downloadTextFile } from '@/lib/download'
 import {
-  getStyleMediumMeta,
+  extractStyleMediumLabels,
   PERSPECTIVE_LABELS_ZH,
   type StylePack,
 } from '@shared/types'
@@ -53,7 +53,13 @@ export function StyleBindingTab({
   const isDerived = Boolean(pack.parentStylePackId)
   const isChassisLocked = isStyleChassisLocked(pack)
   const overrideCount = countPackOverrides(pack.overrides)
-  const mediumMeta = getStyleMediumMeta(pack.fusion.primaryMedium)
+  const mediumLabels = extractStyleMediumLabels(pack.tags)
+  const routeLabel =
+    pack.techSpecs.artRoute === 'pixel' && pack.techSpecs.portraitRoute === 'hd_illustration'
+      ? '像素小人 + 高清立绘'
+      : pack.techSpecs.artRoute === 'pixel'
+        ? '像素艺术'
+        : '高清 2D'
 
   const buildExportJson = () => {
     const {
@@ -110,8 +116,17 @@ export function StyleBindingTab({
 
         <div className="space-y-1 text-[11px] text-slate-400">
           <div>
-            路线：<span className="text-slate-200">{pack.fusion.artRoute === 'pixel' ? '像素艺术' : '高清 2D'}</span> ·{' '}
-            <span className="text-slate-200">{mediumMeta.label}</span>
+            路线：<span className="text-slate-200">{routeLabel}</span>
+            {mediumLabels.length > 0 && (
+              <>
+                {' '}
+                · <span className="text-slate-200">{mediumLabels.join(' / ')}</span>
+              </>
+            )}
+          </div>
+          <div>
+            标签：<span className="text-slate-200 tabular-nums">{pack.tags.length} 条</span> · 防抄{' '}
+            <span className="text-slate-200 tabular-nums">{pack.excludedContentTags.length} 条</span>
           </div>
           <div>
             视角：<span className="text-slate-200">{PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective]}</span>
@@ -149,7 +164,7 @@ export function StyleBindingTab({
                 </span>
               </TooltipTrigger>
               <TooltipContent side="left">
-                {lockBlockedReason ?? '请先在第 2 步完成至少 1 张风格试样后再锁定'}
+                {lockBlockedReason ?? '请先在第 3 步完成至少 1 张风格试样后再锁定'}
               </TooltipContent>
             </Tooltip>
           ) : (
@@ -253,7 +268,7 @@ export function StyleBindingTab({
             <p className="text-[10px] text-slate-400">
               {overrideCount > 0
                 ? `已覆写 ${overrideCount} 项差异，其余实时同步父风格。`
-                : '0 项覆写（100% 实时继承父风格参数与标杆图）。'}
+                : '0 项覆写（100% 实时继承父风格标签与样板图）。'}
             </p>
           </div>
         ) : (
@@ -283,9 +298,9 @@ export function StyleBindingTab({
 
       {/* JSON Export */}
       <section className="space-y-2 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
-        <div className="text-xs font-semibold text-slate-100">风格圣经 JSON 导出</div>
+        <div className="text-xs font-semibold text-slate-100">风格标签包 JSON 导出</div>
         <p className="text-[11px] leading-relaxed text-slate-400">
-          导出包含三层融合参数、视觉语法圣经、防抄黑名单与能力契约的完整配置（$0 本地导出）。
+          导出包含 8 维度风格标签、画法禁忌、内容防抄黑名单、技术规格与能力契约的完整配置（$0 本地导出）。
         </p>
         <div className="grid grid-cols-1 gap-1.5 @[240px]:grid-cols-2">
           <Button

@@ -251,24 +251,32 @@ export const CHARACTER_STEPS: readonly StepDef<CharacterProgress, CharacterStepI
 // 2. 风格实验室 (Style Lab)
 // ============================================================================
 
-export type StyleStepId = 'configure' | 'benchmark' | 'lock'
+export type StyleStepId = 'start' | 'iterate' | 'benchmark' | 'lock'
 
 export interface StyleProgress {
-  hasConfig: boolean
+  hasStart: boolean
+  hasIterated?: boolean
   hasBenchmark: boolean
   isLocked: boolean
 }
 
 export const STYLE_STEPS: readonly StepDef<StyleProgress, StyleStepId>[] = [
   {
-    id: 'configure',
-    label: '设定',
-    isDone: (p) => p.hasConfig,
+    id: 'start',
+    label: '起点',
+    isDone: (p) => p.hasStart,
+  },
+  {
+    id: 'iterate',
+    label: '打磨',
+    requires: ['start'],
+    optional: true,
+    isDone: (p) => Boolean(p.hasIterated),
   },
   {
     id: 'benchmark',
     label: '试样',
-    requires: ['configure'],
+    requires: ['start'],
     isDone: (p) => p.hasBenchmark,
   },
   {

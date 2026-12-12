@@ -108,12 +108,12 @@ export function buildMasterScenePrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const wm = resolveWorldMetrics(params.stylePack, isPixel)
   const sceneHeroes = params.sceneHeightHeroes ?? wm.sceneHeightHeroes
   const heroPct = Math.round(100 / Math.max(2, sceneHeroes))
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene_tile')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene')
     : buildFreeSceneStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -151,9 +151,9 @@ export function buildSeamlessGroundTilePrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene_tile')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene')
     : buildFreeSceneStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -803,7 +803,7 @@ export async function generateMasterScene(params: {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene'))
   }
 
   if (params.referenceImageDataUrl) {
@@ -1016,7 +1016,7 @@ export async function generateSeamlessGroundTile(params: {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene'))
   }
 
   const prompt = buildSeamlessGroundTilePrompt({
@@ -1861,7 +1861,7 @@ export async function mendSeamlessTileSeam(params: {
   const compactRolled = await compactReferencePngBase64(rolledBuf.toString('base64'), 'image/png', 1024)
   const compactMask = await compactReferencePngBase64(maskBuf.toString('base64'), 'image/png', 1024)
 
-  const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
+  const isPixel = params.stylePack?.techSpecs.artRoute === 'pixel'
   const axisDesc =
     axis === 'x'
       ? 'ONLY the vertical seam line running down the center'
@@ -1949,9 +1949,9 @@ export function buildSceneAutoTilePrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene_tile')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'scene')
     : buildFreeSceneStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -2171,7 +2171,7 @@ export async function generateSceneAutoTile(params: {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene_tile'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'scene'))
   }
 
   const prompt = buildSceneAutoTilePrompt({

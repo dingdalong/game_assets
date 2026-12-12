@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  Anchor,
   ChevronDown,
   ChevronUp,
   Expand,
   FlaskConical,
   Loader2,
   RefreshCw,
+  Settings,
   Wand2,
+  XCircle,
 } from 'lucide-react'
 import {
   estimateImageUnitUsd,
   formatUsdApprox,
+  type StyleBenchmarkCsdScore,
   type StyleBenchmarkMode,
   type StyleBenchmarkSlot,
   type StylePack,
@@ -24,6 +28,7 @@ import {
 } from '@/components/AuditBanner'
 import { GenerateButton } from '@/components/GenerateButton'
 import { VersionQuickPopover, type VersionPanelEntry } from '@/components/VersionPanel'
+import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -34,8 +39,9 @@ import {
 import { cn } from '@/lib/utils'
 import {
   computeRetinaPhysicalCssPx,
+  isPixelBenchmarkSlot,
   STYLE_BENCHMARK_SLOTS,
-  type BenchmarkSlotMeta,
+  type BenchmarkSlotUiMeta,
 } from '../styleHelpers'
 
 export interface BenchmarkSlotJobStatus {
@@ -50,6 +56,7 @@ export interface BenchmarkStepProps {
   activeVersionIdBySlot: Readonly<Record<string, string | undefined>>
   slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>>
   demoMode: boolean
+  csdEnabled: boolean
   benchmarkJob: JobRecord | null
   refineJob: JobRecord | null
   activeJobs: readonly JobRecord[]
@@ -65,10 +72,11 @@ export interface BenchmarkStepProps {
   onToggleStarVersion: (entry: VersionPanelEntry, nextStarred: boolean) => Promise<void>
   onDeleteVersion: (entry: VersionPanelEntry) => Promise<void>
   onCancelJob: (jobId: string) => Promise<void>
+  onOpenSettings: () => void
 }
 
 interface LightboxState {
-  meta: BenchmarkSlotMeta
+  meta: BenchmarkSlotUiMeta
   imageUrl: string
   prompt: string
   isInherited: boolean
@@ -80,6 +88,7 @@ export function BenchmarkStep({
   activeVersionIdBySlot,
   slotJobStates,
   demoMode,
+  csdEnabled,
   benchmarkJob,
   refineJob,
   activeJobs,
@@ -90,15 +99,16 @@ export function BenchmarkStep({
   onToggleStarVersion,
   onDeleteVersion,
   onCancelJob,
+  onOpenSettings,
 }: BenchmarkStepProps) {
-  const [benchmarkMode, setBenchmarkMode] = useState<StyleBenchmarkMode>('character_pair')
+  const [benchmarkMode, setBenchmarkMode] = useState<StyleBenchmarkMode>('full_7_panel')
   const [customPromptOpen, setCustomPromptOpen] = useState(false)
   const [customPrompts, setCustomPrompts] = useState<Partial<Record<StyleBenchmarkSlot, string>>>({})
   const [refineInput, setRefineInput] = useState('')
   const [submittingBatch, setSubmittingBatch] = useState(false)
   const [submittingSlot, setSubmittingSlot] = useState<StyleBenchmarkSlot | null>(null)
   const [submittingRefine, setSubmittingRefine] = useState(false)
-  const [pixelCrispPreview, setPixelCrispPreview] = useState(pack.fusion.artRoute === 'pixel')
+  const [pixelCrispPreview, setPixelCrispPreview] = useState(pack.techSpecs.artRoute === 'pixel')
   const [lightbox, setLightbox] = useState<LightboxState | null>(null)
   const [lightboxNaturalSize, setLightboxNaturalSize] = useState<{ w: number; h: number } | null>(
     null
@@ -106,33 +116,49 @@ export function BenchmarkStep({
   const [lightboxRetina1to1, setLightboxRetina1to1] = useState(false)
 
   useEffect(() => {
-    setPixelCrispPreview(pack.fusion.artRoute === 'pixel')
-  }, [pack.fusion.artRoute])
+    setPixelCrispPreview(pack.techSpecs.artRoute === 'pixel')
+  }, [pack.techSpecs.artRoute])
 
   const hasNeutralAnchor = Boolean(pack.benchmarks.neutral_char?.imageUrl)
   const unit1k = estimateImageUnitUsd('1K')
-  const canReuseNeutralFor4Panel = benchmarkMode === 'full_4_panel' && hasNeutralAnchor
+  const canReuseNeutralFor7Panel = benchmarkMode === 'full_7_panel' && hasNeutralAnchor
   const benchmarkImageCount =
-    benchmarkMode === 'character_pair' ? 2 : canReuseNeutralFor4Panel ? 3 : 4
-  const estimatedBatchCostUsd = benchmarkImageCount * unit1k + 0.001
+    benchmarkMode === 'character_pair' ? 2 : canReuseNeutralFor7Panel ? 6 : 7
+  const estimatedBatchCostUsd = benchmarkImageCount * unit1k + 0.002
+
+  const csdBySlot = useMemo(() => {
+    const map = new Map<StyleBenchmarkSlot, StyleBenchmarkCsdScore>()
+    for (const s of pack.lastAudit?.csdScores ?? []) {
+      map.set(s.slot, s)
+    }
+    return map
+  }, [pack.lastAudit?.csdScores])
 
   const auditReport = useMemo<UnifiedAuditReport | null>(() => {
     if (!pack.lastAudit) return null
     const base = adaptStyleBenchmarkAudit(pack.lastAudit)
     return {
       ...base,
-      issues: base.issues.map((iss) => ({
-        ...iss,
-        fixLabel: '拉黑防抄',
-        onFix: () => onAddBlacklistTag(iss.message),
-      })),
+      issues: base.issues.map((iss) =>
+        iss.id === 'csd-error'
+          ? {
+              ...iss,
+              fixLabel: '检查模型设置',
+              onFix: onOpenSettings,
+            }
+          : {
+              ...iss,
+              fixLabel: '拉黑防抄',
+              onFix: () => onAddBlacklistTag(iss.message),
+            }
+      ),
     }
-  }, [pack.lastAudit, onAddBlacklistTag])
+  }, [pack.lastAudit, onAddBlacklistTag, onOpenSettings])
 
   const modeSlots: readonly StyleBenchmarkSlot[] =
     benchmarkMode === 'character_pair'
       ? ['neutral_char', 'contrast_char']
-      : ['neutral_char', 'scene_tile', 'prop_item', 'ui_frame']
+      : STYLE_BENCHMARK_SLOTS.map((m) => m.slot)
 
   const handleRunBatch = async () => {
     if (demoMode) return
@@ -141,7 +167,7 @@ export function BenchmarkStep({
       await onRunBenchmark({
         mode: benchmarkMode,
         customPrompts,
-        reuseExistingNeutral: canReuseNeutralFor4Panel,
+        reuseExistingNeutral: canReuseNeutralFor7Panel,
       })
     } finally {
       setSubmittingBatch(false)
@@ -186,10 +212,14 @@ export function BenchmarkStep({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-[220px] flex-1">
             <h2 className="text-sm font-semibold text-white">
-              第 2 步 · 多槽位风格试样与防抄体检
+              第 3 步 · 7 槽全品类样板与防抄体检
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              先出「中立标杆角色」建立画风锚点，再出高反差样本与场景/道具/UI 切片，每完成一槽立刻写入版本库并自动执行 AI 防抄质检。
+              覆盖立绘、游戏内小人（中立+反差防抄）、场景地砖、场景道具、背包/技能图标与 UI 边框。
+              <strong className="text-slate-200">
+                每个样板槽的当前激活版本，会直接作为对应下游工坊的画风样板图生效
+              </strong>
+              （切换历史版本即刻切换样板，无需额外确认）。
             </p>
           </div>
 
@@ -201,6 +231,23 @@ export function BenchmarkStep({
             >
               <button
                 type="button"
+                aria-pressed={benchmarkMode === 'full_7_panel'}
+                onClick={() => setBenchmarkMode('full_7_panel')}
+                className={cn(
+                  'cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors',
+                  benchmarkMode === 'full_7_panel'
+                    ? 'bg-amber-500/20 text-amber-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                7 槽全品类 (
+                {hasNeutralAnchor
+                  ? `补6张 · ${formatUsdApprox(6 * unit1k + 0.002)}`
+                  : `7张 · ${formatUsdApprox(7 * unit1k + 0.002)}`}
+                )
+              </button>
+              <button
+                type="button"
                 aria-pressed={benchmarkMode === 'character_pair'}
                 onClick={() => setBenchmarkMode('character_pair')}
                 className={cn(
@@ -210,24 +257,7 @@ export function BenchmarkStep({
                     : 'text-slate-400 hover:text-slate-200'
                 )}
               >
-                双角色反差 (2张 · {formatUsdApprox(2 * unit1k + 0.001)})
-              </button>
-              <button
-                type="button"
-                aria-pressed={benchmarkMode === 'full_4_panel'}
-                onClick={() => setBenchmarkMode('full_4_panel')}
-                className={cn(
-                  'cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors',
-                  benchmarkMode === 'full_4_panel'
-                    ? 'bg-amber-500/20 text-amber-200'
-                    : 'text-slate-400 hover:text-slate-200'
-                )}
-              >
-                4 品类全切片 (
-                {hasNeutralAnchor
-                  ? `补3张 · ${formatUsdApprox(3 * unit1k + 0.001)}`
-                  : `4张 · ${formatUsdApprox(4 * unit1k + 0.001)}`}
-                )
+                双角色防抄快测 (2张 · {formatUsdApprox(2 * unit1k + 0.002)})
               </button>
             </div>
 
@@ -260,7 +290,7 @@ export function BenchmarkStep({
           ) : (
             <ChevronDown className="size-3.5" aria-hidden="true" />
           )}
-          <span>自定义测试样本内容（选填 · 默认已内置高反差检验主体）</span>
+          <span>自定义各槽测试主体（选填 · 默认已内置 7 槽标准检验主体）</span>
         </button>
 
         {customPromptOpen && (
@@ -298,16 +328,43 @@ export function BenchmarkStep({
         demoMode={demoMode}
       />
 
-      {/* Retina-Compliant Benchmark Gallery */}
+      {/* Explicit CSD Error Bar when CSD enabled & failed */}
+      {csdEnabled && pack.lastAudit?.csdError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/25 px-4 py-2 text-xs text-rose-100"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <span className="truncate">
+              CSD 画风相似度打分失败：{pack.lastAudit.csdError}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onOpenSettings}
+            className="shrink-0 border-rose-400/45 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25"
+          >
+            <Settings className="size-3" aria-hidden="true" />
+            <span>检查模型</span>
+          </Button>
+        </div>
+      )}
+
+      {/* 7-Slot Benchmark Gallery */}
       <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold text-white">试样板同框验收（支持单槽重跑与版本回溯）</h3>
+            <h3 className="text-sm font-semibold text-white">
+              7 槽样板同框验收（单槽可独立重跑与切换版本）
+            </h3>
             <p className="mt-0.5 text-[11px] text-slate-400">
-              重点核查：描边粗细、主光方向、头身比例是否像同一款游戏，以及反差样本是否被原图污染。
+              带锚图标的 6 个品类槽当前激活图会自动喂给下游工坊（道具工坊按类型自动选「场景道具」或「图标」）；「反差防抄」仅用于检测是否抄参考图。
             </p>
           </div>
-          {pack.fusion.artRoute === 'pixel' && (
+          {pack.techSpecs.artRoute === 'pixel' && (
             <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-300">
               <input
                 type="checkbox"
@@ -315,7 +372,10 @@ export function BenchmarkStep({
                 onChange={(e) => setPixelCrispPreview(e.target.checked)}
                 className="cursor-pointer accent-cyan-400"
               />
-              <span>像素锐利插值</span>
+              <span>
+                像素锐利插值
+                {pack.techSpecs.portraitRoute === 'hd_illustration' ? '（高清立绘除外）' : ''}
+              </span>
             </label>
           )}
         </div>
@@ -331,6 +391,8 @@ export function BenchmarkStep({
             const isSlotRunning = itemJob?.state === 'running'
             const isSlotFailed = itemJob?.state === 'failed'
             const slotLockPath = `style:${pack.id}/benchmarks/${meta.slot}`
+            const slotCsd = csdBySlot.get(meta.slot)
+            const shouldCrisp = pixelCrispPreview && isPixelBenchmarkSlot(pack, meta.slot)
 
             return (
               <div
@@ -346,9 +408,17 @@ export function BenchmarkStep({
               >
                 {/* Slot Header */}
                 <div className="flex items-center justify-between gap-1.5 border-b border-slate-800/80 px-3 py-2">
-                  <span className="truncate text-xs font-semibold text-slate-100">
-                    {sample?.labelZh || meta.labelZh}
-                  </span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {meta.isDownstreamAnchor && (
+                      <Anchor
+                        className="size-3 shrink-0 text-cyan-300"
+                        aria-label="下游工坊激活样板槽"
+                      />
+                    )}
+                    <span className="truncate text-xs font-semibold text-slate-100">
+                      {sample?.labelZh || meta.labelZh}
+                    </span>
+                  </div>
                   <div className="flex shrink-0 items-center gap-1">
                     {isInherited && (
                       <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-medium text-violet-200">
@@ -366,7 +436,7 @@ export function BenchmarkStep({
                   </div>
                 </div>
 
-                {/* Preview Canvas (L-013 Retina-safe container: 1024px natural >= <=360px CSS × 2 DPR) */}
+                {/* Preview Canvas */}
                 <div className="group relative flex aspect-square items-center justify-center overflow-hidden p-3 pixel-checker">
                   {sample?.imageUrl ? (
                     <>
@@ -376,9 +446,36 @@ export function BenchmarkStep({
                         loading="lazy"
                         className={cn(
                           'max-h-full max-w-full object-contain',
-                          pixelCrispPreview && 'pixel-crisp'
+                          shouldCrisp && 'pixel-crisp'
                         )}
                       />
+
+                      {/* Per-slot CSD similarity pill */}
+                      {csdEnabled && slotCsd && slotCsd.status !== 'disabled' && (
+                        <div className="absolute top-2 left-2">
+                          {slotCsd.status === 'scored' && typeof slotCsd.score === 'number' ? (
+                            <span
+                              className="inline-flex items-center rounded border border-violet-500/45 bg-slate-950/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200 backdrop-blur-xs tabular-nums"
+                              title={`对比 ${slotCsd.refCount ?? 0} 张同品类参考图计算的本地 CSD 相似度`}
+                            >
+                              CSD {slotCsd.score}
+                            </span>
+                          ) : slotCsd.status === 'no_category_refs' ? (
+                            <span className="inline-flex items-center rounded border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-400 backdrop-blur-xs">
+                              无同品类参考图
+                            </span>
+                          ) : slotCsd.status === 'failed' ? (
+                            <span
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-950/90 px-1.5 py-0.5 text-[10px] text-rose-200"
+                              title={slotCsd.error || 'CSD 打分失败'}
+                            >
+                              <XCircle className="size-2.5" aria-hidden="true" />
+                              <span>CSD 失败</span>
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => {
@@ -434,7 +531,7 @@ export function BenchmarkStep({
                     <div
                       className={cn(
                         'mt-1 h-14 w-full rounded border border-slate-800',
-                        pixelCrispPreview && 'pixel-crisp'
+                        shouldCrisp && 'pixel-crisp'
                       )}
                       style={{
                         backgroundImage: `url(${sample.imageUrl})`,
@@ -445,6 +542,35 @@ export function BenchmarkStep({
                   </div>
                 )}
 
+                {/* Small-size 32px & 64px readability strip for icon_item */}
+                {meta.slot === 'icon_item' && sample?.imageUrl && (
+                  <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 px-3 py-1.5 text-[10px] text-slate-400">
+                    <span>小尺寸可读性预览：</span>
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={sample.imageUrl}
+                        alt="图标 48px 预览"
+                        width={40}
+                        height={40}
+                        className={cn(
+                          'size-10 rounded border border-slate-800 object-contain pixel-checker-sm p-0.5',
+                          shouldCrisp && 'pixel-crisp'
+                        )}
+                      />
+                      <img
+                        src={sample.imageUrl}
+                        alt="图标 28px 预览"
+                        width={28}
+                        height={28}
+                        className={cn(
+                          'size-7 rounded border border-slate-800 object-contain pixel-checker-sm p-0.5',
+                          shouldCrisp && 'pixel-crisp'
+                        )}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {/* Slot Footer: Version Picker + Single-Slot Re-run */}
                 <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-800/80 bg-[#0A0E17] px-2.5 py-2">
                   {slotVersions.length > 0 ? (
@@ -452,7 +578,7 @@ export function BenchmarkStep({
                       entries={slotVersions}
                       activeVersionId={activeVersionId}
                       triggerLabel="版本"
-                      panelTitle={`${meta.labelZh} · 版本`}
+                      panelTitle={`${meta.labelZh} · 切换即生效`}
                       compact
                       disabled={Boolean(benchmarkJob)}
                       onActivate={onActivateVersion}
@@ -493,17 +619,22 @@ export function BenchmarkStep({
             value={refineInput}
             onChange={(e) => setRefineInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && refineInput.trim() && !demoMode) {
+              if (
+                e.key === 'Enter' &&
+                !e.nativeEvent.isComposing &&
+                refineInput.trim() &&
+                !demoMode
+              ) {
                 e.preventDefault()
                 void handleSubmitRefine()
               }
             }}
-            placeholder="觉得描边太粗、太亮或偏写实？输入一句话微调风格圣经（改完再重跑试样）"
-            aria-label="试样后快捷微调风格圣经"
+            placeholder="觉得描边太粗、太亮或偏写实？输入一句话让 AI 微调未锁定风格标签（改完再单槽重跑）"
+            aria-label="试样后快捷微调风格标签"
             className="min-w-[240px] flex-1 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-amber-400"
           />
           <GenerateButton
-            label="AI 微调风格"
+            label="AI 微调标签"
             icon={<Wand2 className="size-3.5 shrink-0" aria-hidden="true" />}
             estimatedCostUsd={0.001}
             demoMode={demoMode}
@@ -548,7 +679,7 @@ export function BenchmarkStep({
                   />
                   <span>1:1 物理像素实寸</span>
                 </label>
-                {pack.fusion.artRoute === 'pixel' && (
+                {lightbox && isPixelBenchmarkSlot(pack, lightbox.meta.slot) && (
                   <label className="flex cursor-pointer items-center gap-1.5 rounded border border-slate-800 bg-[#0A0E17] px-2 py-1 text-[11px] text-slate-300">
                     <input
                       type="checkbox"
@@ -584,7 +715,7 @@ export function BenchmarkStep({
                 }
                 className={cn(
                   !lightboxRetina1to1 && 'max-h-[62dvh] max-w-full object-contain',
-                  pixelCrispPreview && 'pixel-crisp'
+                  pixelCrispPreview && isPixelBenchmarkSlot(pack, lightbox.meta.slot) && 'pixel-crisp'
                 )}
               />
             </div>

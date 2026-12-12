@@ -157,7 +157,7 @@ export function ModularWorkshop() {
   })
 
   const activeStylePack = stylePackQuery.data ?? null
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
   const worldMetrics = useMemo(
     () => resolveWorldMetrics(activeStylePack, isPixelStyle),
     [activeStylePack, isPixelStyle]

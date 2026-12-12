@@ -4,12 +4,12 @@ import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import type {
   StudioWorkspaceConfig,
+  StyleAssetCategory,
   StyleBenchmarkQA,
-  StyleBible,
   StyleCapabilities,
-  StyleFusionSpec,
   StylePackOverrides,
   StylePackRefInfo,
+  StyleTag,
   StyleTechSpecs,
 } from '../../../shared/types.js'
 import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
@@ -17,12 +17,19 @@ import {
   registerStyleJobKinds,
   styleBenchmarkInputSchema,
   styleExtractInputSchema,
+  styleIterateInputSchema,
   styleJobKinds,
   styleRefineInputSchema,
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
+import {
+  idSchema,
+  styleReferenceCategorySchema,
+  styleTagSchema,
+  uploadIdSchema,
+  versionIdSchema,
+} from '../../schemas/common.js'
 import type { UploadStorageOptions } from '../../storage/fsUtils.js'
-import { idSchema, uploadIdSchema, versionIdSchema } from '../../schemas/common.js'
 import { defaultGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
   defaultStyleStore,
@@ -50,17 +57,9 @@ function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
 const styleIdInputSchema = idSchema('风格包 ID', 128)
 const refIdInputSchema = idSchema('参考图 ID')
 
-const styleFusionSchema = z.custom<StyleFusionSpec>(
-  (v) => isPlainObject(v),
-  'fusion 必须是合法的对象配置'
-)
 const styleTechSpecsSchema = z.custom<StyleTechSpecs>(
   (v) => isPlainObject(v),
   'techSpecs 必须是合法的对象配置'
-)
-const styleBibleSchema = z.custom<StyleBible>(
-  (v) => isPlainObject(v),
-  'bible 必须是合法的风格圣经对象'
 )
 const styleCapabilitiesPatchSchema = z.custom<Partial<StyleCapabilities>>(
   (v) => isPlainObject(v),
@@ -73,6 +72,10 @@ const styleOverridesSchema = z.custom<StylePackOverrides>(
 const styleAuditSchema = z.custom<StyleBenchmarkQA>(
   (v) => isPlainObject(v),
   'lastAudit 必须是合法的审计报告对象'
+)
+const categoryRuleOverridesSchema = z.custom<Partial<Record<StyleAssetCategory, string>>>(
+  (v) => isPlainObject(v),
+  'categoryRuleOverrides 必须是合法的对象配置'
 )
 
 export interface DeleteStylePackResult {
@@ -151,9 +154,10 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
           id: z.string().trim().min(1).max(64).optional(),
           name: z.string().trim().min(1, '请输入风格包名称。').max(120),
           status: z.enum(['draft', 'locked']).optional(),
-          fusion: styleFusionSchema.optional(),
           techSpecs: styleTechSpecsSchema.optional(),
-          bible: styleBibleSchema.optional(),
+          tags: z.array(styleTagSchema).max(64).optional(),
+          excludedContentTags: z.array(z.string().trim().max(64)).max(48).optional(),
+          categoryRuleOverrides: categoryRuleOverridesSchema.optional(),
           capabilities: styleCapabilitiesPatchSchema.optional(),
           sourceSummary: z.string().max(500).optional(),
         })
@@ -161,7 +165,11 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .mutation(({ input }): StylePackView => {
         const safeCustomId =
           input.id !== undefined ? assertSafeStylePackId(input.id) : undefined
-        const created = styleStore.createStylePack({ ...input, id: safeCustomId })
+        const created = styleStore.createStylePack({
+          ...input,
+          id: safeCustomId,
+          tags: input.tags as StyleTag[] | undefined,
+        })
         updateStudioConfig({ lastOpenedStylePackId: created.id })
         return loadViewOrThrow(created.id)
       }),
@@ -172,9 +180,10 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
           id: styleIdInputSchema,
           name: z.string().trim().min(1, '风格包名称不能为空。').max(120).optional(),
           status: z.enum(['draft', 'locked']).optional(),
-          fusion: styleFusionSchema.optional(),
           techSpecs: styleTechSpecsSchema.optional(),
-          bible: styleBibleSchema.optional(),
+          tags: z.array(styleTagSchema).max(64).optional(),
+          excludedContentTags: z.array(z.string().trim().max(64)).max(48).optional(),
+          categoryRuleOverrides: categoryRuleOverridesSchema.optional(),
           capabilities: styleCapabilitiesPatchSchema.optional(),
           overrides: styleOverridesSchema.optional(),
           lastAudit: styleAuditSchema.nullable().optional(),
@@ -259,6 +268,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
           id: styleIdInputSchema,
           uploadId: uploadIdSchema,
           label: z.string().trim().max(120).optional(),
+          category: styleReferenceCategorySchema.optional(),
         })
       )
       .mutation(({ input }): UploadStyleReferenceResult => {
@@ -271,7 +281,31 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         )
         return styleStore.addReferenceImage(
           safeId,
-          { buffer, extension, mimeType, label: input.label },
+          {
+            buffer,
+            extension,
+            mimeType,
+            label: input.label,
+            category: input.category ?? 'auto',
+          },
+          findReferencingGames
+        )
+      }),
+
+    updateReferenceCategory: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          refId: refIdInputSchema,
+          category: styleReferenceCategorySchema,
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        return styleStore.updateReferenceCategory(
+          safeId,
+          input.refId,
+          input.category,
           findReferencingGames
         )
       }),
@@ -281,6 +315,28 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
         return styleStore.removeReferenceImage(safeId, input.refId, findReferencingGames)
+      }),
+
+    decideSuggestion: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          roundId: idSchema('轮次 ID'),
+          suggestionId: idSchema('建议 ID'),
+          decision: z.enum(['accepted', 'rejected']),
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        return styleStore.decideIterationSuggestion(
+          safeId,
+          {
+            roundId: input.roundId,
+            suggestionId: input.suggestionId,
+            decision: input.decision,
+          },
+          findReferencingGames
+        )
       }),
 
     lock: publicProcedure
@@ -351,6 +407,15 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .input(styleRefineInputSchema)
       .mutation(({ input }): Promise<JobStartResult> => {
         return startJob(kinds.refine, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
+      }),
+
+    iterate: publicProcedure
+      .input(styleIterateInputSchema)
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.iterate, STYLES_SCOPE, {
           ...input,
           stylePackId: assertSafeStylePackId(input.stylePackId),
         })

@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   FolderSync,
   Globe,
   KeyRound,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   XCircle,
@@ -73,23 +75,31 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
     ...trpcApi.system.getStudioConfig.queryOptions(),
     enabled: open,
   })
+  const csdStatusQuery = useQuery({
+    ...trpcApi.system.csdStatus.queryOptions(),
+    enabled: open,
+    refetchInterval: (query) => (query.state.data?.state === 'downloading' ? 1200 : false),
+  })
 
   const saveSettingsMutation = useMutation(trpcApi.system.saveSettings.mutationOptions())
   const updateStudioConfigMutation = useMutation(
     trpcApi.system.updateStudioConfig.mutationOptions()
   )
   const testConnectionMutation = useMutation(trpcApi.system.testConnection.mutationOptions())
+  const downloadCsdMutation = useMutation(trpcApi.system.downloadCsdModel.mutationOptions())
 
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [proxyInput, setProxyInput] = useState('')
   const [modelsDraft, setModelsDraft] = useState<ModelSettings>(DEFAULT_MODELS)
   const [syncDraft, setSyncDraft] = useState<SyncExportConfig>(DEFAULT_SYNC_CONFIG)
   const [autoCalDraft, setAutoCalDraft] = useState<boolean>(true)
+  const [csdEnabledDraft, setCsdEnabledDraft] = useState<boolean>(true)
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const status = statusQuery.data ?? null
   const studioConfig = studioConfigQuery.data ?? null
+  const csdStatus = csdStatusQuery.data ?? null
 
   useEffect(() => {
     if (!open) return
@@ -112,6 +122,7 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
     if (!open || !studioConfig) return
     setSyncDraft(studioConfig.defaultSyncExport ?? DEFAULT_SYNC_CONFIG)
     setAutoCalDraft(studioConfig.autoCalibrateOnGenerate !== false)
+    setCsdEnabledDraft(studioConfig.csdScoringEnabled !== false)
   }, [open, studioConfig])
 
   const saving = saveSettingsMutation.isPending || updateStudioConfigMutation.isPending
@@ -128,12 +139,14 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
       const wsCfg = await updateStudioConfigMutation.mutateAsync({
         defaultSyncExport: syncDraft,
         autoCalibrateOnGenerate: autoCalDraft,
+        csdScoringEnabled: csdEnabledDraft,
       })
 
       queryClient.setQueryData(trpc.system.status.queryKey(), updated)
       queryClient.setQueryData(trpc.system.getStudioConfig.queryKey(), wsCfg)
       void queryClient.invalidateQueries({ queryKey: trpc.system.status.queryKey() })
       void queryClient.invalidateQueries({ queryKey: trpc.system.getStudioConfig.queryKey() })
+      void queryClient.invalidateQueries({ queryKey: trpc.system.csdStatus.queryKey() })
 
       setApiKeyInput('')
       setProxyInput(updated.network?.configuredProxyUrl || '')
@@ -169,6 +182,24 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
     } catch (err) {
       setTestResult({ ok: false, message: err instanceof Error ? err.message : String(err) })
     }
+  }
+
+  const handleDownloadCsd = async () => {
+    try {
+      const next = await downloadCsdMutation.mutateAsync()
+      queryClient.setQueryData(trpc.system.csdStatus.queryKey(), next)
+      void queryClient.invalidateQueries({ queryKey: trpc.system.csdStatus.queryKey() })
+      toast.info('已开始在后台下载 CSD 画风评分模型（约 582 MB）')
+    } catch (err) {
+      toast.error('启动 CSD 模型下载失败', {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  const formatMb = (bytes?: number) => {
+    if (!bytes || !Number.isFinite(bytes)) return null
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   }
 
   return (
@@ -420,6 +451,99 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
               <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
                 自动排除高举长枪、护手、宽披风与光环干扰，结果永久写入存档；进入页面或切换项目绝不触发。
               </p>
+            </div>
+
+            <div className="space-y-2.5 rounded-lg border border-violet-500/25 bg-[#0B0E14] px-3.5 py-3 sm:col-span-2">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="settings-csd-scoring"
+                  className="cursor-pointer text-xs font-medium text-slate-200"
+                >
+                  画风相似度打分（本地 CSD 模型 · $0 离线计算）
+                </label>
+                <Switch
+                  id="settings-csd-scoring"
+                  checked={csdEnabledDraft}
+                  onCheckedChange={setCsdEnabledDraft}
+                />
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                在风格实验室的「打磨」与「试样」阶段，自动对比同品类参考图输出 0–100 客观画风相似度分数与轮次趋势。关闭后不显示也不计算 CSD 分数。
+              </p>
+
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#111622] px-3 py-2 text-[11px]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  {csdStatus?.state === 'ready' ? (
+                    <>
+                      <CheckCircle2 className="size-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                      <span className="font-medium text-emerald-200">
+                        模型已就绪
+                        {formatMb(csdStatus.fileSizeBytes) ? `（${formatMb(csdStatus.fileSizeBytes)}）` : ''}
+                      </span>
+                    </>
+                  ) : csdStatus?.state === 'downloading' ? (
+                    <>
+                      <Loader2 className="size-3.5 shrink-0 animate-spin text-cyan-300" aria-hidden="true" />
+                      <span className="font-medium text-cyan-200 tabular-nums">
+                        模型下载中…
+                        {formatMb(csdStatus.downloadedBytes)
+                          ? ` ${formatMb(csdStatus.downloadedBytes)}${
+                              formatMb(csdStatus.totalBytes) ? ` / ${formatMb(csdStatus.totalBytes)}` : ''
+                            }`
+                          : ''}
+                      </span>
+                    </>
+                  ) : csdStatus?.state === 'failed' ? (
+                    <>
+                      <XCircle className="size-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+                      <span className="truncate font-medium text-rose-200">
+                        模型加载/下载失败：{csdStatus.error || '未知错误'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                      <span className="text-slate-300">
+                        模型尚未下载（约 582 MB，首次开启打分时自动或手动下载）
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {csdStatus?.state !== 'ready' && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={
+                      downloadCsdMutation.isPending || csdStatus?.state === 'downloading'
+                    }
+                    onClick={() => void handleDownloadCsd()}
+                    className="shrink-0 border-violet-500/40 bg-violet-500/10 text-[11px] text-violet-200 hover:bg-violet-500/20"
+                  >
+                    {csdStatus?.state === 'downloading' ? (
+                      <>
+                        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                        <span>下载中</span>
+                      </>
+                    ) : csdStatus?.state === 'failed' ? (
+                      <>
+                        <RefreshCw className="size-3" aria-hidden="true" />
+                        <span>重试下载</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="size-3" aria-hidden="true" />
+                        <span>下载模型</span>
+                      </>
+                    )}
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
 

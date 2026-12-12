@@ -70,9 +70,9 @@ export function buildUiPanelPrompt(params: {
   fallbackStyle?: PixelArtStyle
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui')
     : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
   const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
 
@@ -99,9 +99,9 @@ export function buildUiButtonPrompt(params: {
   fallbackStyle?: PixelArtStyle
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui')
     : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
   const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
 
@@ -127,9 +127,9 @@ export function buildUiBarFramePrompt(params: {
   fallbackStyle?: PixelArtStyle
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui')
     : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
   const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
 
@@ -155,9 +155,9 @@ export function buildUiSlotFramePrompt(params: {
   fallbackStyle?: PixelArtStyle
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui_frame')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'ui')
     : buildFreeUiStyleBlock(params.fallbackStyle || 'anime_cel', isPixel)
   const roles = params.roleNotes?.length ? `${params.roleNotes.join('\n')}\n\n` : ''
 
@@ -716,7 +716,7 @@ export async function generateUiAsset(params: {
   const outputMode: UiOutputMode =
     params.outputMode === 'svg_layering' ? 'svg_layering' : 'png_rgba'
   const isPixelStyle = params.stylePack
-    ? params.stylePack.fusion.artRoute === 'pixel'
+    ? params.stylePack.techSpecs.artRoute === 'pixel'
     : Boolean(params.fallbackStyle && PIXEL_ART_STYLES.includes(params.fallbackStyle))
 
   if (outputMode === 'svg_layering' && isPixelStyle) {
@@ -737,7 +737,7 @@ export async function generateUiAsset(params: {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'ui_frame'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'ui'))
     imgIdx++
   }
 

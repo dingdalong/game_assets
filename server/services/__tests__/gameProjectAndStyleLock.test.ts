@@ -140,18 +140,42 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     const styleA = styleStore.createStylePack({
       name: '母版风格 A',
       status: 'locked',
-      fusion: {
+      techSpecs: {
         artRoute: 'hd_2d',
-        primaryMedium: 'anime_cel',
-        secondaryAccent: 'none',
-        mediumPrimaryWeight: 80,
-        primaryGenre: 'medieval_fantasy',
-        secondaryGenre: 'none',
-        genrePrimaryWeight: 75,
-        lightingAngle: 'top_left_45',
-        mood: 'vibrant_heroic',
-        fusionNote: '',
+        portraitRoute: 'match_game',
+        perspective: 'topdown_34',
+        defaultSpriteSize: 256,
+        tileUnitPx: 64,
       },
+      tags: [
+        {
+          id: 'tag_med',
+          dimension: 'medium',
+          label: '日系赛璐璐',
+          promptEn: 'crisp 2D anime cel shading',
+          strength: 'dominant',
+          locked: false,
+          source: 'preset',
+        },
+        {
+          id: 'tag_light',
+          dimension: 'lighting',
+          label: '左上 45° 主光',
+          promptEn: 'top-left 45-degree primary key light',
+          strength: 'dominant',
+          locked: false,
+          source: 'preset',
+        },
+        {
+          id: 'tag_mood',
+          dimension: 'mood',
+          label: '明快冒险',
+          promptEn: 'vibrant heroic fantasy mood',
+          strength: 'notable',
+          locked: false,
+          source: 'preset',
+        },
+      ],
       capabilities: {
         allowedSpriteSizes: [128, 256, 512],
         allowUiSvgLayering: true,
@@ -173,7 +197,8 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       `/api/assets/style/${encodeURIComponent(styleA.id)}/v/${encodeURIComponent(benchVerA.versionId!)}/image.png?scope=styles`
     )
     expect(viewA.progress).toEqual({
-      hasConfig: true,
+      hasStart: true,
+      hasIterated: false,
       hasBenchmark: true,
       isLocked: true,
     })
@@ -190,47 +215,55 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     expect(viewB.benchmarks.neutral_char?.ownerStylePackId).toBe(styleA.id)
     expect(viewB.benchmarks.neutral_char?.versionId).toBe(benchVerA.versionId)
 
-    // Override only mood & narrow capabilities on B — must NOT affect A
+    // Override only mood tag & narrow capabilities on B — must NOT affect A
     const updatedB = styleStore.updateStylePack(styleB.id, {
       overrides: {
-        fusion: { mood: 'dark_grim' },
+        tags: {
+          updated: {
+            tag_mood: { label: '暗黑压抑', promptEn: 'dark grim dungeon mood' },
+          },
+        },
         capabilities: { allowedSpriteSizes: [256], allowUiSvgLayering: false },
       },
     })
-    expect(updatedB.fusion.mood).toBe('dark_grim')
-    expect(updatedB.fusion.lightingAngle).toBe('top_left_45')
+    expect(updatedB.tags.find((t) => t.id === 'tag_mood')?.label).toBe('暗黑压抑')
+    expect(updatedB.tags.find((t) => t.id === 'tag_light')?.label).toBe('左上 45° 主光')
     expect(updatedB.capabilities?.allowedSpriteSizes).toEqual([256])
     expect(updatedB.capabilities?.allowUiSvgLayering).toBe(false)
 
     const freshA = styleStore.loadStylePack(styleA.id)!
-    expect(freshA.fusion.mood).toBe('vibrant_heroic')
+    expect(freshA.tags.find((t) => t.id === 'tag_mood')?.label).toBe('明快冒险')
     expect(freshA.capabilities?.allowedSpriteSizes).toEqual([128, 256, 512])
     expect(freshA.capabilities?.allowUiSvgLayering).toBe(true)
     expect(freshA.childStylePacks?.map((c) => c.id)).toEqual([styleB.id])
 
-    // Update non-overridden field on A -> automatically propagates to B, while B's override stays intact!
+    // Update non-overridden tag on A -> automatically propagates to B, while B's override stays intact!
     styleStore.updateStylePack(styleA.id, {
-      fusion: { ...freshA.fusion, lightingAngle: 'top_right_45' },
+      tags: freshA.tags.map((t) =>
+        t.id === 'tag_light'
+          ? { ...t, label: '右上 45° 主光', promptEn: 'top-right 45-degree key light' }
+          : t
+      ),
       capabilities: { allowSceneRelight: false },
     })
     const syncedB = styleStore.loadStylePack(styleB.id)!
-    expect(syncedB.fusion.lightingAngle).toBe('top_right_45')
+    expect(syncedB.tags.find((t) => t.id === 'tag_light')?.label).toBe('右上 45° 主光')
     expect(syncedB.capabilities?.allowSceneRelight).toBe(false)
-    expect(syncedB.fusion.mood).toBe('dark_grim') // B's override preserved
+    expect(syncedB.tags.find((t) => t.id === 'tag_mood')?.label).toBe('暗黑压抑') // B's override preserved
     expect(syncedB.capabilities?.allowedSpriteSizes).toEqual([256]) // B's override preserved
 
-    // Revert B's mood override -> follows A again
+    // Revert B's tags override -> follows A again
     const revertedB = styleStore.updateStylePack(styleB.id, {
       overrides: {
         capabilities: { allowedSpriteSizes: [256], allowUiSvgLayering: false },
       },
     })
-    expect(revertedB.fusion.mood).toBe('vibrant_heroic')
+    expect(revertedB.tags.find((t) => t.id === 'tag_mood')?.label).toBe('明快冒险')
 
     // Parent A has child B -> chassis lock & delete protection active!
     expect(() =>
       styleStore.updateStylePack(styleA.id, {
-        fusion: { ...freshA.fusion, artRoute: 'pixel' },
+        techSpecs: { ...freshA.techSpecs, artRoute: 'pixel' },
       })
     ).toThrow(/不能切换/)
     expect(() => styleStore.deleteStylePack(styleA.id)).toThrow(/正被子风格/)
@@ -246,10 +279,15 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     expect(styleStore.readStyleAnchorDataUrl(detachedB.id, 'neutral_char')).toBe(TINY_PNG_DATA_URL)
 
     // Subsequent change on A no longer affects detached B
+    const latestA = styleStore.loadStylePack(styleA.id)!
     styleStore.updateStylePack(styleA.id, {
-      fusion: { ...freshA.fusion, lightingAngle: 'top_down' },
+      tags: latestA.tags.map((t) =>
+        t.id === 'tag_light' ? { ...t, label: '正顶均匀光' } : t
+      ),
     })
-    expect(styleStore.loadStylePack(detachedB.id)!.fusion.lightingAngle).toBe('top_right_45')
+    expect(
+      styleStore.loadStylePack(detachedB.id)!.tags.find((t) => t.id === 'tag_light')?.label
+    ).toBe('右上 45° 主光')
 
     // Clone A -> brand new independent draft pack with its own versionStore benchmark copy
     const cloned = styleStore.cloneStylePack(styleA.id, { name: '像素实验副本' })
@@ -258,9 +296,9 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       `/api/assets/style/${encodeURIComponent(cloned.id)}/v/`
     )
     const switchedClone = styleStore.updateStylePack(cloned.id, {
-      fusion: { ...cloned.fusion, artRoute: 'pixel', primaryMedium: 'pixel_hd2d' },
+      techSpecs: { ...cloned.techSpecs, artRoute: 'pixel' },
     })
-    expect(switchedClone.fusion.artRoute).toBe('pixel')
+    expect(switchedClone.techSpecs.artRoute).toBe('pixel')
     expect(switchedClone.capabilities?.outputMode).toBe('pixel')
   })
 
@@ -269,14 +307,42 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     const stylesRoot = path.join(tmp, 'styles')
     const styleStore = createStylePackStore(stylesRoot)
 
-    const created = styleStore.createStylePack({ name: '版本库试样风格' })
+    const emptyCreated = styleStore.createStylePack({ name: '版本库试样风格' })
+    expect(summarizeStyleProgress(emptyCreated)).toEqual({
+      hasStart: false,
+      hasIterated: false,
+      hasBenchmark: false,
+      isLocked: false,
+    })
+    expect(resolveSteps(STYLE_STEPS, summarizeStyleProgress(emptyCreated)).map((s) => s.state)).toEqual([
+      'ready',
+      'locked',
+      'locked',
+      'locked',
+    ])
+
+    const created = styleStore.updateStylePack(emptyCreated.id, {
+      tags: [
+        {
+          id: 'tag_v_med',
+          dimension: 'medium',
+          label: '日系赛璐璐',
+          promptEn: 'crisp 2D anime cel art',
+          strength: 'dominant',
+          locked: false,
+          source: 'preset',
+        },
+      ],
+    })
     expect(summarizeStyleProgress(created)).toEqual({
-      hasConfig: true,
+      hasStart: true,
+      hasIterated: false,
       hasBenchmark: false,
       isLocked: false,
     })
     expect(resolveSteps(STYLE_STEPS, summarizeStyleProgress(created)).map((s) => s.state)).toEqual([
       'done',
+      'ready',
       'ready',
       'locked',
     ])
@@ -353,42 +419,23 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
 
   it('guards against accidental cycles in resolveEffectiveStylePack', () => {
     const base: StylePack = {
-      version: 1,
+      version: 2,
       id: 'a',
       name: 'A',
       status: 'locked',
       createdAt: '2026-01-01T00:00:00Z',
       updatedAt: '2026-01-01T00:00:00Z',
       parentStylePackId: 'b',
-      fusion: {
-        artRoute: 'hd_2d',
-        primaryMedium: 'anime_cel',
-        secondaryAccent: 'none',
-        mediumPrimaryWeight: 80,
-        primaryGenre: 'medieval_fantasy',
-        secondaryGenre: 'none',
-        genrePrimaryWeight: 75,
-        lightingAngle: 'top_left_45',
-        mood: 'vibrant_heroic',
-      },
       techSpecs: {
+        artRoute: 'hd_2d',
+        portraitRoute: 'match_game',
         perspective: 'topdown_34',
         sourceRenderMode: 'hd_2d_art',
         defaultSpriteSize: 256,
         tileUnitPx: 64,
       },
-      bible: {
-        renderingCraft: 'x',
-        lineworkRules: 'x',
-        lightingAndShading: 'x',
-        proportionAndScale: 'x',
-        materialLanguage: 'x',
-        valueHierarchy: 'x',
-        colorDiscipline: 'x',
-        worldMotifs: 'x',
-        negativeStyleRules: 'x',
-        excludedContentTags: [],
-      },
+      tags: [],
+      excludedContentTags: [],
       benchmarks: {},
     }
     const b: StylePack = { ...base, id: 'b', name: 'B', parentStylePackId: 'a' }
@@ -438,8 +485,8 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
       styleStore.updateStylePack(
         hdStyle.id,
         {
-          fusion: {
-            ...styleStore.loadStylePack(hdStyle.id)!.fusion,
+          techSpecs: {
+            ...styleStore.loadStylePack(hdStyle.id)!.techSpecs,
             artRoute: 'pixel',
           },
         },

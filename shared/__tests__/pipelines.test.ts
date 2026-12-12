@@ -272,39 +272,47 @@ describe('shared/pipelines all 7 workshop definitions', () => {
     expect(WORKSHOP_PIPELINES.bundle).toBe(BUNDLE_STEPS)
   })
 
-  it('STYLE_STEPS: configure -> benchmark (req configure) -> lock (req benchmark)', () => {
+  it('STYLE_STEPS: start -> iterate (optional, req start) -> benchmark (req start) -> lock (req benchmark)', () => {
     const s0 = resolveSteps(STYLE_STEPS, {
-      hasConfig: false,
+      hasStart: false,
+      hasIterated: false,
       hasBenchmark: false,
       isLocked: false,
     })
-    expect(s0.map((s) => [s.id, s.state])).toEqual([
-      ['configure', 'ready'],
-      ['benchmark', 'locked'],
-      ['lock', 'locked'],
+    expect(s0.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
+      ['start', 'ready', false],
+      ['iterate', 'locked', true],
+      ['benchmark', 'locked', false],
+      ['lock', 'locked', false],
     ])
-    expect(s0[1].lockedReason).toBe('请先完成「设定」')
-    expect(s0[2].lockedReason).toBe('请先完成「试样」')
+    expect(s0[1].lockedReason).toBe('请先完成「起点」')
+    expect(s0[2].lockedReason).toBe('请先完成「起点」')
+    expect(s0[3].lockedReason).toBe('请先完成「试样」')
 
     const s1 = resolveSteps(STYLE_STEPS, {
-      hasConfig: true,
+      hasStart: true,
+      hasIterated: false,
       hasBenchmark: false,
       isLocked: false,
     })
-    expect(s1.map((s) => [s.id, s.state])).toEqual([
-      ['configure', 'done'],
-      ['benchmark', 'ready'],
-      ['lock', 'locked'],
+    expect(s1.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
+      ['start', 'done', false],
+      ['iterate', 'ready', true],
+      ['benchmark', 'ready', false],
+      ['lock', 'locked', false],
     ])
-    expect(nextStep(s1, 'configure')?.id).toBe('benchmark')
+    // Optional iterate can be skipped directly to benchmark
+    expect(nextStep(s1, 'start')?.id).toBe('benchmark')
 
     const s2 = resolveSteps(STYLE_STEPS, {
-      hasConfig: true,
+      hasStart: true,
+      hasIterated: true,
       hasBenchmark: true,
       isLocked: true,
     })
     expect(s2.map((s) => [s.id, s.state])).toEqual([
-      ['configure', 'done'],
+      ['start', 'done'],
+      ['iterate', 'done'],
       ['benchmark', 'done'],
       ['lock', 'done'],
     ])

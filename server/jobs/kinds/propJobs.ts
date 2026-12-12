@@ -55,6 +55,7 @@ import {
   type PropStore,
   type PropView,
 } from '../../storage/propStore.js'
+import { readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
@@ -97,6 +98,25 @@ const DEFAULT_SERVICES: PropJobServices = {
   editPropIconAsset,
   generatePropStateVariant,
   auditPropIconReadability,
+}
+
+function propCategoryToAnchorSlot(category: PropIconCategory): 'icon_item' | 'prop_item' {
+  return category === 'inventory_icon' || category === 'skill_icon' ? 'icon_item' : 'prop_item'
+}
+
+function resolvePropAnchorDataUrl(
+  ctx: ResolvedPropJobGameContext,
+  category: PropIconCategory
+): string | null {
+  const preferredSlot = propCategoryToAnchorSlot(category)
+  return (
+    readStyleAnchorDataUrl(ctx.stylePack.id, preferredSlot) ??
+    (preferredSlot === 'icon_item'
+      ? readStyleAnchorDataUrl(ctx.stylePack.id, 'prop_item')
+      : null) ??
+    ctx.styleContext.anchorDataUrl ??
+    null
+  )
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedPropJobGameContext {
@@ -332,7 +352,7 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
               paletteNote,
               stylePackId: ctx.stylePack.id,
               perspective: ctx.stylePack.techSpecs.perspective,
-              isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+              isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
             })
           } else if (effectiveMode === 'generate') {
             prop = ctx.propStore.update(existing.id, {
@@ -458,7 +478,7 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           prompt: input.prompt,
           paletteNote: input.paletteNote,
           stylePack: ctx.stylePack,
-          styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+          styleAnchorDataUrl: resolvePropAnchorDataUrl(ctx, input.category),
           referenceImageDataUrl,
           seriesRefDataUrl,
           seriesRefName,
@@ -707,7 +727,7 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           category: prop.category,
           name: prop.name,
           stylePack: ctx.stylePack,
-          styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+          styleAnchorDataUrl: resolvePropAnchorDataUrl(ctx, prop.category),
           settings,
           signal: itemCtx.signal,
           callLabel: 'prop-audit',

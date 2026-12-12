@@ -112,7 +112,7 @@ export function SceneParamsTab({
               <Lock className="size-3 shrink-0 text-amber-300" aria-hidden="true" />
               <span className="truncate">
                 {activeStylePack
-                  ? `${activeStylePack.name} (${activeStylePack.fusion.artRoute === 'pixel' ? '像素' : '高清 2D'})`
+                  ? `${activeStylePack.name} (${activeStylePack.techSpecs.artRoute === 'pixel' ? '像素' : '高清 2D'})`
                   : '内置默认画风'}
               </span>
             </span>

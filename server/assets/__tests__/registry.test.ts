@@ -204,16 +204,8 @@ function createTestWorkspace(
   const stylePack = styleStore.createStylePack({
     name: artRoute === 'pixel' ? '像素测试风格' : '高清测试风格',
     status: 'locked',
-    fusion: {
+    techSpecs: {
       artRoute,
-      primaryMedium: artRoute === 'pixel' ? 'pixel_hd2d' : 'anime_cel',
-      secondaryAccent: 'none',
-      mediumPrimaryWeight: 80,
-      primaryGenre: 'medieval_fantasy',
-      secondaryGenre: 'none',
-      genrePrimaryWeight: 100,
-      lightingAngle: 'top_left_45',
-      mood: 'vibrant_heroic',
     },
     ...(options?.allowGlobalLut !== undefined
       ? { capabilities: { allowGlobalLut: options.allowGlobalLut } }
@@ -229,7 +221,7 @@ function createTestWorkspace(
   const stores = gameStore.getScopedStores(game.id)
   const scopeCtx = createGameAssetScope(game.id, gamesRootDir)
   const capabilities = normalizeStyleCapabilities(
-    stylePack.fusion.artRoute,
+    stylePack.techSpecs.artRoute,
     stylePack.capabilities,
     stylePack.techSpecs.defaultSpriteSize
   )

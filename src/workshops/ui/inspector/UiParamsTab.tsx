@@ -96,7 +96,7 @@ export function UiParamsTab({
   const refInputRef = useRef<HTMLInputElement>(null)
   const customUploadRef = useRef<HTMLInputElement>(null)
 
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
   const effectiveOutputMode: UiOutputMode =
     !allowUiSvgLayering && asset.outputMode === 'svg_layering' ? 'png_rgba' : asset.outputMode
 

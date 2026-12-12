@@ -109,7 +109,7 @@ export function ScenePlaytestStage({
     else if (scene.masterUrl) setPlaytestBgMode('master')
   }, [scene.id, scene.layers.length, scene.tileUrl, scene.masterUrl])
 
-  const isPixelStyle = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
 
   const playtestBackdrop = useMemo<PlayableSceneBackdrop>(() => {
     if (playtestBgMode === 'tile' && scene.tileUrl) {

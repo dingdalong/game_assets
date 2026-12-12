@@ -228,11 +228,11 @@ export function BundleWorkshop() {
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle =
-    manifestQuery.data?.isPixelStyle ?? activeStylePack?.fusion.artRoute === 'pixel'
+    manifestQuery.data?.isPixelStyle ?? activeStylePack?.techSpecs.artRoute === 'pixel'
   const effectiveCapabilities = useMemo(() => {
     if (activeStylePack) {
       return normalizeStyleCapabilities(
-        activeStylePack.fusion.artRoute,
+        activeStylePack.techSpecs.artRoute,
         activeStylePack.capabilities,
         activeStylePack.techSpecs.defaultSpriteSize
       )

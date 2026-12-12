@@ -152,7 +152,7 @@ export function createPropRouter(deps: PropRouterDeps = {}) {
           paletteNote: input.paletteNote,
           stylePackId: ctx.stylePack.id,
           perspective: ctx.stylePack.techSpecs.perspective,
-          isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+          isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
           pngBuffer,
           imageLabel: pngBuffer ? '上传初始主图' : undefined,
           referencePngBuffer,

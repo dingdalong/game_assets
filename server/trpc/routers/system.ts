@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
 import type {
+  CsdModelStatus,
   ModelSettings,
   NetworkProxyStatus,
   StudioStatusResponse,
@@ -19,6 +20,7 @@ import {
 } from '../../config.js'
 import { imageSizeSchema } from '../../schemas/common.js'
 import { formatGeminiError, testGeminiConnection } from '../../services/geminiClient.js'
+import { getCsdModelStatus, triggerCsdModelDownload } from '../../services/styleSimilarity.js'
 import { getStudioConfig, updateStudioConfig } from '../../storage/gameProjectStore.js'
 import { mapRouterError } from '../routerHelpers.js'
 import { publicProcedure, redactSensitiveText, router } from '../trpc.js'
@@ -76,6 +78,7 @@ const updateStudioConfigInputSchema = z.object({
   lastOpenedSceneId: z.string().max(128).nullable().optional(),
   qualityTier: z.enum(['preview_1k', 'production_2k']).optional(),
   autoCalibrateOnGenerate: z.boolean().optional(),
+  csdScoringEnabled: z.boolean().optional(),
 })
 
 export type TestConnectionResult =
@@ -107,6 +110,8 @@ export interface SystemRouterDeps {
   ) => Promise<{ ok: boolean; reply: string; latencyMs: number; egressLabel: string }>
   getStudioConfig?: () => StudioWorkspaceConfig
   updateStudioConfig?: (patch: Partial<StudioWorkspaceConfig>) => StudioWorkspaceConfig
+  getCsdModelStatus?: () => CsdModelStatus
+  triggerCsdModelDownload?: () => CsdModelStatus
 }
 
 function scrubErrorText(rawText: string, candidateKey?: string): string {
@@ -131,6 +136,8 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
   const runConnectionTest = deps.testGeminiConnection ?? testGeminiConnection
   const readStudioConfig = deps.getStudioConfig ?? getStudioConfig
   const patchStudioConfig = deps.updateStudioConfig ?? updateStudioConfig
+  const readCsdStatus = deps.getCsdModelStatus ?? getCsdModelStatus
+  const startCsdDownload = deps.triggerCsdModelDownload ?? triggerCsdModelDownload
 
   const buildStatus = (): StudioStatusResponse => ({
     configured: Boolean(readApiKey()),
@@ -208,6 +215,10 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
             : {}),
         })
       }),
+
+    csdStatus: publicProcedure.query((): CsdModelStatus => readCsdStatus()),
+
+    downloadCsdModel: publicProcedure.mutation((): CsdModelStatus => startCsdDownload()),
   })
 }
 

@@ -8,7 +8,6 @@ import { z } from 'zod'
 import { createDefaultCharacterProcessConfig } from '../../../shared/character.js'
 import type { JobScope } from '../../../shared/jobs.js'
 import {
-  DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
   type CharacterConfig,
 } from '../../../shared/types.js'
@@ -91,8 +90,7 @@ function createWorkspace() {
   const styleStore = styleStoreMod.createStylePackStore(stylesRootDir, { seedStarters: false })
   const stylePack = styleStore.createStylePack({
     name: '测试高清2D风格',
-    fusion: { ...DEFAULT_STYLE_FUSION, artRoute: 'hd_2d' },
-    techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, defaultSpriteSize: 128 },
+    techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, artRoute: 'hd_2d', defaultSpriteSize: 128 },
   })
   const gameStore = gameStoreMod.createGameProjectStore(gamesRootDir, styleStore)
   const game = gameStore.createGameProject({

@@ -73,10 +73,54 @@ export const uiCategorySchema = z.enum(['panel', 'button', 'bar_frame', 'slot_fr
 export const uiOutputModeSchema = z.enum(['png_rgba', 'svg_layering'])
 export const uiAspectRatioSchema = z.enum(['1:1', '4:3', '16:9', '4:1'])
 
+export const styleAssetCategorySchema = z.enum([
+  'portrait',
+  'character',
+  'scene',
+  'prop',
+  'icon',
+  'ui',
+])
+export const styleReferenceCategorySchema = z.enum([
+  'auto',
+  'portrait',
+  'character',
+  'scene',
+  'prop',
+  'icon',
+  'ui',
+])
+export const styleDimensionIdSchema = z.enum([
+  'medium',
+  'linework',
+  'lighting',
+  'color',
+  'proportion',
+  'texture',
+  'world',
+  'mood',
+  'avoid',
+])
+export const styleTagStrengthSchema = z.enum(['dominant', 'notable', 'subtle'])
+export const styleTagSourceSchema = z.enum(['extracted', 'preset', 'user', 'iteration'])
+
+export const styleTagSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  dimension: styleDimensionIdSchema,
+  label: z.string().trim().min(1).max(80),
+  promptEn: z.string().trim().min(1).max(400),
+  strength: styleTagStrengthSchema,
+  locked: z.boolean(),
+  source: styleTagSourceSchema,
+  categories: z.array(styleAssetCategorySchema).max(6).optional(),
+})
+
 export const benchmarkSlotSchema = z.enum([
+  'portrait',
   'neutral_char',
   'contrast_char',
   'scene_tile',
   'prop_item',
+  'icon_item',
   'ui_frame',
 ])

@@ -465,7 +465,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
   const capabilities = useMemo(() => {
     if (boundStylePack) {
       return normalizeStyleCapabilities(
-        boundStylePack.fusion.artRoute,
+        boundStylePack.techSpecs.artRoute,
         boundStylePack.capabilities,
         boundStylePack.techSpecs.defaultSpriteSize
       )

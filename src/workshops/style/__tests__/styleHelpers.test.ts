@@ -1,37 +1,40 @@
 import { describe, expect, it } from 'vitest'
+import { createStarterHdAnimeTags } from '@shared/styleTagPresets'
 import {
-  buildStyleBibleFromFusion,
   DEFAULT_HD_STYLE_CAPABILITIES,
-  DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
   type StylePack,
 } from '@shared/types'
 import {
-  applyBibleFieldPatch,
   applyBlacklistTagAdd,
   applyBlacklistTagRemove,
   applyCapabilitiesPatch,
-  applyFusionAndTechPatch,
+  applyTagAdd,
+  applyTagRemove,
+  applyTagToggleLock,
+  applyTagUpdate,
+  applyTechSpecsPatch,
   buildRevertedOverrides,
   computeRetinaPhysicalCssPx,
   countPackOverrides,
+  createCustomStyleTag,
   formatStyleVersionSlotLabel,
+  isPixelBenchmarkSlot,
   orderStylePacksAsTree,
 } from '../styleHelpers'
 
 function makeTestPack(overrides: Partial<StylePack> = {}): StylePack {
-  const fusion = { ...DEFAULT_STYLE_FUSION, ...(overrides.fusion || {}) }
   const techSpecs = { ...DEFAULT_STYLE_TECH_SPECS, ...(overrides.techSpecs || {}) }
   return {
-    version: 1,
+    version: 2,
     id: 'style_root',
     name: '奇幻基准',
     status: 'draft',
     createdAt: '2026-12-11T00:00:00.000Z',
     updatedAt: '2026-12-11T00:00:00.000Z',
-    fusion,
     techSpecs,
-    bible: buildStyleBibleFromFusion(fusion, techSpecs),
+    tags: createStarterHdAnimeTags(),
+    excludedContentTags: [],
     capabilities: { ...DEFAULT_HD_STYLE_CAPABILITIES },
     benchmarks: {},
     lastAudit: null,
@@ -68,61 +71,94 @@ describe('styleHelpers', () => {
 
   it('enforces chassis lock on artRoute and perspective when referenced or derived', () => {
     const unlocked = makeTestPack()
-    const switched = applyFusionAndTechPatch(
-      unlocked,
-      { artRoute: 'pixel' },
-      { perspective: 'isometric' }
-    )
-    expect(switched.fusion.artRoute).toBe('pixel')
-    expect(switched.fusion.primaryMedium).toBe('pixel_hd2d')
+    const switched = applyTechSpecsPatch(unlocked, {
+      artRoute: 'pixel',
+      portraitRoute: 'hd_illustration',
+      perspective: 'isometric',
+    })
+    expect(switched.techSpecs.artRoute).toBe('pixel')
+    expect(switched.techSpecs.portraitRoute).toBe('hd_illustration')
     expect(switched.techSpecs.perspective).toBe('isometric')
     expect(switched.techSpecs.defaultSpriteSize).toBe(96)
+    expect(isPixelBenchmarkSlot(switched, 'neutral_char')).toBe(true)
+    expect(isPixelBenchmarkSlot(switched, 'portrait')).toBe(false)
 
     const referenced = makeTestPack({
       referencedGames: [{ id: 'game_1', name: '星辉物语' }],
     })
-    const blocked = applyFusionAndTechPatch(
-      referenced,
-      { artRoute: 'pixel', mood: 'dark_grim' },
-      { perspective: 'isometric', tileUnitPx: 128 }
-    )
-    expect(blocked.fusion.artRoute).toBe('hd_2d')
+    const blocked = applyTechSpecsPatch(referenced, {
+      artRoute: 'pixel',
+      perspective: 'isometric',
+      tileUnitPx: 128,
+    })
+    expect(blocked.techSpecs.artRoute).toBe('hd_2d')
     expect(blocked.techSpecs.perspective).toBe('topdown_34')
-    expect(blocked.fusion.mood).toBe('dark_grim')
     expect(blocked.techSpecs.tileUnitPx).toBe(128)
+  })
+
+  it('adds, edits, locks, and protects tags from deletion when locked', () => {
+    const pack = makeTestPack({ tags: [] })
+    const custom = createCustomStyleTag({
+      id: 'tag_custom_1',
+      dimension: 'linework',
+      label: '细墨外描边',
+      promptEn: 'fine dark ink outline',
+      strength: 'dominant',
+    })!
+    const withTag = applyTagAdd(pack, custom)
+    expect(withTag.tags).toHaveLength(1)
+
+    const updated = applyTagUpdate(withTag, 'tag_custom_1', {
+      strength: 'subtle',
+      categories: ['portrait', 'character'],
+    })
+    expect(updated.tags[0].strength).toBe('subtle')
+    expect(updated.tags[0].categories).toEqual(['portrait', 'character'])
+
+    const locked = applyTagToggleLock(updated, 'tag_custom_1')
+    expect(locked.tags[0].locked).toBe(true)
+
+    // Locked tags cannot be removed until unlocked
+    const attemptRemove = applyTagRemove(locked, 'tag_custom_1')
+    expect(attemptRemove.tags).toHaveLength(1)
+
+    const unlocked = applyTagToggleLock(locked, 'tag_custom_1')
+    const removed = applyTagRemove(unlocked, 'tag_custom_1')
+    expect(removed.tags).toHaveLength(0)
   })
 
   it('records sparse overrides on derived style packs and reverts individual sections cleanly', () => {
     const derived = makeTestPack({
       id: 'style_child',
       parentStylePackId: 'style_root',
-      overrides: {},
+      overrides: {
+        tags: {
+          removedIds: ['hd_mood_1'],
+        },
+      },
     })
 
-    const withMood = applyFusionAndTechPatch(derived, { mood: 'dark_grim' })
-    expect(withMood.overrides?.fusion).toEqual({ mood: 'dark_grim' })
-    expect(withMood.overrides?.bible?.colorDiscipline).toBeTruthy()
-    expect(withMood.overrides?.bible?.worldMotifs).toBeUndefined()
+    const withTech = applyTechSpecsPatch(derived, { tileUnitPx: 128 })
+    expect(withTech.overrides?.techSpecs?.tileUnitPx).toBe(128)
 
-    const withBlacklist = applyBlacklistTagAdd(withMood, '红色披风')
-    expect(withBlacklist.bible.excludedContentTags).toEqual(['红色披风'])
-    expect(withBlacklist.overrides?.bible?.excludedContentTags).toEqual(['红色披风'])
-    expect(countPackOverrides(withBlacklist.overrides)).toBeGreaterThan(2)
+    const withBlacklist = applyBlacklistTagAdd(withTech, '红色披风')
+    expect(withBlacklist.excludedContentTags).toEqual(['红色披风'])
+    expect(withBlacklist.overrides?.excludedContentTags).toEqual(['红色披风'])
+    expect(countPackOverrides(withBlacklist.overrides)).toBe(3)
 
-    const withManualBible = applyBibleFieldPatch(withBlacklist, 'renderingCraft', '自定义笔触')
-    expect(withManualBible.overrides?.bible?.renderingCraft).toBe('自定义笔触')
+    // Reverting tags preserves blacklist & techSpecs overrides
+    const revertedTags = buildRevertedOverrides(withBlacklist, 'tags')
+    expect(revertedTags.tags).toBeUndefined()
+    expect(revertedTags.excludedContentTags).toEqual(['红色披风'])
+    expect(revertedTags.techSpecs?.tileUnitPx).toBe(128)
 
-    // Reverting bible preserves excludedContentTags
-    const revertedBible = buildRevertedOverrides(withManualBible, 'bible')
-    expect(revertedBible.bible).toEqual({ excludedContentTags: ['红色披风'] })
-
-    // Reverting mood_lighting removes mood + colorDiscipline
-    const revertedMood = buildRevertedOverrides(withBlacklist, 'mood_lighting')
-    expect(revertedMood.fusion).toBeUndefined()
-    expect(revertedMood.bible).toEqual({ excludedContentTags: ['红色披风'] })
+    // Reverting blacklist removes excludedContentTags only
+    const revertedBlacklist = buildRevertedOverrides(withBlacklist, 'blacklist')
+    expect(revertedBlacklist.excludedContentTags).toBeUndefined()
+    expect(revertedBlacklist.tags?.removedIds).toEqual(['hd_mood_1'])
 
     const removedTag = applyBlacklistTagRemove(withBlacklist, '红色披风')
-    expect(removedTag.bible.excludedContentTags).toEqual([])
+    expect(removedTag.excludedContentTags).toEqual([])
   })
 
   it('clamps defaultSpriteSize when allowedSpriteSizes narrows and preserves sparse capability overrides', () => {
@@ -137,12 +173,16 @@ describe('styleHelpers', () => {
     expect(narrowed.overrides?.techSpecs?.defaultSpriteSize).toBe(128)
   })
 
-  it('formats benchmark & reference version slot labels and computes Retina physical CSS px', () => {
-    expect(formatStyleVersionSlotLabel('benchmark:neutral_char')).toBe('试样 · 中立标杆角色')
-    expect(formatStyleVersionSlotLabel('benchmark:scene_tile')).toBe('试样 · 无缝场景地砖')
-    expect(formatStyleVersionSlotLabel('benchmark:prop_item')).toBe('试样 · 道具与拾取物')
+  it('formats 7-slot benchmark, iteration, and reference labels and computes Retina physical CSS px', () => {
+    expect(formatStyleVersionSlotLabel('benchmark:portrait')).toBe('试样 · 角色立绘样板')
+    expect(formatStyleVersionSlotLabel('benchmark:neutral_char')).toBe('试样 · 小人 · 中立标杆')
+    expect(formatStyleVersionSlotLabel('benchmark:contrast_char')).toBe('试样 · 小人 · 反差防抄')
+    expect(formatStyleVersionSlotLabel('benchmark:scene_tile')).toBe('试样 · 场景无缝地砖')
+    expect(formatStyleVersionSlotLabel('benchmark:prop_item')).toBe('试样 · 场景道具样本')
+    expect(formatStyleVersionSlotLabel('benchmark:icon_item')).toBe('试样 · 背包与技能图标')
     expect(formatStyleVersionSlotLabel('benchmark:ui_frame')).toBe('试样 · UI 弹窗边框')
     expect(formatStyleVersionSlotLabel('reference:ref_01')).toBe('参考图 · ref_01')
+    expect(formatStyleVersionSlotLabel('iteration:r2_abc_scene_a')).toBe('打磨样本 · 第 2 轮 · 场景')
 
     expect(computeRetinaPhysicalCssPx(1024, 2)).toBe(512)
     expect(computeRetinaPhysicalCssPx(128, 2)).toBe(64)

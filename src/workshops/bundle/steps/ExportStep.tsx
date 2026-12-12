@@ -60,7 +60,7 @@ export function ExportStep({
   onSyncToDisk,
   subfolderSlug,
 }: ExportStepProps) {
-  const isPixel = activeStylePack?.fusion.artRoute === 'pixel'
+  const isPixel = activeStylePack?.techSpecs.artRoute === 'pixel'
   const wm = useMemo(
     () => resolveWorldMetrics(activeStylePack, isPixel),
     [activeStylePack, isPixel]

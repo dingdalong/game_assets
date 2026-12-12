@@ -97,12 +97,11 @@ import {
   parseGlbSkeleton,
   projectSkeletonFrame,
 } from '../../../shared/skeletonCore'
+import { createStarterHdAnimeTags } from '../../../shared/styleTagPresets'
 import {
-  buildStyleBibleFromFusion,
   computeCanonicalBodyPx,
   CORE_STUDIO_ACTIONS,
   DEFAULT_COLOR_GRADE_CONFIG,
-  DEFAULT_STYLE_FUSION,
   DEFAULT_STYLE_TECH_SPECS,
   defaultScaleClassForBodyType,
   DIRECTIONS_8,
@@ -1858,52 +1857,79 @@ Frame Time: 0.1
     }
   })
 
-  it('compiles 3-layer orthogonal style fusion, builds anti-copy category rules, and persists StylePacks safely', () => {
-    // 1. Orthogonal 3-layer fusion (Medium × Genre × Mood) with secondary blend weights
-    const fusion = {
-      ...DEFAULT_STYLE_FUSION,
-      artRoute: 'hd_2d' as const,
-      primaryMedium: 'realistic_stylized' as const,
-      secondaryAccent: 'ink_brush' as const,
-      mediumPrimaryWeight: 75,
-      primaryGenre: 'eastern_xianxia' as const,
-      secondaryGenre: 'cyberpunk_scifi' as const,
-      genrePrimaryWeight: 70,
-      mood: 'mineral_elegant' as const,
-      fusionNote: '克制矿石青绿配微弱全息细纹',
-    }
+  it('compiles tag-based style grammar, builds 6-category rules & anti-copy firewall, and persists StylePacks safely', () => {
     const tech = {
       ...DEFAULT_STYLE_TECH_SPECS,
+      artRoute: 'hd_2d' as const,
+      portraitRoute: 'match_game' as const,
       perspective: 'topdown_34' as const,
       defaultSpriteSize: 256 as const,
       tileUnitPx: 64,
     }
-    const bible = buildStyleBibleFromFusion(fusion, tech, ['金色高马尾', '绯红披风'])
-    expect(bible.renderingCraft).toContain('75%')
-    expect(bible.renderingCraft).toContain('25%')
-    expect(bible.worldMotifs).toContain('70%')
-    expect(bible.worldMotifs).toContain('30%')
-    expect(bible.excludedContentTags).toEqual(['金色高马尾', '绯红披风'])
+    const tags = [
+      {
+        id: 't_med',
+        dimension: 'medium' as const,
+        label: '国风水墨设色',
+        promptEn: 'refined Chinese ink-wash and mineral-pigment 2D game art',
+        strength: 'dominant' as const,
+        locked: true,
+        source: 'preset' as const,
+      },
+      {
+        id: 't_line',
+        dimension: 'linework' as const,
+        label: '毛笔顿挫勾线',
+        promptEn: 'tapered calligraphic ink contours',
+        strength: 'dominant' as const,
+        locked: false,
+        source: 'preset' as const,
+      },
+      {
+        id: 't_world',
+        dimension: 'world' as const,
+        label: '赛博仙侠纹样',
+        promptEn: 'Eastern xianxia mineral ornaments with subtle holographic filigree',
+        strength: 'notable' as const,
+        locked: false,
+        source: 'user' as const,
+      },
+      {
+        id: 't_avoid',
+        dimension: 'avoid' as const,
+        label: '不要 3D 塑料感',
+        promptEn: 'no 3D glossy plastic shading or airbrush blur',
+        strength: 'dominant' as const,
+        locked: false,
+        source: 'preset' as const,
+      },
+    ]
 
     // 2. Category-specific commercial art-direction sub-rules + Anti-Copy Content Firewall
-    const mockPack = { name: '青绿赛博仙侠', fusion, techSpecs: tech, bible }
+    const mockPack = {
+      name: '青绿赛博仙侠',
+      techSpecs: tech,
+      tags,
+      excludedContentTags: ['金色高马尾', '绯红披风'],
+    }
     const charBlock = buildStyleGrammarPromptBlock(mockPack, 'character')
     expect(charBlock).toContain('PLAYABLE CHARACTER')
     expect(charBlock).toContain('60-30-10')
     expect(charBlock).toContain('ANTI-COPY CONTENT FIREWALL')
     expect(charBlock).toContain('金色高马尾, 绯红披风')
+    expect(charBlock).toContain('no 3D glossy plastic shading')
 
-    const tileBlock = buildStyleGrammarPromptBlock(mockPack, 'scene_tile')
-    expect(tileBlock).toContain('SEAMLESS ENVIRONMENT GROUND TILE')
+    const tileBlock = buildStyleGrammarPromptBlock(mockPack, 'scene')
+    expect(tileBlock).toContain('SEAMLESS GROUND TILE')
     expect(tileBlock).toContain('20–35%')
 
-    const uiBlock = buildStyleGrammarPromptBlock(mockPack, 'ui_frame')
+    const uiBlock = buildStyleGrammarPromptBlock(mockPack, 'ui')
     expect(uiBlock).toContain('9-slice')
     expect(uiBlock).toContain('ZERO letters/numbers/text inside')
 
     const refInstr = buildStyleOnlyReferenceInstruction(1, mockPack, 'character')
     expect(refInstr).toContain('Image 1')
-    expect(refInstr).toContain('STYLE-ONLY ANCHOR')
+    expect(refInstr).toContain('STYLE-ONLY REFERENCE')
     expect(refInstr).toContain('金色高马尾')
 
     // 3. Isolated local StylePack folder store (CRUD, benchmark PNGs, anchor read, path safety)
@@ -1913,9 +1939,9 @@ Frame Time: 0.1
       const store = createStylePackStore(tmpDir)
       const created = store.createStylePack({
         name: '青绿赛博仙侠',
-        fusion,
         techSpecs: tech,
-        bible,
+        tags,
+        excludedContentTags: ['金色高马尾', '绯红披风'],
       })
       expect(created.status).toBe('draft')
       expect(store.listStylePacks()).toHaveLength(1)
@@ -2317,16 +2343,13 @@ Frame Time: 0.1
     const { computeIconAtlasLayout } = await import('../iconExport')
 
     const stylePack = {
-      version: 1 as const,
+      version: 2 as const,
       id: 'style_prop_test',
       name: '青翠手绘奇幻',
       status: 'locked' as const,
-      fusion: { ...DEFAULT_STYLE_FUSION, artRoute: 'hd_2d' as const },
-      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, perspective: 'topdown_34' as const },
-      bible: {
-        ...buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
-        excludedContentTags: ['blonde valkyrie hair', 'crimson knight cape'],
-      },
+      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, artRoute: 'hd_2d' as const, perspective: 'topdown_34' as const },
+      tags: createStarterHdAnimeTags(),
+      excludedContentTags: ['blonde valkyrie hair', 'crimson knight cape'],
       benchmarks: {},
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -2474,16 +2497,13 @@ Frame Time: 0.1
     } = await import('../uiExport')
 
     const stylePack = {
-      version: 1 as const,
+      version: 2 as const,
       id: 'style_ui_test',
       name: '圣殿奇幻赛璐璐',
       status: 'locked' as const,
-      fusion: { ...DEFAULT_STYLE_FUSION, artRoute: 'hd_2d' as const },
-      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, perspective: 'topdown_34' as const },
-      bible: {
-        ...buildStyleBibleFromFusion(DEFAULT_STYLE_FUSION, DEFAULT_STYLE_TECH_SPECS),
-        excludedContentTags: ['valkyrie spear'],
-      },
+      techSpecs: { ...DEFAULT_STYLE_TECH_SPECS, artRoute: 'hd_2d' as const, perspective: 'topdown_34' as const },
+      tags: createStarterHdAnimeTags(),
+      excludedContentTags: ['valkyrie spear'],
       benchmarks: {},
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),

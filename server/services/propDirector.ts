@@ -89,9 +89,9 @@ export function buildWorldPropPrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop')
     : buildFreePropStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -128,9 +128,9 @@ export function buildInventoryIconPrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'icon')
     : buildFreePropStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -164,9 +164,9 @@ export function buildSkillIconPrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'icon')
     : buildFreePropStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -204,10 +204,10 @@ export function buildVfxSheetPrompt(params: {
   fallbackPerspective?: PerspectiveMode
   roleNotes?: string[]
 }): string {
-  const isPixel = params.stylePack ? params.stylePack.fusion.artRoute === 'pixel' : false
+  const isPixel = params.stylePack ? params.stylePack.techSpecs.artRoute === 'pixel' : false
   const frameCount = params.frameCount === 8 ? 8 : 6
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop')
     : buildFreePropStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -419,11 +419,13 @@ export async function generatePropIconAsset(params: {
   const roleNotes: string[] = []
   let imgIdx = 1
 
+  const styleCategory =
+    params.category === 'inventory_icon' || params.category === 'skill_icon' ? 'icon' : 'prop'
   if (params.stylePack && params.styleAnchorDataUrl) {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, 'prop_item'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(imgIdx, params.stylePack, styleCategory))
     imgIdx++
   }
 
@@ -605,7 +607,7 @@ export async function editPropIconAsset(params: {
       const maskBuf = params.maskDataUrl
         ? Buffer.from(parseDataUrl(params.maskDataUrl).data, 'base64')
         : null
-      const isPixel = params.stylePack?.fusion.artRoute === 'pixel'
+      const isPixel = params.stylePack?.techSpecs.artRoute === 'pixel'
       const patched = applyLocalizedEditPatch({
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
@@ -719,7 +721,7 @@ export async function generatePropStateVariant(params: {
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
         maskPngBuffer: maskBuf,
-        featherPx: params.stylePack?.fusion.artRoute === 'pixel' ? 0 : maskBuf ? 3 : 4,
+        featherPx: params.stylePack?.techSpecs.artRoute === 'pixel' ? 0 : maskBuf ? 3 : 4,
         matchBorderColor: true,
       })
       if (patched.applied) {

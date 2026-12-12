@@ -26,6 +26,8 @@ import {
   buildStyleOnlyReferenceInstruction,
   getPerspectivePromptText,
   getStylePromptText,
+  summarizeStylePackAvoidEn,
+  summarizeStylePackCraftEn,
 } from './promptBlocks.js'
 import {
   callGemini,
@@ -167,7 +169,7 @@ ${styleBlock}
 ${buildTransparentBackgroundRules(renderMode)}
 ${buildMasterEntryRulesPromptBlock()}
 - ORIGINALITY LOCK: Create a strictly original game character design with zero recognizable commercial anime/game/film IP characters or trademarked logos.
-- Avoid: ${bible.negativeConstraints}${activeStylePack?.bible.negativeStyleRules ? `, ${activeStylePack.bible.negativeStyleRules}` : ''}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
+- Avoid: ${bible.negativeConstraints}${activeStylePack ? (() => { const avoid = summarizeStylePackAvoidEn(activeStylePack, 'character'); return avoid ? `, ${avoid}` : '' })() : ''}, angled 3/4 torso twist, grey clay mannequin, placeholder stick, multiple characters, cropped feet, cropped head, grid lines.`
 
   // Ordered multi-image role binding for Nano Banana 3 (supports up to 14 refs cleanly):
   // [Optional Style-Only Anchor] -> [Optional User Character Inspiration] -> [3D Front Pose Proxy]
@@ -785,7 +787,7 @@ CRITICAL CONSISTENCY:
 - Match Image 1's exact rendering style, height, head-to-body ratio, silhouette, and outfit (${bible.outfitDetails}; back design: ${bible.backDesign || 'consistent with back view'}; gear: ${bible.accessoriesAndWeapons}).
 - Keep exact same framing: centered horizontally, feet resting at ~84% from top edge, same scale as Image 1, clean edges over shoulders, collar, garments, and boots (ZERO foggy/blurry color smudges!).${
     stylePack
-      ? `\n- Game Style Lock ("${stylePack.name}"): ${stylePack.bible.renderingCraft} | Linework: ${stylePack.bible.lineworkRules} | Lighting: ${stylePack.bible.lightingAndShading}`
+      ? `\n- Game Style Lock ("${stylePack.name}"): ${summarizeStylePackCraftEn(stylePack, 'character')}`
       : ''
   }
 - Perspective: ${getPerspectivePromptText(stylePack?.techSpecs.perspective || config.perspective)}.
@@ -1215,7 +1217,7 @@ INPUT IMAGES:
     - NEUTRAL GREY = head, neck, chest, torso, and pelvis
 - Image 2 (APPROVED STANDING DIRECTION ANCHOR — ${direction}): Lock the EXACT character identity, face, hairstyle, armor/outfit (${bible.outfitDetails}), weapon/gear (${bible.accessoriesAndWeapons}), locked palette (${bible.colorPalette.join(', ')}), rendering style, and viewing angle (${DIRECTION_ANGLES_EN[direction]})!${
     stylePack
-      ? `\n- Locked Game Style ("${stylePack.name}"): ${stylePack.bible.renderingCraft} | Linework: ${stylePack.bible.lineworkRules}`
+      ? `\n- Locked Game Style ("${stylePack.name}"): ${summarizeStylePackCraftEn(stylePack, 'character')}`
       : ''
   }
 

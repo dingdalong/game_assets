@@ -143,7 +143,7 @@ export function buildEquipmentPartPrompt(params: {
 }): string {
   const slotMeta = getModularPartSlotMeta(params.slot)
   const styleBlock = params.stylePack
-    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop_item')
+    ? buildStyleGrammarPromptBlock(params.stylePack, 'prop')
     : buildFreeStyleBlock(
         params.fallbackStyle || 'anime_cel',
         params.fallbackPerspective || 'topdown_34',
@@ -406,7 +406,7 @@ export async function generateEquipmentPart(params: {
     const raw = parseDataUrl(params.styleAnchorDataUrl)
     const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
     input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
-    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'prop_item'))
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, params.stylePack, 'prop'))
   }
 
   if (params.referenceImageDataUrl) {
@@ -857,7 +857,7 @@ export async function composeModularImage(
         originalPngBuffer: origBuf,
         editedPngBuffer: editBuf,
         maskPngBuffer: maskBuf,
-        featherPx: stylePack?.fusion.artRoute === 'pixel' ? 0 : 4,
+        featherPx: stylePack?.techSpecs.artRoute === 'pixel' ? 0 : 4,
         matchBorderColor: true,
       })
       if (patched.applied) {

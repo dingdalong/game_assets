@@ -30,7 +30,7 @@ import {
 } from '../../shared/types.js'
 import { computeTemplateLoopCycles } from '../../shared/mannequinMesh.js'
 import { estimateVideoCostUsd } from '../config.js'
-import { getStylePromptText } from './promptBlocks.js'
+import { getStylePromptText, summarizeStylePackCraftEn } from './promptBlocks.js'
 import {
   callGemini,
   createGeminiClient,
@@ -1401,7 +1401,7 @@ export function buildOmniActionPrompt(params: {
           : `${actionType} one-shot action`
   const loopPrefix = isLoop ? 'seamless looping' : 'crisp one-shot'
   const styleDesc = stylePack
-    ? `${stylePack.bible.renderingCraft}; ${stylePack.bible.lineworkRules}; ${stylePack.bible.lightingAndShading}`
+    ? summarizeStylePackCraftEn(stylePack, 'character')
     : style
       ? getStylePromptText(style)
       : ''

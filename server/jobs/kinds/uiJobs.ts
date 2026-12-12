@@ -77,7 +77,7 @@ const DEFAULT_SERVICES: UiJobServices = {
 }
 
 function defaultResolveGameContext(gameId: string): ResolvedUiJobGameContext {
-  const base = resolveBaseGameJobContext(gameId)
+  const base = resolveBaseGameJobContext(gameId, { preferredAnchorSlot: 'ui_frame' })
   return {
     gameId: base.gameId,
     game: base.game,
@@ -174,7 +174,7 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
 
       if (outputMode === 'svg_layering' && !ctx.capabilities.allowUiSvgLayering) {
         throw new Error(
-          ctx.stylePack.fusion.artRoute === 'pixel'
+          ctx.stylePack.techSpecs.artRoute === 'pixel'
             ? '像素画风不支持矢量分层 SVG（会丢失像素网格质感），请使用「透明光栅 PNG」管线。'
             : `当前项目风格「${ctx.stylePack.name}」未开放 UI 分层 SVG 能力；如需开启请前往风格实验室勾选。`
         )
@@ -280,7 +280,7 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
                 prompt,
                 paletteNote,
                 stylePackId: ctx.stylePack.id,
-                isPixelStyle: ctx.stylePack.fusion.artRoute === 'pixel',
+                isPixelStyle: ctx.stylePack.techSpecs.artRoute === 'pixel',
                 suiteRefAssetId,
               })
 

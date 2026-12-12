@@ -14,9 +14,9 @@ import {
 import {
   CHARACTER_SCALE_CLASS_OPTIONS,
   estimateImageUnitUsd,
+  extractStyleMediumLabels,
   getCharacterScaleClassMeta,
   getModularPartSlotMeta,
-  getStyleMediumMeta,
   MODULAR_PART_SLOTS,
   PERSPECTIVE_LABELS_ZH,
   type CharacterBible,
@@ -205,9 +205,11 @@ export function MasterParamsTab({
             )}
           </div>
           <p className="font-mono text-[10px] text-slate-300">
-            {boundStylePack.fusion.artRoute === 'pixel' ? '像素艺术' : '高清 2D'} ·{' '}
-            {getStyleMediumMeta(boundStylePack.fusion.primaryMedium).label} ·{' '}
-            {PERSPECTIVE_LABELS_ZH[boundStylePack.techSpecs.perspective].split(' ')[0]}
+            {boundStylePack.techSpecs.artRoute === 'pixel' ? '像素艺术' : '高清 2D'}
+            {extractStyleMediumLabels(boundStylePack.tags, 2).length > 0
+              ? ` · ${extractStyleMediumLabels(boundStylePack.tags, 2).join(' / ')}`
+              : ''}{' '}
+            · {PERSPECTIVE_LABELS_ZH[boundStylePack.techSpecs.perspective].split(' ')[0]}
             {capabilities ? ` · ${capabilities.allowedSpriteSizes.join('/')}px` : ''}
           </p>
         </div>

@@ -209,24 +209,50 @@ export function adaptStyleBenchmarkAudit(report: StyleBenchmarkQA): UnifiedAudit
     message: el,
   }))
 
+  const metrics: AuditMetricItem[] = [
+    {
+      label: '风格一致',
+      value: report.styleConsistencyScore,
+      tone: scoreTone(report.styleConsistencyScore),
+    },
+    {
+      label: '防串味',
+      value: report.antiBleedScore,
+      tone: scoreTone(report.antiBleedScore),
+    },
+  ]
+
+  const scoredCsd = (report.csdScores ?? []).filter(
+    (s) => s.status === 'scored' && typeof s.score === 'number'
+  )
+  if (scoredCsd.length > 0) {
+    const avgCsd = Math.round(
+      scoredCsd.reduce((acc, s) => acc + (s.score ?? 0), 0) / scoredCsd.length
+    )
+    metrics.push({
+      label: 'CSD 相似度',
+      value: avgCsd,
+      tone: scoreTone(avgCsd),
+    })
+  }
+
+  if (report.csdError) {
+    issues.push({
+      id: 'csd-error',
+      severity: 'warn',
+      severityLabel: 'CSD 异常',
+      tag: '画风相似度打分',
+      message: report.csdError,
+    })
+  }
+
   return {
     kind: 'style_benchmark',
     verdict: report.passed ? (issues.length > 0 ? 'warn' : 'pass') : 'fail',
     score,
     verdictLabel: report.passed ? '试样通过' : '风格待校准',
     summary: report.summary,
-    metrics: [
-      {
-        label: '风格一致',
-        value: report.styleConsistencyScore,
-        tone: scoreTone(report.styleConsistencyScore),
-      },
-      {
-        label: '防串味',
-        value: report.antiBleedScore,
-        tone: scoreTone(report.antiBleedScore),
-      },
-    ],
+    metrics,
     issues,
     suggestions: report.suggestions,
   }
