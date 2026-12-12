@@ -27,7 +27,6 @@ import {
   type StylePack,
 } from '@shared/types'
 import type { JobRecord } from '@shared/jobs'
-import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
 import { downloadEquipmentIconPng } from '@/lib/iconExport'
 import { uploadFile } from '@/app/uploadFile'
 import { GenerateButton } from '@/components/GenerateButton'
@@ -50,9 +49,7 @@ export interface MasterParamsTabProps {
   capabilities?: StyleCapabilities
   canonicalBodyPx: number
   isHdSmooth: boolean
-  demoMode: boolean
-  activeDemoPresetId?: string
-  onSelectDemoPreset?: (preset: DemoPreset) => void
+  apiKeyMissing: boolean
   onOpenStyleLab?: (stylePackId?: string | null) => void
   onOpenModularWorkshop?: () => void
   /** Uploaded reference image uploadId (or preview URL) */
@@ -83,9 +80,7 @@ export function MasterParamsTab({
   capabilities,
   canonicalBodyPx,
   isHdSmooth,
-  demoMode,
-  activeDemoPresetId,
-  onSelectDemoPreset,
+  apiKeyMissing,
   onOpenStyleLab,
   onOpenModularWorkshop,
   referencePreviewUrl,
@@ -111,7 +106,7 @@ export function MasterParamsTab({
   const handleUploadReference = async (file: File | undefined) => {
     if (!file) return
     setUploadError(null)
-    if (demoMode || !gameId) {
+    if (!gameId) {
       const url = URL.createObjectURL(file)
       onReferenceUploaded(null, url)
       return
@@ -133,51 +128,6 @@ export function MasterParamsTab({
 
   return (
     <div className="space-y-4 text-xs">
-      {/* Demo Showcase Presets */}
-      {demoMode && onSelectDemoPreset && (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-slate-200">演示角色预设</span>
-            <span className="text-[10px] text-slate-500">纯浏览器离线</span>
-          </div>
-          <div className="grid grid-cols-2 gap-1.5">
-            {DEMO_PRESETS.map((preset) => {
-              const active = activeDemoPresetId === preset.id
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => onSelectDemoPreset(preset)}
-                  className={`flex min-w-0 cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                    active
-                      ? 'border-cyan-400/70 bg-cyan-500/12 text-white'
-                      : 'border-slate-800 bg-[#0D111A] text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="truncate font-semibold">{preset.title}</span>
-                    <span className="shrink-0 rounded bg-slate-800 px-1 py-0.5 font-mono text-[9px] text-emerald-300">
-                      {preset.recommendedSize}px
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {preset.bible.colorPalette.slice(0, 4).map((hex) => (
-                      <span
-                        key={hex}
-                        className="h-2 w-2 rounded-xs border border-white/15"
-                        style={{ backgroundColor: hex }}
-                      />
-                    ))}
-                    <span className="ml-auto truncate text-[9px] text-slate-400">
-                      {preset.hasRealAiAssets ? '实图' : '程序'}
-                    </span>
-                  </div>
-                </button>
-              )
-            })}
-          </div>
-        </div>
-      )}
 
       {/* Locked Style Pack Card */}
       {boundStylePack && (
@@ -473,7 +423,7 @@ export function MasterParamsTab({
           onBibleChange={onBibleChange}
           onRegenerateBible={() => void onRegenerateBible()}
           hasMasterImage={hasMasterImage}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           isJobRunning={Boolean(bibleJob && bibleJob.state === 'running')}
           disabled={!config.prompt.trim() && !hasMasterImage}
         />
@@ -484,7 +434,7 @@ export function MasterParamsTab({
         <GenerateButton
           label={hasMasterImage ? '重新生成正面定妆 (S)' : '生成正面定妆 (S)'}
           estimatedCostUsd={estimateImageUnitUsd(imageSize)}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           job={masterJob}
           requestedLocks={requestedLocks}
           activeJobs={activeJobs}

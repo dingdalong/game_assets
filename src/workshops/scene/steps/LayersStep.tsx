@@ -35,7 +35,7 @@ export interface LayersStepProps {
   scene: SceneRecord
   isPixelStyle: boolean
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   allowSceneRelight: boolean
   relightMood: RelightMoodId
   onRelightMoodChange: (mood: RelightMoodId) => void
@@ -89,7 +89,7 @@ export function LayersStep({
   scene,
   isPixelStyle,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   allowSceneRelight,
   relightMood,
   onRelightMoodChange,
@@ -167,10 +167,15 @@ export function LayersStep({
 
   const unifiedLayersAudit = useMemo(() => {
     if (!scene.lastAudit) return null
-    return adaptSceneLayersAudit(scene.lastAudit, (act: SceneAuditAutoAction) => {
-      void onResplitLayer(act.layerId, act.instruction)
-    })
-  }, [scene.lastAudit, onResplitLayer])
+    return adaptSceneLayersAudit(
+      scene.lastAudit,
+      apiKeyMissing
+        ? undefined
+        : (act: SceneAuditAutoAction) => {
+            void onResplitLayer(act.layerId, act.instruction)
+          }
+    )
+  }, [scene.lastAudit, apiKeyMissing, onResplitLayer])
 
   const trackedDecomposeJob = decomposeJob ?? latestDecomposeJob
 
@@ -228,7 +233,7 @@ export function LayersStep({
             label={scene.layers.length > 0 ? '重新互斥拆图层' : '一键互斥拆图层'}
             icon={<Layers className="size-3.5" aria-hidden="true" />}
             estimatedCostUsd={decomposeCostUsd}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             job={decomposeJob}
             activeJobs={activeJobs}
             requestedLocks={layersLock}
@@ -246,6 +251,7 @@ export function LayersStep({
       {trackedDecomposeJob && (
         <DecomposeProgressBar
           job={trackedDecomposeJob}
+          apiKeyMissing={apiKeyMissing}
           onCancel={onCancelJob}
           onRetry={onRetryJob}
           retrying={retryingJobId === trackedDecomposeJob.id}
@@ -266,7 +272,7 @@ export function LayersStep({
           reauditLabel="本地重算审计"
           reauditCostUsd={0}
           isReauditRunning={recomputingAudit}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           extraActions={
             scene.layers.length > 0 && scene.masterUrl ? (
               <Button
@@ -525,7 +531,7 @@ export function LayersStep({
                         />
                       )}
 
-                      {!demoMode && scene.masterUrl && (
+                      {!apiKeyMissing && scene.masterUrl && (
                         <button
                           type="button"
                           aria-label={`单层重拆 ${layer.label}`}
@@ -588,7 +594,7 @@ export function LayersStep({
                         label="单层重拆"
                         icon={<RefreshCw className="size-3" aria-hidden="true" />}
                         estimatedCostUsd={unitCost}
-                        demoMode={demoMode}
+                        apiKeyMissing={apiKeyMissing}
                         job={layerJob}
                         activeJobs={activeJobs}
                         requestedLocks={layerLock}
@@ -633,7 +639,7 @@ export function LayersStep({
                         label="补抽该层"
                         icon={<RefreshCw className="size-3" aria-hidden="true" />}
                         estimatedCostUsd={unitCost}
-                        demoMode={demoMode}
+                        apiKeyMissing={apiKeyMissing}
                         job={mpJob}
                         activeJobs={activeJobs}
                         requestedLocks={mpLock}
@@ -661,7 +667,7 @@ export function LayersStep({
         lanternOn={lanternOn}
         onLanternChange={onLanternChange}
         imageSize={imageSize}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
         relightJob={relightJob}
         latestRelightJob={latestRelightJob}
         activeJobs={activeJobs}

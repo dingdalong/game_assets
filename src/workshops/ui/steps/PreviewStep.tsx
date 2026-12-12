@@ -53,7 +53,7 @@ export interface PreviewStepProps {
   onHudBindingChange: (next: UiHudThemeBinding) => void
   auditJob: JobRecord | null
   submitting: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   onAudit: () => void | Promise<void>
   onGoToExport: () => void
 }
@@ -90,7 +90,7 @@ export function PreviewStep({
   onHudBindingChange,
   auditJob,
   submitting,
-  demoMode,
+  apiKeyMissing,
   onAudit,
   onGoToExport,
 }: PreviewStepProps) {
@@ -178,7 +178,7 @@ export function PreviewStep({
         reauditLabel="执行 UI 体检"
         isReauditRunning={Boolean(auditJob) || submitting}
         reauditCostUsd={0.001}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
       />
 
       {subTab === 'nine_slice' ? (

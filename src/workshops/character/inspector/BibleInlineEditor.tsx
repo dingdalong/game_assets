@@ -21,7 +21,7 @@ export interface BibleInlineEditorProps {
   onBibleChange: (next: CharacterBible) => void
   onRegenerateBible: () => void
   hasMasterImage: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   isJobRunning: boolean
   disabled?: boolean
 }
@@ -43,7 +43,7 @@ export function BibleInlineEditor({
   onBibleChange,
   onRegenerateBible,
   hasMasterImage,
-  demoMode,
+  apiKeyMissing,
   isJobRunning,
   disabled = false,
 }: BibleInlineEditorProps) {
@@ -102,11 +102,11 @@ export function BibleInlineEditor({
 
         <button
           type="button"
-          disabled={disabled || isJobRunning || demoMode}
+          disabled={disabled || isJobRunning || apiKeyMissing}
           onClick={onRegenerateBible}
           title={
-            demoMode
-              ? '演示模式：配置 API Key 后可用'
+            apiKeyMissing
+              ? '配置 API Key 后可用'
               : hasMasterImage
                 ? '让 AI 看当前定妆图重写一致性描述 (<$0.01)'
                 : '让 AI 根据提示词先生成角色设定 (<$0.01)'

@@ -13,7 +13,7 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { useCharacterRuntime } from '@/workshops/character/hooks/useCharacterRuntime'
+import { usePlayableCharacterSlot } from '@/workshops/shared/usePlayableCharacterSlot'
 import { NineSliceBox } from './NineSliceBox'
 import type { HudHotbarIconItem } from './NineSliceStretchCanvas'
 
@@ -56,24 +56,20 @@ export function LiveHudPreview({
   const [hpTrailPct, setHpTrailPct] = useState(82)
   const [mpPct, setMpPct] = useState(66)
   const [showHudDialog, setShowHudDialog] = useState(true)
-  const [selectedCharacterId, setSelectedCharacterId] = useState<string>(
-    preferredCharacterId ?? characters[0]?.id ?? '__demo__'
-  )
 
-  // Keep selectedCharacterId valid when characters list loads
-  useEffect(() => {
-    if (selectedCharacterId === '__demo__') {
-      if (preferredCharacterId && characters.some((c) => c.id === preferredCharacterId)) {
-        setSelectedCharacterId(preferredCharacterId)
-      } else if (characters[0]) {
-        setSelectedCharacterId(characters[0].id)
-      }
-      return
-    }
-    if (characters.length > 0 && !characters.some((c) => c.id === selectedCharacterId)) {
-      setSelectedCharacterId(preferredCharacterId ?? characters[0].id)
-    }
-  }, [characters, preferredCharacterId, selectedCharacterId])
+  const {
+    playableCharacters,
+    selectedCharValue,
+    setSelectedCharValue,
+    hasCharacter,
+    runtime: activeCharacterRuntime,
+    previewUrl: activeCharacterPreviewUrl,
+  } = usePlayableCharacterSlot({
+    gameId,
+    characters,
+    preferredCharacterId,
+    activeStylePack,
+  })
 
   useEffect(() => {
     if (hpTrailPct <= hpPct) {
@@ -83,12 +79,6 @@ export function LiveHudPreview({
     const timer = window.setTimeout(() => setHpTrailPct(hpPct), 380)
     return () => window.clearTimeout(timer)
   }, [hpPct, hpTrailPct])
-
-  const effectiveCharId = selectedCharacterId === '__demo__' ? null : selectedCharacterId
-  const {
-    runtime: activeCharacterRuntime,
-    previewUrl: activeCharacterPreviewUrl,
-  } = useCharacterRuntime(gameId, effectiveCharId, activeStylePack)
 
   const panels = useMemo(() => uiAssets.filter((a) => a.category === 'panel'), [uiAssets])
   const buttons = useMemo(() => uiAssets.filter((a) => a.category === 'button'), [uiAssets])
@@ -150,7 +140,7 @@ export function LiveHudPreview({
             height={54}
             pixelCrisp={hudSlot?.isPixelStyle}
           >
-            {activeCharacterPreviewUrl && (
+            {hasCharacter && activeCharacterPreviewUrl && (
               <img
                 src={activeCharacterPreviewUrl}
                 alt={activeCharacterRuntime.name}
@@ -161,7 +151,7 @@ export function LiveHudPreview({
 
           <div className="space-y-1">
             <div className="text-[11px] font-bold text-white drop-shadow">
-              {activeCharacterRuntime.name} · Lv.24
+              {hasCharacter ? activeCharacterRuntime.name : '主角预览'} · Lv.24
             </div>
             {/* HP Bar */}
             <div className="relative h-6 w-48">
@@ -232,7 +222,7 @@ export function LiveHudPreview({
               <div className="flex w-full items-center justify-between gap-4 px-7 py-3">
                 <div className="min-w-0 flex-1 space-y-0.5 text-left">
                   <div className="text-[11px] font-bold text-amber-200 drop-shadow">
-                    {activeCharacterRuntime.name}
+                    {hasCharacter ? activeCharacterRuntime.name : '主角预览'}
                   </div>
                   <p className="truncate text-xs text-slate-100 drop-shadow">
                     「遗迹入口的封印已经解开，前方发现一座秘银宝箱与未知魔力波动……」
@@ -363,19 +353,24 @@ export function LiveHudPreview({
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
           {stageMode === 'playable_scene' && (
             <>
-              <select
-                aria-label="选择实景角色"
-                value={selectedCharacterId}
-                onChange={(e) => setSelectedCharacterId(e.target.value)}
-                className="cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
-              >
-                {characters.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    角色：{ch.name}
-                  </option>
-                ))}
-                <option value="__demo__">演示角色（圣焰女武神）</option>
-              </select>
+              {playableCharacters.length > 0 ? (
+                <select
+                  aria-label="选择实景角色"
+                  value={selectedCharValue}
+                  onChange={(e) => setSelectedCharValue(e.target.value)}
+                  className="cursor-pointer rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-100"
+                >
+                  {playableCharacters.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      角色：{ch.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="rounded border border-slate-800 bg-[#0D111A] px-2 py-1 text-slate-500">
+                  暂无项目角色（请先在人物工坊创建）
+                </span>
+              )}
 
               {scenes.length > 0 && (
                 <select

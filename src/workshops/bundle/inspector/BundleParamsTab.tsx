@@ -27,7 +27,7 @@ export interface BundleParamsTabProps {
   auditJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   isStartingAudit: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   onStartAudit: () => Promise<void>
   onCancelJob: (jobId: string) => Promise<void>
   onJumpToSelectedWorkshop: () => void
@@ -47,7 +47,7 @@ export function BundleParamsTab({
   auditJob,
   activeJobs,
   isStartingAudit,
-  demoMode,
+  apiKeyMissing,
   onStartAudit,
   onCancelJob,
   onJumpToSelectedWorkshop,
@@ -199,7 +199,7 @@ export function BundleParamsTab({
         <GenerateButton
           label="启动跨资产风格巡检"
           estimatedCostUsd={0.002}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           submitting={isStartingAudit}
           job={auditJob}
           requestedLocks={['bundle:audit']}

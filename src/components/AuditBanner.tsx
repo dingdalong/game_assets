@@ -581,8 +581,8 @@ export interface AuditBannerProps {
   reauditCostUsd?: number
   reauditDisabled?: boolean
   reauditDisabledReason?: string
-  /** Demo mode disables AI re-audit unless cost is $0 */
-  demoMode?: boolean
+  /** Missing API key disables AI re-audit unless cost is $0 */
+  apiKeyMissing?: boolean
   /** Optional handler for `report.suggestedPrompt` (e.g. fill edit prompt input) */
   onApplySuggestedPrompt?: (prompt: string) => void
   applySuggestedPromptLabel?: string
@@ -649,7 +649,7 @@ export function AuditBanner({
   reauditCostUsd,
   reauditDisabled = false,
   reauditDisabledReason,
-  demoMode = false,
+  apiKeyMissing = false,
   onApplySuggestedPrompt,
   applySuggestedPromptLabel = '填入微调指令',
   extraActions,
@@ -666,10 +666,10 @@ export function AuditBanner({
 
   const isFreeReaudit = reauditCostUsd === 0
   const effectiveReauditDisabled =
-    reauditDisabled || isReauditRunning || (demoMode && !isFreeReaudit)
+    reauditDisabled || isReauditRunning || (apiKeyMissing && !isFreeReaudit)
   const effectiveReauditReason =
     reauditDisabledReason ||
-    (demoMode && !isFreeReaudit ? '演示模式：配置 API Key 后可执行 AI 体检' : undefined)
+    (apiKeyMissing && !isFreeReaudit ? '配置 API Key 后可执行 AI 体检' : undefined)
 
   const renderReauditButton = () => {
     if (!onReaudit) return null
@@ -939,7 +939,7 @@ export function AuditBanner({
                 <strong className="font-semibold text-cyan-200">推荐微调：</strong>
                 {report.suggestedPrompt}
               </span>
-              {onApplySuggestedPrompt && !demoMode && (
+              {onApplySuggestedPrompt && !apiKeyMissing && (
                 <Button
                   type="button"
                   variant="outline"

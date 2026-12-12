@@ -19,13 +19,9 @@ import {
   PlayableCharacterCanvas,
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
-import { DEMO_PRESETS } from '@/lib/demoSprites'
 import { RELIGHT_MOOD_ORDER, RELIGHT_MOOD_PRESETS } from '@/lib/relight2d'
 import { cn } from '@/lib/utils'
-import {
-  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
-  usePlayableCharacterSlot,
-} from '@/workshops/shared/usePlayableCharacterSlot'
+import { usePlayableCharacterSlot } from '@/workshops/shared/usePlayableCharacterSlot'
 
 export type PlaytestBgMode = 'layers' | 'tile' | 'master'
 
@@ -60,7 +56,7 @@ export interface ScenePlaytestStageProps {
  * - Hosts WebGL2 `PlayableCharacterCanvas` (Retina DPR, multi-layer parallax, foreground occlusion,
  *   dynamic lighting moods + pointer lantern, walkable bounds + collision hitbox, 1.0H ruler)
  * - Built-in Character Selector listing current game characters via `trpc.character.list` +
- *   dynamic compilation through `useCharacterRuntime`, with pure-browser demo fallback when empty.
+ *   dynamic compilation through `useCharacterRuntime`.
  */
 export function ScenePlaytestStage({
   gameId,
@@ -98,7 +94,6 @@ export function ScenePlaytestStage({
     characters,
     preferredCharacterId,
     activeStylePack,
-    worldMetrics,
   })
   const [playtestBgMode, setPlaytestBgMode] = useState<PlaytestBgMode>('layers')
 
@@ -183,33 +178,28 @@ export function ScenePlaytestStage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          {/* Built-in Character Selector (Game Characters + Demo Fallback) */}
+          {/* Character Selector (Game Characters) */}
           <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
             <UserRound className="size-3.5 text-cyan-300" aria-hidden="true" />
             <span>试跑角色</span>
-            <select
-              aria-label="选择入景试跑角色"
-              value={selectedCharValue}
-              onChange={(e) => setSelectedCharValue(e.target.value)}
-              className="max-w-[180px] cursor-pointer rounded-md border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
-            >
-              {playableCharacters.length > 0 && (
-                <optgroup label="当前游戏角色">
-                  {playableCharacters.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              <optgroup label="内置演示角色 ($0)">
-                {DEMO_PRESETS.map((preset) => (
-                  <option key={preset.id} value={`${DEMO_CHAR_PREFIX}${preset.id}`}>
-                    [演示] {preset.title}
+            {playableCharacters.length > 0 ? (
+              <select
+                aria-label="选择入景试跑角色"
+                value={selectedCharValue}
+                onChange={(e) => setSelectedCharValue(e.target.value)}
+                className="max-w-[180px] cursor-pointer rounded-md border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+              >
+                {playableCharacters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
                   </option>
                 ))}
-              </optgroup>
-            </select>
+              </select>
+            ) : (
+              <span className="rounded-md border border-slate-800 bg-[#0D111A] px-2 py-1 text-[11px] text-slate-500">
+                暂无项目角色（请先在人物工坊创建）
+              </span>
+            )}
           </label>
 
           {/* Character Scale */}

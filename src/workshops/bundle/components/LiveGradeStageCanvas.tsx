@@ -16,11 +16,7 @@ import {
   type PlayableSceneBackdrop,
 } from '@/components/PlayableCharacterCanvas'
 import { buildCssFilterFromGrade } from '@/lib/colorGrading'
-import { DEMO_PRESETS } from '@/lib/demoSprites'
-import {
-  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
-  usePlayableCharacterSlot,
-} from '@/workshops/shared/usePlayableCharacterSlot'
+import { usePlayableCharacterSlot } from '@/workshops/shared/usePlayableCharacterSlot'
 import { NineSliceBox } from '@/workshops/ui/components/NineSliceBox'
 
 export interface LiveGradeStageCanvasProps {
@@ -69,6 +65,7 @@ export function LiveGradeStageCanvas({
     playableCharacters,
     selectedCharValue,
     setSelectedCharValue,
+    hasCharacter,
     runtime: activeCharacterRuntime,
     previewUrl: activeCharacterPreviewUrl,
     isLoading: isCharLoading,
@@ -77,8 +74,6 @@ export function LiveGradeStageCanvas({
     characters,
     preferredCharacterId,
     activeStylePack,
-    worldMetrics,
-    demoSuffixLabel: '示例',
   })
 
   const [splitPct, setSplitPct] = useState(50)
@@ -189,29 +184,24 @@ export function LiveGradeStageCanvas({
           {/* Character selector */}
           <div className="inline-flex items-center gap-1.5">
             <UserRound className="size-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
-            <select
-              aria-label="切换合体试玩角色"
-              value={selectedCharValue}
-              onChange={(e) => setSelectedCharValue(e.target.value)}
-              className="max-w-[180px] cursor-pointer rounded-lg border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-teal-400"
-            >
-              {playableCharacters.length > 0 && (
-                <optgroup label="本项目角色">
-                  {playableCharacters.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      角色：{c.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              <optgroup label="演示角色兜底">
-                {DEMO_PRESETS.slice(0, 3).map((preset) => (
-                  <option key={preset.id} value={`${DEMO_CHAR_PREFIX}${preset.id}`}>
-                    示例：{preset.title}
+            {playableCharacters.length > 0 ? (
+              <select
+                aria-label="切换合体试玩角色"
+                value={selectedCharValue}
+                onChange={(e) => setSelectedCharValue(e.target.value)}
+                className="max-w-[180px] cursor-pointer rounded-lg border border-slate-700 bg-[#0D111A] px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-teal-400"
+              >
+                {playableCharacters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    角色：{c.name}
                   </option>
                 ))}
-              </optgroup>
-            </select>
+              </select>
+            ) : (
+              <span className="rounded-lg border border-slate-800 bg-[#0D111A] px-2 py-1 text-[11px] text-slate-500">
+                暂无项目角色（请先在人物工坊创建）
+              </span>
+            )}
             {isCharLoading && (
               <Loader2 className="size-3.5 animate-spin text-cyan-300" aria-hidden="true" />
             )}
@@ -296,7 +286,7 @@ export function LiveGradeStageCanvas({
                       ) : (
                         <div className="h-full w-full rounded-lg border border-slate-600/80 bg-slate-900" />
                       )}
-                      {activeCharacterPreviewUrl && (
+                      {hasCharacter && activeCharacterPreviewUrl && (
                         <img
                           src={activeCharacterPreviewUrl}
                           alt={activeCharacterRuntime.name}
@@ -308,7 +298,7 @@ export function LiveGradeStageCanvas({
                     </div>
                     <div className="flex flex-col gap-1">
                       <div className="text-[11px] font-bold tracking-wide text-slate-100 drop-shadow">
-                        {activeCharacterRuntime.name} · Lv.24
+                        {hasCharacter ? activeCharacterRuntime.name : '主角预览'} · Lv.24
                       </div>
                       <div className="relative h-5 w-44">
                         <div className="absolute inset-x-3 inset-y-1.5 overflow-hidden rounded-sm bg-slate-950/90">
@@ -358,7 +348,7 @@ export function LiveGradeStageCanvas({
                       <div className="absolute inset-0 flex items-center justify-between gap-3 px-5 py-2">
                         <div className="min-w-0">
                           <div className="text-[11px] font-bold text-amber-200">
-                            {activeCharacterRuntime.name}
+                            {hasCharacter ? activeCharacterRuntime.name : '主角预览'}
                           </div>
                           <p className="truncate text-[11px] text-slate-100/95">
                             「全品类美术已通过 LUT 统一调色合体，可一键导出 Godot 4 / Unity 整包！」

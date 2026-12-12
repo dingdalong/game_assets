@@ -5,10 +5,8 @@ import {
   Check,
   Clapperboard,
   Gamepad2,
-  KeyRound,
   Loader2,
   SlidersHorizontal,
-  Sparkles,
   UserPlus,
 } from 'lucide-react'
 import {
@@ -65,9 +63,7 @@ import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { clearActionBuildCache } from '@/lib/pixelEngine'
 import { invalidateCachedSkeletonClip } from '@/lib/skeletonClipCache'
 import { uploadFile } from '@/app/uploadFile'
-import { REAL_AI_DEMO_IDS } from '@/lib/demoAssetLoader'
 import { formatErrorMessage } from '@/lib/format'
-import { DEMO_PRESETS, type DemoPreset } from '@/lib/demoSprites'
 import {
   buildSyncExportFiles,
   pixelBufferToPngBlob,
@@ -82,13 +78,6 @@ import { InspectorTabs, type InspectorTabId } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
 import type { UploadCustomMotionPayload } from './actions/MotionLibraryDialog'
 import {
-  buildDemoCharacterBundle,
-  loadDemoCharacterBundle,
-  runLocalDemoMasterAudit,
-  type DemoCharacterBundle,
-} from './demo/demoSource'
-import { useDemoStore } from './demo/demoStore'
-import {
   selectDraftPatch,
   useCharacterEditorStore,
   type CharacterDraftSnapshot,
@@ -98,6 +87,7 @@ import { useBakeWriteBack } from './hooks/useBakeWriteBack'
 import { useAssetDeleteAction } from '@/workshops/shared/useAssetDeleteAction'
 import { collectDirectionJobStates, useAssetJobs } from '@/workshops/shared/useAssetJobs'
 import { useMaskUpload } from '@/workshops/shared/useMaskUpload'
+import { WorkshopNoKeyBanner } from '@/workshops/shared/WorkshopChrome'
 import {
   toCharacterVersionPanelEntry,
   WorkshopVersionsTab,
@@ -127,10 +117,6 @@ import {
 } from './components/MotionCharacterTree'
 
 const EMPTY_MOTIONS: MotionClipMeta[] = []
-const EMPTY_ANCHORS: Partial<Record<Direction8, PixelBuffer>> = {}
-const EMPTY_ACTION_FRAMES: Partial<
-  Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>
-> = {}
 
 function viewToDraftSnapshot(view: CharacterView): CharacterDraftSnapshot {
   return {
@@ -149,8 +135,6 @@ function viewToDraftSnapshot(view: CharacterView): CharacterDraftSnapshot {
 export interface CharacterWorkshopProps {
   /** Split mode: 'character' = 人物工坊 (设定/立绘/定妆), 'motion' = 动作工坊 (8向/动作/精修/试玩) */
   mode?: 'character' | 'motion'
-  /** Explicitly force demo mode when mounted on `/demo/character/:step?` or `/demo/motion/:step?` */
-  demoMode?: boolean
 }
 
 type CombinedStepId = CharacterStepId | MotionStepId
@@ -189,7 +173,6 @@ function formatCharacterVersionSlotLabel(slot: string): string {
  */
 export function CharacterWorkshop({
   mode = 'character',
-  demoMode: demoModeProp,
 }: CharacterWorkshopProps = {}) {
   const isMotionMode = mode === 'motion'
   const trpcApi = useTRPC()
@@ -200,16 +183,16 @@ export function CharacterWorkshop({
   const [searchParams] = useSearchParams()
   const { openSettings } = useOutletContext<AppShellContext>()
 
-  const isDemo = Boolean(demoModeProp || location.pathname.startsWith('/demo'))
-  const gameId = !isDemo ? (params.gameId ?? null) : null
-  const isNewRoute = !isDemo && !isMotionMode && /\/character\/new\/?$/.test(location.pathname)
-  const routeAssetId = !isDemo && !isNewRoute ? (params.assetId ?? null) : null
+  const gameId = params.gameId ?? null
+  const isNewRoute = !isMotionMode && /\/character\/new\/?$/.test(location.pathname)
+  const routeAssetId = !isNewRoute ? (params.assetId ?? null) : null
   const routeStepRaw = params.step ?? null
   const compositeParam = searchParams.get('composite')
 
-  // ---------------- Queries (Real Mode) ----------------
+  // ---------------- Queries ----------------
 
   const statusQuery = useQuery(trpcApi.system.status.queryOptions())
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const gameQuery = useQuery({
     ...trpcApi.games.get.queryOptions({ id: gameId ?? '__none__' }),
@@ -244,38 +227,7 @@ export function CharacterWorkshop({
     staleTime: 60_000,
   })
 
-  // ---------------- Demo Mode Bundle ----------------
-
-  const demoPresetId = useDemoStore((s) => s.activePresetId)
-  const selectDemoPreset = useDemoStore((s) => s.selectPreset)
-  const demoEditsByPreset = useDemoStore((s) => s.editsByPreset)
-  const patchDemoEdits = useDemoStore((s) => s.patchEdits)
-  const setDemoFrameOverride = useDemoStore((s) => s.setFrameOverride)
-
-  const demoBundleQuery = useQuery<DemoCharacterBundle>({
-    queryKey: ['demo-character-bundle', demoPresetId],
-    queryFn: () => loadDemoCharacterBundle(demoPresetId),
-    enabled: isDemo,
-    staleTime: Infinity,
-    gcTime: 60_000,
-    structuralSharing: false,
-  })
-
-  const demoFallbackBundle = useMemo<DemoCharacterBundle | null>(() => {
-    if (!isDemo) return null
-    if (demoBundleQuery.data) return demoBundleQuery.data
-    // For real AI demo presets, wait for the pre-generated PNG bundle instead of synchronously
-    // generating & processing throwaway procedural frames on frame 1 (L-020 / L-026)
-    if (REAL_AI_DEMO_IDS.has(demoPresetId) && !demoBundleQuery.isError) {
-      return null
-    }
-    const preset = DEMO_PRESETS.find((p) => p.id === demoPresetId) ?? DEMO_PRESETS[0]
-    return buildDemoCharacterBundle({ preset })
-  }, [isDemo, demoBundleQuery.data, demoBundleQuery.isError, demoPresetId])
-
-  const activeView: CharacterView | null = isDemo
-    ? (demoFallbackBundle?.view ?? null)
-    : (charGetQuery.data ?? null)
+  const activeView: CharacterView | null = charGetQuery.data ?? null
 
   const activeCharacterId: string | null = activeView?.id ?? routeAssetId
 
@@ -360,61 +312,19 @@ export function CharacterWorkshop({
     const baseSnapshot = viewToDraftSnapshot(activeView)
     const pending = pendingMotionActionRef.current
     const matchedPreferredAction =
-      pending &&
-      (pending.charId === baseSnapshot.characterId ||
-        (isDemo && `demo:${pending.charId}` === baseSnapshot.characterId))
-        ? pending.actionType
-        : null
+      pending && pending.charId === baseSnapshot.characterId ? pending.actionType : null
     if (matchedPreferredAction) {
       pendingMotionActionRef.current = null
     }
 
-    if (isDemo) {
-      const demoEdits = demoEditsByPreset[demoPresetId]
-      const merged: CharacterDraftSnapshot = {
-        ...baseSnapshot,
-        name: demoEdits?.name ?? baseSnapshot.name,
-        config: demoEdits?.config ?? baseSnapshot.config,
-        processConfig: demoEdits?.processConfig ?? baseSnapshot.processConfig,
-        bible: demoEdits?.bible !== undefined ? demoEdits.bible : baseSnapshot.bible,
-        actionFps: demoEdits?.actionFps ?? baseSnapshot.actionFps,
-        calibrations: demoEdits?.calibrations ?? baseSnapshot.calibrations,
-        actionOffsets: demoEdits?.actionOffsets ?? baseSnapshot.actionOffsets,
-      }
-      const switched = storeCharId !== merged.characterId
-      hydrateFromSnapshot(merged, {
-        force: switched,
-        preferredAction: matchedPreferredAction,
-      })
-    } else {
-      const switched = storeCharId !== baseSnapshot.characterId
-      hydrateFromSnapshot(baseSnapshot, {
-        force: switched,
-        preferredAction: matchedPreferredAction,
-      })
-    }
-  }, [activeView, isDemo, demoPresetId, demoEditsByPreset, storeCharId, hydrateFromSnapshot])
+    const switched = storeCharId !== baseSnapshot.characterId
+    hydrateFromSnapshot(baseSnapshot, {
+      force: switched,
+      preferredAction: matchedPreferredAction,
+    })
+  }, [activeView, storeCharId, hydrateFromSnapshot])
 
-  // Autosave (real mode only)
-  const { saveStatus, flushNow } = useDraftAutosave(gameId, routeAssetId, isDemo)
-
-  // Sync draft edits back into in-memory demoStore when in demo mode (so switching demo presets remembers edits)
-  const draftRevision = useCharacterEditorStore((s) => s.draftRevision)
-  useEffect(() => {
-    if (!isDemo || draftRevision === 0) return
-    const s = useCharacterEditorStore.getState()
-    if (s.characterId !== `demo:${demoPresetId}`) return
-    patchDemoEdits(demoPresetId, (prev) => ({
-      ...prev,
-      name: s.name,
-      config: s.config,
-      processConfig: s.processConfig,
-      bible: s.bible,
-      actionFps: s.actionFps,
-      calibrations: s.calibrations,
-      actionOffsets: s.actionOffsets,
-    }))
-  }, [isDemo, demoPresetId, draftRevision, patchDemoEdits])
+  const { saveStatus, flushNow } = useDraftAutosave(gameId, routeAssetId)
 
   // Local transient UI states (not saved to server)
   const [masterImageSize, setMasterImageSize] = useState<GeminiImageSize>('2K')
@@ -458,12 +368,11 @@ export function CharacterWorkshop({
     ((searchParams.get('tab') as InspectorTabId | null) || persistedInspectorTab || 'params')
   const isExportTabActive = effectiveInspectorTab === 'export'
   const [lastSyncResult, setLastSyncResult] = useState<SyncExportResult | null>(null)
-  const [demoAuditRunning, setDemoAuditRunning] = useState(false)
 
   // ---------------- Jobs (SSE-backed via React Query) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !isDemo && gameId ? { kind: 'game', gameId } : null,
+    scope: gameId ? { kind: 'game', gameId } : null,
     workshop: isMotionMode ? 'motion' : 'character',
     assetId: routeAssetId,
   })
@@ -499,35 +408,23 @@ export function CharacterWorkshop({
   // Synchronously fall back to activeView's fields before useEffect hydrates editorStore so Frame 1
   // NEVER computes at stale default 64px before jumping to 96px/256px (L-020)!
   const storeSynced = Boolean(activeView && storeCharId === activeView.id)
-  const activeDemoEdits = isDemo ? demoEditsByPreset[demoPresetId] : undefined
-  const effectiveName = storeSynced
-    ? draftName
-    : (activeDemoEdits?.name ?? activeView?.name ?? draftName)
-  const effectiveConfig = storeSynced
-    ? draftConfig
-    : (activeDemoEdits?.config ?? activeView?.config ?? draftConfig)
+  const effectiveName = storeSynced ? draftName : (activeView?.name ?? draftName)
+  const effectiveConfig = storeSynced ? draftConfig : (activeView?.config ?? draftConfig)
   const effectiveProcessConfig = storeSynced
     ? draftProcessConfig
-    : (activeDemoEdits?.processConfig ?? activeView?.processConfig ?? draftProcessConfig)
-  const effectiveBible = storeSynced
-    ? draftBible
-    : (activeDemoEdits?.bible !== undefined
-        ? activeDemoEdits.bible
-        : (activeView?.bible ?? draftBible))
-  const effectivePinnedActions = storeSynced
-    ? draftPinnedActions
-    : (activeView?.pinnedActions ?? draftPinnedActions)
+    : (activeView?.processConfig ?? draftProcessConfig)
+  const effectiveBible = storeSynced ? draftBible : (activeView?.bible ?? draftBible)
   const effectiveActionFps = storeSynced
     ? draftActionFps
-    : (activeDemoEdits?.actionFps ?? activeView?.actionFps ?? draftActionFps)
+    : (activeView?.actionFps ?? draftActionFps)
   const effectiveCalibrations = storeSynced
     ? draftCalibrations
-    : (activeDemoEdits?.calibrations ?? activeView?.calibrations ?? draftCalibrations)
+    : (activeView?.calibrations ?? draftCalibrations)
   const effectiveActionOffsets = storeSynced
     ? draftActionOffsets
-    : (activeDemoEdits?.actionOffsets ?? activeView?.actionOffsets ?? draftActionOffsets)
+    : (activeView?.actionOffsets ?? draftActionOffsets)
 
-  const boundStylePack = !isDemo ? (stylePackQuery.data ?? null) : null
+  const boundStylePack = stylePackQuery.data ?? null
   const capabilities = useMemo(() => {
     if (boundStylePack) {
       return normalizeStyleCapabilities(
@@ -553,8 +450,8 @@ export function CharacterWorkshop({
     if (routeStepRaw && isValidStepId(CHARACTER_STEPS, routeStepRaw)) {
       return routeStepRaw
     }
-    return isDemo || activeView?.progress.hasMaster ? 'master' : 'design'
-  }, [isMotionMode, routeStepRaw, isDemo, activeView?.progress.hasMaster])
+    return activeView?.progress.hasMaster ? 'master' : 'design'
+  }, [isMotionMode, routeStepRaw, activeView?.progress.hasMaster])
 
   const computeAnchorsForStep = isMotionMode || isExportTabActive
   const computeActionsForStep =
@@ -571,17 +468,16 @@ export function CharacterWorkshop({
   const expectedBakedHashes = useMemo(
     () =>
       computeCharacterExpectedBakedHashes({
-        view: isDemo ? null : activeView,
+        view: activeView,
         config: effectiveConfig,
         processConfig: effectiveProcessConfig,
         calibrations: effectiveCalibrations,
         actionOffsets: effectiveActionOffsets,
-        pendingFrameOverrides: isDemo ? undefined : pendingFrameOverrides,
+        pendingFrameOverrides,
         stylePack: boundStylePack,
         motionCatalog,
       }),
     [
-      isDemo,
       activeView,
       effectiveConfig,
       effectiveProcessConfig,
@@ -594,44 +490,18 @@ export function CharacterWorkshop({
   )
 
   const serverBuffers = useCharacterVersionBuffers({
-    view: isDemo ? null : activeView,
+    view: activeView,
     activeAction,
-    skipNetwork: isDemo,
     extraEnabledActions: extraPlaytestActions,
     preferRaw: currentStep === 'refine',
     expectedMasterBakedHash: expectedBakedHashes.expectedMasterBakedHash,
     getExpectedActionDirBakedHash: expectedBakedHashes.getExpectedActionDirBakedHash,
   })
 
-  const demoManualOverrides = useMemo(() => {
-    if (!isDemo) return {}
-    const out: Partial<Record<ActionType, Partial<Record<Direction8, Record<number, PixelBuffer>>>>> = {}
-    const edits = demoEditsByPreset[demoPresetId]
-    if (!edits?.frameOverrides) return out
-    for (const [key, buf] of Object.entries(edits.frameOverrides)) {
-      const [act, dir, idxStr] = key.split(':')
-      const idx = Number(idxStr)
-      if (!act || !dir || !Number.isInteger(idx)) continue
-      if (!out[act]) out[act] = {}
-      const d = dir as Direction8
-      if (!out[act]![d]) out[act]![d] = {}
-      out[act]![d]![idx] = buf
-    }
-    return out
-  }, [isDemo, demoEditsByPreset, demoPresetId])
-
-  const rawMasterBuf = isDemo
-    ? (demoFallbackBundle?.rawMasterBuf ?? null)
-    : serverBuffers.rawMasterBuf
-  const rawAnchors = isDemo
-    ? (demoFallbackBundle?.rawAnchors ?? EMPTY_ANCHORS)
-    : serverBuffers.rawAnchors
-  const rawActionFrames = isDemo
-    ? (demoFallbackBundle?.rawActionFrames ?? EMPTY_ACTION_FRAMES)
-    : serverBuffers.rawActionFrames
-  const actionManualOverrides = isDemo
-    ? demoManualOverrides
-    : serverBuffers.actionManualOverrides
+  const rawMasterBuf = serverBuffers.rawMasterBuf
+  const rawAnchors = serverBuffers.rawAnchors
+  const rawActionFrames = serverBuffers.rawActionFrames
+  const actionManualOverrides = serverBuffers.actionManualOverrides
 
   const processed = useProcessedCharacter({
     view: activeView,
@@ -648,18 +518,17 @@ export function CharacterWorkshop({
     rawAnchors,
     rawActionFrames,
     actionManualOverrides,
-    pendingFrameOverrides: isDemo ? {} : pendingFrameOverrides,
-    bakedMaster: isDemo ? null : serverBuffers.bakedMaster,
-    bakedActions: isDemo ? {} : serverBuffers.bakedActions,
+    pendingFrameOverrides,
+    bakedMaster: serverBuffers.bakedMaster,
+    bakedActions: serverBuffers.bakedActions,
     computeAnchors: computeAnchorsForStep,
     computeActions: computeActionsForStep,
   })
 
-  // Background bake write-back (real mode only)
+  // Background bake write-back
   useBakeWriteBack({
     gameId,
     characterId: routeAssetId,
-    demoMode: isDemo,
     view: activeView,
     directionMode: effectiveConfig.directionMode,
     activeAction,
@@ -690,14 +559,11 @@ export function CharacterWorkshop({
     (stepId: CombinedStepId, targetAssetId?: string | null) => {
       const targetIsMotion = isValidStepId(MOTION_STEPS, stepId)
       const wsSegment = targetIsMotion ? 'motion' : 'character'
-      if (isDemo) {
-        return `/demo/${wsSegment}/${stepId}`
-      }
       const gid = encodeURIComponent(gameId ?? '')
       const cid = encodeURIComponent(targetAssetId ?? routeAssetId ?? '')
       return `/g/${gid}/${wsSegment}/${cid}/${stepId}`
     },
-    [isDemo, gameId, routeAssetId]
+    [gameId, routeAssetId]
   )
 
   const handleSelectStep = useCallback(
@@ -709,10 +575,6 @@ export function CharacterWorkshop({
 
   const handleEnterMotionWorkshop = useCallback(
     (stepId: MotionStepId = 'anchors') => {
-      if (isDemo) {
-        navigate(`/demo/motion/${stepId}`)
-        return
-      }
       if (!gameId || !routeAssetId) return
       void flushNow().finally(() => {
         navigate(
@@ -720,12 +582,12 @@ export function CharacterWorkshop({
         )
       })
     },
-    [isDemo, gameId, routeAssetId, flushNow, navigate]
+    [gameId, routeAssetId, flushNow, navigate]
   )
 
   // ---------------- Version Entries & Helpers ----------------
 
-  const uploadMask = useMaskUpload(isDemo ? null : gameId)
+  const uploadMask = useMaskUpload(gameId)
 
   const allVersionEntries = useMemo<VersionPanelEntry[]>(
     () => (activeView?.versions ?? []).map(toCharacterVersionPanelEntry),
@@ -805,7 +667,7 @@ export function CharacterWorkshop({
   // ---------------- CRUD & Mutation Handlers ----------------
 
   const handleCreateCharacter = useCallback(async () => {
-    if (isDemo || !gameId) return
+    if (!gameId) return
     try {
       await flushNow()
       const created = await trpcClient.character.create.mutate({ gameId })
@@ -818,10 +680,10 @@ export function CharacterWorkshop({
     } catch (err) {
       toast.error('新建角色失败', { description: formatErrorMessage(err) })
     }
-  }, [isDemo, gameId, flushNow, queryClient, navigate])
+  }, [gameId, flushNow, queryClient, navigate])
 
   const handleDeleteCharacter = useAssetDeleteAction({
-    enabled: !isDemo && Boolean(gameId),
+    enabled: Boolean(gameId),
     items: charListQuery.data ?? [],
     activeId: routeAssetId ?? null,
     deleteAsset: (idToDelete) =>
@@ -839,10 +701,6 @@ export function CharacterWorkshop({
 
   const handleSelectCharacter = useCallback(
     (nextId: string) => {
-      if (isDemo) {
-        selectDemoPreset(nextId)
-        return
-      }
       if (!gameId || nextId === routeAssetId) return
       const wsSegment = isMotionMode ? 'motion' : 'character'
       void flushNow().finally(() => {
@@ -851,24 +709,19 @@ export function CharacterWorkshop({
         )
       })
     },
-    [isDemo, selectDemoPreset, gameId, routeAssetId, isMotionMode, flushNow, navigate, currentStep]
+    [gameId, routeAssetId, isMotionMode, flushNow, navigate, currentStep]
   )
 
   const handleSelectMotionAction = useCallback(
     (charId: string, actionType: ActionType) => {
       pendingMotionActionRef.current = { charId, actionType }
       setActiveAction(actionType)
-      if (isDemo) {
-        selectDemoPreset(charId)
-        navigate('/demo/motion/actions')
-        return
-      }
       if (!gameId) return
       void flushNow().finally(() => {
         navigate(`/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(charId)}/actions`)
       })
     },
-    [setActiveAction, isDemo, selectDemoPreset, navigate, gameId, flushNow]
+    [setActiveAction, navigate, gameId, flushNow]
   )
 
   const handleGeneratePortrait = useCallback(
@@ -878,7 +731,7 @@ export function CharacterWorkshop({
       label: string
       prompt: string
     }) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.generatePortrait.mutate({
@@ -896,12 +749,12 @@ export function CharacterWorkshop({
         toast.error('生成角色立绘失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize]
+    [gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize]
   )
 
   const handleDeletePortrait = useCallback(
     async (portraitId: string) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         const updated = await trpcClient.character.deletePortrait.mutate({
           gameId,
@@ -914,13 +767,13 @@ export function CharacterWorkshop({
         toast.error('删除立绘失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, refreshCharacterView]
+    [gameId, routeAssetId, refreshCharacterView]
   )
 
   // Version handlers
   const handleActivateVersion = useCallback(
     async (versionId: string) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         const updated = await trpcClient.character.activateVersion.mutate({
@@ -933,12 +786,12 @@ export function CharacterWorkshop({
         toast.error('切换版本失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, refreshCharacterView]
+    [gameId, routeAssetId, flushNow, refreshCharacterView]
   )
 
   const handleToggleStarVersion = useCallback(
     async (versionId: string, starred: boolean) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         const updated = await trpcClient.character.starVersion.mutate({
           gameId,
@@ -951,12 +804,12 @@ export function CharacterWorkshop({
         toast.error('收藏版本失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, refreshCharacterView]
+    [gameId, routeAssetId, refreshCharacterView]
   )
 
   const handleDeleteVersion = useCallback(
     async (versionId: string) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         const updated = await trpcClient.character.deleteVersion.mutate({
           gameId,
@@ -968,12 +821,12 @@ export function CharacterWorkshop({
         toast.error('删除版本失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, refreshCharacterView]
+    [gameId, routeAssetId, refreshCharacterView]
   )
 
   // AI Job Triggers (always flush draft first!)
   const handleGenerateMaster = useCallback(async () => {
-    if (isDemo || !gameId || !routeAssetId) return
+    if (!gameId || !routeAssetId) return
     try {
       await flushNow()
       await trpcClient.character.generateMaster.mutate({
@@ -985,10 +838,10 @@ export function CharacterWorkshop({
     } catch (err) {
       toast.error('生成定妆图失败', { description: formatErrorMessage(err) })
     }
-  }, [isDemo, gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize])
+  }, [gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize])
 
   const handleRegenerateBible = useCallback(async () => {
-    if (isDemo || !gameId || !routeAssetId) return
+    if (!gameId || !routeAssetId) return
     try {
       await flushNow()
       await trpcClient.character.generateBible.mutate({
@@ -1000,14 +853,14 @@ export function CharacterWorkshop({
     } catch (err) {
       toast.error('生成角色设定失败', { description: formatErrorMessage(err) })
     }
-  }, [isDemo, gameId, routeAssetId, flushNow, activeView?.master, referenceUploadId])
+  }, [gameId, routeAssetId, flushNow, activeView?.master, referenceUploadId])
 
   const handleEditMaster = useCallback(
     async (
       instruction: string,
       overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
     ) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         const maskUploadId = await uploadMask(overlay?.maskDataUrl, 'master_mask.png')
@@ -1024,21 +877,10 @@ export function CharacterWorkshop({
         toast.error('定妆局部修改失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, masterImageSize, uploadMask]
+    [gameId, routeAssetId, flushNow, masterImageSize, uploadMask]
   )
 
   const handleRunMasterAudit = useCallback(async () => {
-    if (isDemo) {
-      if (!rawMasterBuf) return
-      setDemoAuditRunning(true)
-      try {
-        const report = runLocalDemoMasterAudit(rawMasterBuf)
-        patchDemoEdits(demoPresetId, (prev) => ({ ...prev, masterEntryAudit: report }))
-      } finally {
-        setDemoAuditRunning(false)
-      }
-      return
-    }
     if (!gameId || !routeAssetId) return
     try {
       await flushNow()
@@ -1049,11 +891,11 @@ export function CharacterWorkshop({
     } catch (err) {
       toast.error('发起定妆体检失败', { description: formatErrorMessage(err) })
     }
-  }, [isDemo, rawMasterBuf, patchDemoEdits, demoPresetId, gameId, routeAssetId, flushNow])
+  }, [gameId, routeAssetId, flushNow])
 
   const handleGenerateVariant = useCallback(
     async (paramsArg: { kind: CharacterVariantKind; label: string; prompt: string }) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.generateVariant.mutate({
@@ -1068,12 +910,12 @@ export function CharacterWorkshop({
         toast.error('生成角色差分失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, masterImageSize]
+    [gameId, routeAssetId, flushNow, masterImageSize]
   )
 
   const handleDeleteVariant = useCallback(
     async (variantId: string) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         const updated = await trpcClient.character.deleteVariant.mutate({
           gameId,
@@ -1085,12 +927,12 @@ export function CharacterWorkshop({
         toast.error('删除差分失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, refreshCharacterView]
+    [gameId, routeAssetId, refreshCharacterView]
   )
 
   const handleForkVariant = useCallback(
     async (variantId: string) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         const forked = await trpcClient.character.forkVariant.mutate({
@@ -1109,12 +951,12 @@ export function CharacterWorkshop({
         toast.error('派生角色失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, queryClient, navigate]
+    [gameId, routeAssetId, flushNow, queryClient, navigate]
   )
 
   const handleGenerateAnchors = useCallback(
     async (targetDirections?: Direction8[]) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.generateAnchors.mutate({
@@ -1128,12 +970,12 @@ export function CharacterWorkshop({
         toast.error('生成 8 向锚点失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
+    [gameId, routeAssetId, flushNow, batchImageSize]
   )
 
   const handleRegenerateSingleAnchor = useCallback(
     async (dir: Direction8) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.editAnchor.mutate({
@@ -1147,7 +989,7 @@ export function CharacterWorkshop({
         toast.error(`重生成 ${dir} 锚点失败`, { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, batchImageSize]
+    [gameId, routeAssetId, flushNow, batchImageSize]
   )
 
   const handleEditSingleAnchor = useCallback(
@@ -1156,7 +998,7 @@ export function CharacterWorkshop({
       instruction: string,
       overlay?: { maskDataUrl?: string | null; markupDataUrl?: string | null }
     ) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         const maskUploadId = await uploadMask(overlay?.maskDataUrl, `anchor_${dir}_mask.png`)
@@ -1175,12 +1017,12 @@ export function CharacterWorkshop({
         toast.error(`修改 ${dir} 锚点失败`, { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, flushNow, batchImageSize, uploadMask]
+    [gameId, routeAssetId, flushNow, batchImageSize, uploadMask]
   )
 
   const handleGenerateActions = useCallback(
     async (dirs: Direction8[]) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.generateActions.mutate({
@@ -1195,12 +1037,12 @@ export function CharacterWorkshop({
         toast.error('生成动作序列失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, activeAction, flushNow, batchImageSize]
+    [gameId, routeAssetId, activeAction, flushNow, batchImageSize]
   )
 
   const handleUpdateChoreography = useCallback(
     async (patch: Partial<ActionChoreographySpec>) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         const updated = await trpcClient.character.updateChoreography.mutate({
           gameId,
@@ -1220,7 +1062,7 @@ export function CharacterWorkshop({
         toast.error('更新动作编排失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, activeAction, refreshCharacterView]
+    [gameId, routeAssetId, activeAction, refreshCharacterView]
   )
 
   const handlePinAndSelectMotion = useCallback(
@@ -1231,7 +1073,7 @@ export function CharacterWorkshop({
         if (!draftActionFps[motion.id]) {
           setDraftActionFps(motion.id, motion.recommendedFps)
         }
-        if (!isDemo && gameId && routeAssetId) {
+        if (gameId && routeAssetId) {
           try {
             const updated = await trpcClient.motions.bind.mutate({
               gameId,
@@ -1252,7 +1094,6 @@ export function CharacterWorkshop({
       draftActionFps,
       setDraftPinnedActions,
       setDraftActionFps,
-      isDemo,
       gameId,
       routeAssetId,
       refreshCharacterView,
@@ -1267,7 +1108,7 @@ export function CharacterWorkshop({
       if (activeAction === act && nextPinned[0]) {
         setActiveAction(nextPinned[0])
       }
-      if (!isDemo && gameId && routeAssetId) {
+      if (gameId && routeAssetId) {
         try {
           const updated = await trpcClient.motions.unbind.mutate({
             gameId,
@@ -1285,7 +1126,6 @@ export function CharacterWorkshop({
       activeAction,
       setDraftPinnedActions,
       setActiveAction,
-      isDemo,
       gameId,
       routeAssetId,
       refreshCharacterView,
@@ -1330,7 +1170,7 @@ export function CharacterWorkshop({
 
   const handleImportVideoFile = useCallback(
     async (dir: Direction8, file: File) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       const objectUrl = URL.createObjectURL(file)
       const toastId = toast.loading(`正在解析本地视频 ${dir} 方向帧序列…`)
       try {
@@ -1373,7 +1213,7 @@ export function CharacterWorkshop({
         URL.revokeObjectURL(objectUrl)
       }
     },
-    [isDemo, gameId, routeAssetId, activeView?.chromaHex, draftConfig.actionFrameCount, activeAction, refreshCharacterView]
+    [gameId, routeAssetId, activeView?.chromaHex, draftConfig.actionFrameCount, activeAction, refreshCharacterView]
   )
 
   const handleApplyVideoTrim = useCallback(
@@ -1383,7 +1223,7 @@ export function CharacterWorkshop({
       frameCount: number,
       meta: { startNorm: number; periodNorm: number }
     ) => {
-      if (isDemo || !gameId || !routeAssetId || rawFrames.length < 2) return
+      if (!gameId || !routeAssetId || rawFrames.length < 2) return
       const toastId = toast.loading(`正在落盘 ${dir} 裁剪新版本…`)
       try {
         const strip = composeSpriteSheet([rawFrames])
@@ -1410,7 +1250,7 @@ export function CharacterWorkshop({
         toast.error('保存视频裁剪失败', { id: toastId, description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, activeAction, refreshCharacterView]
+    [gameId, routeAssetId, activeAction, refreshCharacterView]
   )
 
   // Refine actions
@@ -1430,7 +1270,7 @@ export function CharacterWorkshop({
 
   const handleRunAiCalibrate = useCallback(
     async (scope: 'master' | 'anchors' | 'action', directions?: Direction8[]) => {
-      if (isDemo || !gameId || !routeAssetId) return
+      if (!gameId || !routeAssetId) return
       try {
         await flushNow()
         await trpcClient.character.calibrate.mutate({
@@ -1445,7 +1285,7 @@ export function CharacterWorkshop({
         toast.error('触发 AI 视觉定标失败', { description: formatErrorMessage(err) })
       }
     },
-    [isDemo, gameId, routeAssetId, activeAction, flushNow]
+    [gameId, routeAssetId, activeAction, flushNow]
   )
 
   const handleRunSingleAiCalibration = useCallback(
@@ -1460,7 +1300,7 @@ export function CharacterWorkshop({
   )
 
   const handleRunQa = useCallback(async () => {
-    if (isDemo || !gameId || !routeAssetId) return
+    if (!gameId || !routeAssetId) return
     try {
       await flushNow()
       await trpcClient.character.runQa.mutate({
@@ -1471,42 +1311,34 @@ export function CharacterWorkshop({
     } catch (err) {
       toast.error('触发 AI 动作质检失败', { description: formatErrorMessage(err) })
     }
-  }, [isDemo, gameId, routeAssetId, activeAction, flushNow])
+  }, [gameId, routeAssetId, activeAction, flushNow])
 
   const handleApplyFrameEdit = useCallback(
     (dir: Direction8, frameIdx: number, updatedBuffer: PixelBuffer, updatedOffset: FrameOffset) => {
       setFrameOffset(activeAction, dir, frameIdx, updatedOffset)
-      if (isDemo) {
-        setDemoFrameOverride(demoPresetId, activeAction, dir, frameIdx, updatedBuffer)
-      } else {
-        queueFrameOverride({
-          actionType: activeAction,
-          direction: dir,
-          frameIndex: frameIdx,
-          buffer: updatedBuffer,
-        })
-      }
+      queueFrameOverride({
+        actionType: activeAction,
+        direction: dir,
+        frameIndex: frameIdx,
+        buffer: updatedBuffer,
+      })
       toast.success(`已应用 ${dir} 第 #${frameIdx + 1} 帧修改`)
     },
-    [activeAction, isDemo, demoPresetId, setFrameOffset, setDemoFrameOverride, queueFrameOverride]
+    [activeAction, setFrameOffset, queueFrameOverride]
   )
 
   const handleResetFrameEdit = useCallback(
     (dir: Direction8, frameIdx: number) => {
       setFrameOffset(activeAction, dir, frameIdx, { dx: 0, dy: 0 })
-      if (isDemo) {
-        setDemoFrameOverride(demoPresetId, activeAction, dir, frameIdx, null)
-      } else {
-        queueFrameOverride({
-          actionType: activeAction,
-          direction: dir,
-          frameIndex: frameIdx,
-          buffer: null,
-        })
-      }
+      queueFrameOverride({
+        actionType: activeAction,
+        direction: dir,
+        frameIndex: frameIdx,
+        buffer: null,
+      })
       toast.info(`已重置 ${dir} 第 #${frameIdx + 1} 帧覆盖`)
     },
-    [activeAction, isDemo, demoPresetId, setFrameOffset, setDemoFrameOverride, queueFrameOverride]
+    [activeAction, setFrameOffset, queueFrameOverride]
   )
 
   // Lazy export resolver (L-027)
@@ -1515,9 +1347,7 @@ export function CharacterWorkshop({
     if (!activeView) return extras
     const actionKeys = Object.keys(activeView.actions).filter((a) => a !== activeAction)
     if (actionKeys.length === 0) return extras
-    const loadedMap = isDemo
-      ? (demoFallbackBundle?.rawActionFrames ?? {})
-      : await serverBuffers.loadAllActionsForExport()
+    const loadedMap = await serverBuffers.loadAllActionsForExport()
     for (const act of actionKeys) {
       const built = processed.buildActionForExport(act, loadedMap[act])
       const hasAny = DIRECTIONS_8.some((d) => (built.framesByDir[d]?.length ?? 0) > 0)
@@ -1533,11 +1363,11 @@ export function CharacterWorkshop({
       })
     }
     return extras
-  }, [activeView, activeAction, isDemo, demoFallbackBundle, serverBuffers, processed])
+  }, [activeView, activeAction, serverBuffers, processed])
 
   const handleSyncExportToDisk = useCallback(
     async (syncCfg: SyncExportConfig): Promise<SyncExportResult | null> => {
-      if (isDemo || !gameId || !routeAssetId) return null
+      if (!gameId || !routeAssetId) return null
       const extraActions = await handleResolveExtraExportActions()
       const activeMeta = motionCatalog.find((m) => m.id === activeAction)
       const isActiveLooping =
@@ -1580,7 +1410,6 @@ export function CharacterWorkshop({
       return result
     },
     [
-      isDemo,
       gameId,
       routeAssetId,
       handleResolveExtraExportActions,
@@ -1609,23 +1438,6 @@ export function CharacterWorkshop({
   }, [activeView?.portraits])
 
   const motionTreeItems: MotionTreeCharacterItem[] = useMemo(() => {
-    if (isDemo) {
-      return DEMO_PRESETS.map((preset) => ({
-        id: preset.id,
-        name: preset.title,
-        hasMaster: true,
-        directionMode: 'mirror_5' as const,
-        actionCounts: { walk: 5, idle: 0, attack: 0 },
-        progress: {
-          hasBible: true,
-          hasPortrait: false,
-          hasMaster: true,
-          hasAnchors: true,
-          hasActions: true,
-        },
-        pixelated: !isHdSmooth,
-      }))
-    }
     return (charListQuery.data ?? []).map((c) => ({
       id: c.id,
       name: c.name,
@@ -1637,15 +1449,14 @@ export function CharacterWorkshop({
       running: jobsState.runningJobsByCharId[c.id],
       pixelated: !isHdSmooth,
     }))
-  }, [isDemo, isHdSmooth, charListQuery.data, jobsState.runningJobsByCharId])
+  }, [isHdSmooth, charListQuery.data, jobsState.runningJobsByCharId])
 
   // ---------------- Route Guards & Empty / Loading Redirects ----------------
 
   // 0. Legacy deep-link redirect: `/character/:id/(anchors|actions|refine|playtest)` -> `/motion/...`
   if (!isMotionMode && routeStepRaw && isValidStepId(MOTION_STEPS, routeStepRaw)) {
-    const target = isDemo
-      ? `/demo/motion/${routeStepRaw}`
-      : gameId && routeAssetId
+    const target =
+      gameId && routeAssetId
         ? `/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(routeAssetId)}/${routeStepRaw}`
         : null
     if (target && location.pathname !== target) {
@@ -1681,7 +1492,7 @@ export function CharacterWorkshop({
   }
 
   // 2. `/g/:gameId/character` or `/g/:gameId/motion` (no assetId yet) → auto-open preferred character
-  if (!isDemo && gameId && !routeAssetId) {
+  if (gameId && !routeAssetId) {
     if (charListQuery.isLoading || gameQuery.isLoading) {
       return (
         <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
@@ -1745,8 +1556,8 @@ export function CharacterWorkshop({
     )
   }
 
-  // 3. Real mode character loading / not found
-  if (!isDemo && gameId && routeAssetId) {
+  // 3. Character loading / not found
+  if (gameId && routeAssetId) {
     if (charGetQuery.isLoading && !activeView) {
       return (
         <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
@@ -1769,16 +1580,6 @@ export function CharacterWorkshop({
         </div>
       )
     }
-  }
-
-  // 3b. Demo mode initial real-AI bundle loading state (avoids throwaway procedural pass on frame 1)
-  if (isDemo && !activeView) {
-    return (
-      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
-        <Loader2 className="h-5 w-5 animate-spin text-cyan-400" aria-hidden="true" />
-        正在加载演示角色套件…
-      </div>
-    )
   }
 
   // 4. StepRail gating guard: redirect locked / invalid / missing step URL to first accessible step
@@ -1878,9 +1679,7 @@ export function CharacterWorkshop({
     : []
   const effectiveHeroPeakIdx = activeChoreography.heroPeakFrameIndex ?? Math.floor(heroDirFrames.length / 2)
 
-  const effectiveMasterAudit = isDemo
-    ? (demoEditsByPreset[demoPresetId]?.masterEntryAudit ?? activeView?.masterEntryAudit ?? null)
-    : (activeView?.masterEntryAudit ?? null)
+  const effectiveMasterAudit = activeView?.masterEntryAudit ?? null
 
   const canGoRefine = isMotionMode
     ? resolvedSteps.find((s) => s.id === 'refine')?.state !== 'locked'
@@ -1890,62 +1689,28 @@ export function CharacterWorkshop({
     : false
 
   // Left AssetList items (for Character Workshop)
-  const assetListItems: AssetListItem[] = isDemo
-    ? DEMO_PRESETS.map((preset) => ({
-        id: preset.id,
-        name: preset.title,
-        subtitle: preset.badge,
-        badge: '演示',
-        badgeVariant: 'secondary',
-        deletable: false,
-        steps: resolveSteps(CHARACTER_STEPS, {
-          hasBible: true,
-          hasPortrait: false,
-          hasMaster: true,
-          hasAnchors: true,
-          hasActions: true,
-          hasRefined: false,
-        }),
-      }))
-    : (charListQuery.data ?? []).map((c) => {
-        const running = jobsState.runningJobsByCharId[c.id]
-        return {
-          id: c.id,
-          name: c.name,
-          subtitle: c.tags.slice(0, 2).join(' · ') || undefined,
-          thumbnailUrl: c.previewUrl || c.masterUrl || c.portraitUrl || null,
-          pixelatedThumbnail: !isHdSmooth,
-          tags: c.tags,
-          steps: resolveSteps(CHARACTER_STEPS, c.progress),
-          runningJobsCount: running?.count,
-          runningJobLabel: running?.label,
-          updatedAt: c.updatedAt,
-          deletable: !running,
-          deleteDisabledReason: running ? '该角色有任务运行中，请先取消后再删除' : undefined,
-        }
-      })
+  const assetListItems: AssetListItem[] = (charListQuery.data ?? []).map((c) => {
+    const running = jobsState.runningJobsByCharId[c.id]
+    return {
+      id: c.id,
+      name: c.name,
+      subtitle: c.tags.slice(0, 2).join(' · ') || undefined,
+      thumbnailUrl: c.previewUrl || c.masterUrl || c.portraitUrl || null,
+      pixelatedThumbnail: !isHdSmooth,
+      tags: c.tags,
+      steps: resolveSteps(CHARACTER_STEPS, c.progress),
+      runningJobsCount: running?.count,
+      runningJobLabel: running?.label,
+      updatedAt: c.updatedAt,
+      deletable: !running,
+      deleteDisabledReason: running ? '该角色有任务运行中，请先取消后再删除' : undefined,
+    }
+  })
 
-  const peerCharacters = isDemo
-    ? []
-    : (charListQuery.data ?? []).filter((c) => c.id !== routeAssetId)
+  const peerCharacters = (charListQuery.data ?? []).filter((c) => c.id !== routeAssetId)
 
-  const hasDirtyDraft = !isDemo && Boolean(selectDraftPatch(useCharacterEditorStore.getState()))
-  const inspectorFooter = isDemo ? (
-    <div className="flex items-center justify-between gap-2 text-[11px] text-amber-200/90">
-      <span className="inline-flex items-center gap-1.5">
-        <Sparkles className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-        纯浏览器演示（改动不落盘）
-      </span>
-      <button
-        type="button"
-        onClick={openSettings}
-        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/25"
-      >
-        <KeyRound className="h-3 w-3" aria-hidden="true" />
-        配置 Key
-      </button>
-    </div>
-  ) : (
+  const hasDirtyDraft = Boolean(selectDraftPatch(useCharacterEditorStore.getState()))
+  const inspectorFooter = (
     <div className="flex items-center justify-between text-[11px] text-slate-400">
       <span className="inline-flex items-center gap-1.5">
         {saveStatus === 'saving' ? (
@@ -1995,18 +1760,10 @@ export function CharacterWorkshop({
         capabilities={capabilities}
         canonicalBodyPx={processed.canonicalBodyPx}
         isHdSmooth={isHdSmooth}
-        demoMode={isDemo}
-        activeDemoPresetId={isDemo ? demoPresetId : undefined}
-        onSelectDemoPreset={isDemo ? (p: DemoPreset) => selectDemoPreset(p.id) : undefined}
-        onOpenStyleLab={
-          !isDemo
-            ? (sid) => navigate(sid ? `/styles/${encodeURIComponent(sid)}` : '/styles')
-            : undefined
-        }
+        apiKeyMissing={apiKeyMissing}
+        onOpenStyleLab={(sid) => navigate(sid ? `/styles/${encodeURIComponent(sid)}` : '/styles')}
         onOpenModularWorkshop={
-          !isDemo && gameId
-            ? () => navigate(`/g/${encodeURIComponent(gameId)}/modular`)
-            : undefined
+          gameId ? () => navigate(`/g/${encodeURIComponent(gameId)}/modular`) : undefined
         }
         referenceUploadId={referenceUploadId}
         referencePreviewUrl={referencePreviewUrl}
@@ -2030,7 +1787,7 @@ export function CharacterWorkshop({
         onImageSizeChange={setBatchImageSize}
         isAsymmetrical={Boolean(draftBible?.isAsymmetrical)}
         readyAnchorDirs={readyAnchorDirSet}
-        demoMode={isDemo}
+        apiKeyMissing={apiKeyMissing}
         anchorsJob={jobsState.anchorsJob}
         activeJobs={jobsState.activeJobs}
         onGenerateAnchors={handleGenerateAnchors}
@@ -2055,7 +1812,7 @@ export function CharacterWorkshop({
         effectiveHeroPeakIdx={effectiveHeroPeakIdx}
         isHdSmooth={isHdSmooth}
         activeScaleClamped={processed.processedActiveAction.scaleClamped}
-        demoMode={isDemo}
+        apiKeyMissing={apiKeyMissing}
         actionJob={jobsState.actionJob}
         activeJobs={jobsState.activeJobs}
         onGenerateDirections={handleGenerateActions}
@@ -2078,7 +1835,7 @@ export function CharacterWorkshop({
           ).length
         }
         totalReadyActionDirs={readyCanonicalActionDirs.length}
-        demoMode={isDemo}
+        apiKeyMissing={apiKeyMissing}
         calibrateJob={jobsState.calibrateJob}
         qaJob={jobsState.qaJob}
         activeJobs={jobsState.activeJobs}
@@ -2130,16 +1887,6 @@ export function CharacterWorkshop({
         onSelectStep: (step) => handleSelectStep(step as CombinedStepId),
         rightExtra: (
           <div className="flex items-center gap-1.5">
-            {isDemo && (
-              <button
-                type="button"
-                onClick={openSettings}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25"
-              >
-                <KeyRound className="h-3 w-3" aria-hidden="true" />
-                演示模式 · 配置 Key
-              </button>
-            )}
             {!isMotionMode && activeView?.progress.hasMaster && (
               <button
                 type="button"
@@ -2168,13 +1915,12 @@ export function CharacterWorkshop({
         isMotionMode ? (
           <MotionCharacterTree
             items={motionTreeItems}
-            selectedCharId={isDemo ? demoPresetId : routeAssetId}
+            selectedCharId={routeAssetId}
             activeAction={activeAction}
             currentStep={
               isValidStepId(MOTION_STEPS, currentStep) ? currentStep : 'anchors'
             }
-            loading={!isDemo && charListQuery.isLoading}
-            demoMode={isDemo}
+            loading={charListQuery.isLoading}
             onSelectCharacter={handleSelectCharacter}
             onSelectCharacterAction={handleSelectMotionAction}
             onGoToCharacterMaster={(cid) => {
@@ -2184,17 +1930,15 @@ export function CharacterWorkshop({
           />
         ) : (
           <AssetList
-            title={isDemo ? '演示角色套件' : '人物列表'}
+            title="人物列表"
             items={assetListItems}
-            selectedId={isDemo ? demoPresetId : routeAssetId}
+            selectedId={routeAssetId}
             onSelect={handleSelectCharacter}
-            onCreate={isDemo ? undefined : () => void handleCreateCharacter()}
+            onCreate={() => void handleCreateCharacter()}
             createLabel="新建人物"
-            createDisabled={isDemo}
-            createDisabledReason="演示模式请先配置 API Key"
-            onDelete={isDemo ? undefined : handleDeleteCharacter}
-            searchPlaceholder={isDemo ? '筛选演示预设…' : '搜索角色名或标签…'}
-            loading={!isDemo && charListQuery.isLoading}
+            onDelete={handleDeleteCharacter}
+            searchPlaceholder="搜索角色名或标签…"
+            loading={charListQuery.isLoading}
           />
         )
       }
@@ -2215,7 +1959,7 @@ export function CharacterWorkshop({
               }
               activeMotionMeta={activeMotionMeta}
               onOpenStyleLab={
-                !isDemo && stylePackId
+                stylePackId
                   ? () => navigate(`/styles/${encodeURIComponent(stylePackId)}`)
                   : undefined
               }
@@ -2225,12 +1969,6 @@ export function CharacterWorkshop({
             <WorkshopVersionsTab
               entries={allVersionEntries}
               formatSlotLabel={formatCharacterVersionSlotLabel}
-              disabled={isDemo}
-              disabledReason={
-                isDemo
-                  ? '演示模式仅展示内置范例版本，配置 API Key 后支持版本切换与星标保护'
-                  : undefined
-              }
               emptyText="生成立绘、定妆、8 向锚点或动作后，每个槽位版本与批次都会自动保存于此。"
               onActivate={(entry) => handleActivateVersion(entry.id)}
               onToggleStar={(entry, starred) => handleToggleStarVersion(entry.id, starred)}
@@ -2250,7 +1988,6 @@ export function CharacterWorkshop({
                 frameSize={processed.activeActionFrameSize}
                 fps={activeFps}
                 isHdSmooth={isHdSmooth}
-                demoMode={isDemo}
                 onResolveExtraExportActions={handleResolveExtraExportActions}
                 onSyncExportToDisk={handleSyncExportToDisk}
                 lastSyncResult={lastSyncResult}
@@ -2273,6 +2010,18 @@ export function CharacterWorkshop({
         />
       }
     >
+      {apiKeyMissing && (
+        <WorkshopNoKeyBanner
+          className="mb-3"
+          message={
+            isMotionMode
+              ? '尚未配置 Gemini API Key：可继续调整后期参数、标尺、单帧像素、试玩与导出；配置 Key 后可生成 8 向锚点与动作序列。'
+              : '尚未配置 Gemini API Key：可新建角色、编辑设定与后期参数、浏览版本与导出；配置 Key 后可调用 AI 生成立绘与定妆图。'
+          }
+          onOpenSettings={openSettings}
+        />
+      )}
+
       {motionNeedsMaster && activeView ? (
         <div className="flex min-h-[360px] items-center justify-center p-6">
           <EmptyState
@@ -2303,7 +2052,7 @@ export function CharacterWorkshop({
               boundStylePack={boundStylePack}
               hasPortrait={Boolean(activeView?.portraits?.length)}
               hasMaster={Boolean(activeView?.progress.hasMaster)}
-              demoMode={isDemo}
+              apiKeyMissing={apiKeyMissing}
               bibleJob={jobsState.bibleJob}
               activeJobs={jobsState.activeJobs}
               onRegenerateBible={handleRegenerateBible}
@@ -2323,7 +2072,7 @@ export function CharacterWorkshop({
               portraits={activeView?.portraits ?? []}
               boundStylePack={boundStylePack}
               imageSize={masterImageSize}
-              demoMode={isDemo}
+              apiKeyMissing={apiKeyMissing}
               portraitJob={jobsState.portraitJob}
               activeJobs={jobsState.activeJobs}
               onGeneratePortrait={handleGeneratePortrait}
@@ -2348,11 +2097,11 @@ export function CharacterWorkshop({
               canonicalBodyPx={processed.canonicalBodyPx}
               standardBodyPx={processed.standardBodyPx}
               isHdSmooth={isHdSmooth}
-              demoMode={isDemo}
+              apiKeyMissing={apiKeyMissing}
               boundStylePack={boundStylePack}
               peerCharacters={peerCharacters}
               masterEntryAudit={effectiveMasterAudit}
-              isAuditRunning={isDemo ? demoAuditRunning : Boolean(jobsState.auditJob)}
+              isAuditRunning={Boolean(jobsState.auditJob)}
               onRunAudit={handleRunMasterAudit}
               editJob={jobsState.masterJob?.kind === 'character.editMaster' ? jobsState.masterJob : null}
               masterJob={jobsState.masterJob}
@@ -2386,7 +2135,7 @@ export function CharacterWorkshop({
           targetSize={processed.effectiveProcessConfig.targetSize}
           footMarginPx={processed.effectiveProcessConfig.footMarginPx}
           isHdSmooth={isHdSmooth}
-          demoMode={isDemo}
+          apiKeyMissing={apiKeyMissing}
           dirJobStates={jobsState.anchorDirJobStates}
           anchorVersionsByDir={anchorVersionsByDir}
           activeAnchorVersionIds={activeAnchorVersionIds}
@@ -2454,7 +2203,7 @@ export function CharacterWorkshop({
           }
           versionsByDir={actionVersionsByDir}
           activeVersionIdsByDir={activeActionVersionIdsByDir}
-          demoMode={isDemo}
+          apiKeyMissing={apiKeyMissing}
           onGenerateDir={(dir) => handleGenerateActions([dir])}
           onImportVideoFile={handleImportVideoFile}
           onEditFrameInRefine={(dir, frameIdx) => {
@@ -2479,8 +2228,8 @@ export function CharacterWorkshop({
           onActivateVersion={handleActivateVersion}
           onToggleStarVersion={handleToggleStarVersion}
           onDeleteVersion={handleDeleteVersion}
-          onUploadMotion={isDemo ? undefined : handleUploadCustomMotion}
-          onDeleteMotion={isDemo ? undefined : handleDeleteCustomMotion}
+          onUploadMotion={handleUploadCustomMotion}
+          onDeleteMotion={handleDeleteCustomMotion}
           onGoRefine={() => {
             setRefineSelection({
               tool: 'ruler',
@@ -2529,7 +2278,7 @@ export function CharacterWorkshop({
           qaReport={activeView?.lastQaReport ?? null}
           qaRunning={Boolean(jobsState.qaJob)}
           onRunQa={handleRunQa}
-          demoMode={isDemo}
+          apiKeyMissing={apiKeyMissing}
           isAiCalibrateRunning={Boolean(jobsState.calibrateJob)}
           onRunSingleAiCalibration={handleRunSingleAiCalibration}
           onApplyCalibration={handleApplyCalibration}
@@ -2546,7 +2295,7 @@ export function CharacterWorkshop({
           runtime={processed.runtime}
           worldMetrics={processed.worldMetrics}
           onRequestAction={(act) => {
-            if (!isDemo) serverBuffers.requestAction(act)
+            serverBuffers.requestAction(act)
           }}
         />
       )}

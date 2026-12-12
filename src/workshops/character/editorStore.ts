@@ -136,7 +136,7 @@ export function computeCharacterDraftPatch(
 }
 
 export interface CharacterEditorState {
-  /** Currently hydrated character ID (or `'demo:<presetId>'` in demo mode) */
+  /** Currently hydrated character ID */
   characterId: string | null
   /** Last committed server snapshot used to compute minimal patch diffs */
   committed: CharacterDraftSnapshot | null

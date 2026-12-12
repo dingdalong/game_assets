@@ -23,7 +23,6 @@ import {
 
 export interface UiExportTabProps {
   asset: UiAsset
-  demoMode: boolean
   onSyncSingleAsset: (
     asset: UiAsset,
     maxDim: 256 | 512 | 1024,
@@ -38,7 +37,6 @@ export interface UiExportTabProps {
  */
 export function UiExportTab({
   asset,
-  demoMode,
   onSyncSingleAsset,
   onOpenBatchExportStep,
 }: UiExportTabProps) {
@@ -241,13 +239,9 @@ export function UiExportTab({
         hideSyncPresetSelector
         onSyncToDisk={(config) => onSyncSingleAsset(asset, maxDim, config)}
         subfolderSlug={`ui_${slug}`}
-        syncDisabled={demoMode || !hasImage || !asset.id}
+        syncDisabled={!hasImage || !asset.id}
         syncDisabledReason={
-          demoMode
-            ? '演示模式不可写入本地磁盘'
-            : !hasImage
-              ? '请先生成或上传 UI 主图后再同步'
-              : undefined
+          !hasImage ? '请先生成或上传 UI 主图后再同步' : undefined
         }
       />
 

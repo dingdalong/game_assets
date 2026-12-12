@@ -52,7 +52,7 @@ export interface AnchorsStepProps {
   targetSize: number
   footMarginPx: number
   isHdSmooth: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   dirJobStates: Partial<Record<Direction8, { state: JobItemState; progressMessage?: string }>>
   anchorVersionsByDir: Partial<Record<Direction8, VersionPanelEntry[]>>
   activeAnchorVersionIds: Partial<Record<Direction8, string>>
@@ -79,7 +79,7 @@ export function AnchorsStep({
   targetSize,
   footMarginPx,
   isHdSmooth,
-  demoMode,
+  apiKeyMissing,
   dirJobStates,
   anchorVersionsByDir,
   activeAnchorVersionIds,
@@ -148,7 +148,7 @@ export function AnchorsStep({
             </button>
           </div>
 
-          {!demoMode && anchorsBatchVersions.length > 0 && (
+          {anchorsBatchVersions.length > 0 && (
             <VersionQuickPopover
               entries={anchorsBatchVersions}
               activeVersionId={activeAnchorsBatchVersionId}
@@ -260,7 +260,7 @@ export function AnchorsStep({
                       </button>
                     )}
 
-                    {buf && !demoMode && (
+                    {buf && !apiKeyMissing && (
                       <button
                         type="button"
                         disabled={isRunning}
@@ -287,11 +287,11 @@ export function AnchorsStep({
 
                     <button
                       type="button"
-                      disabled={isRunning || demoMode}
+                      disabled={isRunning || apiKeyMissing}
                       onClick={() => void onRegenerateSingleDir(slot)}
                       title={
-                        demoMode
-                          ? '演示模式：配置 API Key 后可用'
+                        apiKeyMissing
+                          ? '配置 API Key 后可用'
                           : `单方向重新生成 ${slot} (${singleCostLabel})`
                       }
                       className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700/80 bg-[#111622] px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
@@ -304,7 +304,7 @@ export function AnchorsStep({
                       <span>重刷</span>
                     </button>
 
-                    {!demoMode && dirVersions.length > 0 && (
+                    {dirVersions.length > 0 && (
                       <VersionQuickPopover
                         entries={dirVersions}
                         activeVersionId={activeAnchorVersionIds[slot]}
@@ -350,7 +350,7 @@ export function AnchorsStep({
               </div>
 
               {/* Inline Single-Direction Mask Edit Drawer */}
-              {editingDir === slot && !demoMode && (
+              {editingDir === slot && !apiKeyMissing && (
                 <div className="mt-2 space-y-2 border-t border-slate-800/80 pt-2">
                   <div className="flex items-center gap-1">
                     <input

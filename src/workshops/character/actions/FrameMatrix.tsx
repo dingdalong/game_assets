@@ -101,7 +101,7 @@ export interface FrameMatrixProps {
   videoUrlByDir: Partial<Record<Direction8, string>>
   versionsByDir: Partial<Record<Direction8, VersionPanelEntry[]>>
   activeVersionIdsByDir: Partial<Record<Direction8, string>>
-  demoMode: boolean
+  apiKeyMissing: boolean
   onGenerateDir: (dir: Direction8) => void | Promise<void>
   onEditFrame: (dir: Direction8, frameIdx: number) => void
   onOpenTrimmer: (dir: Direction8) => void
@@ -131,7 +131,7 @@ export function FrameMatrix({
   videoUrlByDir,
   versionsByDir,
   activeVersionIdsByDir,
-  demoMode,
+  apiKeyMissing,
   onGenerateDir,
   onEditFrame,
   onOpenTrimmer,
@@ -338,18 +338,17 @@ export function FrameMatrix({
                     </span>
                   ) : (
                     <div className="mt-1 flex flex-wrap items-center gap-1">
-                      {!demoMode && (
-                        <button
-                          type="button"
-                          disabled={isRunning}
-                          onClick={() => void onGenerateDir(dir)}
-                          className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700/80 bg-[#111622] px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 disabled:opacity-40"
-                        >
-                          <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
-                          <span>{isFailed ? '重试' : '重刷'}</span>
-                        </button>
-                      )}
-                      {!demoMode && dirVersions.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isRunning || apiKeyMissing}
+                        title={apiKeyMissing ? '配置 API Key 后可用' : undefined}
+                        onClick={() => void onGenerateDir(dir)}
+                        className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-slate-700/80 bg-[#111622] px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>{isFailed ? '重试' : '重刷'}</span>
+                      </button>
+                      {dirVersions.length > 0 && (
                         <VersionQuickPopover
                           entries={dirVersions}
                           activeVersionId={activeVersionIdsByDir[dir]}

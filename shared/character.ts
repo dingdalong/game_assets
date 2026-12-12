@@ -1,6 +1,6 @@
 /**
  * Shared character domain model, slot naming helpers, immutable asset URL builder,
- * unified CharacterView contract (shared by server & browser demo mode),
+ * unified CharacterView contract,
  * and pipeline progress summarizer aligned with `shared/pipelines.ts`.
  */
 
@@ -226,7 +226,7 @@ export interface CharacterRecord {
 }
 
 // ============================================================================
-// Hydrated Views & Summaries (Shared by Server & Browser Demo Mode)
+// Hydrated Views & Summaries
 // ============================================================================
 
 export interface CharacterMasterAssetView {
@@ -352,8 +352,6 @@ export interface CharacterView {
   tags: string[]
   createdAt: string
   updatedAt: string
-  /** True when constructed locally in pure-browser demo mode (`/demo/character/*`) */
-  isDemo?: boolean
   config: CharacterConfig
   bible: CharacterBible | null
   chromaHex: ChromaKeyColor

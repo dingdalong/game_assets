@@ -16,8 +16,7 @@
     "build": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && vite build",
     "preview": "vite preview",
     "start": "tsx server/index.ts",
-    "test": "vitest run",
-    "qa:visual": "node scripts/visual_qa.mjs"
+    "test": "vitest run"
   },
   "dependencies": {
     "@google/genai": "^3.5.0",

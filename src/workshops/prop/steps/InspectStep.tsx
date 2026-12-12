@@ -31,7 +31,7 @@ export interface InspectStepProps {
   activeStylePack: StylePack | null
   worldMetrics: WorldMetricsSpec
   isPixelStyle: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   auditJob: JobRecord | null
   generateJob: JobRecord | null
   savingRatio?: boolean
@@ -61,7 +61,7 @@ export function InspectStep({
   activeStylePack,
   worldMetrics,
   isPixelStyle,
-  demoMode,
+  apiKeyMissing,
   auditJob,
   generateJob,
   savingRatio = false,
@@ -204,7 +204,7 @@ export function InspectStep({
           isReauditRunning={Boolean(auditJob)}
           reauditCostUsd={0.001}
           reauditDisabled={Boolean(generateJob)}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
         />
       )}
 
@@ -228,7 +228,6 @@ export function InspectStep({
           characters={characters}
           preferredCharacterId={preferredCharacterId}
           activeStylePack={activeStylePack}
-          worldMetrics={worldMetrics}
           isPixelStyle={isPixelStyle}
           savingRatio={savingRatio}
           onSaveHeightRatio={onSaveHeightRatio}

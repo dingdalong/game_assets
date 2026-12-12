@@ -35,7 +35,7 @@ export interface ScenePostRelightTabProps {
   charScale: number
   onCharScaleChange: (next: number) => void
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   relightJob: JobRecord | null
   latestRelightJob: JobRecord | null
   activeJobs: readonly JobRecord[]
@@ -70,7 +70,7 @@ export function ScenePostRelightTab({
   charScale,
   onCharScaleChange,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   relightJob,
   latestRelightJob,
   activeJobs,
@@ -183,7 +183,7 @@ export function ScenePostRelightTab({
               }
               icon={<Sparkles className="size-3.5" aria-hidden="true" />}
               estimatedCostUsd={relightCostUsd}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={relightJob}
               activeJobs={activeJobs}
               requestedLocks={layersLock}
@@ -204,9 +204,10 @@ export function ScenePostRelightTab({
             {canRetryLatest && latestRelightJob && (
               <button
                 type="button"
-                disabled={retrying}
+                disabled={retrying || apiKeyMissing}
+                title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
                 onClick={() => void onRetryJob(latestRelightJob.id)}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-50"
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw className={cn('size-3', retrying && 'animate-spin')} aria-hidden="true" />
                 <span>仅重试上次失败的重光照层</span>

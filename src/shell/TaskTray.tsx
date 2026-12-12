@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Ban,
@@ -25,7 +25,6 @@ import { formatRelativeTime, formatUsd } from '@/lib/format'
 
 export interface TaskTrayProps {
   scope: JobScope | null
-  demoMode?: boolean
 }
 
 function isJobRemotelyCancellable(job: JobRecord): boolean {
@@ -101,13 +100,16 @@ function JobStateIcon({ state }: { state: JobRecord['state'] }) {
   }
 }
 
-export function TaskTray({ scope, demoMode = false }: TaskTrayProps) {
+export function TaskTray({ scope }: TaskTrayProps) {
   const trpc = useTRPC()
   const trayExpanded = usePrefsStore((s) => s.trayExpanded)
   const toggleTrayExpanded = usePrefsStore((s) => s.toggleTrayExpanded)
 
   const { jobs, costSummary, connected, runningJobs, completedCount, failedCount } =
     useJobStream(scope)
+
+  const statusQuery = useQuery(trpc.system.status.queryOptions())
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const cancelMutation = useMutation(trpc.jobs.cancel.mutationOptions())
   const retryMutation = useMutation(trpc.jobs.retry.mutationOptions())
@@ -120,15 +122,8 @@ export function TaskTray({ scope, demoMode = false }: TaskTrayProps) {
         className="flex h-8 shrink-0 items-center justify-between border-t border-slate-800/90 bg-[#080B12] px-4 text-[11px] text-slate-500"
       >
         <div className="flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${demoMode ? 'bg-amber-400' : 'bg-slate-600'}`}
-          />
-          <span>
-            {demoMode
-              ? '免 Key 演示模式 · 像素后处理 / 试玩 / 导出均在本地浏览器实时运行'
-              : '请先选择或创建游戏项目以启用服务端后台任务托盘'}
-          </span>
+          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-600" />
+          <span>请先选择或创建游戏项目以启用服务端后台任务托盘</span>
         </div>
       </footer>
     )
@@ -316,7 +311,8 @@ export function TaskTray({ scope, demoMode = false }: TaskTrayProps) {
                               type="button"
                               variant="outline"
                               size="xs"
-                              disabled={retryMutation.isPending}
+                              disabled={retryMutation.isPending || apiKeyMissing}
+                              title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
                               onClick={() => void handleRetryJob(job)}
                               className="border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/15"
                             >

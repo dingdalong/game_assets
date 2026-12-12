@@ -58,7 +58,7 @@ export interface ActionsStepProps {
   activeActionBatchVersionId?: string | null
   versionsByDir: Partial<Record<Direction8, VersionPanelEntry[]>>
   activeVersionIdsByDir: Partial<Record<Direction8, string>>
-  demoMode: boolean
+  apiKeyMissing: boolean
   onGenerateDir: (dir: Direction8) => void | Promise<void>
   onImportVideoFile: (dir: Direction8, file: File) => void | Promise<void>
   onEditFrameInRefine: (dir: Direction8, frameIdx: number) => void
@@ -110,7 +110,7 @@ export function ActionsStep({
   activeActionBatchVersionId,
   versionsByDir,
   activeVersionIdsByDir,
-  demoMode,
+  apiKeyMissing,
   onGenerateDir,
   onImportVideoFile,
   onEditFrameInRefine,
@@ -179,7 +179,6 @@ export function ActionsStep({
         actionReadyCounts={actionReadyCounts}
         canonicalDirCount={canonicalDirCount}
         onOpenMotionLibrary={() => setMotionLibraryOpen(true)}
-        demoMode={demoMode}
         actionBatchVersions={actionBatchVersions}
         activeActionBatchVersionId={activeActionBatchVersionId}
         onActivateVersion={onActivateVersion}
@@ -294,7 +293,7 @@ export function ActionsStep({
         videoUrlByDir={videoUrlByDir}
         versionsByDir={versionsByDir}
         activeVersionIdsByDir={activeVersionIdsByDir}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
         onGenerateDir={onGenerateDir}
         onEditFrame={onEditFrameInRefine}
         onOpenTrimmer={onOpenTrimmerInRefine}
@@ -315,7 +314,6 @@ export function ActionsStep({
         renderStyle={motionRenderStyle}
         onRenderStyleChange={onMotionRenderStyleChange}
         onSelectMotion={onPinAndSelectMotion}
-        demoMode={demoMode}
         onUploadMotion={onUploadMotion}
         onDeleteMotion={onDeleteMotion}
       />

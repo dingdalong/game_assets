@@ -40,7 +40,7 @@ export interface MasterStepProps {
   onTabChange: (tab: MasterStageTab) => void
   isPixelStyle: boolean
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   masterVersions: readonly VersionPanelEntry[]
   activeMasterVersionId: string | null
   tileVersions: readonly VersionPanelEntry[]
@@ -81,7 +81,7 @@ export function MasterStep({
   onTabChange,
   isPixelStyle,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   masterVersions,
   activeMasterVersionId,
   tileVersions,
@@ -252,7 +252,7 @@ export function MasterStep({
               />
             )}
 
-            {scene.masterUrl && !demoMode && (
+            {scene.masterUrl && !apiKeyMissing && (
               <button
                 type="button"
                 aria-pressed={maskEditOpen}
@@ -269,17 +269,15 @@ export function MasterStep({
               </button>
             )}
 
-            {!demoMode && (
-              <button
-                type="button"
-                disabled={uploadingAsset}
-                onClick={() => masterFileInputRef.current?.click()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-400/50 hover:text-white disabled:opacity-50"
-              >
-                <Upload className="size-3" aria-hidden="true" />
-                <span>{uploadingAsset ? '上传中…' : '上传定调图'}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={uploadingAsset}
+              onClick={() => masterFileInputRef.current?.click()}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-[#0D111A] px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-400/50 hover:text-white disabled:opacity-50"
+            >
+              <Upload className="size-3" aria-hidden="true" />
+              <span>{uploadingAsset ? '上传中…' : '上传定调图'}</span>
+            </button>
 
             {scene.masterUrl && (
               <button
@@ -327,7 +325,7 @@ export function MasterStep({
                       label="执行 Mask 局部修改"
                       icon={<Sparkles className="size-3.5" aria-hidden="true" />}
                       estimatedCostUsd={unitCost}
-                      demoMode={demoMode}
+                      apiKeyMissing={apiKeyMissing}
                       job={masterJob}
                       activeJobs={activeJobs}
                       requestedLocks={sceneLock}
@@ -372,17 +370,15 @@ export function MasterStep({
               <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
                 在右侧「参数」面板一键套用快捷主题模板（晨雾古林 / 仙侠庭院 / 古墓石厅 / 赛博街区）或输入自定义场景描述即可生成；也可直接上传已有背景原画进行拆层与入景试跑。
               </p>
-              {!demoMode && (
-                <button
-                  type="button"
-                  disabled={uploadingAsset}
-                  onClick={() => masterFileInputRef.current?.click()}
-                  className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-                >
-                  <Upload className="size-3.5" aria-hidden="true" />
-                  <span>{uploadingAsset ? '上传中…' : '上传自定义场景定调图 PNG'}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={uploadingAsset}
+                onClick={() => masterFileInputRef.current?.click()}
+                className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                <Upload className="size-3.5" aria-hidden="true" />
+                <span>{uploadingAsset ? '上传中…' : '上传自定义场景定调图 PNG'}</span>
+              </button>
             </div>
           ))}
 
@@ -394,7 +390,7 @@ export function MasterStep({
             tileSeamMetrics={scene.tileSeamMetrics}
             isPixelStyle={isPixelStyle}
             imageSize={imageSize}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             tileVersions={tileVersions}
             activeTileVersionId={activeTileVersionId}
             onActivateVersion={onActivateVersion}
@@ -431,7 +427,7 @@ export function MasterStep({
             propsList={extractedObjects ?? scene.props}
             isPixelStyle={isPixelStyle}
             imageSize={imageSize}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             extractJob={extractJob}
             activeJobs={activeJobs}
             requestedLocks={objectsLock}

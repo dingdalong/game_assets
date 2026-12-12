@@ -37,7 +37,6 @@ export interface ExportStepProps {
   counts: BundleExportCounts
   exportProgress: string
   isExportRunning: boolean
-  demoMode: boolean
   onDownloadZip: () => Promise<void>
   onSyncToDisk: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
   subfolderSlug: string
@@ -55,7 +54,6 @@ export function ExportStep({
   counts,
   exportProgress,
   isExportRunning,
-  demoMode,
   onDownloadZip,
   onSyncToDisk,
   subfolderSlug,
@@ -329,13 +327,9 @@ export function ExportStep({
             hideSyncPresetSelector
             onSyncToDisk={onSyncToDisk}
             subfolderSlug={subfolderSlug}
-            syncDisabled={demoMode || isExportRunning || !hasAnySelection}
+            syncDisabled={isExportRunning || !hasAnySelection}
             syncDisabledReason={
-              demoMode
-                ? '演示模式不可写入本地磁盘'
-                : !hasAnySelection
-                  ? '请至少勾选一个包含资产的模块'
-                  : undefined
+              !hasAnySelection ? '请至少勾选一个包含资产的模块' : undefined
             }
           />
 

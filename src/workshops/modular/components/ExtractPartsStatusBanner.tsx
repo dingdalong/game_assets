@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 
 export interface ExtractPartsStatusBannerProps {
   job: JobRecord | null
+  apiKeyMissing?: boolean
   retrying?: boolean
   onRetryFailed?: (jobId: string) => void | Promise<void>
   onCancel?: (jobId: string) => void | Promise<void>
@@ -17,6 +18,7 @@ export interface ExtractPartsStatusBannerProps {
  */
 export function ExtractPartsStatusBanner({
   job,
+  apiKeyMissing = false,
   retrying = false,
   onRetryFailed,
   onCancel,
@@ -77,7 +79,8 @@ export function ExtractPartsStatusBanner({
             <Button
               type="button"
               size="xs"
-              disabled={retrying}
+              disabled={retrying || apiKeyMissing}
+              title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
               onClick={() => void onRetryFailed(job.id)}
               className="bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300"
             >

@@ -20,7 +20,7 @@ export interface AnchorsParamsTabProps {
   onImageSizeChange: (size: GeminiImageSize) => void
   isAsymmetrical?: boolean
   readyAnchorDirs: ReadonlySet<Direction8>
-  demoMode: boolean
+  apiKeyMissing: boolean
   anchorsJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onGenerateAnchors: (targetDirections?: Direction8[]) => void | Promise<void>
@@ -35,7 +35,7 @@ export function AnchorsParamsTab({
   onImageSizeChange,
   isAsymmetrical = false,
   readyAnchorDirs,
-  demoMode,
+  apiKeyMissing,
   anchorsJob,
   activeJobs,
   onGenerateAnchors,
@@ -134,7 +134,7 @@ export function AnchorsParamsTab({
               : `两波生成其余 ${nonSouth.length} 向锚点`
           }
           estimatedCostUsd={(hasBack && missingDirs.length > 0 ? missingDirs.length : nonSouth.length) * unitCost}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           job={anchorsJob}
           requestedLocks={requestedLocks}
           activeJobs={activeJobs}
@@ -145,13 +145,13 @@ export function AnchorsParamsTab({
           fullWidth
         />
 
-        {!demoMode && missingAxis.length > 0 && (
+        {!apiKeyMissing && missingAxis.length > 0 && (
           <GenerateButton
             variant="outline"
             icon={<Compass className="h-3.5 w-3.5" aria-hidden="true" />}
             label={`先出主轴 ${missingAxis.join(' + ')}`}
             estimatedCostUsd={missingAxis.length * unitCost}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             requestedLocks={requestedLocks}
             activeJobs={activeJobs}
             onClick={() => onGenerateAnchors(missingAxis)}
@@ -159,13 +159,13 @@ export function AnchorsParamsTab({
           />
         )}
 
-        {!demoMode && hasBack && missingDirs.length === 0 && (
+        {!apiKeyMissing && hasBack && missingDirs.length === 0 && (
           <GenerateButton
             variant="outline"
             icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
             label={`保留 S+N 重刷其余 ${nonBack.length} 向`}
             estimatedCostUsd={nonBack.length * unitCost}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             requestedLocks={requestedLocks}
             activeJobs={activeJobs}
             onClick={() => onGenerateAnchors(nonBack)}

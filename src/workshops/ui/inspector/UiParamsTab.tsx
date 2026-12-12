@@ -51,7 +51,7 @@ export interface UiParamsTabProps {
   onClearReference: () => void
   uploadingAsset: boolean
   onUploadCustomAsset: (file: File) => void | Promise<void>
-  demoMode: boolean
+  apiKeyMissing: boolean
   generateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   submitting: boolean
@@ -84,7 +84,7 @@ export function UiParamsTab({
   onClearReference,
   uploadingAsset,
   onUploadCustomAsset,
-  demoMode,
+  apiKeyMissing,
   generateJob,
   activeJobs,
   submitting,
@@ -397,7 +397,7 @@ export function UiParamsTab({
           />
           <button
             type="button"
-            disabled={demoMode || uploadingRef}
+            disabled={uploadingRef}
             onClick={() => refInputRef.current?.click()}
             className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:border-sky-400/50 disabled:cursor-not-allowed disabled:opacity-45"
           >
@@ -456,7 +456,7 @@ export function UiParamsTab({
             : `生成${UI_CATEGORY_META[asset.category].shortLabel}${effectiveOutputMode === 'svg_layering' ? ' (SVG)' : ''}`
         }
         estimatedCostUsd={costSummary.activeUsd}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
         job={generateJob}
         requestedLocks={asset.id ? [`ui:${asset.id}`] : undefined}
         activeJobs={activeJobs}
@@ -483,7 +483,7 @@ export function UiParamsTab({
         />
         <button
           type="button"
-          disabled={demoMode || uploadingAsset || !asset.id}
+          disabled={uploadingAsset || !asset.id}
           onClick={() => customUploadRef.current?.click()}
           className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0D111A] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
         >

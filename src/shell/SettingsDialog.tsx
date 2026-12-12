@@ -270,7 +270,7 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                   {status.keySource === 'local_file' ? '.env.local' : '环境变量'}）
                 </span>
               ) : (
-                <span className="text-[11px] text-amber-300">未配置（当前仅可用免 Key 演示模式）</span>
+                <span className="text-[11px] text-amber-300">未配置（配置后即可使用 AI 生成功能）</span>
               )}
             </div>
             <div className="flex gap-2">

@@ -57,7 +57,7 @@ export interface BenchmarkStepProps {
   versionsBySlot: Readonly<Record<string, readonly VersionPanelEntry[]>>
   activeVersionIdBySlot: Readonly<Record<string, string | undefined>>
   slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>>
-  demoMode: boolean
+  apiKeyMissing: boolean
   isStyleLocked?: boolean
   csdEnabled: boolean
   benchmarkJob: JobRecord | null
@@ -91,7 +91,7 @@ export function BenchmarkStep({
   versionsBySlot,
   activeVersionIdBySlot,
   slotJobStates,
-  demoMode,
+  apiKeyMissing,
   isStyleLocked = false,
   csdEnabled,
   benchmarkJob,
@@ -160,7 +160,7 @@ export function BenchmarkStep({
       : STYLE_BENCHMARK_SLOTS.map((m) => m.slot)
 
   const handleRunBatch = async () => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmittingBatch(true)
     try {
       await onRunBenchmark({
@@ -174,7 +174,7 @@ export function BenchmarkStep({
   }
 
   const handleRunSingleSlot = async (slot: StyleBenchmarkSlot) => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmittingSlot(slot)
     try {
       await onRunBenchmark({
@@ -189,7 +189,7 @@ export function BenchmarkStep({
 
   const handleSubmitRefine = async () => {
     const trimmed = refineInput.trim()
-    if (!trimmed || demoMode || isStyleLocked) return
+    if (!trimmed || apiKeyMissing || isStyleLocked) return
     setSubmittingRefine(true)
     try {
       const ok = await onRefineStyle(trimmed)
@@ -287,7 +287,7 @@ export function BenchmarkStep({
               label={hasNeutralAnchor ? '重新生成试样并体检' : '生成试样并体检'}
               icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
               estimatedCostUsd={estimatedBatchCostUsd}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               submitting={submittingBatch}
               disabled={isStyleLocked}
               disabledReason={isStyleLocked ? '该风格包已锁定，请先点击「解锁继续微调」' : undefined}
@@ -349,7 +349,7 @@ export function BenchmarkStep({
         title="AI 风格一致性与防抄自动体检"
         emptyText="生成试样后将自动执行风格一致性与防抄纯净度体检"
         hideWhenEmpty={!hasAnyBenchmark}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
       />
 
       {/* Explicit CSD Error Bar when CSD enabled & failed */}
@@ -620,7 +620,7 @@ export function BenchmarkStep({
                     label={sample?.imageUrl ? '单槽重跑' : '生成此槽'}
                     icon={<RefreshCw className="size-3 shrink-0" aria-hidden="true" />}
                     estimatedCostUsd={unit1k}
-                    demoMode={demoMode}
+                    apiKeyMissing={apiKeyMissing}
                     submitting={submittingSlot === meta.slot}
                     running={isSlotRunning}
                     progressText="生成中…"
@@ -656,7 +656,7 @@ export function BenchmarkStep({
                 e.key === 'Enter' &&
                 !e.nativeEvent.isComposing &&
                 refineInput.trim() &&
-                !demoMode &&
+                !apiKeyMissing &&
                 !isStyleLocked
               ) {
                 e.preventDefault()
@@ -671,7 +671,7 @@ export function BenchmarkStep({
             label="AI 微调标签"
             icon={<Wand2 className="size-3.5 shrink-0" aria-hidden="true" />}
             estimatedCostUsd={0.001}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             submitting={submittingRefine}
             job={refineJob}
             requestedLocks={[`style:${pack.id}`]}

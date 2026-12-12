@@ -101,7 +101,5 @@ describe('Modular Workshop UI helpers & pipeline gating', () => {
     expect(resolveActiveModule('/g/game_1/scene', 'scene')).toBe('scene')
     expect(resolveActiveModule('/g/game_1/bundle/audit')).toBe('bundle')
     expect(resolveActiveModule('/styles/s1/benchmark')).toBe('style')
-    expect(resolveActiveModule('/demo/modular')).toBe('modular')
-    expect(resolveActiveModule('/demo/style')).toBe('style')
   })
 })

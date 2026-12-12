@@ -37,7 +37,6 @@ export interface MotionCharacterTreeProps {
   activeAction: ActionType
   currentStep: 'anchors' | 'actions' | 'refine' | 'playtest'
   loading?: boolean
-  demoMode?: boolean
   onSelectCharacter: (charId: string) => void
   onSelectCharacterAction: (charId: string, actionType: ActionType) => void
   onGoToCharacterMaster: (charId: string) => void
@@ -61,7 +60,6 @@ export function MotionCharacterTree({
   activeAction,
   currentStep,
   loading = false,
-  demoMode = false,
   onSelectCharacter,
   onSelectCharacterAction,
   onGoToCharacterMaster,
@@ -97,9 +95,7 @@ export function MotionCharacterTree({
       <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-2.5">
         <div className="flex items-center gap-1.5">
           <Clapperboard className="size-3.5 text-indigo-300" aria-hidden="true" />
-          <span className="text-xs font-semibold text-slate-100">
-            {demoMode ? '演示角色与动作' : '人物 ▸ 动作列表'}
-          </span>
+          <span className="text-xs font-semibold text-slate-100">人物 ▸ 动作列表</span>
         </div>
         <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
           {readyItems.length}
@@ -303,7 +299,7 @@ export function MotionCharacterTree({
         )}
 
         {/* Unready Characters Footer Section */}
-        {unreadyItems.length > 0 && !demoMode && (
+        {unreadyItems.length > 0 && (
           <div className="mt-3 space-y-1 border-t border-slate-800/80 pt-2.5">
             <div className="px-1 text-[10px] font-medium text-slate-500">
               待定妆角色（需先在人物工坊定妆）

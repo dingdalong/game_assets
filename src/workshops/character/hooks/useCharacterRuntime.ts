@@ -1,6 +1,11 @@
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { StylePack } from '@shared/types'
+import { createDefaultCharacterProcessConfig } from '@shared/character'
+import {
+  normalizeStyleCapabilities,
+  type PixelProcessConfig,
+  type StylePack,
+} from '@shared/types'
 import { useTRPC } from '@/app/trpc'
 import type { PlayableCharacterRuntime } from '@/lib/characterRuntime'
 import { DEFAULT_CHARACTER_CONFIG, DEFAULT_CHARACTER_PROCESS_CONFIG } from '../constants'
@@ -49,7 +54,16 @@ export function useCharacterRuntime(
 
   const view = gameId && characterId ? (charQuery.data ?? null) : null
   const config = view?.config ?? DEFAULT_CHARACTER_CONFIG
-  const processConfig = view?.processConfig ?? DEFAULT_CHARACTER_PROCESS_CONFIG
+  const fallbackProcessConfig = useMemo<PixelProcessConfig>(() => {
+    if (!stylePack) return DEFAULT_CHARACTER_PROCESS_CONFIG
+    const caps = normalizeStyleCapabilities(
+      stylePack.techSpecs.artRoute,
+      stylePack.capabilities,
+      stylePack.techSpecs.defaultSpriteSize
+    )
+    return createDefaultCharacterProcessConfig(caps, stylePack.techSpecs.defaultSpriteSize)
+  }, [stylePack])
+  const processConfig = view?.processConfig ?? fallbackProcessConfig
 
   const extraEnabledActions = useMemo(() => {
     if (!view) return []
@@ -104,17 +118,9 @@ export function useCharacterRuntime(
     bakedActions: buffers.bakedActions,
   })
 
-  const hasAnyVisual = Boolean(
-    buffers.rawMasterBuf ||
-      buffers.bakedMaster ||
-      Object.keys(buffers.rawAnchors).length > 0 ||
-      Object.keys(buffers.rawActionFrames.walk ?? {}).length > 0 ||
-      Object.keys(buffers.bakedActions.walk ?? {}).length > 0
-  )
-
   return {
     runtime: processed.runtime,
-    hasCharacter: Boolean(view && hasAnyVisual),
+    hasCharacter: Boolean(view && processed.runtime.hasSprite),
     previewUrl: view?.master?.bakedUrl || view?.master?.imageUrl || null,
     characterName: view?.name ?? null,
     isLoading: Boolean(gameId && characterId && (charQuery.isLoading || buffers.isLoadingPrimary)),

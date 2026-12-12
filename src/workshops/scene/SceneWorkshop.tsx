@@ -215,8 +215,7 @@ export function SceneWorkshop() {
     staleTime: 4_000,
   })
 
-  const isApiConfigured = Boolean(statusQuery.data?.configured)
-  const demoMode = !isApiConfigured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
@@ -241,7 +240,7 @@ export function SceneWorkshop() {
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    scope: gameId ? { kind: 'game', gameId } : null,
     workshop: 'scene',
     assetId: resolvedSceneId,
   })
@@ -1288,7 +1287,7 @@ export function SceneWorkshop() {
           onAutoTilePromptChange={setAutoTilePrompt}
           decomposeCount={decomposeCount}
           onDecomposeCountChange={setDecomposeCount}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           masterJob={jobsState.masterJob}
           tileJob={jobsState.tileJob}
           autotileJob={jobsState.autotileJob}
@@ -1323,7 +1322,7 @@ export function SceneWorkshop() {
           charScale={charScale}
           onCharScaleChange={setCharScale}
           imageSize={imageSize}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           relightJob={jobsState.relightJob}
           latestRelightJob={jobsState.latestRelightJob}
           activeJobs={jobsState.activeJobs}
@@ -1374,7 +1373,6 @@ export function SceneWorkshop() {
       exportContent={
         <SceneExportTab
           scene={activeScene}
-          demoMode={demoMode}
           onSyncExport={handleSyncExport}
         />
       }
@@ -1407,7 +1405,7 @@ export function SceneWorkshop() {
       rightPanelLabel="检视器"
     >
       {/* No API Key Banner */}
-      {demoMode && (
+      {apiKeyMissing && (
         <WorkshopNoKeyBanner
           message="当前未配置 Gemini API Key：可浏览已有场景、验收地砖与 47 瓦片、在试跑页用 WASD+J 测试角色；配置 Key 后可调用 AI 生成与拆层。"
           onOpenSettings={openSettings}
@@ -1457,7 +1455,7 @@ export function SceneWorkshop() {
           onTabChange={setMasterStageTab}
           isPixelStyle={isPixelStyle}
           imageSize={imageSize}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           masterVersions={masterVersions}
           activeMasterVersionId={serverView?.activeMasterVersionId ?? null}
           tileVersions={tileVersions}
@@ -1491,7 +1489,7 @@ export function SceneWorkshop() {
           scene={activeScene}
           isPixelStyle={isPixelStyle}
           imageSize={imageSize}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           allowSceneRelight={allowSceneRelight}
           relightMood={relightMood}
           onRelightMoodChange={handleRelightMoodChange}
@@ -1551,7 +1549,7 @@ export function SceneWorkshop() {
           charScale={charScale}
           onCharScaleChange={setCharScale}
           active={requestedStep === 'playtest'}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           onOpenStyleLab={handleOpenStyleLab}
           onOpenExportTab={() => openInspectorTab('export')}
           onTriggerRelightMaps={() =>

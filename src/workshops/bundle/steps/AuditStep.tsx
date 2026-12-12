@@ -67,7 +67,7 @@ export interface AuditStepProps {
     href?: string
   ) => void
   onGoToGrade: () => void
-  demoMode: boolean
+  apiKeyMissing: boolean
 }
 
 /**
@@ -105,7 +105,7 @@ export function AuditStep({
   onStartUpscale,
   onJumpToWorkshop,
   onGoToGrade,
-  demoMode,
+  apiKeyMissing,
 }: AuditStepProps) {
   const adaptedAuditReport = useMemo(() => {
     if (!bundleAudit) return null
@@ -267,7 +267,7 @@ export function AuditStep({
           <GenerateButton
             label={bundleAudit ? '重新执行跨资产巡检' : '启动跨资产画风巡检'}
             estimatedCostUsd={0.002}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             submitting={isStartingAudit}
             job={auditJob}
             requestedLocks={['bundle:audit']}
@@ -284,7 +284,7 @@ export function AuditStep({
           report={adaptedAuditReport}
           title="整包跨资产风格体检"
           emptyText="尚未执行跨资产画风巡检，点击上方「启动跨资产画风巡检」发起后台巡检。"
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           extraActions={
             bundleAudit && recommendedPresetLabel ? (
               <button
@@ -384,7 +384,7 @@ export function AuditStep({
                   isUpscalingThis={hasRunningUpscaleJob}
                   isManagingThis={managingKey === item.key}
                   blockedDelete={blockedDeleteMap[item.key] ?? null}
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   onSelect={() => onSelectAssetKey(item.key)}
                   onJumpToWorkshop={() =>
                     onJumpToWorkshop(item.workshop, item.ref.id, item.ref.slot, item.href)

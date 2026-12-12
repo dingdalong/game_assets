@@ -28,7 +28,6 @@ import {
 import { PNG } from 'pngjs'
 import { buildAtlasJson, buildGodot4SpriteFramesTres } from '../exporters'
 import { buildProcessed8DirAction } from '../pixelEngine'
-import { generateDemoPack } from '../demoSprites'
 import {
   compactReferencePngBase64,
   measureLowerHalfDiffRatio,
@@ -2317,8 +2316,38 @@ Frame Time: 0.1
     })
 
     expect(runtime.characterId).toBe('hero_shared')
+    expect(runtime.hasSprite).toBe(true)
     expect(runtime.isHdSmooth).toBe(true)
     expect(runtime.frameCount).toBe(4)
+
+    // Empty character runtime reports hasSprite === false so stages skip orphan contact shadows
+    const emptyRuntime = buildPlayableCharacterRuntime({
+      characterId: null,
+      name: '空角色',
+      config: { directionMode: 'mirror_5', actionFrameCount: 4 },
+      processConfig: {
+        outputMode: 'hd_smooth',
+        removeBackground: false,
+        chromaHex: '#FF00FF',
+        chromaTolerance: 60,
+        despillStrength: 0,
+        quantizeToGrid: false,
+        targetSize: 32,
+        sampleMethod: 'majority',
+        lockGlobalPalette: false,
+        maxColors: 32,
+        alignFeetBaseline: true,
+        verticalAlignMode: 'lock_feet',
+        footMarginPx: 1,
+        addOutline: false,
+        outlineColor: '#111111',
+      },
+      chromaHex: '#FF00FF',
+      rawMasterBuf: null,
+      rawAnchors: {},
+      rawActionFrames: { walk: {}, idle: {}, attack: {} },
+    })
+    expect(emptyRuntime.hasSprite).toBe(false)
     // mirror_5 automatically expands animated walk.E -> walk.W
     expect(runtime.pools.walk.animatedDirs).toEqual(['W', 'E'])
     expect(runtime.pools.idle.animatedDirs).toEqual([])

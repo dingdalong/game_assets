@@ -13,7 +13,7 @@ export interface RefineParamsTabProps {
   totalCanonicalAnchors: number
   calibratedActionCount: number
   totalReadyActionDirs: number
-  demoMode: boolean
+  apiKeyMissing: boolean
   calibrateJob: JobRecord | null
   qaJob: JobRecord | null
   activeJobs: readonly JobRecord[]
@@ -33,7 +33,7 @@ export function RefineParamsTab({
   totalCanonicalAnchors,
   calibratedActionCount,
   totalReadyActionDirs,
-  demoMode,
+  apiKeyMissing,
   calibrateJob,
   qaJob,
   activeJobs,
@@ -66,7 +66,7 @@ export function RefineParamsTab({
           }
           icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
           estimatedCostUsd={0.002}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           disabled={!hasAnchors}
           disabledReason={!hasAnchors ? '请先完成 ① 8 向锚点生成' : undefined}
           job={calibrateJob}
@@ -86,7 +86,7 @@ export function RefineParamsTab({
           }
           icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
           estimatedCostUsd={0.002}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           disabled={!hasActiveActionFrames}
           disabledReason={!hasActiveActionFrames ? `动作「${activeAction}」尚未生成帧序列` : undefined}
           requestedLocks={calLocks}
@@ -107,7 +107,7 @@ export function RefineParamsTab({
           label={`运行「${actionLabel}」视觉 QA`}
           icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
           estimatedCostUsd={0.003}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           disabled={!hasActiveActionFrames}
           disabledReason={!hasActiveActionFrames ? `动作「${actionLabel}」尚未生成` : undefined}
           job={qaJob}

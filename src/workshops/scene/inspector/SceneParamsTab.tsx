@@ -28,7 +28,7 @@ export interface SceneParamsTabProps {
   onAutoTilePromptChange: (val: string) => void
   decomposeCount: number | 'auto'
   onDecomposeCountChange: (cnt: number | 'auto') => void
-  demoMode: boolean
+  apiKeyMissing: boolean
   masterJob: JobRecord | null
   tileJob: JobRecord | null
   autotileJob: JobRecord | null
@@ -59,7 +59,7 @@ export function SceneParamsTab({
   onAutoTilePromptChange,
   decomposeCount,
   onDecomposeCountChange,
-  demoMode,
+  apiKeyMissing,
   masterJob,
   tileJob,
   autotileJob,
@@ -213,7 +213,7 @@ export function SceneParamsTab({
               label={scene.masterUrl ? '重新生成场景定调图' : '生成整张场景定调图'}
               icon={<Sparkles className="size-3.5" aria-hidden="true" />}
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={masterJob}
               activeJobs={activeJobs}
               requestedLocks={sceneLock}
@@ -252,7 +252,7 @@ export function SceneParamsTab({
               label={scene.tileUrl ? '重新生成无缝地砖' : '生成无缝地砖'}
               icon={<Grid className="size-3.5" aria-hidden="true" />}
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={tileJob}
               activeJobs={activeJobs}
               requestedLocks={tileLock}
@@ -321,7 +321,7 @@ export function SceneParamsTab({
               }
               icon={<Layers className="size-3.5" aria-hidden="true" />}
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={autotileJob}
               activeJobs={activeJobs}
               requestedLocks={autotileLock}
@@ -364,7 +364,7 @@ export function SceneParamsTab({
             label={scene.layers.length > 0 ? '重新互斥拆解（保留旧批次）' : '一键互斥拆图层'}
             icon={<Layers className="size-3.5" aria-hidden="true" />}
             estimatedCostUsd={decomposeCostUsd}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             job={decomposeJob}
             activeJobs={activeJobs}
             requestedLocks={layersLock}

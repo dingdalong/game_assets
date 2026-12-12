@@ -1059,7 +1059,7 @@ export function ModularWorkshop() {
     )
   }
 
-  const apiUnconfigured = statusQuery.data !== undefined && !statusQuery.data.configured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
   const selectedBodyJob = selectedBody
     ? rawJobs.findByLock(`modular:body:${selectedBody.id}`)
     : null
@@ -1156,7 +1156,7 @@ export function ModularWorkshop() {
               currentStep={currentStep}
               imageSize={imageSize}
               onImageSizeChange={setImageSize}
-              demoMode={apiUnconfigured}
+              apiKeyMissing={apiKeyMissing}
               isPixelStyle={isPixelStyle}
               bodies={bodies}
               parts={parts}
@@ -1258,7 +1258,7 @@ export function ModularWorkshop() {
         />
       }
     >
-      {apiUnconfigured && (
+      {apiKeyMissing && (
         <WorkshopNoKeyBanner
           className="mx-4 mt-4"
           message="尚未配置 Gemini API Key：您仍可浏览已有资产、检验 RPG 背包图标、上传自绘素体/装备并配置 PaperDoll 挂点；配置 Key 后可调用 AI 生成与融合。"
@@ -1326,6 +1326,7 @@ export function ModularWorkshop() {
           silhouetteMode={silhouetteMode}
           onSilhouetteModeChange={setSilhouetteMode}
           extractJob={jobsState.latestExtractJob}
+          apiKeyMissing={apiKeyMissing}
           retryingExtract={retryingExtract}
           onRetryExtractJob={handleRetryExtractJob}
           onCancelJob={jobsState.cancelJob}

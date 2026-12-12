@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import type { AppShellContext } from './AppShell'
 
 /**
- * Onboarding route `/games/new` when API key is configured and user creates their first (or new) game.
+ * Onboarding route `/games/new` for creating a first (or new) game project.
  * Supports `?stylePackId=<id>` from StyleWorkshop LockStep to preselect the chosen style pack.
  */
 export function NewGameRoute() {
@@ -63,15 +63,6 @@ export function NewGameRoute() {
             <Palette className="h-4 w-4" aria-hidden="true" />
             <span>先去风格实验室自定义 / 派生画风</span>
           </Button>
-        </div>
-        <div className="mt-5">
-          <button
-            type="button"
-            onClick={() => navigate('/demo/character/master')}
-            className="cursor-pointer text-[11px] text-slate-500 underline-offset-4 hover:text-slate-300 hover:underline"
-          >
-            或先进入免 Key 演示模式体验功能
-          </button>
         </div>
       </section>
     </main>

@@ -82,7 +82,7 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 const server = app.listen(PORT, () => {
   console.log(`[PixelForge API] Listening on http://localhost:${PORT}`)
   console.log(
-    `[PixelForge API] Gemini Key: ${getApiKey() ? `${getMaskedApiKey()} (${getKeySource()})` : 'Not configured (Demo Mode ready)'}`
+    `[PixelForge API] Gemini Key: ${getApiKey() ? `${getMaskedApiKey()} (${getKeySource()})` : 'Not configured'}`
   )
   console.log(`[PixelForge API] Network Egress: ${getNetworkProxyStatus().label}`)
   console.log(

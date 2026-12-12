@@ -41,7 +41,7 @@ export interface CreateStepProps {
   onShowGuidesChange: (show: boolean) => void
   imageSize: GeminiImageSize
   allowUiSvgLayering: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   baseVersions: readonly VersionPanelEntry[]
   activeBaseVersionId: string | null
   generateJob: JobRecord | null
@@ -78,7 +78,7 @@ export function CreateStep({
   onShowGuidesChange,
   imageSize,
   allowUiSvgLayering,
-  demoMode,
+  apiKeyMissing,
   baseVersions,
   activeBaseVersionId,
   generateJob,
@@ -306,7 +306,7 @@ export function CreateStep({
             <GenerateButton
               label={`立即生成${catMeta.shortLabel}${effectiveOutputMode === 'svg_layering' ? ' (SVG)' : ''}`}
               estimatedCostUsd={costSummary.activeUsd}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={generateJob}
               requestedLocks={asset.id ? [`ui:${asset.id}`] : undefined}
               activeJobs={activeJobs}
@@ -330,7 +330,7 @@ export function CreateStep({
             />
             <button
               type="button"
-              disabled={demoMode || uploadingAsset || !asset.id}
+              disabled={uploadingAsset || !asset.id}
               onClick={() => uploadInputRef.current?.click()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-[#0D111A] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -355,7 +355,7 @@ export function CreateStep({
           reauditLabel="执行 UI 体检"
           isReauditRunning={Boolean(auditJob) || submitting}
           reauditCostUsd={0.001}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
         />
       )}
     </div>

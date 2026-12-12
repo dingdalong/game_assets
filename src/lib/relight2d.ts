@@ -11,7 +11,7 @@
  *      + interactive pointer-following Lantern point light + filmic highlight shoulder.
  *
  * Also supports $0 procedural fallback (real-time Sobel/luma-bevel normal + radial depth) when PBR maps
- * have not been generated yet (including Demo mode!), so zero-slider 4-mood + lantern preview works everywhere.
+ * have not been generated yet, so zero-slider 4-mood + lantern preview works everywhere.
  */
 
 import type { RelightMoodId } from '@shared/types'
@@ -279,7 +279,7 @@ void main() {
     metalRaw = clamp(dm.g, 0.0, 1.0);
     skinFlag = step(0.5, dm.b); // Rule 3: strict boolean skin flag
   } else {
-    // $0 Procedural relief normal + gradient depth fallback (for Demo mode or before generating NB3 PBR maps)
+    // $0 Procedural relief normal + gradient depth fallback (before generating NB3 PBR maps)
     vec2 eps = vec2(0.0028 / aspect, 0.0028);
     float lR = dot(texture(uAlbedo, clamp(uv + vec2(eps.x, 0.0), 0.0, 1.0)).rgb, vec3(0.299, 0.587, 0.114));
     float lL = dot(texture(uAlbedo, clamp(uv - vec2(eps.x, 0.0), 0.0, 1.0)).rgb, vec3(0.299, 0.587, 0.114));

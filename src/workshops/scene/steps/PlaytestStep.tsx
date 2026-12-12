@@ -29,7 +29,7 @@ export interface PlaytestStepProps {
   charScale: number
   onCharScaleChange: (next: number) => void
   active: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   onOpenStyleLab?: () => void
   onOpenExportTab: () => void
   onTriggerRelightMaps?: () => void
@@ -56,7 +56,7 @@ export function PlaytestStep({
   charScale,
   onCharScaleChange,
   active,
-  demoMode,
+  apiKeyMissing,
   onOpenStyleLab,
   onOpenExportTab,
   onTriggerRelightMaps,
@@ -88,7 +88,7 @@ export function PlaytestStep({
         active={active}
         onOpenStyleLab={onOpenStyleLab}
         onGenerateRelightMaps={onTriggerRelightMaps}
-        canGenerateRelight={Boolean(!demoMode && scene.masterUrl && onTriggerRelightMaps)}
+        canGenerateRelight={Boolean(!apiKeyMissing && scene.masterUrl && onTriggerRelightMaps)}
       />
 
       {/* Scene Readiness Summary & Quick Export CTA */}

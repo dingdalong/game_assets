@@ -24,7 +24,6 @@ import {
 export interface ExportStepProps {
   uiAssets: readonly UiAsset[]
   selectedAsset: UiAsset | null
-  demoMode: boolean
   onSyncBatchExport: (params: {
     assets: UiAsset[]
     maxDim: 256 | 512 | 1024
@@ -38,7 +37,6 @@ export interface ExportStepProps {
 export function ExportStep({
   uiAssets,
   selectedAsset,
-  demoMode,
   onSyncBatchExport,
 }: ExportStepProps) {
   const readyAssets = useMemo(() => uiAssets.filter((a) => Boolean(a.imageUrl)), [uiAssets])
@@ -462,13 +460,9 @@ export function ExportStep({
             })
           }
           subfolderSlug="ui_theme_pack"
-          syncDisabled={demoMode || selectedExportAssets.length === 0}
+          syncDisabled={selectedExportAssets.length === 0}
           syncDisabledReason={
-            demoMode
-              ? '演示模式不可写入本地磁盘'
-              : selectedExportAssets.length === 0
-                ? '请先勾选至少 1 个 UI 组件'
-                : undefined
+            selectedExportAssets.length === 0 ? '请先勾选至少 1 个 UI 组件' : undefined
           }
         />
         </section>

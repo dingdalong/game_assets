@@ -65,7 +65,6 @@ export interface MotionLibraryDialogProps {
   renderStyle?: MotionRenderStyle
   onRenderStyleChange?: (style: MotionRenderStyle) => void
   onSelectMotion: (motion: MotionClipMeta) => void
-  demoMode?: boolean
   onUploadMotion?: (payload: UploadCustomMotionPayload) => Promise<MotionClipMeta>
   onDeleteMotion?: (motionId: string) => Promise<void>
 }
@@ -122,7 +121,6 @@ export function MotionLibraryDialog({
   renderStyle: externalRenderStyle,
   onRenderStyleChange,
   onSelectMotion,
-  demoMode = false,
   onUploadMotion,
   onDeleteMotion,
 }: MotionLibraryDialogProps) {
@@ -299,7 +297,7 @@ export function MotionLibraryDialog({
   }
 
   const handleDeleteCustom = async (motion: MotionClipMeta) => {
-    if (!onDeleteMotion || demoMode) return
+    if (!onDeleteMotion) return
     setDeletingId(motion.id)
     try {
       await onDeleteMotion(motion.id)
@@ -350,8 +348,8 @@ export function MotionLibraryDialog({
               </button>
               <button
                 type="button"
-                disabled={demoMode || !onUploadMotion}
-                title={demoMode ? '演示模式不支持上传自定义动作' : '上传本地 .glb / .bvh'}
+                disabled={!onUploadMotion}
+                title="上传本地 .glb / .bvh"
                 onClick={() => setTab('upload')}
                 className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-3 py-1.5 font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
                   tab === 'upload'
@@ -488,7 +486,7 @@ export function MotionLibraryDialog({
                               工作台
                             </span>
                           )}
-                          {m.source === 'user_upload' && !demoMode && onDeleteMotion && (
+                          {m.source === 'user_upload' && onDeleteMotion && (
                             <button
                               type="button"
                               disabled={deletingId === m.id}
@@ -978,7 +976,7 @@ export function MotionLibraryDialog({
 
               <button
                 type="button"
-                disabled={!activeUploadClip || !uploadLabel.trim() || uploading || demoMode}
+                disabled={!activeUploadClip || !uploadLabel.trim() || uploading}
                 onClick={() => void handleSubmitUpload()}
                 className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-400 to-cyan-400 py-2.5 text-xs font-bold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
               >

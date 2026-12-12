@@ -40,7 +40,7 @@ export interface ActionParamsTabProps {
   effectiveHeroPeakIdx: number
   isHdSmooth: boolean
   activeScaleClamped: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   actionJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onGenerateDirections: (dirs: Direction8[]) => void | Promise<void>
@@ -65,7 +65,7 @@ export function ActionParamsTab({
   effectiveHeroPeakIdx,
   isHdSmooth,
   activeScaleClamped,
-  demoMode,
+  apiKeyMissing,
   actionJob,
   activeJobs,
   onGenerateDirections,
@@ -365,7 +365,7 @@ export function ActionParamsTab({
                 : `生成「${actionLabel}」(${canonicalDirs.length} 主向)`
           }
           estimatedCostUsd={batchDirs.length * perDirCostUsd}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           job={actionJob}
           requestedLocks={requestedLocks}
           activeJobs={activeJobs}
@@ -374,13 +374,13 @@ export function ActionParamsTab({
           fullWidth
         />
 
-        {!demoMode && (
+        {!apiKeyMissing && (
           <GenerateButton
             variant="outline"
             icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
             label={readySet.has('E') ? '单独重刷侧面 E' : '先低成本试跑侧面 E'}
             estimatedCostUsd={perDirCostUsd}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             requestedLocks={
               characterId ? [`character:${characterId}/actions/${activeAction}/E`] : undefined
             }

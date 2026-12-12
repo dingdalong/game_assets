@@ -3,7 +3,6 @@ import { useQuery } from '@tanstack/react-query'
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router'
 import type { JobScope } from '@shared/jobs'
 import type { WorkshopKind } from '@shared/pipelines'
-import type { StudioStatusResponse } from '@shared/types'
 import { useTRPC } from '@/app/trpc'
 import { AppNav } from './AppNav'
 import { GameDialog } from './GameDialog'
@@ -12,7 +11,6 @@ import { TaskTray } from './TaskTray'
 
 export interface AppShellContext {
   lastGameId: string | null
-  settingsRevision: number
   openSettings: () => void
   openGameDialog: (tab?: 'create' | 'manage', preselectStyleId?: string | null) => void
 }
@@ -36,12 +34,6 @@ export function resolveActiveModule(
   workshopParam?: string
 ): WorkshopKind | null {
   if (pathname.startsWith('/styles')) return 'style'
-  if (pathname.startsWith('/demo/')) {
-    const demoSegment = pathname.split('/')[2]
-    if (demoSegment === 'style') return 'style'
-    if (isGameWorkshopModule(demoSegment)) return demoSegment
-    return 'character'
-  }
   if (pathname.startsWith('/g/')) {
     if (isGameWorkshopModule(workshopParam)) return workshopParam
     const pathSegment = pathname.split('/')[3]
@@ -63,18 +55,16 @@ export function AppShell() {
 
   const [lastGameId, setLastGameId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsRevision, setSettingsRevision] = useState(0)
 
   const [gameDialogOpen, setGameDialogOpen] = useState(false)
   const [gameDialogTab, setGameDialogTab] = useState<'create' | 'manage'>('create')
   const [gameDialogPreselectStyleId, setGameDialogPreselectStyleId] = useState<string | null>(null)
 
   const routeGameId = params.gameId ?? null
-  const isDemoMode = location.pathname.startsWith('/demo')
   const isStylesRoute = location.pathname.startsWith('/styles')
   const activeModule = resolveActiveModule(location.pathname, params.workshop)
 
-  // Track last active game so navigating to /styles or /demo remembers where to return
+  // Track last active game so navigating to /styles remembers where to return
   useEffect(() => {
     if (routeGameId) {
       setLastGameId(routeGameId)
@@ -108,10 +98,6 @@ export function AppShell() {
     },
     []
   )
-
-  const handleSettingsSaved = useCallback((_updated: StudioStatusResponse) => {
-    setSettingsRevision((r) => r + 1)
-  }, [])
 
   const handleSelectGame = useCallback(
     (gameId: string) => {
@@ -160,11 +146,10 @@ export function AppShell() {
   const outletContext = useMemo<AppShellContext>(
     () => ({
       lastGameId,
-      settingsRevision,
       openSettings,
       openGameDialog,
     }),
-    [lastGameId, settingsRevision, openSettings, openGameDialog]
+    [lastGameId, openSettings, openGameDialog]
   )
 
   return (
@@ -180,7 +165,6 @@ export function AppShell() {
         activeGameId={routeGameId}
         effectiveGameId={routeGameId ?? lastGameId}
         activeModule={activeModule}
-        demoMode={isDemoMode}
         activeJobScope={activeJobScope}
         onOpenSettings={openSettings}
         onOpenGameDialog={openGameDialog}
@@ -190,13 +174,12 @@ export function AppShell() {
         <div className="studio-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
           <Outlet context={outletContext} />
         </div>
-        <TaskTray scope={activeJobScope} demoMode={isDemoMode} />
+        <TaskTray scope={activeJobScope} />
       </div>
 
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
-        onSaved={handleSettingsSaved}
       />
 
       <GameDialog

@@ -6,6 +6,7 @@ import { parseDecomposeProgress } from '../sceneHelpers'
 
 export interface DecomposeProgressBarProps {
   job: JobRecord | null
+  apiKeyMissing?: boolean
   onCancel?: (jobId: string) => Promise<void>
   onRetry?: (jobId: string) => Promise<void>
   retrying?: boolean
@@ -18,6 +19,7 @@ export interface DecomposeProgressBarProps {
  */
 export function DecomposeProgressBar({
   job,
+  apiKeyMissing = false,
   onCancel,
   onRetry,
   retrying = false,
@@ -86,7 +88,8 @@ export function DecomposeProgressBar({
               type="button"
               size="xs"
               variant="outline"
-              disabled={retrying}
+              disabled={retrying || apiKeyMissing}
+              title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
               onClick={() => void onRetry(job.id)}
               className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
             >

@@ -199,10 +199,10 @@ export function evaluateUpscaleTargetState(
   width: number,
   height: number,
   target: AssetUpscaleTargetSize,
-  options?: { demoMode?: boolean; busy?: boolean; canUpscale?: boolean }
+  options?: { apiKeyMissing?: boolean; busy?: boolean; canUpscale?: boolean }
 ): UpscaleTargetEvaluation {
   const maxDim = Math.max(width || 0, height || 0)
-  const demoMode = Boolean(options?.demoMode)
+  const apiKeyMissing = Boolean(options?.apiKeyMissing)
   const busy = Boolean(options?.busy)
   const canUpscale = options?.canUpscale !== false
   const estimatedCostUsd = estimateUpscaleUnitUsd(target)
@@ -233,14 +233,14 @@ export function evaluateUpscaleTargetState(
   const formattedCost = formatUsd(estimatedCostUsd)
 
   if (target === '2K') {
-    const disabled = busy || demoMode || !canUpscale || already2K
+    const disabled = busy || apiKeyMissing || !canUpscale || already2K
     return {
       target,
       disabled,
       alreadySatisfied: already2K,
       blockedByL024: false,
-      reason: demoMode
-        ? '演示模式：配置 API Key 后可用'
+      reason: apiKeyMissing
+        ? '配置 API Key 后可用'
         : already2K
           ? '当前分辨率已达到 2K 或以上'
           : !canUpscale
@@ -252,14 +252,14 @@ export function evaluateUpscaleTargetState(
   }
 
   if (target === '4K') {
-    const disabled = busy || demoMode || !canUpscale || already4K
+    const disabled = busy || apiKeyMissing || !canUpscale || already4K
     return {
       target,
       disabled,
       alreadySatisfied: already4K,
       blockedByL024: false,
-      reason: demoMode
-        ? '演示模式：配置 API Key 后可用'
+      reason: apiKeyMissing
+        ? '配置 API Key 后可用'
         : already4K
           ? '当前分辨率已达到 4K 或以上'
           : !canUpscale
@@ -272,7 +272,7 @@ export function evaluateUpscaleTargetState(
 
   // target === '8K' — strictly enforce L-024 (>= 1200px source max dimension)
   const blockedByL024 = !already8K && maxDim < L024_UPSCALE_8K_MIN_DIM
-  const disabled = busy || demoMode || !canUpscale || already8K || blockedByL024
+  const disabled = busy || apiKeyMissing || !canUpscale || already8K || blockedByL024
   return {
     target,
     disabled,
@@ -280,8 +280,8 @@ export function evaluateUpscaleTargetState(
     blockedByL024,
     reason: blockedByL024
       ? L024_UPSCALE_8K_BLOCKED_REASON
-      : demoMode
-        ? '演示模式：配置 API Key 后可用'
+      : apiKeyMissing
+        ? '配置 API Key 后可用'
         : already8K
           ? '当前分辨率已达到 8K'
           : !canUpscale

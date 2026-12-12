@@ -39,7 +39,7 @@ export interface CreateStepProps {
   onSelectVariantId: (variantId: string | null) => void
   iconFillRatio?: number
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   activeSlotVersions: readonly VersionPanelEntry[]
   activeSlotVersionId: string | null
   generateJob: JobRecord | null
@@ -84,7 +84,7 @@ export function CreateStep({
   onSelectVariantId,
   iconFillRatio,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   activeSlotVersions,
   activeSlotVersionId,
   generateJob,
@@ -303,7 +303,7 @@ export function CreateStep({
             />
           )}
 
-          {activeImageUrl && !activeVariantId && !demoMode && (
+          {activeImageUrl && !activeVariantId && !apiKeyMissing && (
             <button
               type="button"
               aria-pressed={maskEditOpen}
@@ -343,7 +343,7 @@ export function CreateStep({
           isReauditRunning={Boolean(auditJob)}
           reauditCostUsd={0.001}
           reauditDisabled={Boolean(generateJob)}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
         />
       )}
 
@@ -374,7 +374,7 @@ export function CreateStep({
                   icon={<Paintbrush className="size-3.5" aria-hidden="true" />}
                   onClick={handleSubmitMaskEdit}
                   estimatedCostUsd={unitCost}
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   job={generateJob}
                   requestedLocks={propLock}
                   activeJobs={activeJobs}
@@ -691,7 +691,7 @@ export function CreateStep({
               icon={<Sparkles className="size-3.5" aria-hidden="true" />}
               onClick={handleSubmitVariant}
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={variantJob}
               requestedLocks={variantLock}
               activeJobs={activeJobs}

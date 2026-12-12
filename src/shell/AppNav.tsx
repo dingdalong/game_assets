@@ -27,7 +27,6 @@ export interface AppNavProps {
   activeGameId: string | null
   effectiveGameId: string | null
   activeModule: WorkshopKind | null
-  demoMode: boolean
   activeJobScope: JobScope | null
   onOpenSettings: () => void
   onOpenGameDialog: (tab: 'create' | 'manage', preselectStyleId?: string | null) => void
@@ -113,7 +112,6 @@ export function AppNav({
   activeGameId,
   effectiveGameId,
   activeModule,
-  demoMode,
   activeJobScope,
   onOpenSettings,
   onOpenGameDialog,
@@ -148,7 +146,7 @@ export function AppNav({
     : null
 
   const getWorkshopCount = (id: WorkshopNavItem['id']): number => {
-    if (!activeGameSummary || demoMode) return 0
+    if (!activeGameSummary) return 0
     const c = activeGameSummary.counts
     switch (id) {
       case 'character':
@@ -188,49 +186,12 @@ export function AppNav({
   }
 
   const handleNavigateWorkshop = (workshop: WorkshopNavItem['id']) => {
-    if (demoMode) {
-      if (workshop === 'character') {
-        navigate('/demo/character/master')
-      } else if (workshop === 'motion') {
-        navigate('/demo/motion/anchors')
-      } else {
-        navigate(`/demo/${workshop}`)
-      }
-      return
-    }
     const targetGameId = effectiveGameId ?? games[0]?.id ?? null
     if (targetGameId) {
       navigate(`/g/${encodeURIComponent(targetGameId)}/${workshop}`)
       return
     }
-    if (!status?.configured) {
-      if (workshop === 'character') {
-        navigate('/demo/character/master')
-      } else if (workshop === 'motion') {
-        navigate('/demo/motion/anchors')
-      } else {
-        navigate(`/demo/${workshop}`)
-      }
-      return
-    }
     navigate('/games/new')
-  }
-
-  const handleToggleMode = (wantDemo: boolean) => {
-    if (wantDemo) {
-      navigate('/demo/character/master')
-      return
-    }
-    if (!status?.configured) {
-      onOpenSettings()
-      return
-    }
-    const targetGameId = effectiveGameId ?? games[0]?.id ?? null
-    if (targetGameId) {
-      navigate(`/g/${encodeURIComponent(targetGameId)}/character`)
-    } else {
-      navigate('/games/new')
-    }
   }
 
   const isStyleLabActive = activeModule === 'style' || location.pathname.startsWith('/styles')
@@ -304,7 +265,6 @@ export function AppNav({
         <GameSwitcher
           collapsed={collapsed}
           activeGameId={activeGameId ?? effectiveGameId}
-          demoMode={demoMode}
           onSelectGame={handleSelectGame}
           onOpenGameDialog={(tab) => onOpenGameDialog(tab)}
         />
@@ -374,7 +334,7 @@ export function AppNav({
         </nav>
       </div>
 
-      {/* Bottom: Independent Global Style Lab + Demo / Cost / Settings */}
+      {/* Bottom: Independent Global Style Lab + Cost / Settings */}
       <div className={`space-y-2 border-t border-slate-800/90 bg-[#080B12] ${collapsed ? 'p-2' : 'p-2.5'}`}>
         {!collapsed && (
           <div className="px-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
@@ -389,7 +349,7 @@ export function AppNav({
               type="button"
               aria-current={isStyleLabActive ? 'page' : undefined}
               aria-label={collapsed ? `风格实验室（${stylePacks.length} 套）` : undefined}
-              onClick={() => navigate(demoMode ? '/demo/style' : '/styles')}
+              onClick={() => navigate('/styles')}
               className={`relative flex w-full cursor-pointer items-center rounded-xl border text-left transition-colors ${
                 collapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-2.5 py-2'
               } ${
@@ -425,60 +385,6 @@ export function AppNav({
             </Tooltip>
           )
         })()}
-
-        {/* Demo Mode / AI Realtime Switcher */}
-        {collapsed ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                onClick={() => handleToggleMode(!demoMode)}
-                aria-label={demoMode ? '当前演示模式，点击切回 AI 实时' : '当前 AI 实时，点击进入免 Key 演示'}
-                className={`flex w-full cursor-pointer items-center justify-center rounded-lg border py-2 text-[10px] font-bold ${
-                  demoMode
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                }`}
-              >
-                {demoMode ? '演' : 'AI'}
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              {demoMode ? '当前：免 Key 演示模式（点击切 AI 实时）' : '当前：AI 实时（点击切免 Key 演示）'}
-            </TooltipContent>
-          </Tooltip>
-        ) : (
-          <div
-            role="group"
-            aria-label="运行模式"
-            className="grid grid-cols-2 gap-0.5 rounded-lg border border-slate-800 bg-[#090C12] p-0.5 text-[11px]"
-          >
-            <button
-              type="button"
-              aria-pressed={demoMode}
-              onClick={() => handleToggleMode(true)}
-              className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
-                demoMode
-                  ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              免 Key 演示
-            </button>
-            <button
-              type="button"
-              aria-pressed={!demoMode}
-              onClick={() => handleToggleMode(false)}
-              className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
-                !demoMode
-                  ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/35'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              AI 实时
-            </button>
-          </div>
-        )}
 
         {/* Server-side Cost Summary (clicks to toggle TaskTray) + Settings */}
         <div className={collapsed ? 'flex flex-col gap-1.5' : 'grid grid-cols-2 gap-1.5'}>
@@ -520,7 +426,7 @@ export function AppNav({
                 <TooltipContent side="right">
                   {activeJobScope
                     ? `任务与近 30 天花费：${formatUsd(totalCostUsd)}${runningCount > 0 ? `（${runningCount} 运行中）` : ''}`
-                    : '演示模式无服务端任务'}
+                    : '请先选择或创建游戏项目'}
                 </TooltipContent>
               </Tooltip>
             )

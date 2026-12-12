@@ -33,7 +33,6 @@ export interface CharacterExportTabProps {
   frameSize: number
   fps: number
   isHdSmooth: boolean
-  demoMode: boolean
   /** Lazy on-click resolver that hydrates any remaining actions ONLY when user clicks export (L-027) */
   onResolveExtraExportActions: () => Promise<ExportActionPayload[]>
   /** Single-path local disk sync backed by `character.syncExport` */
@@ -57,7 +56,6 @@ export function CharacterExportTab({
   frameSize,
   fps,
   isHdSmooth,
-  demoMode,
   onResolveExtraExportActions,
   onSyncExportToDisk,
   lastSyncResult = null,
@@ -259,8 +257,6 @@ export function CharacterExportTab({
       subfolderSlug={slug}
       onSyncToDisk={onSyncExportToDisk}
       lastSyncResult={lastSyncResult}
-      syncDisabled={demoMode}
-      syncDisabledReason={demoMode ? '演示模式不支持直接写盘，请使用上方 ZIP 或单项下载' : undefined}
     />
   )
 }

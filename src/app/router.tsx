@@ -1,8 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
-import { createBrowserRouter, Navigate, useNavigate, useOutletContext, useParams } from 'react-router'
-import { EmptyState } from '@/components/EmptyState'
-import { AppShell, type AppShellContext } from '@/shell/AppShell'
+import { createBrowserRouter, Navigate, useParams } from 'react-router'
+import { AppShell } from '@/shell/AppShell'
 import { NewGameRoute } from '@/shell/NewGameRoute'
 import { StartupRedirect } from './startupRedirect'
 
@@ -50,24 +49,6 @@ function GameIndexRedirect() {
   return <Navigate to={`/g/${encodeURIComponent(gameId)}/character`} replace />
 }
 
-function DemoOtherWorkshopEmptyState() {
-  const navigate = useNavigate()
-  const { openSettings } = useOutletContext<AppShellContext>()
-  return (
-    <main
-      id="studio-main"
-      className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6"
-    >
-      <EmptyState
-        variant="demo-key-guide"
-        onAction={openSettings}
-        secondaryActionLabel="返回人物工坊演示"
-        onSecondaryAction={() => navigate('/demo/character/master')}
-      />
-    </main>
-  )
-}
-
 export const router = createBrowserRouter([
   {
     path: '/',
@@ -75,11 +56,6 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <StartupRedirect /> },
       { path: 'games/new', element: <NewGameRoute /> },
-      { path: 'demo', element: <Navigate to="/demo/character/master" replace /> },
-      { path: 'demo/character/:step?', element: withWorkshopSuspense(<CharacterWorkshop demoMode />) },
-      { path: 'demo/motion/:step?', element: withWorkshopSuspense(<MotionWorkshop demoMode />) },
-      { path: 'demo/:workshop', element: <DemoOtherWorkshopEmptyState /> },
-      { path: 'demo/:workshop/*', element: <DemoOtherWorkshopEmptyState /> },
       { path: 'styles', element: withWorkshopSuspense(<StyleWorkshop />) },
       { path: 'styles/new', element: withWorkshopSuspense(<StyleWorkshop />) },
       { path: 'styles/:styleId/:step?', element: withWorkshopSuspense(<StyleWorkshop />) },

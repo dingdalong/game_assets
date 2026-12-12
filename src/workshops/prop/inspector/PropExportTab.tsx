@@ -26,7 +26,6 @@ import {
 export interface PropExportTabProps {
   prop: PropIconAsset
   activeVariantId: string | null
-  demoMode: boolean
   onSyncSingleFiles: (
     files: SyncExportFilePayload[],
     config: SyncExportConfig,
@@ -44,7 +43,6 @@ export interface PropExportTabProps {
 export function PropExportTab({
   prop,
   activeVariantId,
-  demoMode,
   onSyncSingleFiles,
   onOpenBatchExportStep,
   onMarkExported,
@@ -238,13 +236,9 @@ export function PropExportTab({
         actionsTitle={isVfx ? '单项 VFX 文件下载' : '单尺寸 PNG 与引擎资源'}
         hideSyncPresetSelector
         subfolderSlug={`prop_${slug}`}
-        syncDisabled={demoMode || !hasImage || !prop.id}
+        syncDisabled={!hasImage || !prop.id}
         syncDisabledReason={
-          demoMode
-            ? '演示模式不可写入本地磁盘'
-            : !hasImage
-              ? '请先生成或上传道具图片后再同步'
-              : undefined
+          !hasImage ? '请先生成或上传道具图片后再同步' : undefined
         }
         onSyncToDisk={async (config) => {
           const files = await buildSinglePropExportFiles({

@@ -32,7 +32,7 @@ export interface DesignStepProps {
   boundStylePack: StylePack | null
   hasPortrait: boolean
   hasMaster: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   bibleJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onRegenerateBible: () => void | Promise<void>
@@ -52,7 +52,7 @@ export function DesignStep({
   boundStylePack,
   hasPortrait,
   hasMaster,
-  demoMode,
+  apiKeyMissing,
   bibleJob,
   activeJobs,
   onRegenerateBible,
@@ -63,7 +63,7 @@ export function DesignStep({
   const [submittingBible, setSubmittingBible] = useState(false)
 
   const handleGenerateBibleClick = async () => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmittingBible(true)
     try {
       await onRegenerateBible()
@@ -220,7 +220,7 @@ export function DesignStep({
             label={bible ? 'AI 重新扩写设定表' : 'AI 扩写结构化设定表'}
             icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
             estimatedCostUsd={0.002}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             submitting={submittingBible}
             job={bibleJob}
             requestedLocks={characterId ? [`character:${characterId}/bible`] : []}

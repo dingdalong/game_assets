@@ -64,7 +64,7 @@ export interface StartStepProps {
   pack: StylePack
   references: readonly StyleReferenceItem[]
   characterOptions: readonly ExtractCharacterOption[]
-  demoMode: boolean
+  apiKeyMissing: boolean
   isStyleLocked?: boolean
   isJobRunning: boolean
   isTagMutatingJobRunning: boolean
@@ -115,7 +115,7 @@ export function StartStep({
   pack,
   references,
   characterOptions,
-  demoMode,
+  apiKeyMissing,
   isStyleLocked = false,
   isJobRunning,
   isTagMutatingJobRunning,
@@ -182,7 +182,7 @@ export function StartStep({
   const canProceed = Boolean(pack.name.trim() && pack.tags.length > 0)
 
   const handleSubmitExtract = async () => {
-    if (!canExtract || demoMode) return
+    if (!canExtract || apiKeyMissing) return
     setSubmittingExtract(true)
     try {
       await onExtractStyle({
@@ -203,7 +203,7 @@ export function StartStep({
 
   const handleSubmitBrainstorm = async () => {
     const clean = brainstormPrompt.trim()
-    if (!clean || demoMode) return
+    if (!clean || apiKeyMissing) return
     setSubmittingBrainstorm(true)
     try {
       await onBrainstormDirections({
@@ -488,7 +488,7 @@ export function StartStep({
                   label="AI 发散 4 个风格方向"
                   icon={<Compass className="size-3.5 shrink-0" aria-hidden="true" />}
                   estimatedCostUsd={brainstormEstCostUsd}
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   submitting={submittingBrainstorm}
                   job={brainstormJob}
                   requestedLocks={[`style:${pack.id}`]}
@@ -841,7 +841,7 @@ export function StartStep({
                 )
               }
               estimatedCostUsd={0.002}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               submitting={submittingExtract}
               job={extractJob}
               requestedLocks={[`style:${pack.id}`]}

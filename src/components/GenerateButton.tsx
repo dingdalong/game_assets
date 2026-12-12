@@ -15,10 +15,8 @@ export interface GenerateButtonProps {
   onClick: () => void | Promise<void>
   /** Estimated USD cost displayed next to label via `formatUsd` */
   estimatedCostUsd?: number | null
-  /** Demo mode: disables button and displays 「演示模式：配置 API Key 后可用」 */
-  demoMode?: boolean
-  /** Override label in demo mode */
-  demoLabel?: string
+  /** API key not configured: disables button and prompts user to configure Gemini API Key */
+  apiKeyMissing?: boolean
   /** Explicit running flag (auto-true when `job?.state === 'running'`) */
   running?: boolean
   /** Submitting state before the background job appears in stream */
@@ -100,8 +98,7 @@ export function GenerateButton({
   icon,
   onClick,
   estimatedCostUsd,
-  demoMode = false,
-  demoLabel = '演示模式：配置 API Key 后可用',
+  apiKeyMissing = false,
   running,
   submitting = false,
   progressText,
@@ -118,8 +115,8 @@ export function GenerateButton({
   fullWidth = false,
   className,
 }: GenerateButtonProps) {
-  // 1. Demo mode always takes precedence over generation triggers
-  if (demoMode) {
+  // 1. Missing API Key always takes precedence over generation triggers
+  if (apiKeyMissing) {
     return (
       <Tooltip>
         <TooltipTrigger asChild>
@@ -142,12 +139,12 @@ export function GenerateButton({
               )}
             >
               <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-              <span className="truncate">{demoLabel}</span>
+              <span className="truncate">配置 API Key 后可用</span>
             </Button>
           </span>
         </TooltipTrigger>
         <TooltipContent side="top">
-          当前处于免 Key 演示模式，无法调用 Gemini AI；请点击左下角「Key / 设置」配置本地 API Key。
+          尚未配置 Gemini API Key，无法调用 Gemini AI；请点击左下角「Key / 设置」配置本地 API Key。
         </TooltipContent>
       </Tooltip>
     )

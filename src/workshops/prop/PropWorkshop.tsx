@@ -225,8 +225,7 @@ export function PropWorkshop() {
     staleTime: 4_000,
   })
 
-  const isApiConfigured = Boolean(statusQuery.data?.configured)
-  const demoMode = !isApiConfigured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
@@ -238,7 +237,7 @@ export function PropWorkshop() {
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    scope: gameId ? { kind: 'game', gameId } : null,
     workshop: 'prop',
     assetId: resolvedPropId,
   })
@@ -1201,7 +1200,7 @@ export function PropWorkshop() {
           uploadingReference={uploadingReference}
           onUploadReference={handleUploadReference}
           onClearReference={() => setReferenceUpload(null)}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           generateJob={jobsState.generateJob}
           activeJobs={jobsState.activeJobs}
           submitting={submittingJob}
@@ -1237,7 +1236,6 @@ export function PropWorkshop() {
         <PropExportTab
           prop={activeProp}
           activeVariantId={activeVariantId}
-          demoMode={demoMode}
           onSyncSingleFiles={handleSyncSingleFiles}
           onOpenBatchExportStep={() => handleSelectStep('export')}
           onMarkExported={handleMarkExported}
@@ -1272,7 +1270,7 @@ export function PropWorkshop() {
       rightPanelLabel="检视器"
     >
       {/* No API Key Banner */}
-      {demoMode && (
+      {apiKeyMissing && (
         <WorkshopNoKeyBanner
           message="当前未配置 Gemini API Key：可免费使用剪影盲测、RPG 背包格模拟、实景身高比对、VFX 播放与图集导出；配置 Key 后可调用 AI 生成与体检。"
           onOpenSettings={openSettings}
@@ -1321,7 +1319,7 @@ export function PropWorkshop() {
           onSelectVariantId={setActiveVariantId}
           iconFillRatio={worldMetrics.iconFillRatio}
           imageSize={imageSize}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           activeSlotVersions={activeSlotVersions}
           activeSlotVersionId={activeSlotVersionId}
           generateJob={jobsState.generateJob}
@@ -1366,7 +1364,7 @@ export function PropWorkshop() {
           activeStylePack={activeStylePack}
           worldMetrics={worldMetrics}
           isPixelStyle={isPixelStyle}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           auditJob={jobsState.auditJob}
           generateJob={jobsState.generateJob}
           savingRatio={savingRatio}
@@ -1379,7 +1377,6 @@ export function PropWorkshop() {
         <ExportStep
           unifiedIcons={unifiedIcons}
           vfxSheets={vfxSheets}
-          demoMode={demoMode}
           onSyncBatchFiles={handleSyncBatchFiles}
           onMarkExported={handleMarkExported}
         />

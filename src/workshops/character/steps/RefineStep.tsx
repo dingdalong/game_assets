@@ -64,7 +64,7 @@ export interface RefineStepProps {
   qaRunning?: boolean
   onRunQa?: () => void | Promise<void>
   // Mutations
-  demoMode: boolean
+  apiKeyMissing: boolean
   isAiCalibrateRunning?: boolean
   onRunSingleAiCalibration?: (
     targetKind: RefineTargetKind,
@@ -135,7 +135,7 @@ export function RefineStep({
   qaReport,
   qaRunning = false,
   onRunQa,
-  demoMode,
+  apiKeyMissing,
   isAiCalibrateRunning = false,
   onRunSingleAiCalibration,
   onApplyCalibration,
@@ -293,8 +293,8 @@ export function RefineStep({
         <AuditBanner
           report={qaBannerData}
           isReauditRunning={qaRunning}
-          demoMode={demoMode}
-          onReaudit={demoMode || !onRunQa ? undefined : () => void onRunQa()}
+          apiKeyMissing={apiKeyMissing}
+          onReaudit={!onRunQa ? undefined : () => void onRunQa()}
         />
       )}
 
@@ -587,7 +587,7 @@ export function RefineStep({
           fixedTargetBodyPx={canonicalBodyPx}
           standardBodyPx={standardBodyPx}
           existingCalibration={rulerTarget.existingCalibration}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           isAiJobRunning={isAiCalibrateRunning}
           onRunSingleAi={
             onRunSingleAiCalibration

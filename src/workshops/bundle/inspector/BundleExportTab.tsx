@@ -20,7 +20,6 @@ export interface BundleExportTabProps {
   totalAssetsCount: number
   isExportRunning: boolean
   exportProgress: string
-  demoMode: boolean
   subfolderSlug: string
   onDownloadZip: () => Promise<void>
   onSyncToDisk: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
@@ -37,7 +36,6 @@ export function BundleExportTab({
   totalAssetsCount,
   isExportRunning,
   exportProgress,
-  demoMode,
   subfolderSlug,
   onDownloadZip,
   onSyncToDisk,
@@ -135,13 +133,9 @@ export function BundleExportTab({
         hideSyncPresetSelector
         onSyncToDisk={onSyncToDisk}
         subfolderSlug={subfolderSlug}
-        syncDisabled={demoMode || isExportRunning || totalAssetsCount === 0}
+        syncDisabled={isExportRunning || totalAssetsCount === 0}
         syncDisabledReason={
-          demoMode
-            ? '演示模式不可写入本地磁盘'
-            : totalAssetsCount === 0
-              ? '当前项目尚无本地资产可同步'
-              : undefined
+          totalAssetsCount === 0 ? '当前项目尚无本地资产可同步' : undefined
         }
       />
     </div>

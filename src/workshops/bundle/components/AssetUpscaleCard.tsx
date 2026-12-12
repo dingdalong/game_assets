@@ -34,7 +34,7 @@ export interface AssetUpscaleCardProps {
   isUpscalingThis: boolean
   isManagingThis: boolean
   blockedDelete?: BlockedDeleteInfo | null
-  demoMode: boolean
+  apiKeyMissing: boolean
   onSelect: () => void
   onJumpToWorkshop: () => void
   onRename: (nextName: string) => Promise<void>
@@ -57,7 +57,7 @@ export function AssetUpscaleCard({
   isUpscalingThis,
   isManagingThis,
   blockedDelete = null,
-  demoMode,
+  apiKeyMissing,
   onSelect,
   onJumpToWorkshop,
   onRename,
@@ -76,7 +76,7 @@ export function AssetUpscaleCard({
 
   const evaluations = upscaleTargets.map((target) =>
     evaluateUpscaleTargetState(item.width, item.height, target, {
-      demoMode,
+      apiKeyMissing,
       busy: isUpscalingThis || isManagingThis,
       canUpscale: item.canUpscale,
     })

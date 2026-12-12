@@ -65,7 +65,7 @@ import type { StyleReferenceItem } from './StartStep'
 export interface IterateStepProps {
   pack: StylePack
   references: readonly StyleReferenceItem[]
-  demoMode: boolean
+  apiKeyMissing: boolean
   isStyleLocked?: boolean
   isJobRunning: boolean
   isTagMutatingJobRunning: boolean
@@ -177,7 +177,7 @@ function scoreBarClass(score: number): string {
 export function IterateStep({
   pack,
   references,
-  demoMode,
+  apiKeyMissing,
   isStyleLocked = false,
   isJobRunning,
   isTagMutatingJobRunning,
@@ -334,7 +334,7 @@ export function IterateStep({
   }
 
   const handleRunRound = async () => {
-    if (demoMode || selectedCategories.length === 0) return
+    if (apiKeyMissing || selectedCategories.length === 0) return
     setSubmitting(true)
     try {
       const filteredCustom: Record<string, string> = {}
@@ -365,7 +365,7 @@ export function IterateStep({
   }
 
   const handleRunAutoLoop = async () => {
-    if (demoMode || selectedCategories.length === 0) return
+    if (apiKeyMissing || selectedCategories.length === 0) return
     setSubmittingAuto(true)
     try {
       const filteredCustom: Record<string, string> = {}
@@ -392,7 +392,7 @@ export function IterateStep({
   }
 
   const handleRunExplore = async () => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmittingExplore(true)
     try {
       await onRunExplore({
@@ -531,7 +531,7 @@ export function IterateStep({
                 label={`生成 ${exploreCount} 组微变体`}
                 icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
                 estimatedCostUsd={exploreEstCostUsd}
-                demoMode={demoMode}
+                apiKeyMissing={apiKeyMissing}
                 submitting={submittingExplore}
                 job={exploreJob}
                 requestedLocks={[iterateLockPath]}
@@ -851,7 +851,7 @@ export function IterateStep({
                   label={rounds.length > 0 ? `手动跑第 ${rounds.length + 1} 轮` : '跑第 1 轮还原验证'}
                   icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
                   estimatedCostUsd={estimatedRoundCostUsd}
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   submitting={submitting}
                   job={iterateJob}
                   requestedLocks={[iterateLockPath]}
@@ -1247,7 +1247,7 @@ export function IterateStep({
                       ? estimatedRoundCostUsd * autoMaxRounds
                       : estimatedRoundCostUsd
                   }
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   submitting={submittingAuto}
                   job={autoIterateJob}
                   requestedLocks={[`style:${pack.id}`]}

@@ -29,7 +29,7 @@ export interface BundleVersionsActionsTabProps {
   upscalingKeys: ReadonlySet<string>
   managingKey: string | null
   blockedDelete: BlockedDeleteInfo | null
-  demoMode: boolean
+  apiKeyMissing: boolean
   onClearBlockedDelete: () => void
   onRename: (nextName: string) => Promise<void>
   onRestorePrevious: () => Promise<void>
@@ -52,7 +52,7 @@ export function BundleVersionsActionsTab({
   upscalingKeys,
   managingKey,
   blockedDelete,
-  demoMode,
+  apiKeyMissing,
   onClearBlockedDelete,
   onRename,
   onRestorePrevious,
@@ -94,7 +94,7 @@ export function BundleVersionsActionsTab({
     : (['2K', '4K', '8K'] as const)
   const evaluations = upscaleTargets.map((target) =>
     evaluateUpscaleTargetState(selectedAsset.width, selectedAsset.height, target, {
-      demoMode,
+      apiKeyMissing,
       busy: isUpscalingThis || isManagingThis,
       canUpscale: selectedAsset.canUpscale,
     })

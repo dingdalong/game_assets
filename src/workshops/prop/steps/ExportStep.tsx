@@ -28,7 +28,6 @@ import {
 export interface ExportStepProps {
   unifiedIcons: readonly UnifiedIconEntry[]
   vfxSheets: readonly PropIconAsset[]
-  demoMode: boolean
   onSyncBatchFiles: (
     files: SyncExportFilePayload[],
     config: SyncExportConfig,
@@ -48,7 +47,6 @@ export interface ExportStepProps {
 export function ExportStep({
   unifiedIcons,
   vfxSheets,
-  demoMode,
   onSyncBatchFiles,
   onMarkExported,
 }: ExportStepProps) {
@@ -565,13 +563,9 @@ export function ExportStep({
             actionsTitle="单项图集与引擎文件"
             hideSyncPresetSelector
             subfolderSlug="props_icons_atlas"
-            syncDisabled={demoMode || totalSelectedCount === 0}
+            syncDisabled={totalSelectedCount === 0}
             syncDisabledReason={
-              demoMode
-                ? '演示模式不可写入本地磁盘'
-                : totalSelectedCount === 0
-                  ? '请先勾选至少 1 件资产'
-                  : undefined
+              totalSelectedCount === 0 ? '请先勾选至少 1 件资产' : undefined
             }
             onSyncToDisk={async (config) => {
               const files = await buildCurrentBatchFiles()

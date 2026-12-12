@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, PackageCheck } from 'lucide-react'
-import { Navigate, useNavigate, useParams } from 'react-router'
+import { Navigate, useNavigate, useOutletContext, useParams } from 'react-router'
 import { toast } from 'sonner'
 import {
   BUNDLE_STEPS,
@@ -34,6 +34,7 @@ import {
 } from '@/lib/bundleExport'
 import { getColorGradePresetConfig } from '@/lib/colorGrading'
 import { formatErrorMessage } from '@/lib/format'
+import type { AppShellContext } from '@/shell/AppShell'
 import { AssetList, type AssetListItem } from '@/shell/AssetList'
 import { InspectorTabs } from '@/shell/InspectorTabs'
 import { WorkshopShell } from '@/shell/WorkshopShell'
@@ -41,6 +42,7 @@ import type { BlockedDeleteInfo } from './components/AssetUpscaleCard'
 import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
 import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
 import { usePaperDollRigAutosave } from '@/workshops/shared/usePaperDollRigAutosave'
+import { WorkshopNoKeyBanner } from '@/workshops/shared/WorkshopChrome'
 import { BundleExportTab } from './inspector/BundleExportTab'
 import { BundleGradeTab } from './inspector/BundleGradeTab'
 import { BundleParamsTab } from './inspector/BundleParamsTab'
@@ -138,6 +140,7 @@ export function BundleWorkshop() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const params = useParams()
+  const { openSettings } = useOutletContext<AppShellContext>()
   const setStoredInspectorTab = usePrefsStore((s) => s.setInspectorTab)
 
   const gameId = params.gameId ?? null
@@ -223,8 +226,7 @@ export function BundleWorkshop() {
     staleTime: 15_000,
   })
 
-  const isApiConfigured = Boolean(statusQuery.data?.configured)
-  const demoMode = !isApiConfigured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle =
@@ -247,7 +249,7 @@ export function BundleWorkshop() {
   // ---------------- Background Jobs (`bundle.audit` & `bundle.upscale`) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    scope: gameId ? { kind: 'game', gameId } : null,
     workshop: 'bundle',
   })
   const jobsState = useMemo(() => {
@@ -303,7 +305,7 @@ export function BundleWorkshop() {
     serverView: serverColorGradeEntry,
     resolvedId: gameId,
     debounceMs: 420,
-    disabled: demoMode || !allowGlobalLut,
+    disabled: !allowGlobalLut,
     keepaliveUrl: '/api/trpc/bundle.updateColorGrade',
     keepaliveLabel: (snap) => `bundle.updateColorGrade(${snap.id})`,
     buildPayload: (snap) => ({ gameId: snap.id, colorGrade: snap.grade }),
@@ -350,7 +352,6 @@ export function BundleWorkshop() {
     serverRig: manifestQuery.data?.paperDollRig,
     bodies: modularBodies,
     parts: modularParts,
-    disabled: demoMode,
     debounceMs: 420,
     keepaliveUrl: '/api/trpc/bundle.updatePaperDollRig',
     keepaliveLabelPrefix: 'bundle.updatePaperDollRig',
@@ -622,7 +623,7 @@ export function BundleWorkshop() {
     async (item: BundleAssetItem, targetResolution: AssetUpscaleTargetSize) => {
       if (!gameId) return
       const evaluation = evaluateUpscaleTargetState(item.width, item.height, targetResolution, {
-        demoMode,
+        apiKeyMissing,
         canUpscale: item.canUpscale,
       })
       if (evaluation.disabled) {
@@ -646,11 +647,11 @@ export function BundleWorkshop() {
         toast.error(`启动「${item.name}」超分失败`, { description: formatErrorMessage(err) })
       }
     },
-    [gameId, demoMode]
+    [gameId, apiKeyMissing]
   )
 
   const handleStartAudit = useCallback(async () => {
-    if (!gameId) return
+    if (!gameId || apiKeyMissing) return
     setStartingAudit(true)
     try {
       await trpcClient.bundle.startAudit.mutate({ gameId })
@@ -662,7 +663,7 @@ export function BundleWorkshop() {
     } finally {
       setStartingAudit(false)
     }
-  }, [gameId])
+  }, [gameId, apiKeyMissing])
 
   const handleApplyRecommendedPreset = useCallback(
     (presetId: Exclude<ColorGradePresetId, 'custom'>) => {
@@ -896,7 +897,7 @@ export function BundleWorkshop() {
           auditJob={jobsState.auditJob}
           activeJobs={jobsState.activeJobs}
           isStartingAudit={startingAudit}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           onStartAudit={handleStartAudit}
           onCancelJob={jobsState.cancelJob}
           onJumpToSelectedWorkshop={() => {
@@ -929,7 +930,7 @@ export function BundleWorkshop() {
           upscalingKeys={jobsState.upscalingKeys}
           managingKey={managingKey}
           blockedDelete={selectedAsset ? (blockedDeleteMap[selectedAsset.key] ?? null) : null}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           onClearBlockedDelete={() => {
             if (!selectedAsset) return
             setBlockedDeleteMap((prev) => {
@@ -968,7 +969,6 @@ export function BundleWorkshop() {
           totalAssetsCount={counts.total}
           isExportRunning={isExportRunning}
           exportProgress={exportProgress}
-          demoMode={demoMode}
           subfolderSlug={subfolderSlug}
           onDownloadZip={handleDownloadFullBundleZip}
           onSyncToDisk={handleSyncBundleToDisk}
@@ -1000,6 +1000,13 @@ export function BundleWorkshop() {
         ),
       }}
     >
+      {apiKeyMissing && (
+        <WorkshopNoKeyBanner
+          message="当前未配置 Gemini API Key：可本地免费调色、像素放大、管理资产与导出游戏整包（$0）；配置 Key 后解锁 AI 跨资产画风体检与 AI 2K/4K/8K 超分。"
+          onOpenSettings={openSettings}
+        />
+      )}
+
       {currentStep === 'audit' && (
         <AuditStep
           activeStylePack={activeStylePack}
@@ -1038,7 +1045,7 @@ export function BundleWorkshop() {
           onStartUpscale={handleStartUpscale}
           onJumpToWorkshop={handleJumpToWorkshop}
           onGoToGrade={() => navigateStep('grade')}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
         />
       )}
 
@@ -1087,7 +1094,6 @@ export function BundleWorkshop() {
           }}
           exportProgress={exportProgress}
           isExportRunning={isExportRunning}
-          demoMode={demoMode}
           onDownloadZip={handleDownloadFullBundleZip}
           onSyncToDisk={handleSyncBundleToDisk}
           subfolderSlug={subfolderSlug}

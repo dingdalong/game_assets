@@ -44,7 +44,7 @@ export interface PitchStepProps {
   characters: readonly LineupCharacterOption[]
   versionsBySlot: Readonly<Record<string, VersionPanelEntry[]>>
   activeVersionIdBySlot: Readonly<Record<string, string | undefined>>
-  demoMode: boolean
+  apiKeyMissing: boolean
   isJobRunning: boolean
   mockupJob: JobRecord | null
   kvJob: JobRecord | null
@@ -158,7 +158,7 @@ export function PitchStep({
   characters,
   versionsBySlot,
   activeVersionIdBySlot,
-  demoMode,
+  apiKeyMissing,
   isJobRunning,
   mockupJob,
   kvJob,
@@ -318,7 +318,7 @@ export function PitchStep({
   }
 
   const handleTriggerPitch = async (slot: StylePitchSlot) => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmittingSlot(slot)
     try {
       const pickedObjs = selectedCharKeys
@@ -811,7 +811,7 @@ export function PitchStep({
                   }
                   icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
                   estimatedCostUsd={pitchEstCost}
-                  demoMode={demoMode}
+                  apiKeyMissing={apiKeyMissing}
                   submitting={submittingSlot === card.slot}
                   job={card.job}
                   requestedLocks={[`style:${pack.id}/pitch/${card.slot}`]}

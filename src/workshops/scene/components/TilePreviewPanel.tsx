@@ -20,7 +20,7 @@ export interface TilePreviewPanelProps {
   tileSeamMetrics?: SeamlessTileSeamMetrics | null
   isPixelStyle: boolean
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   tileVersions?: readonly VersionPanelEntry[]
   activeTileVersionId?: string | null
   onActivateVersion?: (entry: VersionPanelEntry) => Promise<void>
@@ -45,7 +45,7 @@ export function TilePreviewPanel({
   tileSeamMetrics,
   isPixelStyle,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   tileVersions = [],
   activeTileVersionId = null,
   onActivateVersion,
@@ -146,7 +146,7 @@ export function TilePreviewPanel({
         <p className="mt-1 max-w-md text-[11px] leading-relaxed text-slate-500">
           在右侧「参数」面板输入地面材质并点击生成，或直接上传本地无缝贴图，即可在此 2×2 / 3×3 验收拼缝并执行半格修缝。
         </p>
-        {onUploadTile && !demoMode && (
+        {onUploadTile && (
           <div className="mt-4">
             <input
               ref={fileInputRef}
@@ -233,7 +233,7 @@ export function TilePreviewPanel({
             />
           )}
 
-          {onUploadTile && !demoMode && (
+          {onUploadTile && (
             <>
               <input
                 ref={fileInputRef}
@@ -353,7 +353,7 @@ export function TilePreviewPanel({
               label="一键半格修缝"
               icon={<Sparkles className="size-3.5" aria-hidden="true" />}
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               job={fixSeamJob}
               activeJobs={activeJobs}
               requestedLocks={requestedLocks}

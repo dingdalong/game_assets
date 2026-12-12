@@ -202,8 +202,6 @@ export interface HydratedCharacterBuffers {
 export function useCharacterVersionBuffers(params: {
   view: CharacterView | null
   activeAction: ActionType
-  /** When true (e.g. demo mode), skips network decoding because buffers are already provided in memory */
-  skipNetwork?: boolean
   /** Optional additional actions to hydrate (e.g. playtest step mounts walk + idle on demand) */
   extraEnabledActions?: readonly ActionType[]
   /** When true, always decode raw strips instead of only baked PNGs (e.g. user opened Step ④ Refine) */
@@ -216,7 +214,6 @@ export function useCharacterVersionBuffers(params: {
   const {
     view,
     activeAction,
-    skipNetwork = false,
     extraEnabledActions = [],
     preferRaw = false,
     expectedMasterBakedHash,
@@ -263,14 +260,12 @@ export function useCharacterVersionBuffers(params: {
   }, [activeAction, extraEnabledActions, activeRequestedActions])
 
   // 1. Master portrait — fast-path baked PNG skips raw download unless mismatched/preferRaw/errored
-  const canUseBakedMaster =
-    !skipNetwork &&
-    shouldUseBakedAsset({
-      bakedUrl: view?.master?.bakedUrl,
-      bakedProcessHash: view?.master?.bakedProcessHash,
-      expectedHash: expectedMasterBakedHash,
-      preferRaw,
-    })
+  const canUseBakedMaster = shouldUseBakedAsset({
+    bakedUrl: view?.master?.bakedUrl,
+    bakedProcessHash: view?.master?.bakedProcessHash,
+    expectedHash: expectedMasterBakedHash,
+    preferRaw,
+  })
 
   const masterBakedQuery = useVersionFrames(
     canUseBakedMaster && view?.master?.bakedUrl
@@ -282,8 +277,7 @@ export function useCharacterVersionBuffers(params: {
     canUseBakedMaster
   )
 
-  const needRawMaster =
-    !skipNetwork && Boolean(view?.master) && (!canUseBakedMaster || masterBakedQuery.isError)
+  const needRawMaster = Boolean(view?.master) && (!canUseBakedMaster || masterBakedQuery.isError)
 
   const masterQuery = useVersionFrames(
     needRawMaster && view?.master ? { url: view.master.imageUrl, kind: 'single' } : null,
@@ -293,7 +287,7 @@ export function useCharacterVersionBuffers(params: {
 
   // 2. Canonical anchor raw buffers (5 or 8 depending on directionMode)
   const anchorEntries = useMemo(() => {
-    if (!view || skipNetwork) return []
+    if (!view) return []
     const dirs: Direction8[] =
       view.config.directionMode === 'mirror_5'
         ? [...CANONICAL_5]
@@ -306,7 +300,7 @@ export function useCharacterVersionBuffers(params: {
       }
     }
     return list
-  }, [view, skipNetwork])
+  }, [view])
 
   const anchorQueries = useQueries({
     queries: anchorEntries.map((entry) => ({
@@ -324,7 +318,7 @@ export function useCharacterVersionBuffers(params: {
 
   // 3. Enabled action direction strips — baked fast-path skips raw strip download when hash matches
   const bakedActionStripEntries = useMemo(() => {
-    if (!view || skipNetwork || preferRaw) return []
+    if (!view || preferRaw) return []
     const list: Array<{
       key: string
       action: ActionType
@@ -368,7 +362,7 @@ export function useCharacterVersionBuffers(params: {
       }
     }
     return list
-  }, [view, skipNetwork, preferRaw, enabledActions, getExpectedActionDirBakedHash])
+  }, [view, preferRaw, enabledActions, getExpectedActionDirBakedHash])
 
   const bakedActionStripQueries = useQueries({
     queries: bakedActionStripEntries.map((entry) => ({
@@ -400,7 +394,7 @@ export function useCharacterVersionBuffers(params: {
   }, [bakedActionStripEntries, bakedActionStripQueries])
 
   const rawActionStripEntries = useMemo(() => {
-    if (!view || skipNetwork) return []
+    if (!view) return []
     const list: Array<{
       action: ActionType
       dir: Direction8
@@ -430,7 +424,7 @@ export function useCharacterVersionBuffers(params: {
       }
     }
     return list
-  }, [view, skipNetwork, enabledActions, activeBakedKeys])
+  }, [view, enabledActions, activeBakedKeys])
 
   const rawActionStripQueries = useQueries({
     queries: rawActionStripEntries.map((entry) => ({
@@ -453,7 +447,7 @@ export function useCharacterVersionBuffers(params: {
 
   // 4. Manual per-frame override PNGs for enabled actions (skip when baked already includes them)
   const overrideEntries = useMemo(() => {
-    if (!view || skipNetwork) return []
+    if (!view) return []
     const list: Array<{
       action: ActionType
       dir: Direction8
@@ -482,7 +476,7 @@ export function useCharacterVersionBuffers(params: {
       }
     }
     return list
-  }, [view, skipNetwork, enabledActions, activeBakedKeys])
+  }, [view, enabledActions, activeBakedKeys])
 
   const overrideQueries = useQueries({
     queries: overrideEntries.map((entry) => ({
@@ -557,7 +551,7 @@ export function useCharacterVersionBuffers(params: {
     const result: Partial<Record<ActionType, Partial<Record<Direction8, PixelBuffer[]>>>> = {
       ...rawActionFrames,
     }
-    if (!view || skipNetwork) return result
+    if (!view) return result
     const tasks: Promise<void>[] = []
     for (const [act, dirMap] of Object.entries(view.actions || {})) {
       if (!dirMap) continue
@@ -587,7 +581,7 @@ export function useCharacterVersionBuffers(params: {
     }
     await Promise.all(tasks)
     return result
-  }, [view, skipNetwork, rawActionFrames, bakedActions, getExpectedActionDirBakedHash, preferRaw])
+  }, [view, rawActionFrames, bakedActions, getExpectedActionDirBakedHash, preferRaw])
 
   const isLoadingPrimary =
     masterQuery.isLoading ||

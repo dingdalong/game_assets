@@ -6,18 +6,13 @@ import {
   WORLD_PROP_HEIGHT_PRESETS,
   type PropIconAsset,
   type StylePack,
-  type WorldMetricsSpec,
 } from '@shared/types'
 import {
   compileRuntimeCanvases,
   drawCharacterFrameOnCanvas,
 } from '@/lib/characterRuntime'
-import { DEMO_PRESETS } from '@/lib/demoSprites'
 import { cn } from '@/lib/utils'
-import {
-  DEMO_CHAR_VALUE_PREFIX as DEMO_CHAR_PREFIX,
-  usePlayableCharacterSlot,
-} from '@/workshops/shared/usePlayableCharacterSlot'
+import { usePlayableCharacterSlot } from '@/workshops/shared/usePlayableCharacterSlot'
 import { clampDevicePixelRatio, type ScenePropSourceEntry } from '../propHelpers'
 
 export interface ScaleBackdropChoice {
@@ -36,7 +31,6 @@ export interface WorldScaleCheckerProps {
   characters: readonly CharacterSummary[]
   preferredCharacterId?: string | null
   activeStylePack: StylePack | null
-  worldMetrics: WorldMetricsSpec
   isPixelStyle: boolean
   savingRatio?: boolean
   onSaveHeightRatio: (propId: string, ratio: number) => Promise<void>
@@ -47,7 +41,7 @@ const STAGE_H = 480
 
 /**
  * Step 2B: Retina-DPR Scene × Character (with 1.0H/0.5H/2.0H height ruler) × World Prop Scale Checker (`$0`).
- * Reads real game scenes & real game characters via `useCharacterRuntime` with pure-browser demo fallback.
+ * Reads real game scenes & real game characters via `useCharacterRuntime`.
  */
 export function WorldScaleChecker({
   gameId,
@@ -58,7 +52,6 @@ export function WorldScaleChecker({
   characters,
   preferredCharacterId = null,
   activeStylePack,
-  worldMetrics,
   isPixelStyle,
   savingRatio = false,
   onSaveHeightRatio,
@@ -69,6 +62,7 @@ export function WorldScaleChecker({
     playableCharacters,
     selectedCharValue,
     setSelectedCharValue,
+    hasCharacter,
     runtime: activeCharacterRuntime,
     isLoading: isCharLoading,
   } = usePlayableCharacterSlot({
@@ -76,7 +70,6 @@ export function WorldScaleChecker({
     characters,
     preferredCharacterId,
     activeStylePack,
-    worldMetrics,
   })
 
   const [scaleBackdropUrl, setScaleBackdropUrl] = useState<string>('')
@@ -283,22 +276,25 @@ export function WorldScaleChecker({
           ctx.restore()
         }
 
-        // 3. Reference Character
-        const charSprite =
-          compiledChar?.canvases.idle.S?.[0] || compiledChar?.canvases.walk.S?.[0]
+        // 3. Reference Character (skip drawing ghost shadow when no real character sprite exists)
+        const charSprite = hasCharacter
+          ? compiledChar?.canvases.idle.S?.[0] || compiledChar?.canvases.walk.S?.[0]
+          : undefined
         const charX = Math.round(STAGE_W * 0.42)
-        drawCharacterFrameOnCanvas(ctx, {
-          sprite: charSprite,
-          x: charX,
-          y: groundY,
-          drawW: baseHeroPx,
-          drawH: baseHeroPx,
-          frameSize: activeCharacterRuntime.frameSize,
-          dpr,
-          isHdSmooth: activeCharacterRuntime.isHdSmooth,
-          showShadow: showGroundShadows,
-          showHitbox: false,
-        })
+        if (hasCharacter && charSprite) {
+          drawCharacterFrameOnCanvas(ctx, {
+            sprite: charSprite,
+            x: charX,
+            y: groundY,
+            drawW: baseHeroPx,
+            drawH: baseHeroPx,
+            frameSize: activeCharacterRuntime.frameSize,
+            dpr,
+            isHdSmooth: activeCharacterRuntime.isHdSmooth,
+            showShadow: showGroundShadows,
+            showHitbox: false,
+          })
+        }
 
         // 4. World Prop standing beside character on same baseline
         const propDrawPx = Math.round(168 * propScaleMult)
@@ -323,11 +319,12 @@ export function WorldScaleChecker({
 
         // HUD Readout pill
         ctx.fillStyle = 'rgba(11, 14, 20, 0.84)'
-        ctx.fillRect(12, 12, 360, 26)
+        ctx.fillRect(12, 12, 388, 26)
         ctx.fillStyle = '#FDA4AF'
         ctx.font = '600 11px "JetBrains Mono", monospace'
+        const rulerLead = hasCharacter ? '角色' : '1.0H 基准'
         ctx.fillText(
-          `角色 ${charScaleMult.toFixed(2)}× (${baseHeroPx}px)  ·  物件 ${propScaleMult.toFixed(2)}H (${propDrawPx}px)`,
+          `${rulerLead} ${charScaleMult.toFixed(2)}× (${baseHeroPx}px)  ·  物件 ${propScaleMult.toFixed(2)}H (${propDrawPx}px)`,
           20,
           29
         )
@@ -341,6 +338,7 @@ export function WorldScaleChecker({
     backdropChoices,
     scaleBackdropUrl,
     selectedScalePropUrl,
+    hasCharacter,
     compiledChar,
     activeCharacterRuntime.frameSize,
     activeCharacterRuntime.isHdSmooth,
@@ -462,7 +460,7 @@ export function WorldScaleChecker({
 
         <div className="space-y-1">
           <label
-            htmlFor="pf-scale-char-select"
+            htmlFor={playableCharacters.length > 0 ? 'pf-scale-char-select' : undefined}
             className="flex items-center justify-between text-[11px] text-slate-300"
           >
             <span className="inline-flex items-center gap-1">
@@ -473,29 +471,24 @@ export function WorldScaleChecker({
               <Loader2 className="size-3 animate-spin text-cyan-400" aria-hidden="true" />
             )}
           </label>
-          <select
-            id="pf-scale-char-select"
-            value={selectedCharValue}
-            onChange={(e) => setSelectedCharValue(e.target.value)}
-            className="w-full cursor-pointer rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100"
-          >
-            {playableCharacters.length > 0 && (
-              <optgroup label="当前游戏角色">
-                {playableCharacters.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            <optgroup label="内置标准身高标尺（演示角色）">
-              {DEMO_PRESETS.map((p) => (
-                <option key={p.id} value={`${DEMO_CHAR_PREFIX}${p.id}`}>
-                  {p.title}（演示）
+          {playableCharacters.length > 0 ? (
+            <select
+              id="pf-scale-char-select"
+              value={selectedCharValue}
+              onChange={(e) => setSelectedCharValue(e.target.value)}
+              className="w-full cursor-pointer rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100"
+            >
+              {playableCharacters.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
                 </option>
               ))}
-            </optgroup>
-          </select>
+            </select>
+          ) : (
+            <div className="rounded-lg border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-[11px] text-slate-500">
+              暂无项目角色（请先在人物工坊创建；已展示 1.0H 标准身高参考线）
+            </div>
+          )}
         </div>
 
         <div className="space-y-2.5 border-t border-slate-800/80 pt-3 text-xs">
@@ -551,7 +544,9 @@ export function WorldScaleChecker({
 
           <label className="block space-y-1">
             <div className="flex justify-between">
-              <span className="text-slate-300">角色缩放（{activeCharacterRuntime.name}）</span>
+              <span className="text-slate-300">
+                {hasCharacter ? `角色缩放（${activeCharacterRuntime.name}）` : '身高标尺缩放（1.0H 基准）'}
+              </span>
               <span className="font-mono text-cyan-300 tabular-nums">
                 {charScaleMult.toFixed(2)}×
               </span>

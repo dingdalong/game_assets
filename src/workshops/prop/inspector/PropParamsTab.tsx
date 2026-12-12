@@ -48,7 +48,7 @@ export interface PropParamsTabProps {
   uploadingReference: boolean
   onUploadReference: (file: File) => Promise<void>
   onClearReference: () => void
-  demoMode: boolean
+  apiKeyMissing: boolean
   generateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   submitting: boolean
@@ -79,7 +79,7 @@ export function PropParamsTab({
   uploadingReference,
   onUploadReference,
   onClearReference,
-  demoMode,
+  apiKeyMissing,
   generateJob,
   activeJobs,
   submitting,
@@ -509,7 +509,7 @@ export function PropParamsTab({
           icon={<Sparkles className="size-3.5" aria-hidden="true" />}
           onClick={onGenerateProp}
           estimatedCostUsd={unitCost}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           job={generateJob}
           requestedLocks={propLock}
           activeJobs={activeJobs}

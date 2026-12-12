@@ -21,7 +21,6 @@ interface BakeQueueItem {
 export interface UseBakeWriteBackParams {
   gameId: string | null
   characterId: string | null
-  demoMode: boolean
   view: CharacterView | null
   directionMode: DirectionMode
   activeAction: ActionType
@@ -35,14 +34,13 @@ export interface UseBakeWriteBackParams {
 }
 
 /**
- * Debounced background bake cache writer (real mode only).
+ * Debounced background bake cache writer.
  * Persists computed `processedMaster` and active action strip PNGs via binary `uploadFile` +
  * `trpc.character.commitBake` at 1 item / 40ms tick so future reloads hit 0ms CPU cache.
  */
 export function useBakeWriteBack({
   gameId,
   characterId,
-  demoMode,
   view,
   directionMode,
   activeAction,
@@ -61,7 +59,7 @@ export function useBakeWriteBack({
   }, [characterId])
 
   useEffect(() => {
-    if (demoMode || !gameId || !characterId || !view || view.id !== characterId) return
+    if (!gameId || !characterId || !view || view.id !== characterId) return
 
     const queue: BakeQueueItem[] = []
 
@@ -167,7 +165,6 @@ export function useBakeWriteBack({
   }, [
     gameId,
     characterId,
-    demoMode,
     view,
     directionMode,
     activeAction,

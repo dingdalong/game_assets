@@ -52,7 +52,7 @@ describe('bundleHelpers', () => {
       expect(eval4k.blockedByL024).toBe(false)
     })
 
-    it('marks 2K / 4K / 8K alreadySatisfied appropriately and enforces demoMode & pixel caps', () => {
+    it('marks 2K / 4K / 8K alreadySatisfied appropriately and enforces apiKeyMissing & pixel caps', () => {
       expect(evaluateUpscaleTargetState(1024, 1024, '2K').disabled).toBe(false)
       expect(evaluateUpscaleTargetState(2048, 2048, '2K').alreadySatisfied).toBe(true)
       expect(evaluateUpscaleTargetState(2048, 2048, '2K').disabled).toBe(true)
@@ -60,9 +60,9 @@ describe('bundleHelpers', () => {
       expect(evaluateUpscaleTargetState(8192, 8192, '8K').alreadySatisfied).toBe(true)
       expect(evaluateUpscaleTargetState(8192, 8192, '8K').blockedByL024).toBe(false)
 
-      const demoEval = evaluateUpscaleTargetState(1024, 1024, '2K', { demoMode: true })
-      expect(demoEval.disabled).toBe(true)
-      expect(demoEval.reason).toContain('演示模式')
+      const noKeyEval = evaluateUpscaleTargetState(1024, 1024, '2K', { apiKeyMissing: true })
+      expect(noKeyEval.disabled).toBe(true)
+      expect(noKeyEval.reason).toContain('API Key')
 
       const px2 = evaluateUpscaleTargetState(512, 512, 'pixel_2x')
       expect(px2.disabled).toBe(false)

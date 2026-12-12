@@ -37,7 +37,7 @@ export interface PortraitStepProps {
   portraits: readonly CharacterPortraitView[]
   boundStylePack: StylePack | null
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   portraitJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onGeneratePortrait: (params: {
@@ -65,7 +65,7 @@ export function PortraitStep({
   portraits,
   boundStylePack,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   portraitJob,
   activeJobs,
   onGeneratePortrait,
@@ -101,7 +101,7 @@ export function PortraitStep({
   }
 
   const handleSubmit = async () => {
-    if (demoMode) return
+    if (apiKeyMissing) return
     setSubmitting(true)
     try {
       await onGeneratePortrait({
@@ -255,7 +255,7 @@ export function PortraitStep({
               label={`生成「${label.trim() || '角色立绘'}」`}
               icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
               estimatedCostUsd={estimateImageUnitUsd(imageSize)}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               submitting={submitting}
               job={portraitJob}
               requestedLocks={characterId ? [`character:${characterId}/portrait`] : []}
@@ -350,17 +350,15 @@ export function PortraitStep({
                     >
                       <Download className="size-3" aria-hidden="true" />
                     </a>
-                    {!demoMode && (
-                      <button
-                        type="button"
-                        disabled={deletingId === p.id}
-                        aria-label={`删除立绘 ${p.label}`}
-                        onClick={() => void handleDelete(p.id)}
-                        className="cursor-pointer rounded border border-slate-700 p-1 text-slate-400 hover:border-rose-400/50 hover:text-rose-300 disabled:opacity-40"
-                      >
-                        <Trash2 className="size-3" aria-hidden="true" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={deletingId === p.id}
+                      aria-label={`删除立绘 ${p.label}`}
+                      onClick={() => void handleDelete(p.id)}
+                      className="cursor-pointer rounded border border-slate-700 p-1 text-slate-400 hover:border-rose-400/50 hover:text-rose-300 disabled:opacity-40"
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                    </button>
                   </div>
                 </div>
 

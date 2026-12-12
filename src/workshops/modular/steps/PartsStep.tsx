@@ -30,6 +30,7 @@ export interface PartsStepProps {
   silhouetteMode: boolean
   onSilhouetteModeChange: (next: boolean) => void
   extractJob: JobRecord | null
+  apiKeyMissing?: boolean
   retryingExtract?: boolean
   onRetryExtractJob?: (jobId: string) => void | Promise<void>
   onCancelJob?: (jobId: string) => void | Promise<void>
@@ -60,6 +61,7 @@ export function PartsStep({
   silhouetteMode,
   onSilhouetteModeChange,
   extractJob,
+  apiKeyMissing = false,
   retryingExtract = false,
   onRetryExtractJob,
   onCancelJob,
@@ -127,6 +129,7 @@ export function PartsStep({
       {/* Batch Extract Parts Job Progress & Partial-Failure Recovery Banner */}
       <ExtractPartsStatusBanner
         job={extractJob}
+        apiKeyMissing={apiKeyMissing}
         retrying={retryingExtract}
         onRetryFailed={onRetryExtractJob}
         onCancel={onCancelJob}

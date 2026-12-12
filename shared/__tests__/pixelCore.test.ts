@@ -14,7 +14,90 @@ import {
   sliceGridBuffer,
 } from '../pixelCore.js'
 import { resolveImmediateProcessConfig, type PixelProcessConfig } from '../types.js'
-import { generateDemoPack } from '../../src/lib/demoSprites.js'
+
+function generateNonMagentaPalette(count: number): string[] {
+  const result: string[] = []
+  const steps = [24, 68, 112, 156, 200, 236]
+  for (const r of steps) {
+    for (const g of steps) {
+      for (const b of steps) {
+        // Stay far from chroma magenta (#FF00FF) so flood-fill / despill never alters these swatches
+        if (r > 130 && b > 130 && g < 130) continue
+        result.push(
+          `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
+        )
+        if (result.length >= count) return result
+      }
+    }
+  }
+  return result
+}
+
+function countUniqueOpaqueColors(frames: readonly ReturnType<typeof createPixelBuffer>[]): number {
+  const seen = new Set<number>()
+  for (const f of frames) {
+    for (let i = 0; i < f.data.length; i += 4) {
+      if (f.data[i + 3] >= 128) {
+        seen.add((f.data[i] << 16) | (f.data[i + 1] << 8) | f.data[i + 2])
+      }
+    }
+  }
+  return seen.size
+}
+
+function makeSyntheticWalkFrames(frameCount: number, size: number, colors: readonly string[]) {
+  const frames: ReturnType<typeof createPixelBuffer>[] = []
+  const cell = Math.max(4, Math.floor(size / 24))
+  for (let i = 0; i < frameCount; i++) {
+    const buf = createPixelBuffer(size, size)
+    fillRect(buf, 0, 0, size, size, '#FF00FF')
+    const bob = i % 2 === 0 ? 0 : Math.max(1, Math.round(size * 0.02))
+    const stride =
+      i % 2 === 0 ? -Math.max(1, Math.round(size * 0.04)) : Math.max(1, Math.round(size * 0.04))
+    // Head
+    fillRect(
+      buf,
+      Math.round(size * 0.36),
+      Math.round(size * 0.14) - bob,
+      Math.round(size * 0.28),
+      Math.round(size * 0.2),
+      colors[0]
+    )
+    // Torso mosaic: 2D grid of solid swatches large enough to survive majority downsampling
+    const torsoX = Math.round(size * 0.24)
+    const torsoY = Math.round(size * 0.34) - bob
+    const torsoW = Math.round(size * 0.52)
+    const torsoH = Math.round(size * 0.32)
+    fillRect(buf, torsoX, torsoY, torsoW, torsoH, colors[1 % colors.length])
+    const cols = Math.max(1, Math.floor(torsoW / cell))
+    const rows = Math.max(1, Math.floor(torsoH / cell))
+    for (let idx = 0; idx < colors.length; idx++) {
+      const col = idx % cols
+      const row = Math.floor(idx / cols)
+      if (row >= rows) break
+      fillRect(buf, torsoX + col * cell, torsoY + row * cell, cell, cell, colors[idx])
+    }
+    // Legs
+    fillRect(
+      buf,
+      Math.round(size * 0.33) + stride,
+      Math.round(size * 0.66) - bob,
+      Math.round(size * 0.12),
+      Math.round(size * 0.2),
+      colors[2 % colors.length]
+    )
+    fillRect(
+      buf,
+      Math.round(size * 0.55) - stride,
+      Math.round(size * 0.66) - bob,
+      Math.round(size * 0.12),
+      Math.round(size * 0.2),
+      colors[3 % colors.length]
+    )
+    frames.push(buf)
+  }
+  return frames
+}
 
 function fillRect(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -74,9 +157,12 @@ describe('pixelCore true-pixel post-processing engine', () => {
     expect(mirrored.data[mirroredPx + 3]).toBe(255)
   })
 
-  it('quantizes high-res demo sprites (Retro 32px & HD-2D 96px) into target grid, locks global palette, and aligns feet', () => {
+  it('quantizes high-res synthetic sprites (Retro 32px & HD-2D 96px) into target grid, locks global palette, and aligns feet', () => {
+    const retroColors = generateNonMagentaPalette(36)
+    const hdColors = generateNonMagentaPalette(72)
+
     // Tier A: Retro 32px (4 frames)
-    const retroPack = generateDemoPack('retro-knight', 4, 32)
+    const retroRawFrames = makeSyntheticWalkFrames(4, 128, retroColors)
     const retroConfig: PixelProcessConfig = {
       removeBackground: true,
       chromaHex: 'auto',
@@ -93,25 +179,50 @@ describe('pixelCore true-pixel post-processing engine', () => {
       outlineColor: '#14182E',
     }
 
-    const retroRes = processSpriteBatch(retroPack.rawWalkFrames.S, retroConfig)
+    // Confirm downsampled input strictly exceeds maxColors before quantization so quantizeGlobalPalette truly runs
+    const retroUnquantized = processSpriteBatch(retroRawFrames, {
+      ...retroConfig,
+      lockGlobalPalette: false,
+    })
+    expect(countUniqueOpaqueColors(retroUnquantized.frames)).toBeGreaterThan(16)
+
+    const retroRes = processSpriteBatch(retroRawFrames, retroConfig)
     expect(retroRes.frames).toHaveLength(4)
     expect(retroRes.frames[0].width).toBe(32)
+    expect(retroRes.palette.length).toBeGreaterThan(0)
     expect(retroRes.palette.length).toBeLessThanOrEqual(16)
+    expect(countUniqueOpaqueColors(retroRes.frames)).toBeLessThanOrEqual(16)
+
+    // Verify Retro 32px feet baseline locked near y = 32 - 1 - footMarginPx (29)
+    for (const f of retroRes.frames) {
+      const bb = getOpaqueBBox(f)
+      expect(bb).not.toBeNull()
+      expect(bb!.maxY).toBeGreaterThanOrEqual(27)
+      expect(bb!.maxY).toBeLessThanOrEqual(30)
+    }
 
     // Tier B: HD-2D 96px (6 frames)
-    const hdPack = generateDemoPack('hd-valkyrie', 6, 96)
+    const hdRawFrames = makeSyntheticWalkFrames(6, 192, hdColors)
     const hdConfig: PixelProcessConfig = {
       ...retroConfig,
       targetSize: 96,
       maxColors: 48,
     }
-    const hdRes = processSpriteBatch(hdPack.rawWalkFrames.S, hdConfig)
+    const hdUnquantized = processSpriteBatch(hdRawFrames, {
+      ...hdConfig,
+      lockGlobalPalette: false,
+    })
+    expect(countUniqueOpaqueColors(hdUnquantized.frames)).toBeGreaterThan(48)
+
+    const hdRes = processSpriteBatch(hdRawFrames, hdConfig)
     expect(hdRes.frames).toHaveLength(6)
     expect(hdRes.frames[0].width).toBe(96)
     expect(hdRes.frames[0].height).toBe(96)
+    expect(hdRes.palette.length).toBeGreaterThan(0)
     expect(hdRes.palette.length).toBeLessThanOrEqual(48)
+    expect(countUniqueOpaqueColors(hdRes.frames)).toBeLessThanOrEqual(48)
 
-    // Verify feet baseline locked near y = 96 - 1 - footMarginPx (93)
+    // Verify HD-2D 96px feet baseline locked near y = 96 - 1 - footMarginPx (93)
     for (const f of hdRes.frames) {
       const bb = getOpaqueBBox(f)
       expect(bb).not.toBeNull()

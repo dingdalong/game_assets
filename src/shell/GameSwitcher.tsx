@@ -14,7 +14,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 export interface GameSwitcherProps {
   collapsed: boolean
   activeGameId: string | null
-  demoMode: boolean
   onSelectGame: (gameId: string) => void
   onOpenGameDialog: (tab: 'create' | 'manage') => void
 }
@@ -22,7 +21,6 @@ export interface GameSwitcherProps {
 export function GameSwitcher({
   collapsed,
   activeGameId,
-  demoMode,
   onSelectGame,
   onOpenGameDialog,
 }: GameSwitcherProps) {
@@ -41,9 +39,7 @@ export function GameSwitcher({
             aria-label={
               activeGame
                 ? `当前项目：${activeGame.name}（点击切换或管理项目）`
-                : demoMode
-                  ? '演示模式（点击切换或新建游戏项目）'
-                  : '新建游戏项目'
+                : '新建游戏项目'
             }
             className="flex w-full cursor-pointer items-center justify-center rounded-lg border border-cyan-500/35 bg-cyan-500/10 py-2 text-cyan-200 transition-colors hover:bg-cyan-500/18"
           >
@@ -54,9 +50,7 @@ export function GameSwitcher({
       <TooltipContent side="right">
         {activeGame
           ? `项目：${activeGame.name} · ${activeGame.stylePackName}`
-          : demoMode
-            ? '演示沙盒 · 点击切换或新建项目'
-            : '点击新建游戏项目'}
+          : '点击新建游戏项目'}
       </TooltipContent>
     </Tooltip>
   ) : (
@@ -91,11 +85,7 @@ export function GameSwitcher({
                 aria-hidden="true"
               />
               <span className="truncate text-xs font-semibold text-white">
-                {activeGame
-                  ? activeGame.name
-                  : demoMode
-                    ? '演示沙盒（无 Key）'
-                    : '尚未选择项目'}
+                {activeGame ? activeGame.name : '尚未选择项目'}
               </span>
             </div>
             <ChevronDown
@@ -110,9 +100,7 @@ export function GameSwitcher({
                 ? `${activeGame.stylePackName} · ${
                     activeGame.styleArtRoute === 'pixel' ? '像素' : '高清2D'
                   }`
-                : demoMode
-                  ? '内置演示风格'
-                  : '点此选风格并建项目'}
+                : '点此选风格并建项目'}
             </span>
           </div>
         </button>
@@ -142,7 +130,7 @@ export function GameSwitcher({
             <div className="px-2 py-2 text-xs text-slate-500">尚未创建游戏项目</div>
           ) : (
             games.map((g) => {
-              const selected = g.id === activeGameId && !demoMode
+              const selected = g.id === activeGameId
               return (
                 <DropdownMenuItem
                   key={g.id}

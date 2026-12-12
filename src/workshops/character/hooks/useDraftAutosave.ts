@@ -34,7 +34,6 @@ export interface UseDraftAutosaveResult {
 export interface DraftFlushActiveTarget {
   gameId: string | null
   characterId: string | null
-  demoMode: boolean
 }
 
 export interface DraftFlushDeps {
@@ -234,8 +233,6 @@ function buildSlimDraftKeepaliveFallback(
 
 /**
  * Core serialized sparse-diff flush routine shared by `useDraftAutosave`:
- * - Explicit `(overrideGameId, overrideCharId)` flushes ignore `activeTarget.demoMode` so
- *   switching from a real character into Demo Mode never drops unsaved real edits.
  * - Clears a pending frame override only when `characterId === targetCharId` and the stored
  *   entry reference still matches the exact override just committed.
  */
@@ -256,15 +253,9 @@ export async function executeCharacterDraftFlush(params: {
   } = params
   const deps: DraftFlushDeps = { ...DEFAULT_DRAFT_FLUSH_DEPS, ...params.deps }
 
-  const hasExplicitTarget = overrideGameId !== undefined || overrideCharId !== undefined
   const targetGameId = overrideGameId ?? activeTarget.gameId
   const targetCharId = overrideCharId ?? activeTarget.characterId
-  if (
-    (!hasExplicitTarget && activeTarget.demoMode) ||
-    !targetGameId ||
-    !targetCharId ||
-    targetCharId.startsWith('demo:')
-  ) {
+  if (!targetGameId || !targetCharId) {
     return
   }
 
@@ -473,8 +464,7 @@ export async function executeCharacterDraftFlush(params: {
  */
 export function useDraftAutosave(
   gameId: string | null,
-  characterId: string | null,
-  demoMode: boolean
+  characterId: string | null
 ): UseDraftAutosaveResult {
   const queryClient = useQueryClient()
   const draftRevision = useCharacterEditorStore((s) => s.draftRevision)
@@ -485,9 +475,8 @@ export function useDraftAutosave(
   const activeTargetRef = useRef<DraftFlushActiveTarget>({
     gameId,
     characterId,
-    demoMode,
   })
-  activeTargetRef.current = { gameId, characterId, demoMode }
+  activeTargetRef.current = { gameId, characterId }
 
   const flushNow = useCallback(
     async (overrideGameId?: string | null, overrideCharId?: string | null) => {
@@ -504,27 +493,27 @@ export function useDraftAutosave(
 
   // 600ms debounced autosave when draftRevision changes
   useEffect(() => {
-    if (demoMode || !gameId || !characterId || draftRevision === 0) return
+    if (!gameId || !characterId || draftRevision === 0) return
     const timer = window.setTimeout(() => {
       void flushNow(gameId, characterId)
     }, AUTOSAVE_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
-  }, [draftRevision, gameId, characterId, demoMode, flushNow])
+  }, [draftRevision, gameId, characterId, flushNow])
 
   // Flush on character switch or route unmount
   useEffect(() => {
-    if (demoMode || !gameId || !characterId) return
+    if (!gameId || !characterId) return
     const boundGameId = gameId
     const boundCharId = characterId
     return () => {
       void flushNow(boundGameId, boundCharId)
     }
-  }, [gameId, characterId, demoMode, flushNow])
+  }, [gameId, characterId, flushNow])
 
   // Synchronous keepalive flush on browser `pagehide` (with 60KB cap & slim fallback),
   // plus gentle `beforeunload` warning when binary pixel frame overrides have not flushed yet.
   useEffect(() => {
-    if (demoMode || !gameId || !characterId) return
+    if (!gameId || !characterId) return
     const onPageHide = () => {
       const state = useCharacterEditorStore.getState()
       if (state.characterId !== characterId) return
@@ -560,7 +549,7 @@ export function useDraftAutosave(
       window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('beforeunload', onBeforeUnload)
     }
-  }, [gameId, characterId, demoMode])
+  }, [gameId, characterId])
 
   return {
     saveStatus,

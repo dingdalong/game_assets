@@ -3,7 +3,6 @@ import type {
   CharacterConfig,
   PixelProcessConfig,
 } from '@shared/types'
-import { DEMO_PRESETS } from '@/lib/demoSprites'
 
 export const DEFAULT_CHARACTER_CONFIG: CharacterConfig = {
   prompt: '',
@@ -54,20 +53,6 @@ export function createEmptyBible(name = ''): CharacterBible {
     isAsymmetrical: false,
     recommendedChromaHex: '#00FF00',
     negativeConstraints: 'floor shadow, blurry anti-aliasing, gradient bg, text labels',
-  }
-}
-
-export function buildDemoProcessConfig(presetId: string): PixelProcessConfig {
-  const preset = DEMO_PRESETS.find((p) => p.id === presetId) ?? DEMO_PRESETS[0]
-  return {
-    ...DEFAULT_CHARACTER_PROCESS_CONFIG,
-    outputMode: 'pixel',
-    chromaHex: 'auto',
-    targetSize: preset.recommendedSize,
-    maxColors: preset.recommendedMaxColors,
-    footMarginPx: 2,
-    quantizeToGrid: true,
-    lockGlobalPalette: true,
   }
 }
 

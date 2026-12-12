@@ -49,7 +49,7 @@ export interface StyleParamsTabProps {
   pack: StylePack
   currentStep: StyleStepId
   references: readonly StyleReferenceItem[]
-  demoMode: boolean
+  apiKeyMissing: boolean
   saving: boolean
   hasUnsavedChanges: boolean
   mutatingAction: boolean
@@ -78,7 +78,7 @@ export function StyleParamsTab({
   pack,
   currentStep,
   references,
-  demoMode,
+  apiKeyMissing,
   saving,
   hasUnsavedChanges,
   mutatingAction,
@@ -148,7 +148,7 @@ export function StyleParamsTab({
 
   const handleSubmitRefine = async () => {
     const trimmed = refineInput.trim()
-    if (!trimmed || demoMode || isStyleLocked) return
+    if (!trimmed || apiKeyMissing || isStyleLocked) return
     setSubmittingRefine(true)
     try {
       const ok = await onRefineStyle(trimmed)
@@ -571,7 +571,7 @@ export function StyleParamsTab({
           label="AI 微调风格标签"
           icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
           estimatedCostUsd={0.001}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           submitting={submittingRefine}
           job={refineJob}
           requestedLocks={[styleLockPath]}

@@ -76,7 +76,7 @@ export interface ModularParamsTabProps {
   currentStep: ModularStepId
   imageSize: GeminiImageSize
   onImageSizeChange: (size: GeminiImageSize) => void
-  demoMode?: boolean
+  apiKeyMissing?: boolean
   isPixelStyle: boolean
   // Collections
   bodies: readonly ModularBodyItem[]
@@ -117,7 +117,7 @@ export function ModularParamsTab({
   currentStep,
   imageSize,
   onImageSizeChange,
-  demoMode = false,
+  apiKeyMissing = false,
   isPixelStyle,
   bodies,
   parts,
@@ -303,7 +303,7 @@ export function ModularParamsTab({
         <GenerateButton
           label="AI 生成标准素体"
           estimatedCostUsd={unitCost}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           submitting={submittingJob}
           job={bodyJob}
           activeJobs={activeJobs}
@@ -333,7 +333,7 @@ export function ModularParamsTab({
             type="button"
             variant="outline"
             size="sm"
-            disabled={demoMode || uploadingBody}
+            disabled={uploadingBody}
             onClick={() => bodyUploadRef.current?.click()}
             className="w-full border-slate-700 bg-[#0D111A] text-slate-200 hover:border-violet-400/50 hover:text-white"
           >
@@ -481,7 +481,7 @@ export function ModularParamsTab({
             <GenerateButton
               label="AI 生成独立装备件"
               estimatedCostUsd={unitCost}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               submitting={submittingJob}
               job={partJob}
               activeJobs={activeJobs}
@@ -510,7 +510,7 @@ export function ModularParamsTab({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={demoMode || uploadingPart}
+                disabled={uploadingPart}
                 onClick={() => partUploadRef.current?.click()}
                 className="w-full border-slate-700 bg-[#0D111A] text-slate-200 hover:border-cyan-400/50 hover:text-white"
               >
@@ -577,7 +577,7 @@ export function ModularParamsTab({
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={demoMode || uploadingExtractSource}
+                  disabled={uploadingExtractSource}
                   onClick={() => extractUploadRef.current?.click()}
                   className="border-slate-700 bg-[#0D111A] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-100"
                 >
@@ -716,7 +716,7 @@ export function ModularParamsTab({
               }
               icon={<Scissors className="size-3.5 shrink-0" aria-hidden="true" />}
               estimatedCostUsd={unitCost * extractCount}
-              demoMode={demoMode}
+              apiKeyMissing={apiKeyMissing}
               submitting={submittingJob}
               job={extractJob}
               activeJobs={activeJobs}
@@ -1029,7 +1029,7 @@ export function ModularParamsTab({
           )
         }
         estimatedCostUsd={unitCost}
-        demoMode={demoMode}
+        apiKeyMissing={apiKeyMissing}
         submitting={submittingJob}
         job={composeJob}
         activeJobs={activeJobs}

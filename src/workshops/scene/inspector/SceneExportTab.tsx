@@ -18,13 +18,11 @@ import {
 
 export interface SceneExportTabProps {
   scene: SceneRecord
-  demoMode: boolean
   onSyncExport: (config: SyncExportConfig) => Promise<SyncExportResult | null | void>
 }
 
 export function SceneExportTab({
   scene,
-  demoMode,
   onSyncExport,
 }: SceneExportTabProps) {
   const hasAnyAsset = Boolean(
@@ -231,13 +229,9 @@ export function SceneExportTab({
       actionsTitle="分层 / 地砖 / Godot 场景与着色器"
       onSyncToDisk={onSyncExport}
       subfolderSlug={`scene_${slug}`}
-      syncDisabled={demoMode || !hasAnyAsset || !scene.id}
+      syncDisabled={!hasAnyAsset || !scene.id}
       syncDisabledReason={
-        demoMode
-          ? '演示模式不可写入本地磁盘'
-          : !hasAnyAsset
-            ? '请先生成场景资产后再同步'
-            : undefined
+        !hasAnyAsset ? '请先生成场景资产后再同步' : undefined
       }
     />
   )

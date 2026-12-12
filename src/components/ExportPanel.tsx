@@ -69,7 +69,7 @@ export interface ExportPanelProps {
   hideSyncPresetSelector?: boolean
   /** Hide the entire local sync section */
   hideSyncSection?: boolean
-  /** Disable local sync execution (e.g. demo mode or asset not ready) */
+  /** Disable local sync execution (e.g. asset not ready) */
   syncDisabled?: boolean
   syncDisabledReason?: string
   className?: string

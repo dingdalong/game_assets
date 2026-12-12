@@ -43,7 +43,7 @@ export interface AssetListItem {
   runningJobLabel?: string
   /** Optional ISO timestamp shown as relative time */
   updatedAt?: string
-  /** Optional status pill (e.g. '演示', '锁定', '5向') */
+  /** Optional status pill (e.g. '锁定', '5向') */
   badge?: string
   badgeVariant?: BadgeProps['variant']
   /** Whether delete action is allowed for this item (default: true when `onDelete` is provided) */

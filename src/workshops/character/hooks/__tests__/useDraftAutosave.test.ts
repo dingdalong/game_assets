@@ -66,7 +66,7 @@ describe('useDraftAutosave regression guards', () => {
 
     const flushPromise = executeCharacterDraftFlush({
       queryClient,
-      activeTarget: { gameId: 'game_1', characterId: 'char_A', demoMode: false },
+      activeTarget: { gameId: 'game_1', characterId: 'char_A' },
       inFlightRef,
       deps: {
         encodePng: vi.fn(async () => new Blob(['png'], { type: 'image/png' })),
@@ -96,7 +96,7 @@ describe('useDraftAutosave regression guards', () => {
     // Flushing again with no concurrent edit DOES clear ov2 cleanly
     await executeCharacterDraftFlush({
       queryClient,
-      activeTarget: { gameId: 'game_1', characterId: 'char_A', demoMode: false },
+      activeTarget: { gameId: 'game_1', characterId: 'char_A' },
       inFlightRef,
       deps: {
         encodePng: vi.fn(async () => new Blob(['png'], { type: 'image/png' })),
@@ -134,7 +134,7 @@ describe('useDraftAutosave regression guards', () => {
 
     const flushPromise = executeCharacterDraftFlush({
       queryClient,
-      activeTarget: { gameId: 'game_1', characterId: 'char_A', demoMode: false },
+      activeTarget: { gameId: 'game_1', characterId: 'char_A' },
       inFlightRef,
       deps: {
         commitFrameOverride: vi.fn(async () => {
@@ -161,7 +161,7 @@ describe('useDraftAutosave regression guards', () => {
     expect(useCharacterEditorStore.getState().pendingFrameOverrides['walk:S:0']).toBe(ovB)
   })
 
-  it('flushes outgoing real character edits when explicit target is provided even after activeTarget enters demoMode', async () => {
+  it('flushes outgoing character edits when explicit target is provided even after activeTarget clears', async () => {
     const queryClient = new QueryClient()
     const inFlightRef = { current: null as Promise<void> | null }
 
@@ -170,19 +170,19 @@ describe('useDraftAutosave regression guards', () => {
 
     const updateConfig = vi.fn(async () => null)
 
-    // Without explicit target in demoMode -> skips safely
+    // Without explicit target when activeTarget is empty -> skips safely
     await executeCharacterDraftFlush({
       queryClient,
-      activeTarget: { gameId: null, characterId: null, demoMode: true },
+      activeTarget: { gameId: null, characterId: null },
       inFlightRef,
       deps: { updateConfig },
     })
     expect(updateConfig).not.toHaveBeenCalled()
 
-    // With explicit outgoing (boundGameId, boundCharId) during real -> demo transition -> MUST flush!
+    // With explicit outgoing (boundGameId, boundCharId) during route unmount -> MUST flush!
     await executeCharacterDraftFlush({
       queryClient,
-      activeTarget: { gameId: null, characterId: null, demoMode: true },
+      activeTarget: { gameId: null, characterId: null },
       inFlightRef,
       overrideGameId: 'game_real_1',
       overrideCharId: 'char_real',

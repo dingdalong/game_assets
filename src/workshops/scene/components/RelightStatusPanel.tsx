@@ -42,7 +42,7 @@ export interface RelightStatusPanelProps {
   lanternOn: boolean
   onLanternChange: (next: boolean) => void
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   relightJob?: JobRecord | null
   latestRelightJob?: JobRecord | null
   activeJobs?: readonly JobRecord[]
@@ -77,7 +77,7 @@ export function RelightStatusPanel({
   lanternOn,
   onLanternChange,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   relightJob = null,
   latestRelightJob = null,
   activeJobs = [],
@@ -171,7 +171,7 @@ export function RelightStatusPanel({
             }
             icon={<Sparkles className="size-3.5" aria-hidden="true" />}
             estimatedCostUsd={estimatedRelightCost}
-            demoMode={demoMode}
+            apiKeyMissing={apiKeyMissing}
             job={relightJob}
             activeJobs={activeJobs}
             requestedLocks={requestedLocks}
@@ -336,7 +336,8 @@ export function RelightStatusPanel({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={retrying}
+                disabled={retrying || apiKeyMissing}
+                title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
                 onClick={() => void onRetryRelightJob(trackedJob.id)}
                 className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
               >

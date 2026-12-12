@@ -47,6 +47,8 @@ export interface PlayableActionPool {
 export interface PlayableCharacterRuntime {
   characterId: string | null
   name: string
+  /** True when at least one real sprite frame/anchor exists (false when pools contain only transparent blank placeholders) */
+  hasSprite: boolean
   frameSize: number
   frameCount: number
   isHdSmooth: boolean
@@ -205,6 +207,7 @@ export function buildPlayableCharacterRuntime(params: {
     attack: resolvedProcess.targetSize,
   }
 
+  let hasAnyActionFrames = false
   const buildStatePool = (state: PreviewActionState): PlayableActionPool => {
     const bakedMap = preBakedActions?.[state]
     const rawMap = rawActionFrames[state]
@@ -219,6 +222,7 @@ export function buildPlayableCharacterRuntime(params: {
     const hasFrames =
       hasBakedAll ||
       Boolean(rawMap && Object.values(rawMap).some((arr) => arr && arr.length > 0))
+    if (hasFrames) hasAnyActionFrames = true
     const scaleMult = resolveActionCanvasScale(state, config.actionCanvasScales)
     const stateTargetSize = Math.round(resolvedProcess.targetSize * scaleMult)
     actionFrameSizes[state] = hasFrames ? stateTargetSize : resolvedProcess.targetSize
@@ -275,9 +279,12 @@ export function buildPlayableCharacterRuntime(params: {
     attack: buildStatePool('attack'),
   }
 
+  const hasSprite = Boolean(Object.keys(staticAnchors8Dir).length > 0 || hasAnyActionFrames)
+
   return {
     characterId,
     name,
+    hasSprite,
     frameSize: resolvedProcess.targetSize,
     frameCount: config.actionFrameCount,
     isHdSmooth: resolvedProcess.outputMode === 'hd_smooth',
@@ -410,7 +417,7 @@ export function drawCharacterFrameOnCanvas(
   const drawX = Math.round((x - effDrawW / 2) * dpr) / dpr
   const drawY = Math.round((y - effDrawH + footPadLogical) * dpr) / dpr
 
-  if (showShadow) {
+  if (showShadow && sprite) {
     const shScale = Math.max(0.45, 1 - liftNorm * 0.5)
     const shAlpha = Math.max(0.14, 0.36 - liftNorm * 0.2)
     ctx.fillStyle = `rgba(0, 0, 0, ${shAlpha.toFixed(3)})`

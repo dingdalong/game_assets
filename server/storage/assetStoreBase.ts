@@ -369,7 +369,7 @@ export function createAssetStoreBase<
           fallbackSlug = (rec as unknown as { name?: string }).name || rec.id
         }
       } catch {
-        // Non-fatal fallback for unsaved/demo IDs
+        // Non-fatal fallback for unsaved IDs
       }
     }
     return syncFilesToDisk({

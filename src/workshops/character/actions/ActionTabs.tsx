@@ -16,7 +16,6 @@ export interface ActionTabsProps {
   actionReadyCounts: Record<string, number>
   canonicalDirCount: number
   onOpenMotionLibrary: () => void
-  demoMode: boolean
   actionBatchVersions: readonly VersionPanelEntry[]
   activeActionBatchVersionId?: string | null
   onActivateVersion: (versionId: string) => void | Promise<void>
@@ -33,7 +32,6 @@ export function ActionTabs({
   actionReadyCounts,
   canonicalDirCount,
   onOpenMotionLibrary,
-  demoMode,
   actionBatchVersions,
   activeActionBatchVersionId,
   onActivateVersion,
@@ -119,7 +117,7 @@ export function ActionTabs({
         </button>
       </div>
 
-      {!demoMode && actionBatchVersions.length > 0 && (
+      {actionBatchVersions.length > 0 && (
         <VersionQuickPopover
           entries={actionBatchVersions}
           activeVersionId={activeActionBatchVersionId}

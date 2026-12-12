@@ -56,7 +56,7 @@ export interface MasterStepProps {
   canonicalBodyPx: number
   standardBodyPx: number
   isHdSmooth: boolean
-  demoMode: boolean
+  apiKeyMissing: boolean
   boundStylePack: StylePack | null
   peerCharacters: readonly CharacterSummary[]
   masterEntryAudit: MasterEntryAuditReport | null
@@ -100,7 +100,7 @@ export function MasterStep({
   canonicalBodyPx,
   standardBodyPx,
   isHdSmooth,
-  demoMode,
+  apiKeyMissing,
   boundStylePack,
   peerCharacters,
   masterEntryAudit,
@@ -172,7 +172,7 @@ export function MasterStep({
   }
 
   const handleSubmitEdit = async () => {
-    if (!editPrompt.trim() || isMasterJobRunning || demoMode) return
+    if (!editPrompt.trim() || isMasterJobRunning || apiKeyMissing) return
     const cmd = editPrompt.trim()
     const payload = overlayOpen && overlayPayload?.hasDrawing ? overlayPayload : null
     setEditPrompt('')
@@ -236,7 +236,7 @@ export function MasterStep({
               </div>
             )}
 
-            {!demoMode && masterVersions.length > 0 && (
+            {masterVersions.length > 0 && (
               <VersionQuickPopover
                 entries={masterVersions}
                 activeVersionId={activeMasterVersionId}
@@ -477,18 +477,14 @@ export function MasterStep({
             <AuditBanner
               report={masterEntryAudit ? adaptMasterEntryAudit(masterEntryAudit) : null}
               title="定妆入口体检"
-              emptyText={
-                demoMode
-                  ? '免费检查边缘裁切与脚底留白 ($0)'
-                  : '暗底检查透明边缘白边、构图与下游 8 向可行性'
-              }
+              emptyText="暗底检查透明边缘白边、构图与下游 8 向可行性"
               onReaudit={onRunAudit}
               reauditLabel={masterEntryAudit ? '重新体检' : '入口体检'}
               isReauditRunning={isAuditRunning}
-              reauditCostUsd={demoMode ? 0 : 0.001}
-              demoMode={demoMode}
+              reauditCostUsd={0.001}
+              apiKeyMissing={apiKeyMissing}
               onApplySuggestedPrompt={
-                !demoMode ? (prompt) => setEditPrompt(prompt) : undefined
+                !apiKeyMissing ? (prompt) => setEditPrompt(prompt) : undefined
               }
               applySuggestedPromptLabel="填入下方修改框"
             />
@@ -498,9 +494,9 @@ export function MasterStep({
         {/* Inline Mask / Markup Edit Bar */}
         {rawMasterUrl && (
           <div className="mt-3 space-y-2.5 border-t border-slate-800/80 pt-3">
-            {demoMode ? (
+            {apiKeyMissing ? (
               <p className="text-[11px] text-slate-400">
-                演示模式：配置 API Key 后可在此直接输入修改指令或涂抹硬遮罩局部改图。
+                配置 API Key 后可在此直接输入修改指令或涂抹硬遮罩局部改图。
               </p>
             ) : (
               <>
@@ -627,9 +623,9 @@ export function MasterStep({
                       阵营换色换皮
                     </button>
                   </div>
-                  {demoMode && (
+                  {apiKeyMissing && (
                     <span className="text-[10px] text-amber-300/85">
-                      演示模式：配置 API Key 后可生成差分
+                      配置 API Key 后可生成差分
                     </span>
                   )}
                 </div>
@@ -642,7 +638,7 @@ export function MasterStep({
                     <button
                       key={preset.id}
                       type="button"
-                      disabled={isMasterJobRunning || demoMode}
+                      disabled={isMasterJobRunning || apiKeyMissing}
                       onClick={() => {
                         setVariantLabelInput(preset.label)
                         setVariantPromptInput(preset.prompt)
@@ -670,7 +666,7 @@ export function MasterStep({
                     value={variantLabelInput}
                     onChange={(e) => setVariantLabelInput(e.target.value)}
                     placeholder={variantTab === 'expression' ? '名称（如：冷笑）' : '名称（如：沙漠金）'}
-                    disabled={isMasterJobRunning || demoMode}
+                    disabled={isMasterJobRunning || apiKeyMissing}
                     className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none sm:w-28"
                   />
                   <input
@@ -679,12 +675,12 @@ export function MasterStep({
                     value={variantPromptInput}
                     onChange={(e) => setVariantPromptInput(e.target.value)}
                     placeholder="输入自定义表情或阵营配色描述…"
-                    disabled={isMasterJobRunning || demoMode}
+                    disabled={isMasterJobRunning || apiKeyMissing}
                     className="flex-1 rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
                   />
                   <button
                     type="button"
-                    disabled={isMasterJobRunning || demoMode || !variantPromptInput.trim()}
+                    disabled={isMasterJobRunning || apiKeyMissing || !variantPromptInput.trim()}
                     onClick={() =>
                       void onGenerateVariant({
                         kind: variantTab,
@@ -739,19 +735,17 @@ export function MasterStep({
                             >
                               <Download className="h-3 w-3" aria-hidden="true" />
                             </a>
-                            {!demoMode && (
-                              <button
-                                type="button"
-                                aria-label={`删除差分 ${v.label}`}
-                                onClick={() => void onDeleteVariant(v.id)}
-                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
-                              >
-                                <Trash2 className="h-3 w-3" aria-hidden="true" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              aria-label={`删除差分 ${v.label}`}
+                              onClick={() => void onDeleteVariant(v.id)}
+                              className="cursor-pointer rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
                           </div>
                         </div>
-                        {v.kind === 'palette_swap' && !demoMode && (
+                        {v.kind === 'palette_swap' && (
                           <button
                             type="button"
                             disabled={isMasterJobRunning}

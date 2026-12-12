@@ -26,7 +26,7 @@ export interface RulerCalibratorToolProps {
   fixedTargetBodyPx: number
   standardBodyPx: number
   existingCalibration?: SpriteCalibrationAnchor | null
-  demoMode: boolean
+  apiKeyMissing: boolean
   isAiJobRunning?: boolean
   onRunSingleAi?: () => Promise<SpriteCalibrationAnchor | null>
   onApply: (next: SpriteCalibrationAnchor) => void
@@ -47,7 +47,7 @@ export function RulerCalibratorTool({
   fixedTargetBodyPx,
   standardBodyPx,
   existingCalibration,
-  demoMode,
+  apiKeyMissing,
   isAiJobRunning = false,
   onRunSingleAi,
   onApply,
@@ -388,7 +388,7 @@ export function RulerCalibratorTool({
           {onRunSingleAi && (
             <button
               type="button"
-              disabled={demoMode || isAiJobRunning}
+              disabled={apiKeyMissing || isAiJobRunning}
               onClick={async () => {
                 const res = await onRunSingleAi()
                 if (res) {
@@ -400,8 +400,8 @@ export function RulerCalibratorTool({
                 }
               }}
               title={
-                demoMode
-                  ? '演示模式：配置 API Key 后可用'
+                apiKeyMissing
+                  ? '配置 API Key 后可用'
                   : '调用 Gemini 4 对当前方向单图重做 AI 视觉定标 (~$0.001)'
               }
               className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"

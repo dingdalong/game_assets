@@ -701,9 +701,20 @@ export function useProcessedCharacter(
       ),
       fps: actionFps[state] ?? CORE_STUDIO_ACTION_FPS[state],
     })
+    const hasSprite = Boolean(
+      rawMasterBuf ||
+        bakedMaster ||
+        Object.keys(staticAnchors8Dir).length > 0 ||
+        (['walk', 'idle', 'attack'] as const).some(
+          (s) =>
+            Object.values(rawActionFrames[s] ?? {}).some((arr) => arr && arr.length > 0) ||
+            Object.values(bakedActions[s] ?? {}).some((entry) => entry && entry.frames.length > 0)
+        )
+    )
     return {
       characterId: view?.id ?? null,
       name: characterName || view?.name || '角色',
+      hasSprite,
       frameSize: effectiveProcessConfig.targetSize,
       frameCount: config.actionFrameCount,
       isHdSmooth: effectiveProcessConfig.outputMode === 'hd_smooth',
@@ -726,6 +737,9 @@ export function useProcessedCharacter(
     view?.id,
     view?.name,
     characterName,
+    rawMasterBuf,
+    bakedMaster,
+    staticAnchors8Dir,
     effectiveProcessConfig.targetSize,
     effectiveProcessConfig.outputMode,
     effectiveProcessConfig.footMarginPx,

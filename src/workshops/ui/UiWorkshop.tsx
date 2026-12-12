@@ -232,8 +232,7 @@ export function UiWorkshop() {
     staleTime: 20_000,
   })
 
-  const isApiConfigured = Boolean(statusQuery.data?.configured)
-  const demoMode = !isApiConfigured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
@@ -258,7 +257,7 @@ export function UiWorkshop() {
   // ---------------- Background Jobs (`games/<gameId>/_jobs/`) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !demoMode && gameId ? { kind: 'game', gameId } : null,
+    scope: gameId ? { kind: 'game', gameId } : null,
     workshop: 'ui',
     assetId: resolvedAssetId,
   })
@@ -1126,7 +1125,7 @@ export function UiWorkshop() {
           onClearReference={handleClearReference}
           uploadingAsset={uploadingAsset}
           onUploadCustomAsset={handleUploadCustomAsset}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           generateJob={jobsState.generateJob}
           activeJobs={jobsState.activeJobs}
           submitting={submittingJob}
@@ -1165,7 +1164,6 @@ export function UiWorkshop() {
       exportContent={
         <UiExportTab
           asset={activeAsset}
-          demoMode={demoMode}
           onSyncSingleAsset={handleSyncSingleAsset}
           onOpenBatchExportStep={() => handleSelectStep('export')}
         />
@@ -1199,7 +1197,7 @@ export function UiWorkshop() {
       rightPanelLabel="检视器"
     >
       {/* No API Key Banner */}
-      {demoMode && (
+      {apiKeyMissing && (
         <WorkshopNoKeyBanner
           message="当前未配置 Gemini API Key：可免费测试九宫格切线、多尺寸 Retina 拉伸、深色 HUD 叠层与 Godot/Unity/CSS 导出；配置 Key 后可生成新 UI 组件。"
           onOpenSettings={openSettings}
@@ -1258,7 +1256,7 @@ export function UiWorkshop() {
           onShowGuidesChange={setShowGuides}
           imageSize={imageSize}
           allowUiSvgLayering={allowUiSvgLayering}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           baseVersions={baseVersions}
           activeBaseVersionId={serverView?.activeVersionId ?? null}
           generateJob={jobsState.generateJob}
@@ -1311,7 +1309,7 @@ export function UiWorkshop() {
           onHudBindingChange={handleHudBindingChange}
           auditJob={jobsState.auditJob}
           submitting={submittingJob}
-          demoMode={demoMode}
+          apiKeyMissing={apiKeyMissing}
           onAudit={handleAudit}
           onGoToExport={() => handleSelectStep('export')}
         />
@@ -1319,7 +1317,6 @@ export function UiWorkshop() {
         <ExportStep
           uiAssets={allUiAssetsForKit}
           selectedAsset={activeAsset}
-          demoMode={demoMode}
           onSyncBatchExport={handleSyncBatchExport}
         />
       )}

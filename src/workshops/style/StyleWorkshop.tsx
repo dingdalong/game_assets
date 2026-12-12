@@ -4,7 +4,6 @@ import {
   Check,
   Copy,
   GitBranch,
-  KeyRound,
   Loader2,
   Palette,
   Unlink,
@@ -52,6 +51,7 @@ import { useAssetJobs } from '@/workshops/shared/useAssetJobs'
 import { useAssetVersionMutations } from '@/workshops/shared/useAssetVersionMutations'
 import { useDebouncedDraftAutosave } from '@/workshops/shared/useDebouncedDraftAutosave'
 import { useNewAssetAutoCreate } from '@/workshops/shared/useWorkshopRouteGuards'
+import { WorkshopNoKeyBanner } from '@/workshops/shared/WorkshopChrome'
 import { WorkshopVersionsTab } from '@/workshops/shared/WorkshopVersionsTab'
 import { StyleBindingTab } from './inspector/StyleBindingTab'
 import { StyleCapabilitiesTab } from './inspector/StyleCapabilitiesTab'
@@ -119,18 +119,7 @@ function buildStyleUpdatePayload(snapshot: StylePack) {
   }
 }
 
-export interface StyleWorkshopProps {
-  /** Explicitly force read-only demo guidance mode (e.g. when mounted under `/demo/style`) */
-  demoMode?: boolean
-}
-
-/**
- * Full 4-Step Style Lab Workbench (① 起点 → ② 打磨(可选) → ③ 试样 → ④ 锁定).
- * Handles `/styles`, `/styles/new`, and `/styles/:styleId/:step?` with unified three-column
- * `WorkshopShell`, `StepRail` gating, hierarchical `AssetList`, `InspectorTabs`,
- * `styles/_jobs/` SSE task tracking, and `versionStore`-backed benchmark/reference/iteration versions.
- */
-export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopProps = {}) {
+export function StyleWorkshop() {
   const trpcApi = useTRPC()
   const queryClient = useQueryClient()
   const location = useLocation()
@@ -138,9 +127,8 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const params = useParams()
   const { openSettings } = useOutletContext<AppShellContext>()
 
-  const isDemoRoute = Boolean(demoModeProp || location.pathname.startsWith('/demo'))
-  const isNewRoute = !isDemoRoute && /^\/styles\/new\/?$/.test(location.pathname)
-  const routeStyleId = !isDemoRoute && !isNewRoute ? (params.styleId ?? null) : null
+  const isNewRoute = /^\/styles\/new\/?$/.test(location.pathname)
+  const routeStyleId = !isNewRoute ? (params.styleId ?? null) : null
   const routeStepRaw = params.step ?? null
 
   // ---------------- Core Queries ----------------
@@ -149,7 +137,6 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const studioConfigQuery = useQuery(trpcApi.system.getStudioConfig.queryOptions())
   const stylesListQuery = useQuery({
     ...trpcApi.styles.list.queryOptions(),
-    enabled: !isDemoRoute,
     staleTime: 10_000,
   })
   const styleGetQuery = useQuery({
@@ -157,12 +144,11 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       id: routeStyleId ?? '__none__',
       recordLastOpened: true,
     }),
-    enabled: !isDemoRoute && Boolean(routeStyleId),
+    enabled: Boolean(routeStyleId),
     staleTime: 5_000,
   })
   const gamesQuery = useQuery({
     ...trpcApi.games.list.queryOptions(),
-    enabled: !isDemoRoute,
     staleTime: 30_000,
   })
 
@@ -170,19 +156,18 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const characterQueries = useQueries({
     queries: gamesList.map((g) => ({
       ...trpcApi.character.list.queryOptions({ gameId: g.id }),
-      enabled: !isDemoRoute && Boolean(g.id),
+      enabled: Boolean(g.id),
       staleTime: 30_000,
     })),
   })
 
-  const isApiConfigured = Boolean(statusQuery.data?.configured)
-  const aiDisabled = isDemoRoute || !isApiConfigured
+  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
   const csdEnabled = studioConfigQuery.data?.csdScoringEnabled !== false
 
   // ---------------- Background Jobs (`{ kind: 'styles' }`) ----------------
 
   const rawJobs = useAssetJobs({
-    scope: !isDemoRoute ? { kind: 'styles' } : null,
+    scope: { kind: 'styles' },
     workshop: 'style',
     assetId: routeStyleId,
   })
@@ -1159,25 +1144,6 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
   // ---------------- Route Guards & Empty / Loading States ----------------
 
-  // 0. Explicit Demo Mode Route (`/demo/style`)
-  if (isDemoRoute) {
-    return (
-      <main
-        id="studio-main"
-        className="mx-auto flex w-full max-w-[1560px] flex-1 items-center justify-center px-4 py-10 lg:px-6"
-      >
-        <EmptyState
-          variant="demo-key-guide"
-          title="配置 Gemini API Key 后解锁风格实验室 AI 能力"
-          description="当前处于免 Key 演示模式，仅人物工坊与动作工坊支持完整离线精灵演示；配置本地 API Key 后即可在风格实验室进行参考图反推、无图发散、分品类打磨、7 槽样板与立项样张，也可前往 /styles 本地编辑风格标签。"
-          onAction={openSettings}
-          secondaryActionLabel="返回人物工坊演示"
-          onSecondaryAction={() => navigate('/demo/character/master')}
-        />
-      </main>
-    )
-  }
-
   // 1. `/styles/new` creating spinner
   if (isNewRoute) {
     return (
@@ -1435,7 +1401,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           pack={activePack}
           currentStep={currentStep}
           references={references}
-          demoMode={aiDisabled}
+          apiKeyMissing={apiKeyMissing}
           saving={saveStatus === 'saving'}
           hasUnsavedChanges={saveStatus === 'dirty'}
           mutatingAction={mutatingAction}
@@ -1522,38 +1488,6 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     />
   )
 
-  const noKeyBanner =
-    !statusQuery.isLoading && !isApiConfigured ? (
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex min-w-0 items-center gap-2 text-amber-200">
-          <KeyRound className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-          <span className="truncate">
-            当前未配置 Gemini API Key：可本地免费编辑标签、派生、克隆风格与配置能力契约（$0）；配置 Key 后解锁 AI 反推、分品类打磨与 7 槽样板。
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            onClick={openSettings}
-            className="bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300"
-          >
-            <KeyRound className="size-3" aria-hidden="true" />
-            <span>配置 API Key</span>
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={() => navigate('/demo/character/master')}
-            className="border-slate-700 bg-[#111622] text-slate-200 hover:border-cyan-400/50"
-          >
-            体验角色演示
-          </Button>
-        </div>
-      </div>
-    ) : undefined
-
   const tagHandlers = {
     onAddTag: (tag: StylePack['tags'][number]) =>
       updateDraftLocal((prev) => applyTagAdd(prev, tag)),
@@ -1591,15 +1525,21 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       }}
       assetList={assetListNode}
       inspector={inspectorNode}
-      stageToolbar={noKeyBanner}
     >
+      {apiKeyMissing && (
+        <WorkshopNoKeyBanner
+          message="当前未配置 Gemini API Key：可本地免费编辑标签、派生、克隆风格与配置能力契约（$0）；配置 Key 后解锁 AI 反推、分品类打磨与 7 槽样板。"
+          onOpenSettings={openSettings}
+        />
+      )}
+
       {currentStep === 'start' && (
         <StartStep
           key={activePack.id}
           pack={activePack}
           references={references}
           characterOptions={extractCharOptions}
-          demoMode={aiDisabled}
+          apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
@@ -1632,7 +1572,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           key={activePack.id}
           pack={activePack}
           references={references}
-          demoMode={aiDisabled}
+          apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
@@ -1662,7 +1602,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           versionsBySlot={versionsBySlot}
           activeVersionIdBySlot={serverView?.activeVersions ?? {}}
           slotJobStates={jobsState.slotJobStates}
-          demoMode={aiDisabled}
+          apiKeyMissing={apiKeyMissing}
           isStyleLocked={isStyleLocked}
           csdEnabled={csdEnabled}
           benchmarkJob={jobsState.benchmarkJob}
@@ -1708,7 +1648,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           characters={lineupCharacters}
           versionsBySlot={versionsBySlot}
           activeVersionIdBySlot={serverView?.activeVersions ?? {}}
-          demoMode={aiDisabled}
+          apiKeyMissing={apiKeyMissing}
           isJobRunning={mutatingAction || hasRunningPackJob}
           mockupJob={jobsState.mockupJob}
           kvJob={jobsState.kvJob}

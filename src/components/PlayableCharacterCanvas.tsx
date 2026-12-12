@@ -555,19 +555,21 @@ export function PlayableCharacterCanvas({
 
         // 2. Render Playable 8-Direction Animated Character (EXACT shared renderer!)
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        drawCharacterFrameOnCanvas(ctx, {
-          sprite,
-          x: posRef.current.x,
-          y: posRef.current.y,
-          drawW,
-          drawH,
-          frameSize: runtime.frameSize,
-          dpr,
-          isHdSmooth: runtime.isHdSmooth,
-          liftNorm,
-          showShadow,
-          showHitbox,
-        })
+        if (runtime.hasSprite) {
+          drawCharacterFrameOnCanvas(ctx, {
+            sprite,
+            x: posRef.current.x,
+            y: posRef.current.y,
+            drawW,
+            drawH,
+            frameSize: runtime.frameSize,
+            dpr,
+            isHdSmooth: runtime.isHdSmooth,
+            liftNorm,
+            showShadow,
+            showHitbox,
+          })
+        }
 
         // 3. Render Pre-Baked Foreground Occlusion Layers (IN FRONT OF character!)
         if (bakedBackdrop.kind === 'scene_layers' && bakedBackdrop.frontLayers.length > 0) {
@@ -635,19 +637,21 @@ export function PlayableCharacterCanvas({
           ctx.fillText(`1格=${resolvedMetrics.tileUnitPx}px`, x0 + 4, footY - 5)
         }
 
-        // 4. Unified Studio HUD Readout (top-left)
-        const hudColor =
-          mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
-        const stateText = PREVIEW_STATE_LABELS_ZH[mode]
-        const hudLabel = stepped.isStaticFallback
-          ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
-          : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${runtime.frameCount}`
+        // 4. Unified Studio HUD Readout (top-left, only when a playable character sprite is loaded)
+        if (runtime.hasSprite) {
+          const hudColor =
+            mode === 'attack' ? '#F59E0B' : mode === 'walk' ? '#22D3EE' : '#34D399'
+          const stateText = PREVIEW_STATE_LABELS_ZH[mode]
+          const hudLabel = stepped.isStaticFallback
+            ? `DIR:${dir.padEnd(2, ' ')}  ${stateText} · 静态8向`
+            : `DIR:${dir.padEnd(2, ' ')}  ${stateText}  F${stepped.frameIndex + 1}/${runtime.frameCount}`
 
-        ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
-        ctx.fillRect(12, 12, 248, 28)
-        ctx.fillStyle = hudColor
-        ctx.font = '600 12px "JetBrains Mono", monospace'
-        ctx.fillText(hudLabel, 20, 30)
+          ctx.fillStyle = 'rgba(11, 14, 20, 0.82)'
+          ctx.fillRect(12, 12, 248, 28)
+          ctx.fillStyle = hudColor
+          ctx.font = '600 12px "JetBrains Mono", monospace'
+          ctx.fillText(hudLabel, 20, 30)
+        }
       }
 
       // 5. Optional WebGL2 Real-Time HD-2D PBR Relighting Pass (0 overhead when mood === 'off')

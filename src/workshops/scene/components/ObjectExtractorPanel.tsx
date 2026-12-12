@@ -54,7 +54,7 @@ export interface ObjectExtractorPanelProps {
   propsList: readonly SceneObjectItem[]
   isPixelStyle: boolean
   imageSize: GeminiImageSize
-  demoMode: boolean
+  apiKeyMissing: boolean
   extractJob?: JobRecord | null
   activeJobs?: readonly JobRecord[]
   requestedLocks?: readonly string[]
@@ -72,7 +72,7 @@ export function ObjectExtractorPanel({
   propsList,
   isPixelStyle,
   imageSize,
-  demoMode,
+  apiKeyMissing,
   extractJob = null,
   activeJobs = [],
   requestedLocks,
@@ -341,7 +341,7 @@ export function ObjectExtractorPanel({
                 label={removeFromBackdrop ? '双出提取透明物件 + 补全背景' : '从场景提取透明物件'}
                 icon={<Scissors className="size-3.5" aria-hidden="true" />}
                 estimatedCostUsd={singleCost}
-                demoMode={demoMode}
+                apiKeyMissing={apiKeyMissing}
                 job={extractJob}
                 activeJobs={activeJobs}
                 requestedLocks={requestedLocks}
@@ -394,7 +394,7 @@ export function ObjectExtractorPanel({
                 label="同板批量拆件并自动连通域切图入库 (2K)"
                 icon={<Scissors className="size-3.5" aria-hidden="true" />}
                 estimatedCostUsd={batchCost}
-                demoMode={demoMode}
+                apiKeyMissing={apiKeyMissing}
                 job={extractJob}
                 activeJobs={activeJobs}
                 requestedLocks={requestedLocks}
@@ -481,7 +481,7 @@ export function ObjectExtractorPanel({
                     ) : onPromoteObjectToProp ? (
                       <button
                         type="button"
-                        disabled={isPromoting || demoMode}
+                        disabled={isPromoting}
                         onClick={() => void handlePromote(prop.id)}
                         title="一键升格为「道具与图标」独立资产并记录来源关系（$0）"
                         className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/22 disabled:cursor-not-allowed disabled:opacity-45"
