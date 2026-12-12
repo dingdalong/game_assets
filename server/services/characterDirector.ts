@@ -13,7 +13,7 @@ import {
   type QAFrameReport,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateTextCostUsd, redactSensitiveText } from '../config.js'
+import { estimateTextCostUsd, getTextThinkingLevel, redactSensitiveText } from '../config.js'
 import {
   buildMasterEntryAuditChecklist,
   buildMasterEntryRulesPromptBlock,
@@ -25,6 +25,7 @@ import {
 } from './promptBlocks.js'
 import {
   callGemini,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   parseDataUrl,
   toUserInput,
@@ -238,6 +239,9 @@ Extract the EXACT visible hairstyle, face, armor/outfit colors (true hex codes f
     {
       model: settings.textModel,
       input: toUserInput(input),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('bible_generate', settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -387,6 +391,9 @@ STRICT ANATOMY RULE (DO NOT CONFUSE SCREEN SIDES WITH CHARACTER BODY SIDES!):
 Record EVERY visible detail on each side (weapons, shields, empty hands, single pauldrons, hair parting or ponytail direction, eye-patches, scars, prosthetics, cape drape, belt pouches) and extract the 6–10 true #RRGGBB hex colors actually rendered on the character. Keep side/back outfit details cohesive with the front.`,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('bible_sync', settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -596,6 +603,9 @@ Describe objectively and precisely EVERY structure visible from behind in this i
 - Back of legs, greaves, boots/heels.`,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('bible_sync', settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -668,6 +678,9 @@ Expected character design: ${bible.englishPrompt}. Outfit: ${bible.outfitDetails
 Evaluate visual consistency, direction accuracy, animation smoothness, and transparent background cleanliness. Return a strict JSON report in Chinese.`,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('single_audit', settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -678,7 +691,11 @@ Evaluate visual consistency, direction accuracy, animation smoothness, and trans
     { label: 'character:qa', background: false }
   )
 
-  const estimatedCostUsd = estimateTextCostUsd()
+  const estimatedCostUsd = extractInteractionCostUsd(
+    settings.textModel,
+    interaction,
+    estimateTextCostUsd(1, { model: settings.textModel, taskKind: 'single_audit', imageCount: 1 })
+  )
   const rawText = extractTextFromInteraction(interaction)
   const parsed = safeParseJsonObject<Partial<QAFrameReport>>(rawText)
   if (!parsed) {
@@ -939,6 +956,9 @@ Set passed=true ONLY if artQualityScore >= 75, anchorReadinessScore >= 72, frami
 Return strict JSON in concise Chinese.`,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('single_audit', params.settings!.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -998,6 +1018,14 @@ Return strict JSON in concise Chinese.`,
       pixelStats: stats,
       auditedAt: new Date().toISOString(),
     },
-    estimatedCostUsd: estimateTextCostUsd(),
+    estimatedCostUsd: extractInteractionCostUsd(
+      params.settings!.textModel,
+      resp,
+      estimateTextCostUsd(1, {
+        model: params.settings!.textModel,
+        taskKind: 'single_audit',
+        imageCount: 1,
+      })
+    ),
   }
 }

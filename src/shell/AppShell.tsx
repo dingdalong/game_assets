@@ -5,6 +5,7 @@ import type { JobScope } from '@shared/jobs'
 import type { WorkshopKind } from '@shared/pipelines'
 import { useTRPC } from '@/app/trpc'
 import { AppNav } from './AppNav'
+import { BillingDialog } from './BillingDialog'
 import { GameDialog } from './GameDialog'
 import { SettingsDialog } from './SettingsDialog'
 import { TaskTray } from './TaskTray'
@@ -12,6 +13,7 @@ import { TaskTray } from './TaskTray'
 export interface AppShellContext {
   lastGameId: string | null
   openSettings: () => void
+  openBilling: () => void
   openGameDialog: (tab?: 'create' | 'manage', preselectStyleId?: string | null) => void
 }
 
@@ -55,6 +57,7 @@ export function AppShell() {
 
   const [lastGameId, setLastGameId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [billingOpen, setBillingOpen] = useState(false)
 
   const [gameDialogOpen, setGameDialogOpen] = useState(false)
   const [gameDialogTab, setGameDialogTab] = useState<'create' | 'manage'>('create')
@@ -88,6 +91,10 @@ export function AppShell() {
 
   const openSettings = useCallback(() => {
     setSettingsOpen(true)
+  }, [])
+
+  const openBilling = useCallback(() => {
+    setBillingOpen(true)
   }, [])
 
   const openGameDialog = useCallback(
@@ -147,9 +154,10 @@ export function AppShell() {
     () => ({
       lastGameId,
       openSettings,
+      openBilling,
       openGameDialog,
     }),
-    [lastGameId, openSettings, openGameDialog]
+    [lastGameId, openSettings, openBilling, openGameDialog]
   )
 
   return (
@@ -167,6 +175,7 @@ export function AppShell() {
         activeModule={activeModule}
         activeJobScope={activeJobScope}
         onOpenSettings={openSettings}
+        onOpenBilling={openBilling}
         onOpenGameDialog={openGameDialog}
       />
 
@@ -174,13 +183,16 @@ export function AppShell() {
         <div className="studio-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
           <Outlet context={outletContext} />
         </div>
-        <TaskTray scope={activeJobScope} />
+        <TaskTray scope={activeJobScope} onOpenBilling={openBilling} />
       </div>
 
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
+        onOpenBilling={openBilling}
       />
+
+      <BillingDialog open={billingOpen} onOpenChange={setBillingOpen} />
 
       <GameDialog
         open={gameDialogOpen}

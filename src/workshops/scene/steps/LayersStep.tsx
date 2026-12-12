@@ -25,6 +25,7 @@ import { adaptSceneLayersAudit, AuditBanner, type RelightAuditReport } from '@/c
 import { GenerateButton } from '@/components/GenerateButton'
 import { VersionQuickPopover, type VersionPanelEntry } from '@/components/VersionPanel'
 import { Button } from '@/components/ui/button'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 import { DecomposeProgressBar } from '../components/DecomposeProgressBar'
 import { ParallaxLayersPreview } from '../components/ParallaxLayersPreview'
@@ -131,9 +132,16 @@ export function LayersStep({
   const [regenLayerId, setRegenLayerId] = useState<string | null>(null)
   const [regenInstruction, setRegenInstruction] = useState('')
 
-  const unitCost = estimateImageUnitUsd(imageSize)
+  const { estimateImage, estimateText } = useStudioPricing()
+  const unitCost = estimateImage(imageSize, 'scene_decompose')
   const estimatedLayerCount = decomposeCount === 'auto' ? 4 : decomposeCount
-  const decomposeCostUsd = Number((unitCost * estimatedLayerCount + 0.002).toFixed(4))
+  const decomposeCostUsd = Number(
+    (
+      unitCost * estimatedLayerCount +
+      estimateText('scene_plan', { imageCount: 1, expectedOutputTokens: 1200 }) +
+      estimateText('scene_audit', { imageCount: estimatedLayerCount, expectedOutputTokens: 900 })
+    ).toFixed(4)
+  )
 
   const layersLock = scene.id ? [`scene:${scene.id}/layers`] : undefined
 

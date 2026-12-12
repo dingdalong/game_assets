@@ -19,6 +19,7 @@ import type { JobRecord } from '@shared/jobs'
 import { GenerateButton } from '@/components/GenerateButton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 
 export interface DesignStepProps {
@@ -60,6 +61,8 @@ export function DesignStep({
   onGoToPortrait,
   onGoToMaster,
 }: DesignStepProps) {
+  const { estimateText } = useStudioPricing()
+  const bibleEstUsd = estimateText('bible_generate', { expectedOutputTokens: 1200 })
   const [submittingBible, setSubmittingBible] = useState(false)
 
   const handleGenerateBibleClick = async () => {
@@ -219,7 +222,7 @@ export function DesignStep({
           <GenerateButton
             label={bible ? 'AI 重新扩写设定表' : 'AI 扩写结构化设定表'}
             icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
-            estimatedCostUsd={0.002}
+            estimatedCostUsd={bibleEstUsd}
             apiKeyMissing={apiKeyMissing}
             submitting={submittingBible}
             job={bibleJob}

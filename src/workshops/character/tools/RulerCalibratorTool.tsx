@@ -15,6 +15,8 @@ import {
   removeChromaBackground,
   type PixelBuffer,
 } from '@shared/pixelCore'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
+import { formatUsd } from '@/lib/format'
 import { pixelBufferToCanvas } from '@/lib/pixelEngine'
 
 export interface RulerCalibratorToolProps {
@@ -53,6 +55,11 @@ export function RulerCalibratorTool({
   onApply,
   onResetToAuto,
 }: RulerCalibratorToolProps) {
+  const { estimateText } = useStudioPricing()
+  const singleCalEstUsd = estimateText('sprite_calibrate', {
+    imageCount: 1,
+    expectedOutputTokens: 600,
+  })
   const isHdSmooth = processConfig.outputMode === 'hd_smooth'
 
   const mattedBuffer = useMemo(() => {
@@ -402,7 +409,7 @@ export function RulerCalibratorTool({
               title={
                 apiKeyMissing
                   ? '配置 API Key 后可用'
-                  : '调用 Gemini 4 对当前方向单图重做 AI 视觉定标 (~$0.001)'
+                  : `调用 AI 对当前方向单图重做视觉定标 (约 ${formatUsd(singleCalEstUsd)})`
               }
               className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-45"
             >

@@ -58,7 +58,6 @@ import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
   consumeUploadBuffer as consumeUploadFile,
-  isResumedInteraction,
   requireGameScope as requireScopedGameId,
   resolveBaseGameJobContext,
 } from '../jobHelpers.js'
@@ -330,7 +329,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
         })
 
         const sourceDataUrl = toDataUrl(source.buffer.toString('base64'), source.mimeType)
-        const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
 
         const upscaled = await svc.upscaleImageWithNanoBanana3({
           imageDataUrl: sourceDataUrl,
@@ -344,9 +342,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
         if (itemCtx.signal.aborted) {
           throw createAbortError(itemCtx.signal)
         }
-
-        const resumed = isResumedInteraction(prevInteractionId, upscaled.interactionId)
-        itemCtx.addCost(resumed ? 0 : upscaled.estimatedCostUsd)
 
         const versionLabel =
           upscaled.mode === 'pixel_nearest'
@@ -499,7 +494,7 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
           ? decodeDataUrl(ctx.styleContext.anchorDataUrl)
           : null
 
-        const { audit, sheetBuffer, estimatedCostUsd } = await svc.auditCrossAssetBundle({
+        const { audit, sheetBuffer } = await svc.auditCrossAssetBundle({
           stylePack: ctx.stylePack,
           styleAnchorBuffer,
           assets: assetsWithBuffers,
@@ -512,8 +507,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
         if (itemCtx.signal.aborted) {
           throw createAbortError(itemCtx.signal)
         }
-
-        itemCtx.addCost(estimatedCostUsd)
 
         const savedSheet = saveBundleAuditSheet(ctx.assetScope, sheetBuffer, {
           label: '跨资产风格体检总览图',

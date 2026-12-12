@@ -12,6 +12,8 @@ import {
 } from './config.js'
 import { createAssetRouter } from './assets/assetRoutes.js'
 import { recoverInterruptedOnStartup } from './jobs/jobEngine.js'
+import { registerBillingGameNameResolver } from './storage/billingStore.js'
+import { loadGameProject } from './storage/gameProjectStore.js'
 import { createJobStreamRouter } from './routes/jobStreamRoutes.js'
 import { createMotionAssetRouter } from './routes/motionAssetRoutes.js'
 import {
@@ -30,7 +32,26 @@ const startupRecovery = recoverInterruptedOnStartup()
 const startupUploadCleanup = cleanupStaleUploadsOnStartup()
 startPeriodicUploadCleanup()
 
-app.use(cors())
+registerBillingGameNameResolver((gameId) => {
+  try {
+    return loadGameProject(gameId)?.name ?? null
+  } catch {
+    return null
+  }
+})
+
+const LOCAL_STUDIO_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (!origin || LOCAL_STUDIO_ORIGIN_RE.test(origin)) {
+        cb(null, true)
+        return
+      }
+      cb(null, false)
+    },
+  })
+)
 
 // Binary upload endpoint must run before express.json so raw bodies are never parsed as JSON
 app.use(createUploadRouter())

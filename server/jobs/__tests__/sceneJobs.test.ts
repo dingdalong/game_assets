@@ -12,6 +12,7 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { estimateImageCostUsd } from '../../config.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
@@ -285,6 +286,7 @@ function createHarness(
 beforeEach(() => {
   mockSdkState.client = null
   geminiScheduler.resetCircuit()
+  billingStore.reset({ clearTombstones: true })
 })
 
 afterEach(() => {
@@ -836,13 +838,17 @@ describe('sceneJobs — $0 interactionId resume & remote interactions.cancel', (
     expect(failedFinal.items[0].interactions['master-image']).toBe('int_scene_master_resume')
     expect(createSpy).toHaveBeenCalledTimes(1)
 
-    // Retry MUST resume from `int_scene_master_resume` via `interactions.get` at $0!
+    // Retry MUST resume from `int_scene_master_resume` via `interactions.get` without creating a duplicate call;
+    // since the first attempt crashed before completion ($0 billed then), completion bills ONCE!
     const resumedJob = await engine.retry(h.scope, failedFinal.id)
     const resumedFinal = await engine.waitForJob(h.scope, resumedJob.id)
     expect(resumedFinal.state).toBe('succeeded')
     expect(createSpy).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith('int_scene_master_resume', null, expect.anything())
-    expect(resumedFinal.costUsd).toBe(0)
+    expect(failedFinal.costUsd).toBe(0)
+    expect(resumedFinal.costUsd).toBeGreaterThan(0.03)
+    expect(resumedFinal.costUsd).toBeLessThan(0.1)
+    expect(billingStore.hasInteraction('int_scene_master_resume')).toBe(true)
     expect(h.sceneStore.getView(scene.id)?.activeMasterVersionId).toBeTruthy()
 
     // --- Part B: Remote cancellation via `interactions.cancel(id)` ---

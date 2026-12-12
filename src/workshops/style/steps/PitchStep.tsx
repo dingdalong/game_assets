@@ -33,6 +33,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 import { downloadTextFile, triggerBlobDownload } from '@/lib/download'
 import { buildStyleArtBibleMarkdown } from '../styleHelpers'
@@ -461,7 +462,8 @@ export function PitchStep({
     toast.success('已下载美术风格规范 .md 文档')
   }
 
-  const pitchEstCost = estimateImageUnitUsd('2K')
+  const { estimateImage } = useStudioPricing()
+  const pitchEstCost = estimateImage('2K', 'style_pitch', { inputImageCount: 3 })
   const mockupSample = pack.pitchAssets?.mockup_16_9
   const kvSample = pack.pitchAssets?.key_visual
 

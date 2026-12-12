@@ -36,6 +36,7 @@ import {
   estimateImageCostUsd,
   estimateTextCostUsd,
   getNb3ThinkingLevel,
+  getTextThinkingLevel,
   IMAGE_MODEL,
   redactSensitiveText,
 } from '../config.js'
@@ -43,6 +44,7 @@ import { safeParseJsonObject } from './characterDirector.js'
 import {
   callGemini,
   extractImageFromInteraction,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   getInteractionId,
   parseDataUrl,
@@ -814,6 +816,9 @@ Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actio
     {
       model: params.settings.textModel,
       input: toUserInput(input),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('single_audit', params.settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -855,5 +860,16 @@ Return strict JSON with a concise 1-2 sentence Chinese summary and up to 3 actio
       ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean).slice(0, 3)
       : [],
   }
-  return { audit, estimatedCostUsd: estimateTextCostUsd() }
+  return {
+    audit,
+    estimatedCostUsd: extractInteractionCostUsd(
+      params.settings.textModel,
+      resp,
+      estimateTextCostUsd(1, {
+        model: params.settings.textModel,
+        taskKind: 'single_audit',
+        imageCount: 1,
+      })
+    ),
+  }
 }

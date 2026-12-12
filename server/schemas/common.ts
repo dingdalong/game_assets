@@ -6,12 +6,20 @@
 import { z } from 'zod'
 
 export const imageSizeSchema = z.enum(['1K', '2K', '4K'])
+export const geminiImageModelSchema = z.literal('gemini-nano-banana-3')
+export const geminiTextModelSchema = z.enum([
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-3.5-flash-lite',
+])
+export const geminiVideoModelSchema = z.literal('gemini-omni-1.2-flash')
 
 export const modelSettingsOverrideSchema = z
   .object({
-    textModel: z.string().min(1).optional(),
-    imageModel: z.string().min(1).optional(),
-    videoModel: z.string().min(1).optional(),
+    textModel: geminiTextModelSchema.optional(),
+    imageModel: geminiImageModelSchema.optional(),
+    videoModel: geminiVideoModelSchema.optional(),
     imageSize: imageSizeSchema.optional(),
     batchImageSize: imageSizeSchema.optional(),
   })

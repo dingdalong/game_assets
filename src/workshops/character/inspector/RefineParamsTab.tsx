@@ -2,6 +2,7 @@ import { ShieldCheck, Sparkles } from 'lucide-react'
 import type { ActionType } from '@shared/types'
 import type { JobRecord } from '@shared/jobs'
 import { GenerateButton } from '@/components/GenerateButton'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 
 export interface RefineParamsTabProps {
   characterId: string | null
@@ -42,6 +43,12 @@ export function RefineParamsTab({
   onRunQA,
   onCancelJob,
 }: RefineParamsTabProps) {
+  const { estimateText } = useStudioPricing()
+  const calibrateEstUsd = estimateText('sprite_calibrate', {
+    imageCount: 1,
+    expectedOutputTokens: 900,
+  })
+  const qaEstUsd = estimateText('single_audit', { imageCount: 1, expectedOutputTokens: 900 })
   const calLocks = characterId ? [`character:${characterId}/calibrate`] : undefined
   const qaLocks = characterId ? [`character:${characterId}/qa`] : undefined
 
@@ -65,7 +72,7 @@ export function RefineParamsTab({
               : '批量 AI 定标 8 向锚点'
           }
           icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
-          estimatedCostUsd={0.002}
+          estimatedCostUsd={calibrateEstUsd}
           apiKeyMissing={apiKeyMissing}
           disabled={!hasAnchors}
           disabledReason={!hasAnchors ? '请先完成 ① 8 向锚点生成' : undefined}
@@ -85,7 +92,7 @@ export function RefineParamsTab({
               : `批量 AI 定标「${actionLabel}」动作`
           }
           icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
-          estimatedCostUsd={0.002}
+          estimatedCostUsd={calibrateEstUsd}
           apiKeyMissing={apiKeyMissing}
           disabled={!hasActiveActionFrames}
           disabledReason={!hasActiveActionFrames ? `动作「${activeAction}」尚未生成帧序列` : undefined}
@@ -106,7 +113,7 @@ export function RefineParamsTab({
           variant="secondary"
           label={`运行「${actionLabel}」视觉 QA`}
           icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
-          estimatedCostUsd={0.003}
+          estimatedCostUsd={qaEstUsd}
           apiKeyMissing={apiKeyMissing}
           disabled={!hasActiveActionFrames}
           disabledReason={!hasActiveActionFrames ? `动作「${actionLabel}」尚未生成` : undefined}

@@ -302,7 +302,7 @@ interface ActiveJobRuntime {
 
 function roundUsd(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0
-  return Number(value.toFixed(4))
+  return Number(value.toFixed(6))
 }
 
 function normalizeScope(scope: JobScope): JobScope {
@@ -596,6 +596,9 @@ export class JobEngine {
                 }))
               : [],
             costUsd: typeof parsed.costUsd === 'number' ? roundUsd(parsed.costUsd) : 0,
+            ...(typeof parsed.overheadCostUsd === 'number' && parsed.overheadCostUsd > 0
+              ? { overheadCostUsd: roundUsd(parsed.overheadCostUsd) }
+              : {}),
             error: parsed.error,
             retryOf: parsed.retryOf,
             retryable: parsed.retryable !== false,
@@ -662,7 +665,7 @@ export class JobEngine {
   }
 
   private recomputeTotalCost(job: JobRecord): void {
-    let sum = 0
+    let sum = typeof job.overheadCostUsd === 'number' && job.overheadCostUsd > 0 ? job.overheadCostUsd : 0
     for (const item of job.items) {
       sum += item.costUsd
     }
@@ -703,16 +706,61 @@ export class JobEngine {
         if (!target) return undefined
         return target.interactions[callLabel]
       },
-      recordCost: (usd: number) => {
-        if (!Number.isFinite(usd) || usd <= 0 || active.cancelled || active.purged) return
+      recordCost: (usd: number, opts?: { allowAfterCancel?: boolean }) => {
+        if (!Number.isFinite(usd) || usd <= 0 || active.purged) return
+        if (active.cancelled && !opts?.allowAfterCancel) return
         const target = resolveTargetItem()
         if (target) {
           target.costUsd = roundUsd(target.costUsd + usd)
-          this.recomputeTotalCost(active.job)
         } else {
-          active.job.costUsd = roundUsd(active.job.costUsd + usd)
+          active.job.overheadCostUsd = roundUsd((active.job.overheadCostUsd ?? 0) + usd)
         }
+        this.recomputeTotalCost(active.job)
         active.job.updatedAt = this.nowIso()
+
+        const scopeCache = this.ensureScopeCache(active.job.scope)
+        const isStillTracked = scopeCache.has(active.job.id)
+
+        // If a real API call settled right after cancellation emitted `job.finished`,
+        // persist (only if not evicted by scope pruning) and broadcast authoritative `costSummary`.
+        if (active.cancelled && active.finishedEmitted) {
+          if (isStillTracked) {
+            this.persistJob(active.job, 'finish')
+          }
+          this.emit({
+            type: 'job.updated',
+            scope: active.job.scope,
+            job: cloneJobRecord(active.job),
+            costSummary: this.costSummary(active.job.scope),
+            timestamp: active.job.updatedAt,
+          })
+          return
+        }
+
+        // Persist and broadcast live cost immediately during active execution so multi-round
+        // / multi-call jobs (`style.autoIterate`, `scene.decomposeLayers`, etc.) never freeze at $0
+        // and survive mid-run crashes with accurate disk cost.
+        if (isStillTracked) {
+          this.persistJob(active.job, 'item')
+        }
+        if (target) {
+          this.emit({
+            type: 'job.item.updated',
+            scope: active.job.scope,
+            jobId: active.job.id,
+            item: cloneItem(target),
+            costUsd: active.job.costUsd,
+            timestamp: active.job.updatedAt,
+          })
+        } else {
+          this.emit({
+            type: 'job.updated',
+            scope: active.job.scope,
+            job: cloneJobRecord(active.job),
+            costSummary: this.costSummary(active.job.scope),
+            timestamp: active.job.updatedAt,
+          })
+        }
       },
       reportProgress: (message: string) => {
         this.emitThrottledProgress(active, message, itemKey ?? resolveTargetItem()?.key)

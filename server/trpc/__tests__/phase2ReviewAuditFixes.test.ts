@@ -13,6 +13,7 @@ import {
   listManifest,
   removeAsset,
 } from '../../assets/registry.js'
+import { getJobContext } from '../../jobs/jobContext.js'
 import { createJobEngine } from '../../jobs/jobEngine.js'
 import { registerCharacterJobKinds } from '../../jobs/kinds/characterJobs.js'
 import { registerStyleJobKinds } from '../../jobs/kinds/styleJobs.js'
@@ -466,40 +467,46 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
       styleStore,
       services: {
         isCsdScoringEnabled: () => csdEnabledFlag,
-        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async () => ({
-          interactionId: `int_auto_${Math.random()}`,
-          imageDataUrl: makePngDataUrl(90, 90, 200),
-          costUsd: 0.034,
-        })),
-        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => ({
-          overallScore: 60,
-          dimensionScores: [
-            { dimension: 'medium', score: 60, gap: '需优化' },
-            { dimension: 'linework', score: 60, gap: '需优化' },
-            { dimension: 'lighting', score: 60, gap: '需优化' },
-            { dimension: 'color', score: 60, gap: '需优化' },
-            { dimension: 'proportion', score: 60, gap: '需优化' },
-            { dimension: 'texture', score: 60, gap: '需优化' },
-            { dimension: 'world', score: 60, gap: '需优化' },
-            { dimension: 'mood', score: 60, gap: '需优化' },
-          ],
-          summary: '继续优化',
-          suggestions: [
-            {
-              id: `sug_${Math.random()}`,
-              action: 'add',
-              dimension: 'mood',
-              reason: '增强氛围',
-              proposedTag: {
-                label: `氛围_${Math.random().toString(36).slice(2, 6)}`,
-                promptEn: 'rich atmospheric mood',
-                strength: 'notable',
+        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async () => {
+          getJobContext()?.recordCost(0.05)
+          return {
+            interactionId: `int_auto_${Math.random()}`,
+            imageDataUrl: makePngDataUrl(90, 90, 200),
+            costUsd: 0.05,
+          }
+        }),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          getJobContext()?.recordCost(0.02)
+          return {
+            overallScore: 60,
+            dimensionScores: [
+              { dimension: 'medium', score: 60, gap: '需优化' },
+              { dimension: 'linework', score: 60, gap: '需优化' },
+              { dimension: 'lighting', score: 60, gap: '需优化' },
+              { dimension: 'color', score: 60, gap: '需优化' },
+              { dimension: 'proportion', score: 60, gap: '需优化' },
+              { dimension: 'texture', score: 60, gap: '需优化' },
+              { dimension: 'world', score: 60, gap: '需优化' },
+              { dimension: 'mood', score: 60, gap: '需优化' },
+            ],
+            summary: '继续优化',
+            suggestions: [
+              {
+                id: `sug_${Math.random()}`,
+                action: 'add',
+                dimension: 'mood',
+                reason: '增强氛围',
+                proposedTag: {
+                  label: `氛围_${Math.random().toString(36).slice(2, 6)}`,
+                  promptEn: 'rich atmospheric mood',
+                  strength: 'notable',
+                },
+                status: 'pending',
               },
-              status: 'pending',
-            },
-          ],
-          estimatedCostUsd: 0.001,
-        })),
+            ],
+            estimatedCostUsd: 0.02,
+          }
+        }),
         scoreImageAgainstReferences: vi.fn(async () => ({
           score: null,
           refCount: 1,
@@ -552,14 +559,14 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
       })
     ).rejects.toThrow(/超过设定的预算上限/)
 
-    // 4. Budget pre-projection stops after Round 1 (~$0.07) instead of overshooting a $0.10 cap
+    // 4. Budget pre-projection stops after Round 1 (~$0.13 projected) instead of overshooting a $0.18 cap
     const budgetJob = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
       stylePackId: pack.id,
       config: {
         categories: ['character'],
         targetOverallScore: 95,
         maxRounds: 5,
-        maxBudgetUsd: 0.1,
+        maxBudgetUsd: 0.18,
       },
     })
     const budgetDone = await engine.waitForJob(STYLES_SCOPE, budgetJob.id)
@@ -851,11 +858,14 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
     const retryKinds = registerStyleJobKinds(engine, {
       styleStore,
       services: {
-        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async (params) => ({
-          interactionId: `int_retry_${params.callLabel}`,
-          imageDataUrl: makePngDataUrl(80, 110, 140),
-          costUsd: 0.034,
-        })),
+        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async (params) => {
+          getJobContext()?.recordCost(0.05)
+          return {
+            interactionId: `int_retry_${params.callLabel}`,
+            imageDataUrl: makePngDataUrl(80, 110, 140),
+            costUsd: 0.05,
+          }
+        }),
         evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
           autoEvalCalls += 1
           if (autoEvalCalls === 2) {
@@ -863,6 +873,7 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
             checkpointStopReasonDuringRun = styleStore.getView(retryPack.id)!.lastAutoLoop?.stopReason
             throw new Error('simulated transient eval timeout on Round 2')
           }
+          getJobContext()?.recordCost(0.02)
           return {
             overallScore: 72 + autoEvalCalls * 3,
             dimensionScores: [

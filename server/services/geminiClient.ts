@@ -1,9 +1,28 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { GoogleGenAI, type GoogleGenAIRequestOptions, type RetryConfig } from '@google/genai'
-import type { GeminiLane } from '../../shared/jobs.js'
+import {
+  jobScopeKey,
+  type BillingEntryStatus,
+  type GeminiLane,
+} from '../../shared/jobs.js'
+import {
+  calculateUsageCostUsd,
+  estimateImageUnitUsd,
+  estimateSvgLayeringUnitUsd,
+  estimateTextCallFallbackUsd,
+  estimateVideoUnitUsd,
+  getGeminiModelRate,
+  roundMicroUsd,
+  type GeminiInteractionUsage,
+  type Nb3ThinkingLevel,
+  type PricingImageSize,
+  type PricingVideoResolution,
+  type TextThinkingLevel,
+} from '../../shared/pricing.js'
 import {
   getApiKey,
   getNetworkProxyStatus,
+  getTextThinkingLevel,
   maskProxyUrl,
   redactSensitiveText,
 } from '../config.js'
@@ -22,6 +41,7 @@ import {
   isAbortError,
   mergeAbortSignals,
 } from '../jobs/jobContext.js'
+import { billingStore, type BillingStore } from '../storage/billingStore.js'
 import { createProxyAwareFetch, DEFAULT_CONNECT_TIMEOUT_MS } from './proxyFetch.js'
 
 export {
@@ -140,7 +160,8 @@ export function createGeminiClient(
     },
   })
 
-  const maxRetries = options?.maxRetries ?? 1
+  const explicitMaxRetries = options?.maxRetries
+  const defaultPollRetries = Math.max(1, explicitMaxRetries ?? 1)
   const scheduler = options?.scheduler ?? geminiScheduler
 
   const origCreate = ai.interactions.create.bind(ai.interactions)
@@ -157,6 +178,14 @@ export function createGeminiClient(
       getJobContext()?.signal
     )
     const isBackground = Boolean(paramsRecord?.background)
+    // Non-idempotent POST /interactions for paid media/background calls must NOT auto-retry by default
+    // (otherwise a proxy timeout after Google accepts attempt #1 silently creates a second paid interaction).
+    const createMaxRetries =
+      explicitMaxRetries !== undefined
+        ? explicitMaxRetries
+        : isBackground || lane === 'image' || lane === 'video'
+          ? 0
+          : 1
 
     return scheduler.enqueue(
       lane,
@@ -164,7 +193,7 @@ export function createGeminiClient(
         if (!isBackground) {
           getJobContext()?.markItemCancellable(false)
         }
-        const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, signal)
+        const mergedOpts = buildSanitizedRequestOptions(createMaxRetries, reqRecord, signal)
         return activeFetchSignalStorage.run(signal, () => origCreate(params, mergedOpts))
       },
       {
@@ -186,7 +215,7 @@ export function createGeminiClient(
       options?.signal,
       getJobContext()?.signal
     )
-    const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, effectiveSignal)
+    const mergedOpts = buildSanitizedRequestOptions(defaultPollRetries, reqRecord, effectiveSignal)
     return activeFetchSignalStorage.run(effectiveSignal, () =>
       origGet(id, params as never, mergedOpts)
     )
@@ -202,7 +231,7 @@ export function createGeminiClient(
     // Never merge the job's own AbortSignal into cancel(): cancel() runs precisely
     // after the job's AbortSignal has already been aborted.
     const cancelSignal = reqOpts?.signal ?? undefined
-    const mergedOpts = buildSanitizedRequestOptions(maxRetries, reqRecord, cancelSignal)
+    const mergedOpts = buildSanitizedRequestOptions(defaultPollRetries, reqRecord, cancelSignal)
     return activeFetchSignalStorage.run(cancelSignal, () =>
       origCancel(id, params as never, mergedOpts)
     )
@@ -603,6 +632,245 @@ export interface RunBackgroundInteractionOptions {
   maxPollErrors?: number
   /** Inner withGeminiRetry attempts on submit (default 0; SDK retries already handle 5XX). */
   maxRetries?: number
+  /** Optional custom BillingStore (defaults to process-wide persistent billingStore) */
+  billingStore?: BillingStore
+}
+
+function normalizeBillingStatus(rawStatus: string): BillingEntryStatus {
+  const s = rawStatus.toLowerCase()
+  if (s === 'failed' || s === 'budget_exceeded') return 'failed'
+  if (s === 'cancelled' || s === 'canceled') return 'cancelled'
+  if (s === 'incomplete') return 'incomplete'
+  return 'completed'
+}
+
+function summarizeInputForFallback(input: unknown): {
+  imageCount: number
+  videoCount: number
+  promptChars: number
+  hasDualImageOutputHint: boolean
+} {
+  if (typeof input === 'string') {
+    return {
+      imageCount: 0,
+      videoCount: 0,
+      promptChars: input.length,
+      hasDualImageOutputHint: /\b(two|2)\s+(separate\s+)?(images|outputs)\b/i.test(input),
+    }
+  }
+  let imageCount = 0
+  let videoCount = 0
+  let promptChars = 0
+  let hasDualImageOutputHint = false
+  const walk = (node: unknown, depth: number) => {
+    if (!node || depth > 4) return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    if (typeof node === 'object') {
+      const rec = node as Record<string, unknown>
+      if (rec.type === 'image') imageCount++
+      if (rec.type === 'video') videoCount++
+      if (rec.type === 'text' && typeof rec.text === 'string') {
+        promptChars += rec.text.length
+        if (/\b(two|2)\s+(separate\s+)?(images|outputs)\b/i.test(rec.text)) {
+          hasDualImageOutputHint = true
+        }
+      }
+      if (Array.isArray(rec.content)) walk(rec.content, depth + 1)
+    }
+  }
+  walk(input, 0)
+  return { imageCount, videoCount, promptChars, hasDualImageOutputHint }
+}
+
+function computeFallbackCostForParams(
+  model: string,
+  lane: GeminiLane,
+  createParams: Record<string, unknown>
+): number {
+  const genCfg = createParams.generation_config as Record<string, unknown> | undefined
+  const imgCfg = genCfg?.image_config as Record<string, unknown> | undefined
+  const respFmt = createParams.response_format as Record<string, unknown> | undefined
+  const thinkingRaw = typeof genCfg?.thinking_level === 'string' ? genCfg.thinking_level : undefined
+  const { imageCount, videoCount, promptChars, hasDualImageOutputHint } =
+    summarizeInputForFallback(createParams.input)
+
+  if (lane === 'image') {
+    const rawSize = typeof respFmt?.image_size === 'string' ? respFmt.image_size : '1K'
+    const size: PricingImageSize =
+      rawSize === '512' || rawSize === '1K' || rawSize === '2K' || rawSize === '4K' || rawSize === '8K'
+        ? rawSize
+        : '1K'
+    if (imgCfg?.task === 'svg_layering') {
+      return estimateSvgLayeringUnitUsd(size === '4K' ? '4K' : size === '2K' ? '2K' : '1K')
+    }
+    const nb3Thinking: Nb3ThinkingLevel =
+      thinkingRaw === 'minimal' || thinkingRaw === 'high' ? thinkingRaw : 'medium'
+    // Multi-turn edits carry at least 1 prior-turn image in server context via `previous_interaction_id`
+    const effectiveInputImages = createParams.previous_interaction_id
+      ? Math.max(1, imageCount)
+      : imageCount
+    const baseUsd = estimateImageUnitUsd(size, {
+      thinkingLevel: nb3Thinking,
+      inputImageCount: effectiveInputImages,
+      promptChars,
+    })
+    if (hasDualImageOutputHint) {
+      const extraImageOnly = estimateImageUnitUsd(size, {
+        thinkingLevel: 'minimal',
+        inputImageCount: 0,
+        promptChars: 0,
+      })
+      return roundMicroUsd(baseUsd + extraImageOnly)
+    }
+    return baseUsd
+  }
+
+  if (lane === 'video') {
+    const rawRes = typeof respFmt?.resolution === 'string' ? respFmt.resolution : '720p'
+    const res: PricingVideoResolution =
+      rawRes === '360p' || rawRes === '1080p' ? rawRes : '720p'
+    const rawDur = typeof respFmt?.duration === 'string' ? parseFloat(respFmt.duration) : 3
+    const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 3
+    return estimateVideoUnitUsd(res, dur, {
+      multiViewRef: imageCount >= 2,
+      motionTemplate: videoCount >= 1,
+      heroAttackRef: imageCount >= 3,
+    })
+  }
+
+  const rateDefault = getGeminiModelRate(model).apiDefaultThinking
+  const defaultThinking: TextThinkingLevel =
+    rateDefault === 'minimal' ||
+    rateDefault === 'low' ||
+    rateDefault === 'medium' ||
+    rateDefault === 'high'
+      ? rateDefault
+      : 'high'
+  const textThinking: TextThinkingLevel =
+    thinkingRaw === 'minimal' ||
+    thinkingRaw === 'low' ||
+    thinkingRaw === 'medium' ||
+    thinkingRaw === 'high'
+      ? thinkingRaw
+      : defaultThinking
+  return estimateTextCallFallbackUsd({
+    model,
+    thinkingLevel: textThinking,
+    imageCount,
+    promptChars,
+  })
+}
+
+/**
+ * Extract exact USD cost from an interaction's `usage` payload, falling back to `fallbackUsd`
+ * only when `usage` is absent.
+ */
+export function extractInteractionCostUsd(
+  model: string,
+  interaction: unknown,
+  fallbackUsd: number,
+  lane?: GeminiLane
+): number {
+  const anyInt = interaction as {
+    model?: unknown
+    usage?: GeminiInteractionUsage | null
+  } | null
+  const resolvedModel =
+    typeof anyInt?.model === 'string' && anyInt.model.trim() ? anyInt.model : model
+  const calc = calculateUsageCostUsd(resolvedModel, anyInt?.usage, lane ? { lane } : undefined)
+  return calc ? calc.costUsd : roundMicroUsd(fallbackUsd)
+}
+
+function recordInteractionBilling(params: {
+  interaction: unknown
+  createParams: Record<string, unknown>
+  lane: GeminiLane
+  label?: string
+  statusOverride?: BillingEntryStatus
+  storeOverride?: BillingStore
+  skipJobContext?: boolean
+}): number {
+  const anyInt = params.interaction as {
+    id?: unknown
+    model?: unknown
+    status?: unknown
+    usage?: GeminiInteractionUsage | null
+  } | null
+  if (!anyInt || typeof anyInt !== 'object') return 0
+
+  const interactionId = getInteractionId(anyInt) || undefined
+  const model =
+    typeof anyInt.model === 'string' && anyInt.model.trim()
+      ? anyInt.model.trim()
+      : String(params.createParams.model || 'gemini-4-hydrogen')
+  const rawStatus =
+    params.statusOverride ??
+    (typeof anyInt.status === 'string' && anyInt.status ? anyInt.status : 'completed')
+  const status = normalizeBillingStatus(rawStatus)
+
+  const usageCalc = calculateUsageCostUsd(model, anyInt.usage, { lane: params.lane })
+  let costSource: 'usage' | 'estimate' = 'usage'
+  let costUsd = 0
+  let breakdown = { inputUsd: 0, outputMediaUsd: 0, outputTextUsd: 0, thoughtUsd: 0 }
+  let tokens = {
+    input: 0,
+    cached: 0,
+    outputImage: 0,
+    outputVideo: 0,
+    outputText: 0,
+    thought: 0,
+    total: 0,
+  }
+
+  if (usageCalc) {
+    costUsd = usageCalc.costUsd
+    breakdown = usageCalc.breakdown
+    tokens = usageCalc.tokens
+  } else if (status === 'completed') {
+    costSource = 'estimate'
+    costUsd = computeFallbackCostForParams(model, params.lane, params.createParams)
+    if (params.lane === 'image' || params.lane === 'video') {
+      breakdown.outputMediaUsd = costUsd
+    } else {
+      breakdown.outputTextUsd = costUsd
+    }
+  } else {
+    // Failed / cancelled with zero or null usage: Google did not bill tokens
+    return 0
+  }
+
+  // Record every verified usage call (even ultra-low-cost Flash-Lite calls with tokens > 0);
+  // only skip zero-cost estimates.
+  if (!usageCalc && costUsd <= 0) return 0
+  if (usageCalc && tokens.total <= 0 && costUsd <= 0) return 0
+
+  const ctx = params.skipJobContext ? undefined : getJobContext()
+  const scopeKey = ctx ? jobScopeKey(ctx.scope) : 'system'
+  const store = params.storeOverride ?? billingStore
+
+  const { recorded, entry } = store.record({
+    interactionId,
+    model,
+    lane: params.lane,
+    label: params.label || model,
+    scopeKey,
+    ...(ctx?.jobId ? { jobId: ctx.jobId } : {}),
+    ...(ctx?.itemKey ? { itemKey: ctx.itemKey } : {}),
+    status,
+    costSource,
+    costUsd,
+    breakdown,
+    tokens,
+  })
+
+  if (recorded && entry.costUsd > 0 && ctx) {
+    ctx.recordCost(entry.costUsd, { allowAfterCancel: true })
+  }
+
+  return entry.costUsd
 }
 
 function getInteractionStatus(interaction: unknown): string {
@@ -691,13 +959,36 @@ function formatInteractionTerminalError(interaction: unknown, label?: string): s
 async function cancelRemoteInteraction(
   ai: BackgroundInteractionClient,
   interactionId: string,
-  label?: string
+  label?: string,
+  billingMeta?: {
+    createParams: Record<string, unknown>
+    lane: GeminiLane
+    storeOverride?: BillingStore
+  }
 ): Promise<void> {
   if (!interactionId || typeof ai.interactions.cancel !== 'function') return
   try {
     const cancelSignal = AbortSignal.timeout(REMOTE_CANCEL_TIMEOUT_MS)
     const res = await ai.interactions.cancel(interactionId, null, { signal: cancelSignal })
     const status = getInteractionStatus(res) || 'cancelled'
+    if (billingMeta) {
+      const normalizedOverride: BillingEntryStatus =
+        status === 'completed'
+          ? 'completed'
+          : status === 'failed' || status === 'budget_exceeded'
+            ? 'failed'
+            : status === 'incomplete'
+              ? 'incomplete'
+              : 'cancelled'
+      recordInteractionBilling({
+        interaction: res,
+        createParams: billingMeta.createParams,
+        lane: billingMeta.lane,
+        label,
+        statusOverride: normalizedOverride,
+        storeOverride: billingMeta.storeOverride,
+      })
+    }
     console.log(
       `[GeminiAsync] Cancelled remote interaction ${interactionId}${label ? ` (${label})` : ''} (status=${status})`
     )
@@ -705,6 +996,26 @@ async function cancelRemoteInteraction(
     console.warn(
       `[GeminiAsync] Failed to cancel remote interaction ${interactionId}${label ? ` (${label})` : ''}: ${formatGeminiError(cancelErr)}`
     )
+    // Best-effort probe: if remote cancel timed out or failed transiently because the interaction
+    // already finished on Google's side, read its terminal usage so real spend is not lost.
+    if (billingMeta && typeof ai.interactions.get === 'function') {
+      try {
+        const probeSignal = AbortSignal.timeout(5_000)
+        const probed = await ai.interactions.get(interactionId, null, { signal: probeSignal })
+        const probedStatus = getInteractionStatus(probed)
+        if (probedStatus === 'completed' || probedStatus === 'failed' || probedStatus === 'incomplete') {
+          recordInteractionBilling({
+            interaction: probed,
+            createParams: billingMeta.createParams,
+            lane: billingMeta.lane,
+            label,
+            storeOverride: billingMeta.storeOverride,
+          })
+        }
+      } catch {
+        // Ignore probe failure
+      }
+    }
   }
 }
 
@@ -712,7 +1023,12 @@ async function tryResumeExistingInteraction(
   ai: BackgroundInteractionClient,
   existingId: string,
   label: string | undefined,
-  signal: AbortSignal | undefined
+  signal: AbortSignal | undefined,
+  billingMeta?: {
+    createParams: Record<string, unknown>
+    lane: GeminiLane
+    storeOverride?: BillingStore
+  }
 ): Promise<
   | { kind: 'completed'; interaction: unknown }
   | { kind: 'pending'; interactionId: string }
@@ -730,11 +1046,28 @@ async function tryResumeExistingInteraction(
     const status = getInteractionStatus(resumed)
     if (signal?.aborted) {
       if (isPendingStatus(status)) {
-        await cancelRemoteInteraction(ai, existingId, label)
+        await cancelRemoteInteraction(ai, existingId, label, billingMeta)
+      } else if (billingMeta) {
+        recordInteractionBilling({
+          interaction: resumed,
+          createParams: billingMeta.createParams,
+          lane: billingMeta.lane,
+          label,
+          storeOverride: billingMeta.storeOverride,
+        })
       }
       throw createAbortError(signal)
     }
     if (status === 'completed' || (!isPendingStatus(status) && !isTerminalFailureStatus(status))) {
+      if (billingMeta) {
+        recordInteractionBilling({
+          interaction: resumed,
+          createParams: billingMeta.createParams,
+          lane: billingMeta.lane,
+          label,
+          storeOverride: billingMeta.storeOverride,
+        })
+      }
       console.log(
         `[GeminiAsync] Resumed completed interaction ${existingId}${label ? ` (${label})` : ''} at $0`
       )
@@ -746,10 +1079,19 @@ async function tryResumeExistingInteraction(
       )
       return { kind: 'pending', interactionId: existingId }
     }
+    if (billingMeta && isTerminalFailureStatus(status)) {
+      recordInteractionBilling({
+        interaction: resumed,
+        createParams: billingMeta.createParams,
+        lane: billingMeta.lane,
+        label,
+        storeOverride: billingMeta.storeOverride,
+      })
+    }
     return { kind: 'discard' }
   } catch (resumeErr) {
     if (signal?.aborted || isAbortError(resumeErr)) {
-      await cancelRemoteInteraction(ai, existingId, label)
+      await cancelRemoteInteraction(ai, existingId, label, billingMeta)
       throw createAbortError(signal)
     }
     const msg = unwrapErrorChain(resumeErr).toLowerCase()
@@ -793,6 +1135,11 @@ export async function runBackgroundInteraction(
   const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
   const submitRetries = Math.max(0, Math.floor(options?.maxRetries ?? 0))
+  const billingMeta = {
+    createParams,
+    lane,
+    storeOverride: options?.billingStore,
+  }
 
   let resumedPendingId = ''
 
@@ -802,7 +1149,13 @@ export async function runBackgroundInteraction(
       ? jobContext.getRecordedInteraction(effectiveCallLabel)
       : undefined
   if (recordedId) {
-    const probe = await tryResumeExistingInteraction(ai, recordedId, label, effectiveSignal)
+    const probe = await tryResumeExistingInteraction(
+      ai,
+      recordedId,
+      label,
+      effectiveSignal,
+      billingMeta
+    )
     if (probe.kind === 'completed') {
       return probe.interaction
     }
@@ -863,6 +1216,13 @@ export async function runBackgroundInteraction(
                 submitRetries,
                 activeSignal
               )
+              recordInteractionBilling({
+                interaction: fgInteraction,
+                createParams,
+                lane,
+                label,
+                storeOverride: options?.billingStore,
+              })
               if (activeSignal?.aborted) {
                 throw createAbortError(activeSignal)
               }
@@ -877,16 +1237,37 @@ export async function runBackgroundInteraction(
             await jobContext.recordInteraction(effectiveCallLabel, createdId)
           }
           if (status === 'completed') {
+            recordInteractionBilling({
+              interaction,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             if (activeSignal?.aborted) {
               throw createAbortError(activeSignal)
             }
             return interaction
           }
           if (isTerminalFailureStatus(status)) {
+            recordInteractionBilling({
+              interaction,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             throw new Error(formatInteractionTerminalError(interaction, label))
           }
           interactionId = createdId
           if (!interactionId || !isPendingStatus(status)) {
+            recordInteractionBilling({
+              interaction,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             if (activeSignal?.aborted) {
               throw createAbortError(activeSignal)
             }
@@ -898,7 +1279,7 @@ export async function runBackgroundInteraction(
           }
 
           if (activeSignal?.aborted) {
-            await cancelRemoteInteraction(ai, interactionId, label)
+            await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
             throw createAbortError(activeSignal)
           }
         } else if (typeof ai.interactions.cancel === 'function') {
@@ -912,7 +1293,7 @@ export async function runBackgroundInteraction(
 
         while (Date.now() - startedAt < maxWaitMs) {
           if (activeSignal?.aborted) {
-            await cancelRemoteInteraction(ai, interactionId, label)
+            await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
             throw createAbortError(activeSignal)
           }
 
@@ -922,7 +1303,7 @@ export async function runBackgroundInteraction(
             await sleepWithSignal(waitMs, activeSignal)
           } catch (sleepErr) {
             if (activeSignal?.aborted || isAbortError(sleepErr)) {
-              await cancelRemoteInteraction(ai, interactionId, label)
+              await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
               throw createAbortError(activeSignal)
             }
             throw sleepErr
@@ -939,7 +1320,7 @@ export async function runBackgroundInteraction(
             consecutivePollErrors = 0
           } catch (pollErr) {
             if (activeSignal?.aborted || isAbortError(pollErr)) {
-              await cancelRemoteInteraction(ai, interactionId, label)
+              await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
               throw createAbortError(activeSignal)
             }
             const msg = unwrapErrorChain(pollErr).toLowerCase()
@@ -964,17 +1345,46 @@ export async function runBackgroundInteraction(
           const status = getInteractionStatus(current)
           if (activeSignal?.aborted) {
             if (isPendingStatus(status)) {
-              await cancelRemoteInteraction(ai, interactionId, label)
+              await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+            } else {
+              recordInteractionBilling({
+                interaction: current,
+                createParams,
+                lane,
+                label,
+                storeOverride: options?.billingStore,
+              })
             }
             throw createAbortError(activeSignal)
           }
           if (status === 'completed') {
+            recordInteractionBilling({
+              interaction: current,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             return current
           }
           if (isTerminalFailureStatus(status)) {
+            recordInteractionBilling({
+              interaction: current,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             throw new Error(formatInteractionTerminalError(current, label))
           }
           if (!isPendingStatus(status)) {
+            recordInteractionBilling({
+              interaction: current,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
             return current
           }
 
@@ -1028,6 +1438,8 @@ export interface CallGeminiOptions {
   pollIntervalMs?: number
   maxWaitMs?: number
   maxPollErrors?: number
+  /** Optional custom BillingStore (defaults to process-wide persistent billingStore) */
+  billingStore?: BillingStore
 }
 
 /**
@@ -1041,7 +1453,8 @@ export async function callGemini(
   const lane = options?.lane ?? inferGeminiLane(params)
   const scheduler = options?.scheduler ?? geminiScheduler
   const effectiveSignal = mergeAbortSignals(options?.signal, getJobContext()?.signal)
-  const maxRetries = options?.maxRetries ?? 1
+  const defaultRetries = options?.background || lane === 'image' || lane === 'video' ? 0 : 1
+  const maxRetries = options?.maxRetries ?? defaultRetries
   const ai =
     options?.client ??
     createGeminiClient(options?.apiKey, {
@@ -1067,6 +1480,7 @@ export async function callGemini(
       maxWaitMs: options.maxWaitMs,
       maxPollErrors: options.maxPollErrors,
       maxRetries: 0,
+      billingStore: options.billingStore,
     })
   }
 
@@ -1074,7 +1488,8 @@ export async function callGemini(
     lane,
     async ({ signal }) => {
       getJobContext()?.markItemCancellable(false)
-      const innerRetries = options?.client ? maxRetries : 0
+      // Never stack inner retries on top of an already retry-configured client unless explicitly requested
+      const innerRetries = options?.client ? (options?.maxRetries ?? 0) : 0
       const result = await withGeminiRetry(
         () =>
           (ai as BackgroundInteractionClient).interactions.create(
@@ -1084,6 +1499,13 @@ export async function callGemini(
         innerRetries,
         signal
       )
+      recordInteractionBilling({
+        interaction: result,
+        createParams: params,
+        lane,
+        label: options?.label ?? options?.callLabel,
+        storeOverride: options?.billingStore,
+      })
       if (signal?.aborted) {
         throw createAbortError(signal)
       }
@@ -1100,7 +1522,7 @@ export async function testGeminiConnection(
   apiKey: string,
   textModel: string,
   overrideProxyUrl?: string
-): Promise<{ ok: boolean; reply: string; latencyMs: number; egressLabel: string }> {
+): Promise<{ ok: boolean; model: string; reply: string; latencyMs: number; egressLabel: string }> {
   const started = Date.now()
   const network = getNetworkProxyStatus(overrideProxyUrl)
   const ai = createGeminiClient(apiKey, {
@@ -1108,14 +1530,26 @@ export async function testGeminiConnection(
     maxRetries: 0,
     connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
   })
-  const interaction = await ai.interactions.create({
+  const payload = {
     model: textModel,
     input: 'Reply with exactly: PIXELFORGE_OK',
+    generation_config: {
+      thinking_level: getTextThinkingLevel('connection_test', textModel),
+    },
     store: false,
+  }
+  const interaction = await ai.interactions.create(payload as never)
+  recordInteractionBilling({
+    interaction,
+    createParams: payload,
+    lane: 'text',
+    label: 'system:test-connection',
+    skipJobContext: true,
   })
   const reply = extractTextFromInteraction(interaction)
   return {
     ok: true,
+    model: textModel,
     reply: reply || 'Connected',
     latencyMs: Date.now() - started,
     egressLabel: network.label,

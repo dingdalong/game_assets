@@ -217,4 +217,144 @@ describe('useJobStream · handleJobStreamEvent', () => {
     expect(invalidatedKeys).toContainEqual(trpc.modular.list.queryKey({ gameId: 'game_sse_1' }))
     expect(invalidatedKeys).toContainEqual(trpc.modular.get.queryKey())
   })
+
+  it('invalidates jobs.billingOverview on snapshot, live running item cost delta, job.updated cost delta, autoIterate round progress, and job.finished', () => {
+    const queryClient = new QueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const listQueryKey = trpc.jobs.list.queryKey({ scope: GAME_SCOPE })
+    const costQueryKey = trpc.jobs.costSummary.queryKey({ scope: GAME_SCOPE })
+    const billingKey = trpc.jobs.billingOverview.queryKey()
+
+    const runningJob = makeJob({
+      id: 'job_live_billing',
+      kind: 'style.autoIterate',
+      scope: GAME_SCOPE,
+      state: 'running',
+      costUsd: 0,
+      items: [
+        {
+          key: 'auto_loop',
+          label: '自动迭代',
+          state: 'running',
+          costUsd: 0,
+          interactions: {},
+          cancellable: true,
+        },
+      ],
+    })
+
+    // 1. snapshot invalidates billingOverview
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'snapshot',
+        scope: GAME_SCOPE,
+        jobs: [runningJob],
+        costSummary: createEmptyCostSummary(GAME_SCOPE),
+        timestamp: '2026-12-11T10:00:00.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: billingKey })
+    invalidateSpy.mockClear()
+
+    // 2. Live running job.item.updated with costUsd delta invalidates billingOverview BEFORE item finishes
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.item.updated',
+        scope: GAME_SCOPE,
+        jobId: 'job_live_billing',
+        costUsd: 0.045,
+        item: {
+          key: 'auto_loop',
+          label: '自动迭代',
+          state: 'running',
+          costUsd: 0.045,
+          interactions: {},
+          cancellable: true,
+        },
+        timestamp: '2026-12-11T10:00:10.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: billingKey })
+    invalidateSpy.mockClear()
+
+    // 3. job.updated with overhead/post-cancel costUsd delta invalidates billingOverview
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.updated',
+        scope: GAME_SCOPE,
+        job: {
+          ...runningJob,
+          costUsd: 0.068,
+          overheadCostUsd: 0.023,
+          updatedAt: '2026-12-11T10:00:20.000Z',
+        },
+        costSummary: {
+          ...createEmptyCostSummary(GAME_SCOPE),
+          totalCostUsd: 0.068,
+          runningCostUsd: 0.068,
+          totalJobs: 1,
+          runningJobs: 1,
+        },
+        timestamp: '2026-12-11T10:00:20.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: billingKey })
+    invalidateSpy.mockClear()
+
+    // 4. style.autoIterate round progress message invalidates billingOverview
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.progress',
+        scope: GAME_SCOPE,
+        jobId: 'job_live_billing',
+        itemKey: 'auto_loop',
+        message: '已完成第 1 轮迭代',
+        timestamp: '2026-12-11T10:00:30.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: billingKey })
+    invalidateSpy.mockClear()
+
+    // 5. job.finished invalidates billingOverview
+    handleJobStreamEvent({
+      queryClient,
+      scope: GAME_SCOPE,
+      event: {
+        type: 'job.finished',
+        scope: GAME_SCOPE,
+        job: {
+          ...runningJob,
+          state: 'succeeded',
+          costUsd: 0.068,
+          finishedAt: '2026-12-11T10:00:40.000Z',
+          updatedAt: '2026-12-11T10:00:40.000Z',
+        },
+        timestamp: '2026-12-11T10:00:40.000Z',
+      },
+      listQueryKey,
+      costQueryKey,
+      toastedFinishKeys: new Set(),
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: billingKey })
+  })
 })

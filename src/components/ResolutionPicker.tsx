@@ -4,8 +4,10 @@ import {
   GEMINI_IMAGE_SIZE_PIXELS,
   type GeminiImageSize,
   type GeminiVideoResolution,
+  type Nb3TaskKind,
 } from '@shared/types'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { formatUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -84,6 +86,8 @@ export interface ResolutionPickerProps<T extends string = GeminiImageSize> {
   label?: string
   /** Optional override for the helper text beneath the control */
   hint?: string
+  /** Optional NB3 task kind used to reflect user thinking-level defaults in 1K/2K/4K unit estimates */
+  taskKind?: Nb3TaskKind
   /** Multiply each option's `unitCostUsd` by batch size (e.g. 5 for 5-dir anchors) */
   costMultiplier?: number
   /** Compact segmented bar (default) or multi-column option cards */
@@ -100,14 +104,16 @@ export function ResolutionPicker<T extends string = GeminiImageSize>({
   options,
   label = '出图分辨率',
   hint,
+  taskKind,
   costMultiplier = 1,
   layout = 'segmented',
   recommendedValue,
   disabled = false,
   className,
 }: ResolutionPickerProps<T>) {
+  const { getImageResolutionOptions } = useStudioPricing()
   const resolvedOptions = (options ??
-    (IMAGE_RESOLUTION_OPTIONS as unknown as readonly ResolutionOption<T>[]))
+    (getImageResolutionOptions(taskKind) as unknown as readonly ResolutionOption<T>[]))
 
   const selectedOption =
     resolvedOptions.find((opt) => opt.value === value) ?? resolvedOptions[0]

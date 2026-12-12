@@ -44,7 +44,12 @@ import {
   StylePortraitRoute,
   StyleReferenceCategory,
 } from '../../../shared/types.js'
-import { estimateMultimodalTextCostUsd, resolveModelSettings } from '../../config.js'
+import {
+  estimateMultimodalTextCostUsd,
+  getNb3ThinkingLevel,
+  getTextThinkingLevel,
+  resolveModelSettings,
+} from '../../config.js'
 import {
   benchmarkSlotSchema,
   idSchema,
@@ -89,14 +94,15 @@ import {
   STYLE_BENCHMARK_LABELS_ZH,
   STYLE_BENCHMARK_SLOTS,
   STYLE_PITCH_LABELS_ZH,
+  styleExploreSlot,
   styleIterationSlot,
   type StylePackStore,
 } from '../../storage/stylePackStore.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
-  isResumedInteraction,
   readUploadFileDetails as readStyleUploadBuffer,
 } from '../jobHelpers.js'
 
@@ -263,12 +269,17 @@ function estimateIterationRoundCostUsd(params: {
   imageSize: GeminiImageSize
   model?: string
 }): number {
-  const imagesUsd = params.sampleCount * estimateImageUnitUsd(params.imageSize)
+  const imagesUsd =
+    params.sampleCount *
+    estimateImageUnitUsd(params.imageSize, {
+      thinkingLevel: getNb3ThinkingLevel('style_iterate'),
+    })
   const evalUsd = estimateMultimodalTextCostUsd({
     imageCount: Math.min(8, Math.max(0, params.referenceCount)) + params.sampleCount,
     promptChars: 4500,
     expectedOutputTokens: 1600,
     model: params.model,
+    thinkingLevel: getTextThinkingLevel('style_evaluate', params.model),
   })
   return Number((imagesUsd + evalUsd).toFixed(4))
 }
@@ -607,7 +618,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel: 'style-extract',
         })
-        itemCtx.addCost(extracted.estimatedCostUsd)
         if (helpers.isCancelled()) return
 
         const guessedCatByIdx = new Map<number, StyleAssetCategory>(
@@ -754,7 +764,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel: 'style-refine',
         })
-        itemCtx.addCost(refined.estimatedCostUsd)
         if (helpers.isCancelled()) return
 
         // Re-read latest tags from disk so any tag locked while Gemini was running stays protected
@@ -800,12 +809,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     versionId: string
     slot: string
     imageUrl: string
-    costUsd: number
+    interactionId?: string
+    /** True when recovered from `vStore` or `$0`-resumed from an already-billed prior attempt. */
+    priorBilledInteractionId?: string
   }
 
   /**
    * Shared single-sample generation helper used by both `style.iterate` and `style.autoIterate`.
-   * Handles `$0` interaction resume cost dedup and incremental sample persistence.
+   * Real token billing is recorded automatically by `geminiClient` (deduped by `interactionId`).
    */
   async function generateAndPersistIterationSample(params: {
     pack: StylePack
@@ -816,14 +827,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     jobId: string
     itemCtx: {
       signal: AbortSignal
-      getRecordedInteraction: (label: string) => string | undefined
-      addCost: (usd: number) => void
+      getRecordedInteraction?: (callLabel: string) => string | undefined
       setVersionId?: (versionId: string) => void
     }
     isCancelled: () => boolean
   }): Promise<GeneratedIterationSample | null> {
     const { pack, roundId, plan, imageSize, callLabel, jobId, itemCtx, isCancelled } = params
-    const prevId = itemCtx.getRecordedInteraction(callLabel)
+    const prevRecordedId = itemCtx.getRecordedInteraction?.(callLabel)
+    const wasPreBilled = Boolean(prevRecordedId && billingStore.hasInteraction(prevRecordedId))
     const res = await svc.generateIterationSampleImage({
       pack,
       category: plan.category,
@@ -832,11 +843,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       signal: itemCtx.signal,
       callLabel,
     })
-    const resumed = isResumedInteraction(prevId, res.interactionId)
-    const chargedUsd = resumed ? 0 : res.costUsd
-    if (!resumed) {
-      itemCtx.addCost(res.costUsd)
-    }
     if (isCancelled() || itemCtx.signal.aborted) {
       return null
     }
@@ -852,6 +858,10 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       interactionId: res.interactionId || undefined,
     })
     itemCtx.setVersionId?.(saved.version.id)
+    const priorBilledInteractionId =
+      wasPreBilled && res.interactionId && res.interactionId === prevRecordedId
+        ? res.interactionId
+        : undefined
     return {
       plan,
       imageDataUrl: res.imageDataUrl,
@@ -859,7 +869,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       versionId: saved.version.id,
       slot: saved.slot,
       imageUrl: saved.imageUrl,
-      costUsd: chargedUsd,
+      ...(res.interactionId ? { interactionId: res.interactionId } : {}),
+      ...(priorBilledInteractionId ? { priorBilledInteractionId } : {}),
     }
   }
 
@@ -876,14 +887,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     generatedList: readonly GeneratedIterationSample[]
     settings: ModelSettings
     callLabel: string
+    roundStartJobCostUsd: number
+    getJobCostUsd: () => number
     itemCtx: {
       signal: AbortSignal
-      addCost: (usd: number) => void
     }
     isCancelled: () => boolean
   }): Promise<{
     round: StyleIterationRound
-    evalCostUsd: number
     csdAvgScore: number | null
     csdStatus: StyleCsdScoreStatus
     firstCsdError: string | null
@@ -896,6 +907,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       generatedList,
       settings,
       callLabel,
+      roundStartJobCostUsd,
+      getJobCostUsd,
       itemCtx,
       isCancelled,
     } = params
@@ -922,7 +935,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       signal: itemCtx.signal,
       callLabel,
     })
-    itemCtx.addCost(evalRes.estimatedCostUsd)
     if (isCancelled() || itemCtx.signal.aborted) return null
 
     // Track last scored CSD strictly per fixed test subject (`category + key + subjectPrompt`)
@@ -1018,8 +1030,12 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               ? 'no_category_refs'
               : 'no_category_refs'
 
-    const roundCost =
-      generatedList.reduce((sum, g) => sum + g.costUsd, 0) + evalRes.estimatedCostUsd
+    const priorSampleIds = generatedList
+      .map((g) => g.priorBilledInteractionId)
+      .filter((id): id is string => Boolean(id))
+    const priorBilledSampleCost =
+      priorSampleIds.length > 0 ? billingStore.sumByInteractionIds(priorSampleIds) : 0
+    const roundCost = Math.max(0, getJobCostUsd() - roundStartJobCostUsd) + priorBilledSampleCost
 
     const round: StyleIterationRound = {
       id: roundId,
@@ -1047,7 +1063,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     styleStore.appendIterationRound(pack.id, round, findReferencingGames)
     return {
       round,
-      evalCostUsd: evalRes.estimatedCostUsd,
       csdAvgScore,
       csdStatus,
       firstCsdError,
@@ -1105,6 +1120,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
+      const roundStartJobCostUsd = helpers.job.costUsd
 
       const generatedByKey = new Map<string, GeneratedIterationSample>()
 
@@ -1144,6 +1160,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         const resolved = styleStore.resolveAssetFile(pack.id, existingEntry.id, rel)
         if (!resolved || !fs.existsSync(resolved.absPath)) continue
         const pngBuffer = fs.readFileSync(resolved.absPath)
+        const priorIntId = existingEntry.meta?.interactionId
         generatedByKey.set(plan.key, {
           plan,
           imageDataUrl: toDataUrl(pngBuffer.toString('base64'), resolved.mimeType || 'image/png'),
@@ -1151,7 +1168,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           versionId: existingEntry.id,
           slot,
           imageUrl: `/api/assets/style/${encodeURIComponent(pack.id)}/v/${encodeURIComponent(existingEntry.id)}/${rel}?scope=styles`,
-          costUsd: 0,
+          ...(priorIntId ? { interactionId: priorIntId, priorBilledInteractionId: priorIntId } : {}),
         })
       }
 
@@ -1174,6 +1191,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           generatedList,
           settings,
           callLabel: 'iterate-eval',
+          roundStartJobCostUsd,
+          getJobCostUsd: () => helpers.job.costUsd,
           itemCtx,
           isCancelled: helpers.isCancelled,
         })
@@ -1300,7 +1319,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             slot === 'portrait' &&
             pack.techSpecs.artRoute === 'pixel' &&
             pack.techSpecs.portraitRoute === 'hd_illustration'
-          const prevInteractionId = itemCtx.getRecordedInteraction('benchmark-image')
           const res = await svc.generateSingleBenchmarkImage({
             pack,
             slot,
@@ -1313,9 +1331,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             callLabel: 'benchmark-image',
           })
 
-          if (!isResumedInteraction(prevInteractionId, res.interactionId)) {
-            itemCtx.addCost(res.costUsd)
-          }
           if (helpers.isCancelled()) return
 
           const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
@@ -1394,9 +1409,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               signal: helpers.signal,
               callLabel: 'style-audit',
             })
-            if (auditRes.estimatedCostUsd > 0) {
-              helpers.recordCost(auditRes.estimatedCostUsd)
-            }
 
             // Compute CSD same-category score for every present slot
             const csdScores: StyleBenchmarkCsdScore[] = []
@@ -1536,7 +1548,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             signal: itemCtx.signal,
             callLabel: 'style-brainstorm',
           })
-          itemCtx.addCost(res.estimatedCostUsd)
           proposals = res.proposals
           // Persist proposals immediately so partial-failure retries can resume image rendering cleanly
           if (!helpers.isCancelled() && proposals.length > 0) {
@@ -1578,7 +1589,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               tags: prop.tags,
             }
             const callLabel = `brainstorm-${idx}`
-            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const res = await svc.generateIterationSampleImage({
               pack: syntheticPack,
               category: prop.previewCategory,
@@ -1588,9 +1598,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabel,
             })
-            if (!isResumedInteraction(prevId, res.interactionId)) {
-              itemCtx.addCost(res.costUsd)
-            }
             if (helpers.isCancelled()) return
 
             const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
@@ -1686,11 +1693,13 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       let proposed: StyleExploreVariant[] = existingRound
         ? existingRound.variants.map((v) => ({ ...v }))
         : []
-      let roundCost = existingRound?.costUsd ?? 0
+      const jobCostAtRunStart = helpers.job.costUsd
+      const baseRoundCost = existingRound?.costUsd ?? 0
+      const currentExploreRoundCost = () =>
+        Number((baseRoundCost + Math.max(0, helpers.job.costUsd - jobCostAtRunStart)).toFixed(4))
 
       if (helpers.getItem('propose')) {
         proposed = []
-        roundCost = 0
         await helpers.runItem('propose', async (itemCtx) => {
           itemCtx.setProgress('正在规划仅改动 1~2 项未锁定维度的微变体…')
           const res = await svc.proposeExploreVariants({
@@ -1703,8 +1712,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             signal: itemCtx.signal,
             callLabel: 'style-explore-propose',
           })
-          itemCtx.addCost(res.estimatedCostUsd)
-          roundCost += res.estimatedCostUsd
           proposed = res.variants
           // Persist proposed variants immediately so partial-failure retries recover cleanly
           if (!helpers.isCancelled() && proposed.length > 0) {
@@ -1717,7 +1724,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                 category: input.category,
                 subjectPrompt: input.subjectPrompt,
                 variants: proposed,
-                costUsd: Number(roundCost.toFixed(4)),
+                costUsd: currentExploreRoundCost(),
               },
               findReferencingGames
             )
@@ -1731,6 +1738,48 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
 
       const rendered: StyleExploreVariant[] = proposed.map((v) => ({ ...v }))
+      // Recover any already-saved variant versions from disk so partial retries never lose earlier variants
+      const vStore = styleStore.getVersionStore(pack.id)
+      const recoveredVariantIntIds: string[] = []
+      for (let i = 0; i < rendered.length; i++) {
+        const variant = rendered[i]
+        if (variant.imageUrl && variant.versionId) continue
+        const slot = styleExploreSlot(input.roundId, variant.id)
+        const existingEntry = vStore?.active(slot)
+        const rel = existingEntry?.files.image
+        if (!existingEntry || !rel) continue
+        rendered[i] = {
+          ...variant,
+          versionId: existingEntry.id,
+          slot,
+          imageUrl: `/api/assets/style/${encodeURIComponent(pack.id)}/v/${encodeURIComponent(existingEntry.id)}/${rel}?scope=styles`,
+        }
+        if (existingEntry.meta?.interactionId) {
+          recoveredVariantIntIds.push(existingEntry.meta.interactionId)
+        }
+      }
+      const persistExploreRoundNow = () => {
+        const recoveredCost =
+          recoveredVariantIntIds.length > 0
+            ? billingStore.sumByInteractionIds(recoveredVariantIntIds)
+            : 0
+        const round: StyleExploreRound = {
+          id: input.roundId,
+          roundNumber: input.roundNumber,
+          createdAt: existingRound?.createdAt ?? new Date().toISOString(),
+          category: input.category,
+          subjectPrompt: input.subjectPrompt,
+          variants: rendered,
+          costUsd: Number(
+            Math.max(
+              currentExploreRoundCost(),
+              baseRoundCost + Math.max(0, helpers.job.costUsd - jobCostAtRunStart) + recoveredCost
+            ).toFixed(4)
+          ),
+        }
+        styleStore.appendExploreRound(pack.id, round, findReferencingGames)
+      }
+
       await Promise.all(
         Array.from({ length: input.count }, (_, idx) => idx).map(async (idx) => {
           const itemKey = `var_${idx}`
@@ -1751,7 +1800,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               variant.tagChanges
             )
             const callLabel = `explore-${idx}`
-            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const res = await svc.generateIterationSampleImage({
               pack: { ...pack, tags: variantTags },
               category: input.category,
@@ -1761,10 +1809,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabel,
             })
-            if (!isResumedInteraction(prevId, res.interactionId)) {
-              itemCtx.addCost(res.costUsd)
-              roundCost += res.costUsd
-            }
             if (helpers.isCancelled()) return
 
             const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
@@ -1784,21 +1828,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               slot: saved.slot,
               imageUrl: saved.imageUrl,
             }
+            // Incrementally persist each finished variant so mid-batch cancellation never loses completed work
+            persistExploreRoundNow()
           })
         })
       )
 
       if (!helpers.isCancelled()) {
-        const round: StyleExploreRound = {
-          id: input.roundId,
-          roundNumber: input.roundNumber,
-          createdAt: existingRound?.createdAt ?? new Date().toISOString(),
-          category: input.category,
-          subjectPrompt: input.subjectPrompt,
-          variants: rendered,
-          costUsd: Number(roundCost.toFixed(4)),
-        }
-        styleStore.appendExploreRound(pack.id, round, findReferencingGames)
+        persistExploreRoundNow()
       }
     },
   })
@@ -1922,7 +1959,27 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       let finalScore: number | null = priorBatch?.finalScore ?? null
       let bestScore: number | null = priorBatch?.bestScore ?? null
       let finalCsdScore: number | null = priorBatch?.finalCsdScore ?? null
-      let totalCostUsd = priorBatch?.totalCostUsd ?? 0
+      const priorTotalCostUsd = priorBatch?.totalCostUsd ?? 0
+      const jobCostAtRunStart = helpers.job.costUsd
+      // If a prior run crashed abruptly mid-round (either before Round 1 wrote any checkpoint,
+      // or after an earlier `interrupted` checkpoint before `catch` could save in-flight sample
+      // spend), `$0`-resumed sample IDs from that crashed round are recovered here so
+      // `maxBudgetUsd` can never be bypassed.
+      const recoveredCrashedRoundIds = new Set<string>()
+      const shouldAccountResumedIntoBatch = !priorBatch || priorBatch.stopReason === 'interrupted'
+      const getCurrentTotalCostUsd = () => {
+        const resumedCrashCost =
+          shouldAccountResumedIntoBatch && recoveredCrashedRoundIds.size > 0
+            ? billingStore.sumByInteractionIds(recoveredCrashedRoundIds)
+            : 0
+        return Number(
+          (
+            priorTotalCostUsd +
+            resumedCrashCost +
+            Math.max(0, helpers.job.costUsd - jobCostAtRunStart)
+          ).toFixed(6)
+        )
+      }
       let appliedSuggestionCount = priorBatch?.appliedSuggestionCount ?? 0
       let skippedLockedSuggestionCount = priorBatch?.skippedLockedSuggestionCount ?? 0
       let stopReason: StyleAutoLoopStopReason = 'target_reached'
@@ -1939,7 +1996,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           finalScore,
           bestScore,
           finalCsdScore,
-          totalCostUsd: Number(totalCostUsd.toFixed(4)),
+          totalCostUsd: Number(getCurrentTotalCostUsd().toFixed(4)),
           appliedSuggestionCount,
           skippedLockedSuggestionCount,
           stopReason: reason,
@@ -1966,18 +2023,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         })
 
       await helpers.runItem('auto_loop', async (itemCtx) => {
-        // Track cost accrued inside the currently executing round so even a mid-round failure
-        // persists its real spent USD before exit and retry never forgets partial spend.
-        let inFlightRoundCostUsd = 0
-        const trackedItemCtx = {
-          signal: itemCtx.signal,
-          getRecordedInteraction: itemCtx.getRecordedInteraction,
-          addCost: (usd: number) => {
-            inFlightRoundCostUsd += usd
-            itemCtx.addCost(usd)
-          },
-        }
-
         try {
           while (true) {
             if (helpers.isCancelled() || itemCtx.signal.aborted) {
@@ -1998,17 +2043,18 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
             const packView = styleStore.getView(input.stylePackId, findReferencingGames)
             const estimatedRoundCostUsd = getEstimatedRoundCostUsd(packView?.references.length ?? 0)
+            const spentBeforeRoundUsd = getCurrentTotalCostUsd()
             if (
               input.config.maxBudgetUsd !== null &&
-              (roundsExecuted > 0 || totalCostUsd > 0) &&
-              totalCostUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+              (roundsExecuted > 0 || spentBeforeRoundUsd > 0) &&
+              spentBeforeRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
             ) {
               stopReason = 'max_budget'
-              stopMessage = `下一轮预估将超过预算上限（已花 $${totalCostUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
+              stopMessage = `下一轮预估将超过预算上限（已花 $${spentBeforeRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
               break
             }
 
-            inFlightRoundCostUsd = 0
+            const roundStartJobCostUsd = helpers.job.costUsd
             const roundNumber = (pack.iterations?.length ?? 0) + 1
             const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
             const stepPrefix = `自动第 ${roundsExecuted + 1} 轮（累计 #${roundNumber}）`
@@ -2024,7 +2070,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                   imageSize: input.imageSize,
                   callLabel: `auto-r${roundNumber}-${plan.key}`,
                   jobId: helpers.job.id,
-                  itemCtx: trackedItemCtx,
+                  itemCtx,
                   isCancelled: helpers.isCancelled,
                 })
               )
@@ -2032,10 +2078,13 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             const generatedList = genResults.filter(
               (item): item is GeneratedIterationSample => Boolean(item)
             )
+            for (const sample of generatedList) {
+              if (sample.priorBilledInteractionId) {
+                recoveredCrashedRoundIds.add(sample.priorBilledInteractionId)
+              }
+            }
 
             if (helpers.isCancelled() || itemCtx.signal.aborted || generatedList.length === 0) {
-              totalCostUsd += inFlightRoundCostUsd
-              inFlightRoundCostUsd = 0
               stopReason = 'cancelled'
               stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
@@ -2050,20 +2099,19 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               generatedList,
               settings,
               callLabel: `auto-r${roundNumber}-eval`,
-              itemCtx: trackedItemCtx,
+              roundStartJobCostUsd,
+              getJobCostUsd: () => helpers.job.costUsd,
+              itemCtx,
               isCancelled: helpers.isCancelled,
             })
             if (!evalOutcome) {
-              totalCostUsd += inFlightRoundCostUsd
-              inFlightRoundCostUsd = 0
               stopReason = 'cancelled'
               stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
             }
 
             const { round, csdAvgScore, csdStatus, firstCsdError } = evalOutcome
-            totalCostUsd += inFlightRoundCostUsd
-            inFlightRoundCostUsd = 0
+            const spentAfterRoundUsd = getCurrentTotalCostUsd()
             roundsExecuted += 1
             if (initialScore === null) initialScore = round.overallScore
             finalScore = round.overallScore
@@ -2074,7 +2122,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             // Checkpoint cumulative rounds & budget after every completed round so retries never reset to 0
             persistSummary(
               'interrupted',
-              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${totalCostUsd.toFixed(2)}。`
+              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
             )
 
             // Guard against runtime CSD failure when targetCsdScore is required
@@ -2096,22 +2144,22 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               stopReason = 'target_reached'
               stopMessage = `已达到目标分数（Gemini ${round.overallScore}/${input.config.targetOverallScore}${
                 input.config.targetCsdScore != null ? ` · CSD ${csdAvgScore}/${input.config.targetCsdScore}` : ''
-              }），共跑 ${roundsExecuted} 轮，花费 $${totalCostUsd.toFixed(2)}。`
+              }），共跑 ${roundsExecuted} 轮，花费 $${spentAfterRoundUsd.toFixed(2)}。`
               break
             }
 
             if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
               stopReason = 'max_rounds'
-              stopMessage = `已跑满 ${input.config.maxRounds} 轮上限，最新 ${finalScore} 分（最高 ${bestScore} 分），花费 $${totalCostUsd.toFixed(2)}。`
+              stopMessage = `已跑满 ${input.config.maxRounds} 轮上限，最新 ${finalScore} 分（最高 ${bestScore} 分），花费 $${spentAfterRoundUsd.toFixed(2)}。`
               break
             }
 
             if (
               input.config.maxBudgetUsd !== null &&
-              totalCostUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+              spentAfterRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
             ) {
               stopReason = 'max_budget'
-              stopMessage = `下一轮将超过预算上限（已花 $${totalCostUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
+              stopMessage = `下一轮将超过预算上限（已花 $${spentAfterRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
               break
             }
 
@@ -2139,7 +2187,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             // Checkpoint again after auto-accept so suggestion counts stay accurate across retries
             persistSummary(
               'interrupted',
-              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${totalCostUsd.toFixed(2)}。`
+              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
             )
 
             // Progress marker `已完成第 N 轮` triggers live UI refresh of `styles.get` between rounds!
@@ -2152,8 +2200,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
           persistSummary(stopReason, stopMessage)
         } catch (err) {
-          totalCostUsd += inFlightRoundCostUsd
-          inFlightRoundCostUsd = 0
           if (isAbortError(err) || helpers.isCancelled()) {
             persistSummary(
               'cancelled',
@@ -2259,7 +2305,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           }
         }
 
-        const prevId = itemCtx.getRecordedInteraction(`pitch-${input.slot}`)
         const res = await svc.generateStylePitchImage({
           pack,
           slot: input.slot,
@@ -2271,9 +2316,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           callLabel: `pitch-${input.slot}`,
         })
 
-        if (!isResumedInteraction(prevId, res.interactionId)) {
-          itemCtx.addCost(res.costUsd)
-        }
         if (helpers.isCancelled()) return
 
         const pngBuffer = dataUrlToBuffer(res.imageDataUrl)

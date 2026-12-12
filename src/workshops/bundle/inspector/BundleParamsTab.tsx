@@ -10,6 +10,7 @@ import {
 import type { JobRecord } from '@shared/jobs'
 import type { StyleCapabilities, StylePack } from '@shared/types'
 import { GenerateButton } from '@/components/GenerateButton'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 import {
   BUNDLE_WORKSHOP_BADGE_CLASSES,
@@ -53,6 +54,8 @@ export function BundleParamsTab({
   onJumpToSelectedWorkshop,
   onOpenStyleLab,
 }: BundleParamsTabProps) {
+  const { estimateText } = useStudioPricing()
+  const auditEstUsd = estimateText('bundle_audit', { imageCount: 1, expectedOutputTokens: 1400 })
   return (
     <div className="min-w-0 space-y-4">
       {/* Selected Asset Summary Card */}
@@ -198,7 +201,7 @@ export function BundleParamsTab({
         </p>
         <GenerateButton
           label="启动跨资产风格巡检"
-          estimatedCostUsd={0.002}
+          estimatedCostUsd={auditEstUsd}
           apiKeyMissing={apiKeyMissing}
           submitting={isStartingAudit}
           job={auditJob}

@@ -344,6 +344,143 @@ dialog.pf-modal-dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Responsive Data Table (sticky headers + container-query stacked card layout) */
+.pf-billing-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  overscroll-behavior: contain;
+}
+
+.pf-billing-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.pf-billing-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: #131926;
+  border-bottom: 1px solid rgba(51, 65, 85, 0.8);
+}
+
+.pf-billing-table thead th:first-child {
+  inset-inline-start: 0;
+  z-index: 3;
+}
+
+.pf-billing-table tbody th,
+.pf-billing-table tbody td {
+  border-bottom: 1px solid rgba(30, 41, 59, 0.75);
+}
+
+.pf-billing-table tbody tr:last-child th,
+.pf-billing-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.pf-billing-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background-color: #0d111a;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.pf-billing-table tbody tr:hover th {
+  background-color: #161d2d;
+}
+
+@container (width < 560px) {
+  .pf-billing-table,
+  .pf-billing-table thead,
+  .pf-billing-table tbody,
+  .pf-billing-table tr,
+  .pf-billing-table th,
+  .pf-billing-table td {
+    display: block;
+  }
+
+  .pf-billing-table thead {
+    display: none;
+  }
+
+  .pf-billing-table tbody {
+    padding: 0.5rem;
+  }
+
+  .pf-billing-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid rgba(51, 65, 85, 0.7);
+    border-radius: 0.5rem;
+    background-color: #0d111a;
+    overflow: clip;
+  }
+
+  .pf-billing-table tr:last-child {
+    margin-block-end: 0;
+  }
+
+  .pf-billing-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+    background-color: #131a29;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .pf-billing-table tbody td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    border-bottom: 1px solid rgba(30, 41, 59, 0.45);
+    padding: 0.375rem 0.75rem;
+    text-align: right;
+  }
+
+  .pf-billing-table tbody td:last-child {
+    border-bottom: 0;
+  }
+
+  .pf-billing-table tbody td:nth-child(2)::before,
+  .pf-billing-table tbody td:nth-child(3)::before,
+  .pf-billing-table tbody td:nth-child(4)::before,
+  .pf-billing-table tbody td:nth-child(5)::before,
+  .pf-billing-table tbody td:nth-child(6)::before {
+    flex-shrink: 0;
+    white-space: nowrap;
+    color: #94a3b8;
+    font-weight: 500;
+    text-align: left;
+  }
+
+  .pf-billing-table tbody td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+  }
+
+  .pf-billing-table tbody td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+  }
+
+  .pf-billing-table tbody td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+  }
+
+  .pf-billing-table tbody td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+  }
+
+  .pf-billing-table tbody td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+  }
+}
+
 /* Isolated interactive canvas/stage widget containment (above-the-fold safe) */
 .pf-contain-widget {
   contain: layout style paint;

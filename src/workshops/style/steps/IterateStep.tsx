@@ -29,6 +29,7 @@ import {
 } from '@shared/styleTagPresets'
 import {
   estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
   formatUsdApprox,
   type StyleAssetCategory,
   type StyleAutoLoopConfig,
@@ -53,6 +54,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
+import { formatUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { TagBoard } from '../components/TagBoard'
 import {
@@ -305,8 +308,13 @@ export function IterateStep({
     }))
   }, [selectedCategories])
 
-  const unit1k = estimateImageUnitUsd('1K')
-  const estimatedRoundCostUsd = plannedSubjects.length * unit1k + 0.002
+  const { estimateImage, estimateText } = useStudioPricing()
+  const unit1k = estimateImage('1K', 'style_iterate')
+  const estimatedEvalUsd = estimateText('style_evaluate', {
+    imageCount: Math.min(8, references.length) + plannedSubjects.length,
+    expectedOutputTokens: 1600,
+  })
+  const estimatedRoundCostUsd = plannedSubjects.length * unit1k + estimatedEvalUsd
 
   const lockedTagIds = useMemo(
     () => new Set(pack.tags.filter((t) => t.locked).map((t) => t.id)),
@@ -428,7 +436,9 @@ export function IterateStep({
     )
   }, [exploreRounds, selectedExploreRoundId])
 
-  const exploreEstCostUsd = exploreCount * unit1k + 0.002
+  const exploreEstCostUsd =
+    exploreCount * estimateImage('1K', 'style_explore') +
+    estimateText('style_explore', { expectedOutputTokens: 1400 })
 
   const isDerived = Boolean(pack.parentStylePackId)
   const iterateLockPath = `style:${pack.id}/iterate`
@@ -1225,7 +1235,7 @@ export function IterateStep({
                 {autoIterateJob ? (
                   <span>
                     {autoIterateJob.items[0]?.progressMessage || '正在执行全自动循环打磨…'}（当前累计花费{' '}
-                    <span className="font-mono font-semibold">${autoIterateJob.costUsd.toFixed(2)}</span>）
+                    <span className="font-mono font-semibold">{formatUsd(autoIterateJob.costUsd)}</span>）
                   </span>
                 ) : autoMaxRounds == null && autoMaxBudget == null ? (
                   <span className="text-amber-200">
@@ -1413,7 +1423,7 @@ export function IterateStep({
                   </p>
                 </div>
                 <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                  本轮成本 {formatUsdApprox(activeRound.costUsd)}
+                  本轮实付 {formatUsd(activeRound.costUsd)}
                 </span>
               </div>
 

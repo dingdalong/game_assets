@@ -12,6 +12,7 @@ import {
   type CrossAssetStyleAudit,
   type PixelProcessConfig,
 } from '../../../shared/types.js'
+import { getJobContext } from '../../jobs/jobContext.js'
 import { createJobEngine } from '../../jobs/jobEngine.js'
 import { createBundleJobKinds } from '../../jobs/kinds/bundleJobs.js'
 import { getUploadsDirForScope } from '../../storage/fsUtils.js'
@@ -641,6 +642,8 @@ describe('Asset Registry & Bundle Hub Backend', () => {
       }): Promise<UpscaleImageOutput> => {
         const outDim = params.targetSize === '8K' ? 4096 : params.targetSize === '4K' ? 2048 : 1600
         const outBuf = makePngBuffer(outDim, outDim, [0, 0, 0, 0])
+        const cost = params.targetSize === '8K' ? 0.3569 : 0.0671
+        getJobContext()?.recordCost(cost)
         return {
           imageDataUrl: `data:image/png;base64,${outBuf.toString('base64')}`,
           pngBuffer: outBuf,
@@ -650,7 +653,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
           afterHeight: outDim,
           mode: 'ai_nb3',
           interactionId: `int_upscale_${params.targetSize}`,
-          estimatedCostUsd: params.targetSize === '8K' ? 0.2688 : 0.0504,
+          estimatedCostUsd: cost,
         }
       }
     )
@@ -705,7 +708,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
     })
     const done2k = await hdEngine.waitForJob(hdScope, job2k.id)
     expect(done2k?.state).toBe('succeeded')
-    expect(done2k?.costUsd).toBe(0.0504)
+    expect(done2k?.costUsd).toBe(0.0671)
     expect(upscaleMock).toHaveBeenCalledTimes(1)
 
     const after2k = resolveForUpscale(hd.scopeCtx, {
@@ -724,7 +727,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
     })
     const done8k = await hdEngine.waitForJob(hdScope, job8k.id)
     expect(done8k?.state).toBe('succeeded')
-    expect(done8k?.costUsd).toBe(0.2688)
+    expect(done8k?.costUsd).toBe(0.3569)
 
     // Roll back from 8K -> 2K -> 1K via registry restorePreviousVersion
     const backTo2k = restorePreviousVersion(hd.scopeCtx, { kind: 'character', id: hdChar.id })
@@ -865,7 +868,8 @@ describe('Asset Registry & Bundle Hub Backend', () => {
         recommendedReason: '可进一步统一冷暖层次。',
         contactSheetDataUrl: makePngDataUrl(96, 96, [22, 27, 38, 255]),
       }
-      return { audit, sheetBuffer: fakeAuditSheet, estimatedCostUsd: 0.002 }
+      getJobContext()?.recordCost(0.015)
+      return { audit, sheetBuffer: fakeAuditSheet, estimatedCostUsd: 0.015 }
     })
 
     const engine = createJobEngine({ gamesRootDir, stylesRootDir })
@@ -953,7 +957,7 @@ describe('Asset Registry & Bundle Hub Backend', () => {
     const startedAudit = await caller.bundle.startAudit({ gameId: game.id })
     const doneAudit = await engine.waitForJob(scope, startedAudit.jobId)
     expect(doneAudit?.state).toBe('succeeded')
-    expect(doneAudit?.costUsd).toBe(0.002)
+    expect(doneAudit?.costUsd).toBe(0.015)
 
     const updatedGame = gameStore.loadGameProject(game.id)!
     expect(updatedGame.lastBundleAudit?.contactSheetUrl).toMatch(

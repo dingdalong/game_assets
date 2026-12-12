@@ -35,7 +35,7 @@ import {
   type StyleCapabilities,
   type StylePack,
 } from '../../../shared/types.js'
-import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
+import { resolveModelSettings } from '../../config.js'
 import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   imageSizeSchema,
@@ -75,7 +75,6 @@ import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
-  isResumedInteraction,
   readUploadAsDataUrl,
   readVersionOrActiveImageDataUrl,
   requireGameScope as requireScopedGameId,
@@ -357,7 +356,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           readStoredAssetReferenceDataUrl(ctx.modularStore, body.id)
 
         const callLabel = 'body-image'
-        const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateBaseBody({
           bodyType: input.bodyType,
           prompt: input.prompt,
@@ -372,9 +370,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevInteractionId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.modularStore.saveBodyImageVersion(body.id, {
@@ -506,7 +501,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           readStoredAssetReferenceDataUrl(ctx.modularStore, part.id)
 
         const callLabel = 'part-image'
-        const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateEquipmentPart({
           slot: input.slot,
           prompt: input.prompt,
@@ -520,9 +514,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevInteractionId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.modularStore.savePartImageVersion(part.id, {
@@ -687,7 +678,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
             itemCtx.setProgress(`正在从${input.sourceLabel}提取「${slotMeta.shortLabel}」…`)
 
             const callLabel = `extract-${spec.slot}`
-            const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
             const result = await svc.extractEquipmentPartFromImage({
               sourceImageDataUrl: sourceImageDataUrl!,
               slot: spec.slot,
@@ -697,9 +687,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabel,
             })
-            if (!isResumedInteraction(prevInteractionId, result.interactionId)) {
-              itemCtx.addCost(result.estimatedCostUsd)
-            }
             if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
             const pngBuffer = dataUrlToBuffer(result.imageDataUrl)
@@ -975,7 +962,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
 
         itemCtx.setProgress('正在执行素体与装备融合生图…')
         const callLabel = 'compose-image'
-        const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
         const rendered = await svc.composeModularImage({
           mode: input.mode,
           body,
@@ -994,9 +980,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevInteractionId, rendered.interactionId)) {
-          itemCtx.addCost(rendered.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         // Directly reuse Character Master generation core: lock config -> buildCharacterBible -> syncBibleFromMasterImage
@@ -1011,7 +994,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           null,
           ctx.stylePack
         )
-        itemCtx.addCost(estimateTextCostUsd())
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         try {
@@ -1021,7 +1003,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
             rendered.imageDataUrl,
             settings
           )
-          itemCtx.addCost(estimateTextCostUsd())
         } catch (syncErr) {
           if (isAbortError(syncErr) || helpers.isCancelled()) throw syncErr
           console.warn(
@@ -1058,7 +1039,6 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
               signal: itemCtx.signal,
             })
             audit = qa.audit
-            itemCtx.addCost(qa.costUsd)
           } catch (auditErr) {
             if (isAbortError(auditErr) || helpers.isCancelled()) throw auditErr
             console.warn(

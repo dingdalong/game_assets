@@ -19,6 +19,7 @@ import {
 import { createAssetRouter } from '../../assets/assetRoutes.js'
 import { findDownstreamLineage, getAssetRegistryEntry } from '../../assets/registry.js'
 import { estimateImageCostUsd, estimateTextCostUsd } from '../../config.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createCharacterStore } from '../../storage/characterStore.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
@@ -28,6 +29,7 @@ import { createCharacterRouter } from '../../trpc/routers/character.js'
 import { createModularRouter } from '../../trpc/routers/modular.js'
 import { createCallerFactory, router } from '../../trpc/trpc.js'
 import { geminiScheduler } from '../geminiScheduler.js'
+import { getJobContext } from '../jobContext.js'
 import { createJobEngine, JobLockConflictError } from '../jobEngine.js'
 
 const mockSdkState = vi.hoisted(() => ({
@@ -333,6 +335,7 @@ function makeTmpDir(prefix = 'pf-modjobs-'): string {
 beforeEach(() => {
   mockSdkState.client = null
   geminiScheduler.resetCircuit()
+  billingStore.reset({ clearTombstones: true })
 })
 
 afterEach(() => {
@@ -501,16 +504,24 @@ describe('modularJobs: body, part, extractParts partial-failure retention, compo
     const h = createHarness(tmp)
     const engine = createJobEngine({ gamesRootDir: h.gamesDir, stylesRootDir: h.stylesDir })
 
-    const generateBaseBodyMock = vi.fn(async () => ({
-      imageDataUrl: h.transparentDataUrl,
-      interactionId: 'int_body_1',
-      estimatedCostUsd: estimateImageCostUsd('1K'),
-    }))
-    const generateEquipmentPartMock = vi.fn(async () => ({
-      imageDataUrl: h.greenDataUrl,
-      interactionId: 'int_part_1',
-      estimatedCostUsd: estimateImageCostUsd('1K'),
-    }))
+    const generateBaseBodyMock = vi.fn(async () => {
+      const cost = estimateImageCostUsd('1K')
+      getJobContext()?.recordCost(cost)
+      return {
+        imageDataUrl: h.transparentDataUrl,
+        interactionId: 'int_body_1',
+        estimatedCostUsd: cost,
+      }
+    })
+    const generateEquipmentPartMock = vi.fn(async () => {
+      const cost = estimateImageCostUsd('1K')
+      getJobContext()?.recordCost(cost)
+      return {
+        imageDataUrl: h.greenDataUrl,
+        interactionId: 'int_part_1',
+        estimatedCostUsd: cost,
+      }
+    })
 
     const kinds = registerModularJobKinds(engine, {
       resolveGameContext: h.resolveGameContext,
@@ -1057,7 +1068,10 @@ describe('modularJobs: hierarchical lock conflicts, $0 resume & remote cancellat
     expect(resumedFinal.state).toBe('succeeded')
     expect(createSpy).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith('int_resume_body', null, expect.anything())
-    expect(resumedFinal.costUsd).toBe(0)
+    // First attempt crashed before completion ($0 billed then), so resumed completion bills ONCE
+    expect(resumedFinal.costUsd).toBeGreaterThan(0.04)
+    expect(resumedFinal.costUsd).toBeLessThan(0.1)
+    expect(billingStore.hasInteraction('int_resume_body')).toBe(true)
 
     // --- Part B: Remote cancel via interactions.cancel(id) ---
     const submittedGate = deferred<void>()

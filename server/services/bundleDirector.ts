@@ -29,10 +29,11 @@ import {
   type ModelSettings,
   type StylePack,
 } from '../../shared/types.js'
-import { estimateTextCostUsd, IMAGE_MODEL } from '../config.js'
+import { estimateTextCostUsd, getTextThinkingLevel, IMAGE_MODEL } from '../config.js'
 import {
   callGemini,
   extractImageFromInteraction,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   parseDataUrl,
   parseJsonObjectSafe,
@@ -395,7 +396,12 @@ export async function upscaleImageWithNanoBanana3(params: {
     afterHeight: after.height || before.height * 2,
     mode: 'ai_nb3',
     interactionId,
-    estimatedCostUsd: estimateUpscaleUnitUsd(params.targetSize),
+    estimatedCostUsd: extractInteractionCostUsd(
+      params.models?.imageModel || IMAGE_MODEL,
+      interaction,
+      estimateUpscaleUnitUsd(params.targetSize),
+      'image'
+    ),
   }
 }
 
@@ -553,6 +559,9 @@ AUDIT CRITERIA:
 Return strict JSON matching the schema in clear, practical Chinese.`,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('bundle_audit', params.settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -662,6 +671,14 @@ Return strict JSON matching the schema in clear, practical Chinese.`,
       contactSheetDataUrl,
     },
     sheetBuffer: sheetBuf,
-    estimatedCostUsd: estimateTextCostUsd(2),
+    estimatedCostUsd: extractInteractionCostUsd(
+      params.settings.textModel,
+      resp,
+      estimateTextCostUsd(1, {
+        model: params.settings.textModel,
+        taskKind: 'bundle_audit',
+        imageCount: 1,
+      })
+    ),
   }
 }

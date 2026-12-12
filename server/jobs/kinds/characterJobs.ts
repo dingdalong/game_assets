@@ -55,7 +55,7 @@ import {
   type StylePack,
   type ActionEngineMode,
 } from '../../../shared/types.js'
-import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
+import { resolveModelSettings } from '../../config.js'
 import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   characterPortraitKindSchema,
@@ -101,7 +101,6 @@ import {
   type JobEngine,
 } from '../jobEngine.js'
 import {
-  isResumedInteraction,
   readUploadAsDataUrl,
   readVersionOrActiveImageDataUrl,
   requireGameScope as requireScopedGameId,
@@ -450,7 +449,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           masterImg?.dataUrl ?? null,
           ctx.stylePack
         )
-        itemCtx.addCost(estimateTextCostUsd())
         if (helpers.isCancelled()) return
 
         ctx.characterStore.updateBible(input.characterId, bible, {
@@ -515,7 +513,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         if (!initialBible || input.regenerateBible) {
           itemCtx.setProgress('正在构思角色设定…')
           initialBible = await svc.buildCharacterBible(lockedConfig, settings, null, ctx.stylePack)
-          itemCtx.addCost(estimateTextCostUsd())
           if (helpers.isCancelled()) return
           ctx.characterStore.updateBible(input.characterId, initialBible, {
             chromaHex: initialBible.recommendedChromaHex,
@@ -527,7 +524,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             ? '正在参考已有立绘生成正面定妆图…'
             : '正在生成正面定妆图…'
         )
-        const prevInteractionId = itemCtx.getRecordedInteraction('master-image')
         const master = await svc.generateMaster(
           lockedConfig,
           initialBible,
@@ -535,9 +531,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           ctx.styleContext,
           identityRefRole ? { identityRefRole } : undefined
         )
-        if (!isResumedInteraction(prevInteractionId, master.interactionId)) {
-          itemCtx.addCost(master.estimatedCostUsd)
-        }
         if (helpers.isCancelled()) return
 
         let lockedBible: CharacterBible = master.bible
@@ -548,7 +541,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             master.imageDataUrl,
             settings
           )
-          itemCtx.addCost(estimateTextCostUsd())
         } catch (syncErr) {
           if (isAbortError(syncErr) || helpers.isCancelled()) throw syncErr
           console.warn(
@@ -655,7 +647,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         }
 
         itemCtx.setProgress('正在修改正面定妆图…')
-        const prevInteractionId = itemCtx.getRecordedInteraction('edit-master')
         const result = await svc.editMaster({
           previousInteractionId:
             input.usePreviousInteraction !== false && !maskDataUrl && !markupDataUrl
@@ -669,9 +660,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           maskDataUrl,
           markupDataUrl,
         })
-        if (!isResumedInteraction(prevInteractionId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled()) return
 
         let lockedBible = currentBible
@@ -683,7 +671,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             settings,
             input.editInstruction
           )
-          itemCtx.addCost(estimateTextCostUsd())
         } catch (syncErr) {
           if (isAbortError(syncErr) || helpers.isCancelled()) throw syncErr
           console.warn(
@@ -766,7 +753,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           settings,
           skipVisionAudit: Boolean(input.skipVisionAudit),
         })
-        itemCtx.addCost(result.estimatedCostUsd)
         if (helpers.isCancelled()) return
 
         ctx.characterStore.updateMasterEntryAudit(input.characterId, result.report)
@@ -894,7 +880,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         if (helpers.isCancelled()) break
         await helpers.runItem(dir, async (itemCtx) => {
           itemCtx.setProgress('正在生成背面 (N) 锚点…')
-          const prevId = itemCtx.getRecordedInteraction('anchor-image')
           const res = await svc.generateSingleDirectionAnchor({
             masterDataUrl: masterImg.dataUrl,
             direction: dir,
@@ -904,9 +889,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             settings,
             stylePack: ctx.stylePack,
           })
-          if (!isResumedInteraction(prevId, res.interactionId)) {
-            itemCtx.addCost(res.estimatedCostUsd)
-          }
           if (helpers.isCancelled()) return
 
           const saved = ctx.characterStore.saveAnchorVersion(input.characterId, {
@@ -929,7 +911,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
               res.imageDataUrl,
               settings
             )
-            itemCtx.addCost(estimateTextCostUsd())
             if (!helpers.isCancelled()) {
               ctx.characterStore.updateBible(input.characterId, workingBible)
             }
@@ -948,7 +929,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           wave2Dirs.map((dir) =>
             helpers.runItem(dir, async (itemCtx) => {
               itemCtx.setProgress(`正在生成 ${dir} 方向锚点…`)
-              const prevId = itemCtx.getRecordedInteraction('anchor-image')
               const res = await svc.generateSingleDirectionAnchor({
                 masterDataUrl: masterImg.dataUrl,
                 backAnchorDataUrl,
@@ -959,9 +939,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
                 settings,
                 stylePack: ctx.stylePack,
               })
-              if (!isResumedInteraction(prevId, res.interactionId)) {
-                itemCtx.addCost(res.estimatedCostUsd)
-              }
               if (helpers.isCancelled()) return
 
               const saved = ctx.characterStore.saveAnchorVersion(input.characterId, {
@@ -1025,9 +1002,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
                 },
                 settings
               )
-              if (calRes.estimatedCostUsd > 0) {
-                helpers.recordCost(calRes.estimatedCostUsd)
-              }
               if (Object.keys(calRes.calibrations).length > 0 && !helpers.isCancelled()) {
                 ctx.characterStore.updateRuler(input.characterId, {
                   scope: 'batch',
@@ -1162,7 +1136,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             input.markupUploadId,
             uploadOptions
           )
-          const prevId = itemCtx.getRecordedInteraction('edit-anchor')
           const res = await svc.editSingleDirectionAnchor({
             currentAnchorDataUrl: currentAnchorImg.dataUrl,
             masterDataUrl: masterImg.dataUrl,
@@ -1176,13 +1149,9 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             maskDataUrl,
             markupDataUrl,
           })
-          if (!isResumedInteraction(prevId, res.interactionId)) {
-            itemCtx.addCost(res.estimatedCostUsd)
-          }
           outImageDataUrl = res.imageDataUrl
         } else {
           itemCtx.setProgress(`正在重生成 ${input.direction} 方向锚点…`)
-          const prevId = itemCtx.getRecordedInteraction('anchor-image')
           const res = await svc.generateSingleDirectionAnchor({
             masterDataUrl: masterImg.dataUrl,
             backAnchorDataUrl: backImg?.dataUrl ?? null,
@@ -1193,9 +1162,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             settings,
             stylePack: ctx.stylePack,
           })
-          if (!isResumedInteraction(prevId, res.interactionId)) {
-            itemCtx.addCost(res.estimatedCostUsd)
-          }
           outImageDataUrl = res.imageDataUrl
         }
 
@@ -1221,7 +1187,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
               settings,
               input.mode === 'edit' ? input.editInstruction : undefined
             )
-            itemCtx.addCost(estimateTextCostUsd())
             if (!helpers.isCancelled()) {
               ctx.characterStore.updateBible(input.characterId, updatedBible)
             }
@@ -1554,16 +1519,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
               : `正在生成 ${actionLabel} (${dir})…`
           )
 
-          const prevCallLabel =
-            effectiveEngine === 'nb3_mocap_strip'
-              ? 'nb3-mocap-strip'
-              : effectiveEngine === 'video_omni'
-                ? 'video'
-                : lockedConfig.actionFrameCount === 4
-                  ? 'kf-step-b'
-                  : 'action-strip-6f'
-          const prevId = itemCtx.getRecordedInteraction(prevCallLabel)
-
           const stripRes = await svc.generateActionStrip({
             masterDataUrl: masterImg.dataUrl,
             anchorDataUrl: anchorDataUrlByDir[dir] || masterImg.dataUrl,
@@ -1580,9 +1535,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             stylePack: ctx.stylePack,
           })
 
-          if (!isResumedInteraction(prevId, stripRes.interactionId)) {
-            itemCtx.addCost(stripRes.estimatedCostUsd)
-          }
           if (helpers.isCancelled()) return null
 
           const stripBuffer = dataUrlToBuffer(stripRes.stripDataUrl)
@@ -1761,9 +1713,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
                 },
                 settings
               )
-              if (calRes.estimatedCostUsd > 0) {
-                helpers.recordCost(calRes.estimatedCostUsd)
-              }
               if (Object.keys(calRes.calibrations).length > 0 && !helpers.isCancelled()) {
                 ctx.characterStore.updateRuler(input.characterId, {
                   scope: 'batch',
@@ -1935,7 +1884,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           },
           settings
         )
-        itemCtx.addCost(res.estimatedCostUsd)
         if (helpers.isCancelled()) return
 
         if (input.scope === 'master' && res.calibrations.S) {
@@ -2050,12 +1998,11 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         }
 
         itemCtx.setProgress('正在执行 Gemini 动作视觉质检…')
-        const { report, estimatedCostUsd } = await svc.evaluateSpriteSheetQA(
+        const { report } = await svc.evaluateSpriteSheetQA(
           sheetDataUrl,
           bible,
           settings
         )
-        itemCtx.addCost(estimatedCostUsd)
         if (helpers.isCancelled()) return
 
         ctx.characterStore.updateQaReport(input.characterId, report)
@@ -2116,9 +2063,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         }
 
         const isPixelStyle = ctx.stylePack.techSpecs.artRoute === 'pixel'
-        const variantCallLabel =
-          input.kind === 'palette_swap' ? 'variant-palette-swap' : 'variant-expression'
-        const prevVariantId = itemCtx.getRecordedInteraction(variantCallLabel)
         const generated =
           input.kind === 'palette_swap'
             ? await svc.generateCharacterPaletteSwap({
@@ -2138,9 +2082,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
                 headRatio: input.headRatio,
               })
 
-        if (!isResumedInteraction(prevVariantId, generated.interactionId)) {
-          itemCtx.addCost(generated.estimatedCostUsd)
-        }
         if (helpers.isCancelled()) return
 
         const saved = ctx.characterStore.saveVariantVersion(input.characterId, {
@@ -2279,7 +2220,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
             ...(identityRefDataUrl ? { referenceImageDataUrl: identityRefDataUrl } : {}),
           }
           bible = await svc.buildCharacterBible(bibleCfg, settings, null, ctx.stylePack)
-          itemCtx.addCost(estimateTextCostUsd())
           if (helpers.isCancelled()) return
           ctx.characterStore.updateBible(input.characterId, bible, {
             chromaHex: bible.recommendedChromaHex,
@@ -2295,7 +2235,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         )
 
         const callLabel = `portrait-${input.kind}`
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const generated = await svc.generateCharacterPortrait({
           prompt: input.cleanPrompt,
           bible,
@@ -2311,9 +2250,6 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           callLabel,
         })
 
-        if (!isResumedInteraction(prevId, generated.interactionId)) {
-          itemCtx.addCost(generated.estimatedCostUsd)
-        }
         if (helpers.isCancelled()) return
 
         const saved = ctx.characterStore.savePortraitVersion(input.characterId, {

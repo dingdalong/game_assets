@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import {
   estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
   formatUsdApprox,
   type StyleBenchmarkCsdScore,
   type StyleBenchmarkMode,
@@ -37,6 +38,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 import {
   computeRetinaPhysicalCssPx,
@@ -125,12 +127,24 @@ export function BenchmarkStep({
     setPixelCrispPreview(pack.techSpecs.artRoute === 'pixel')
   }, [pack.techSpecs.artRoute])
 
+  const { estimateImage, estimateText } = useStudioPricing()
   const hasNeutralAnchor = Boolean(pack.benchmarks.neutral_char?.imageUrl)
-  const unit1k = estimateImageUnitUsd('1K')
+  const unit1k = estimateImage('1K', 'style_benchmark')
+  const audit7EstUsd = estimateText('style_benchmark_audit', {
+    imageCount: 7,
+    expectedOutputTokens: 900,
+  })
+  const audit2EstUsd = estimateText('style_benchmark_audit', {
+    imageCount: 2,
+    expectedOutputTokens: 900,
+  })
+  const refineEstUsd = estimateText('style_refine', { expectedOutputTokens: 1200 })
   const canReuseNeutralFor7Panel = benchmarkMode === 'full_7_panel' && hasNeutralAnchor
   const benchmarkImageCount =
     benchmarkMode === 'character_pair' ? 2 : canReuseNeutralFor7Panel ? 6 : 7
-  const estimatedBatchCostUsd = benchmarkImageCount * unit1k + 0.002
+  const estimatedBatchCostUsd =
+    benchmarkImageCount * unit1k +
+    (benchmarkMode === 'character_pair' ? audit2EstUsd : audit7EstUsd)
 
   const csdBySlot = useMemo(() => {
     const map = new Map<StyleBenchmarkSlot, StyleBenchmarkCsdScore>()
@@ -264,8 +278,8 @@ export function BenchmarkStep({
               >
                 7 槽全品类 (
                 {hasNeutralAnchor
-                  ? `补6张 · ${formatUsdApprox(6 * unit1k + 0.002)}`
-                  : `7张 · ${formatUsdApprox(7 * unit1k + 0.002)}`}
+                  ? `补6张 · ${formatUsdApprox(6 * unit1k + audit7EstUsd)}`
+                  : `7张 · ${formatUsdApprox(7 * unit1k + audit7EstUsd)}`}
                 )
               </button>
               <button
@@ -279,7 +293,7 @@ export function BenchmarkStep({
                     : 'text-slate-400 hover:text-slate-200'
                 )}
               >
-                双角色防抄快测 (2张 · {formatUsdApprox(2 * unit1k + 0.002)})
+                双角色防抄快测 (2张 · {formatUsdApprox(2 * unit1k + audit2EstUsd)})
               </button>
             </div>
 
@@ -670,7 +684,7 @@ export function BenchmarkStep({
           <GenerateButton
             label="AI 微调标签"
             icon={<Wand2 className="size-3.5 shrink-0" aria-hidden="true" />}
-            estimatedCostUsd={0.001}
+            estimatedCostUsd={refineEstUsd}
             apiKeyMissing={apiKeyMissing}
             submitting={submittingRefine}
             job={refineJob}

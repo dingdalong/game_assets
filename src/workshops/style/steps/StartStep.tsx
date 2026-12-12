@@ -19,6 +19,7 @@ import {
 } from '@shared/styleTagPresets'
 import {
   estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
   type StyleArtRoute,
   type StyleAssetCategory,
   type StyleDirectionProposal,
@@ -36,6 +37,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 import { TagBoard } from '../components/TagBoard'
 import {
@@ -234,8 +236,15 @@ export function StartStep({
     }
   }
 
+  const { estimateImage, estimateText } = useStudioPricing()
   const brainstormProposals = pack.brainstormProposals ?? []
-  const brainstormEstCostUsd = 4 * estimateImageUnitUsd('1K') + 0.002
+  const brainstormEstCostUsd =
+    4 * estimateImage('1K', 'style_explore') +
+    estimateText('style_brainstorm', { expectedOutputTokens: 2000 })
+  const extractEstCostUsd = estimateText('style_extract', {
+    imageCount: Math.max(1, Math.min(10, references.length)),
+    expectedOutputTokens: 1600,
+  })
 
   return (
     <div className="space-y-4 p-4">
@@ -840,7 +849,7 @@ export function StartStep({
                   <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
                 )
               }
-              estimatedCostUsd={0.002}
+              estimatedCostUsd={extractEstCostUsd}
               apiKeyMissing={apiKeyMissing}
               submitting={submittingExtract}
               job={extractJob}

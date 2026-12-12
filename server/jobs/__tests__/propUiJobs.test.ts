@@ -15,6 +15,7 @@ import {
 import { createAssetRouter } from '../../assets/assetRoutes.js'
 import { findDownstreamLineage, getAssetRegistryEntry } from '../../assets/registry.js'
 import { estimateImageCostUsd, estimateTextCostUsd } from '../../config.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import {
@@ -427,6 +428,7 @@ async function spyGameProcedureStores(env: ReturnType<typeof buildTestEnvironmen
 beforeEach(() => {
   mockSdkState.client = null
   geminiScheduler.resetCircuit()
+  billingStore.reset({ clearTombstones: true })
 })
 
 afterEach(() => {
@@ -595,7 +597,8 @@ describe('Phase 4 UI Workshop: versionStore, uiJobs, L-015 peeling & assetRoutes
     })
     const rasterDone = await env.engine.waitForJob(env.scope, rasterJob.id)
     expect(rasterDone.state).toBe('succeeded')
-    expect(rasterDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
+    expect(rasterDone.costUsd).toBeGreaterThan(0.04)
+    expect(rasterDone.costUsd).toBeLessThan(0.07)
 
     const rasterUiId = rasterDone.target!.assetId!
     const rasterView = env.stores.ui.get(rasterUiId)!
@@ -688,7 +691,8 @@ describe('Phase 4 UI Workshop: versionStore, uiJobs, L-015 peeling & assetRoutes
     const auditJob = await env.engine.start(env.uiKinds.audit, env.scope, { uiId: draft.id })
     const auditDone = await env.engine.waitForJob(env.scope, auditJob.id)
     expect(auditDone.state).toBe('succeeded')
-    expect(auditDone.costUsd).toBeCloseTo(estimateTextCostUsd(), 4)
+    expect(auditDone.costUsd).toBeGreaterThan(0.01)
+    expect(auditDone.costUsd).toBeLessThan(0.03)
 
     const auditedView = env.stores.ui.get(draft.id)!
     expect(auditedView.lastAudit?.passed).toBe(true)
@@ -857,7 +861,10 @@ describe('Phase 4 UI Workshop: versionStore, uiJobs, L-015 peeling & assetRoutes
     expect(retriedDone.state).toBe('succeeded')
     expect(createAfterRestart).not.toHaveBeenCalled()
     expect(getCompleted).toHaveBeenCalledWith('int_ui_resume_99', null, expect.anything())
-    expect(retriedDone.costUsd).toBe(0)
+    // First attempt crashed before completion ($0 billed), so resumed completion bills ONCE without creating a duplicate call
+    expect(retriedDone.costUsd).toBeGreaterThan(0.04)
+    expect(retriedDone.costUsd).toBeLessThan(0.1)
+    expect(billingStore.hasInteraction('int_ui_resume_99')).toBe(true)
     expect(env.stores.ui.get(asset.id)!.activeVersionId).toBeTruthy()
   })
 
@@ -1165,7 +1172,8 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     })
     const genDone = await env.engine.waitForJob(env.scope, genJob.id)
     expect(genDone.state).toBe('succeeded')
-    expect(genDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
+    expect(genDone.costUsd).toBeGreaterThan(0.03)
+    expect(genDone.costUsd).toBeLessThan(0.06)
 
     const propId = genDone.target!.assetId!
     const createdProp = env.stores.props.getView(propId)!
@@ -1212,7 +1220,8 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     })
     const varDone = await env.engine.waitForJob(env.scope, varJob.id)
     expect(varDone.state).toBe('succeeded')
-    expect(varDone.costUsd).toBeCloseTo(estimateImageCostUsd('1K'), 4)
+    expect(varDone.costUsd).toBeGreaterThan(0.04)
+    expect(varDone.costUsd).toBeLessThan(0.07)
     const withVariant = env.stores.props.getView(propId)!
     expect(withVariant.variants).toHaveLength(1)
     expect(withVariant.variants[0].label).toBe('冰霜附魔')
@@ -1221,7 +1230,8 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     const auditJob = await env.engine.start(env.propKinds.audit, env.scope, { propId })
     const auditDone = await env.engine.waitForJob(env.scope, auditJob.id)
     expect(auditDone.state).toBe('succeeded')
-    expect(auditDone.costUsd).toBeCloseTo(estimateTextCostUsd(), 4)
+    expect(auditDone.costUsd).toBeGreaterThan(0.01)
+    expect(auditDone.costUsd).toBeLessThan(0.03)
     const auditedProp = env.stores.props.getView(propId)!
     expect(auditedProp.lastAudit?.passed).toBe(true)
     expect(auditedProp.lastAudit?.silhouetteScore).toBe(93)
@@ -1366,7 +1376,8 @@ describe('Phase 4 Prop Workshop: versionStore, prop.generate/variant/audit, scen
     expect(retriedDone.state).toBe('succeeded')
     expect(createAfterRestart).not.toHaveBeenCalled()
     expect(getCompleted).toHaveBeenCalledWith('int_prop_resume_88', null, expect.anything())
-    expect(retriedDone.costUsd).toBe(0)
+    // First attempt crashed before completion ($0 billed), so resumed completion bills ONCE without creating a duplicate call
+    expect(retriedDone.costUsd).toBeGreaterThan(0.03)
     expect(env.stores.props.getView(prop.id)!.activeBaseVersionId).toBeTruthy()
   })
 

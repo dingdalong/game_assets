@@ -18,6 +18,7 @@ import {
   type StylePack,
 } from '../../../shared/types.js'
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { createCharacterStore } from '../../storage/characterStore.js'
 import { geminiScheduler } from '../geminiScheduler.js'
 import { createJobEngine, JobLockConflictError } from '../jobEngine.js'
@@ -377,6 +378,7 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
     mockSdkState.client = null
     geminiScheduler.resetCircuit()
     geminiScheduler.resetStats()
+    billingStore.reset({ clearTombstones: true })
   })
 
   afterEach(() => {
@@ -846,7 +848,10 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
     expect(finished.state).toBe('succeeded')
     expect(createMock).toHaveBeenCalledTimes(1) // NEVER called a second time on retry!
     expect(getMock).toHaveBeenCalledWith('int_resume_anchor_n', null, expect.anything())
-    expect(finished.costUsd).toBe(0) // $0 resume!
+    // First attempt crashed before completion ($0 billed then), so resumed completion bills ONCE (never lost & never doubled)
+    expect(finished.costUsd).toBeGreaterThan(0.03)
+    expect(finished.costUsd).toBeLessThan(0.1)
+    expect(billingStore.hasInteraction('int_resume_anchor_n')).toBe(true)
     expect(h.characterStore.readActiveFileBuffer(charId, anchorSlot('N'))).not.toBeNull()
   })
 
@@ -970,20 +975,27 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
       },
     }
 
-    // Direct service check
+    // Direct service check (includes 1 attached sprite-sheet image in fallback estimate)
     const direct = await evaluateSpriteSheetQA(
       h.masterDataUrl,
       makeTestBible(),
       resolveModelSettings()
     )
-    expect(direct.estimatedCostUsd).toBe(estimateTextCostUsd())
+    expect(direct.estimatedCostUsd).toBe(
+      estimateTextCostUsd(1, { taskKind: 'single_audit', imageCount: 1 })
+    )
     expect(direct.estimatedCostUsd).toBeGreaterThan(0)
     expect(direct.report.overallScore).toBe(0)
     expect(direct.report.issues.length).toBeGreaterThanOrEqual(1)
     expect(direct.report.issues[0].severity).toBe('warn')
     expect(direct.report.suggestion.length).toBeGreaterThan(0)
 
-    // End-to-end character.qa job check
+    // End-to-end character.qa job check (use fresh interactionId so billingStore dedup doesn't skip after direct call above)
+    qaCreateMock.mockResolvedValueOnce({
+      id: 'int_qa_malformed_job',
+      status: 'completed',
+      output_text: 'Oops! Here is broken output {{{ not valid json ]]]',
+    })
     const engine = createJobEngine({ gamesRootDir: h.gamesDir })
     const kinds = registerCharacterJobKinds(engine, {
       resolveGameContext: h.resolveGameContext,
@@ -996,7 +1008,8 @@ describe('characterJobs & Phase 1 backend pipeline', () => {
     const finished = await engine.waitForJob(h.scope, qaJob.id)
 
     expect(finished.state).toBe('succeeded')
-    expect(finished.costUsd).toBe(estimateTextCostUsd())
+    expect(finished.costUsd).toBeGreaterThan(0.01)
+    expect(finished.costUsd).toBeLessThan(0.03)
     const persisted = h.characterStore.get(charId)!
     expect(persisted.lastQaReport).toBeDefined()
     expect(persisted.lastQaReport?.overallScore).toBe(0)

@@ -159,16 +159,42 @@ export function handleJobStreamEvent({
     queryClient.setQueryData<JobCostSummary>(costQueryKey, nextState.costSummary)
   }
 
-  if (event.type === 'job.item.updated' && event.item.state === 'succeeded') {
-    const owner = nextState?.jobs.find((j) => j.id === event.jobId)
-    if (owner) {
-      invalidateQueriesForJob(queryClient, scope, owner, false)
+  if (event.type === 'snapshot') {
+    void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
+    return
+  }
+
+  if (event.type === 'job.item.updated') {
+    const prevJob = prevJobs?.find((j) => j.id === event.jobId)
+    const costChanged = prevJob !== undefined && prevJob.costUsd !== event.costUsd
+    const isTerminalItem =
+      event.item.state === 'succeeded' ||
+      event.item.state === 'failed' ||
+      event.item.state === 'cancelled' ||
+      event.item.state === 'interrupted'
+    if (isTerminalItem || costChanged) {
+      void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
+    }
+    if (event.item.state === 'succeeded') {
+      const owner = nextState?.jobs.find((j) => j.id === event.jobId)
+      if (owner) {
+        invalidateQueriesForJob(queryClient, scope, owner, false)
+      }
+    }
+    return
+  }
+
+  if (event.type === 'job.updated') {
+    const prevJob = prevJobs?.find((j) => j.id === event.job.id)
+    if (!prevJob || prevJob.costUsd !== event.job.costUsd) {
+      void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
     }
     return
   }
 
   // Live per-round UI refresh while `style.autoIterate` runs multiple rounds inside `auto_loop`
   if (event.type === 'job.progress' && event.message.includes('已完成第')) {
+    void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
     const owner = nextState?.jobs.find((j) => j.id === event.jobId)
     if (owner && owner.kind === 'style.autoIterate') {
       invalidateQueriesForJob(queryClient, scope, owner, false)
@@ -179,6 +205,7 @@ export function handleJobStreamEvent({
   if (event.type !== 'job.finished') return
 
   const job = event.job
+  void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
   invalidateQueriesForJob(queryClient, scope, job, true)
 
   // Notify via Sonner once per job completion event
@@ -266,7 +293,7 @@ function buildStreamUrl(scope: JobScope): string {
 
 function formatCostSuffix(costUsd: number): string {
   if (!Number.isFinite(costUsd) || costUsd <= 0) return ''
-  return `约 ${formatUsd(costUsd)}`
+  return `实付 ${formatUsd(costUsd)}`
 }
 
 export interface UseJobStreamResult {

@@ -18,7 +18,12 @@ import {
   saveProxyUrlToLocalEnv,
   updateModelSettings,
 } from '../../config.js'
-import { imageSizeSchema } from '../../schemas/common.js'
+import {
+  geminiImageModelSchema,
+  geminiTextModelSchema,
+  geminiVideoModelSchema,
+  imageSizeSchema,
+} from '../../schemas/common.js'
 import { formatGeminiError, testGeminiConnection } from '../../services/geminiClient.js'
 import { getCsdModelStatus, triggerCsdModelDownload } from '../../services/styleSimilarity.js'
 import { getStudioConfig, updateStudioConfig } from '../../storage/gameProjectStore.js'
@@ -39,25 +44,24 @@ function readInstalledSdkVersion(): string {
 }
 
 const modelSettingsPatchSchema = z.object({
-  imageModel: z.literal('gemini-nano-banana-3').optional(),
-  textModel: z
-    .enum(['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-3.5-flash-lite'])
-    .optional(),
-  videoModel: z.literal('gemini-omni-1.2-flash').optional(),
+  imageModel: geminiImageModelSchema.optional(),
+  textModel: geminiTextModelSchema.optional(),
+  videoModel: geminiVideoModelSchema.optional(),
   imageSize: imageSizeSchema.optional(),
   batchImageSize: imageSizeSchema.optional(),
 })
 
 const saveSettingsInputSchema = z.object({
-  apiKey: z.string().optional(),
-  proxyUrl: z.string().optional(),
+  apiKey: z.string().max(512).optional(),
+  proxyUrl: z.string().max(512).optional(),
   models: modelSettingsPatchSchema.optional(),
 })
 
 const testConnectionInputSchema = z
   .object({
-    apiKey: z.string().optional(),
-    proxyUrl: z.string().optional(),
+    apiKey: z.string().max(512).optional(),
+    proxyUrl: z.string().max(512).optional(),
+    textModel: geminiTextModelSchema.optional(),
   })
   .optional()
 
@@ -77,6 +81,8 @@ const updateStudioConfigInputSchema = z.object({
   lastOpenedStylePackId: z.string().max(128).nullable().optional(),
   lastOpenedSceneId: z.string().max(128).nullable().optional(),
   qualityTier: z.enum(['preview_1k', 'production_2k']).optional(),
+  imageThinkingLevel: z.enum(['auto', 'minimal', 'medium', 'high']).optional(),
+  textThinkingLevel: z.enum(['auto', 'low', 'medium', 'high']).optional(),
   autoCalibrateOnGenerate: z.boolean().optional(),
   csdScoringEnabled: z.boolean().optional(),
 })
@@ -84,12 +90,14 @@ const updateStudioConfigInputSchema = z.object({
 export type TestConnectionResult =
   | {
       ok: true
+      model: string
       reply: string
       latencyMs: number
       egressLabel: string
     }
   | {
       ok: false
+      model?: string
       error: string
     }
 
@@ -107,7 +115,7 @@ export interface SystemRouterDeps {
     apiKey: string,
     textModel: string,
     overrideProxyUrl?: string
-  ) => Promise<{ ok: boolean; reply: string; latencyMs: number; egressLabel: string }>
+  ) => Promise<{ ok: boolean; model?: string; reply: string; latencyMs: number; egressLabel: string }>
   getStudioConfig?: () => StudioWorkspaceConfig
   updateStudioConfig?: (patch: Partial<StudioWorkspaceConfig>) => StudioWorkspaceConfig
   getCsdModelStatus?: () => CsdModelStatus
@@ -179,10 +187,12 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
         const proxyUrl = input?.proxyUrl
         const keyToTest = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim() : readApiKey()
         const settings = readModelSettings()
+        const targetModel = input?.textModel ?? settings.textModel
         try {
-          const result = await runConnectionTest(keyToTest, settings.textModel, proxyUrl)
+          const result = await runConnectionTest(keyToTest, targetModel, proxyUrl)
           return {
             ok: true,
+            model: result.model || targetModel,
             reply: result.reply,
             latencyMs: result.latencyMs,
             egressLabel: result.egressLabel,
@@ -190,9 +200,9 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
         } catch (err) {
           const safeError = scrubErrorText(formatGeminiError(err, proxyUrl), keyToTest)
           console.error(
-            `[PixelForge tRPC] !! system.testConnection failed (model=${settings.textModel}): ${safeError}`
+            `[PixelForge tRPC] !! system.testConnection failed (model=${targetModel}): ${safeError}`
           )
-          return { ok: false, error: safeError }
+          return { ok: false, model: targetModel, error: safeError }
         }
       }),
 
@@ -201,19 +211,23 @@ export function createSystemRouter(deps: SystemRouterDeps = {}) {
     updateStudioConfig: publicProcedure
       .input(updateStudioConfigInputSchema)
       .mutation(({ input }): StudioWorkspaceConfig => {
-        const current = readStudioConfig()
-        const { defaultSyncExport, ...rest } = input
-        return patchStudioConfig({
-          ...rest,
-          ...(defaultSyncExport !== undefined
-            ? {
-                defaultSyncExport: {
-                  ...current.defaultSyncExport,
-                  ...defaultSyncExport,
-                },
-              }
-            : {}),
-        })
+        try {
+          const current = readStudioConfig()
+          const { defaultSyncExport, ...rest } = input
+          return patchStudioConfig({
+            ...rest,
+            ...(defaultSyncExport !== undefined
+              ? {
+                  defaultSyncExport: {
+                    ...current.defaultSyncExport,
+                    ...defaultSyncExport,
+                  },
+                }
+              : {}),
+          })
+        } catch (err) {
+          mapRouterError(err)
+        }
       }),
 
     csdStatus: publicProcedure.query((): CsdModelStatus => readCsdStatus()),

@@ -3,6 +3,8 @@
  * Consumed by both backend (`server/jobs/`, `server/trpc/`, `server/routes/`) and frontend.
  */
 
+import type { BillingCostBreakdown, BillingTokenBreakdown } from './pricing.js'
+
 export type JobScope =
   | { kind: 'game'; gameId: string }
   | { kind: 'styles' }
@@ -92,6 +94,8 @@ export interface JobRecord<TInput = unknown> {
   state: JobState
   items: JobItem[]
   costUsd: number
+  /** Job-level API spend not tied to a single item (e.g. post-batch QA audit or auto-calibration) */
+  overheadCostUsd?: number
   error?: string
   retryOf?: string
   retryable: boolean
@@ -120,6 +124,69 @@ export interface JobCostSummary {
   lanes: Record<GeminiLane, GeminiLaneStats>
 }
 
+export type BillingOverviewRange = '7d' | '30d' | 'all'
+
+export type BillingEntryStatus = 'completed' | 'failed' | 'cancelled' | 'incomplete'
+
+export interface BillingLedgerEntry {
+  id: string
+  ts: string
+  interactionId?: string
+  model: string
+  lane: GeminiLane
+  label: string
+  scopeKey: string
+  jobId?: string
+  itemKey?: string
+  status: BillingEntryStatus
+  costSource: 'usage' | 'estimate'
+  costUsd: number
+  breakdown: BillingCostBreakdown
+  tokens: BillingTokenBreakdown
+}
+
+export interface BillingModelBreakdown {
+  model: string
+  calls: number
+  costUsd: number
+  inputUsd: number
+  outputMediaUsd: number
+  outputTextUsd: number
+  thoughtUsd: number
+  thoughtRatio: number
+  tokens: BillingTokenBreakdown
+}
+
+export interface BillingScopeBreakdown {
+  scopeKey: string
+  label: string
+  calls: number
+  costUsd: number
+}
+
+export interface BillingDayBreakdown {
+  day: string
+  calls: number
+  costUsd: number
+  thoughtUsd: number
+}
+
+export interface BillingOverview {
+  range: BillingOverviewRange
+  todayUsd: number
+  last7DaysUsd: number
+  last30DaysUsd: number
+  allTimeUsd: number
+  rangeTotalUsd: number
+  rangeThoughtUsd: number
+  rangeCalls: number
+  estimatedCalls: number
+  byModel: BillingModelBreakdown[]
+  byScope: BillingScopeBreakdown[]
+  byDay: BillingDayBreakdown[]
+  recentCalls: BillingLedgerEntry[]
+}
+
 export type JobEvent =
   | {
       type: 'snapshot'
@@ -138,6 +205,7 @@ export type JobEvent =
       type: 'job.updated'
       scope: JobScope
       job: JobRecord
+      costSummary?: JobCostSummary
       timestamp: string
     }
   | {

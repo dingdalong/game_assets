@@ -20,6 +20,8 @@ import { resolveUploadFilePath } from '../../storage/fsUtils.js'
 import { createJobsRouter } from '../../trpc/routers/jobs.js'
 import { createCallerFactory, createTrpcContext, gameProcedure, redactSensitiveText, router } from '../../trpc/trpc.js'
 import { createGeminiScheduler, GeminiCircuitOpenError } from '../geminiScheduler.js'
+import { createBillingStore } from '../../storage/billingStore.js'
+import { getJobContext } from '../jobContext.js'
 import { createJobEngine, defineJobKind, JobLockConflictError } from '../jobEngine.js'
 
 function createTempRoots() {
@@ -448,6 +450,21 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
       },
     }
 
+    const resumeBilling = createBillingStore({ ledgerPath: null })
+    // Simulate `int_E_paid` already billed before crash -> resuming MUST charge $0 while fresh `SE` charges once!
+    resumeBilling.record({
+      interactionId: 'int_E_paid',
+      model: 'gemini-nano-banana-3',
+      lane: 'image',
+      label: 'image',
+      scopeKey: 'game:game_alpha',
+      status: 'completed',
+      costSource: 'usage',
+      costUsd: 0.05,
+      breakdown: { inputUsd: 0.002, outputMediaUsd: 0.0336, outputTextUsd: 0, thoughtUsd: 0.0144 },
+      tokens: { input: 1333, cached: 0, outputImage: 1120, outputVideo: 0, outputText: 0, thought: 1920, total: 4373 },
+    })
+
     const anchorsKind = defineJobKind({
       kind: 'test.anchors',
       input: z.object({ dirs: z.array(z.string()) }),
@@ -457,7 +474,6 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
         for (const dir of input.dirs) {
           await helpers.runItem(dir, async (itemCtx) => {
             executedDirs.push(dir)
-            const hadRecorded = Boolean(itemCtx.getRecordedInteraction('image'))
             const res = (await runBackgroundInteraction(
               mockAi,
               { model: 'gemini-nano-banana-3', input: dir },
@@ -466,11 +482,9 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
                 lane: 'image',
                 pollIntervalMs: 20,
                 scheduler,
+                billingStore: resumeBilling,
               }
             )) as { output_text?: string }
-            if (!hadRecorded) {
-              itemCtx.addCost(0.04)
-            }
             itemCtx.setVersionId(`v_${res.output_text}`)
           })
         }
@@ -487,9 +501,11 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
     expect(finishedRetry.state).toBe('succeeded')
     expect(executedDirs).toEqual(['E', 'SE'])
     expect(getCalls).toEqual(['int_E_paid'])
-    // E resumed at $0 without calling create; only SE called create!
+    // E resumed at $0 via billingStore interactionId dedup without calling create; only SE billed once!
     expect(createCalls).toEqual(['SE'])
-    expect(finishedRetry.costUsd).toBe(0.04)
+    expect(finishedRetry.costUsd).toBeGreaterThan(0.03)
+    expect(finishedRetry.costUsd).toBeLessThan(0.07)
+    expect(resumeBilling.getOverview('all').rangeCalls).toBe(2)
     expect(finishedRetry.items.map((i) => i.versionId)).toEqual([
       'v_resumed_zero_cost:E',
       'v_fresh:SE',
@@ -993,5 +1009,130 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(fs.existsSync(jobsDir)).toBe(false)
     expect(engine.get(scope, running.id)).toBeNull()
+  })
+
+  it('preserves multi-item overheadCostUsd on finalizeJob and persists allowAfterCancel spend', async () => {
+    const scope: JobScope = { kind: 'game', gameId: 'game_alpha' }
+    const engine = createJobEngine({ gamesRootDir, stylesRootDir })
+
+    // 1. Multi-item job with job-level overhead cost (e.g. benchmark audit or bottom-layer recordCost)
+    const multiCostKind = defineJobKind({
+      kind: 'test.multiOverheadCost',
+      input: z.object({}),
+      locks: () => ['scene:cost_1'],
+      prepare: () => ({
+        title: '多项含公共开销任务',
+        items: [
+          { key: 'slot_a', label: 'A' },
+          { key: 'slot_b', label: 'B' },
+        ],
+      }),
+      run: async (_input, helpers) => {
+        await helpers.runItem('slot_a', async (itemCtx) => {
+          itemCtx.addCost(0.05)
+        })
+        await helpers.runItem('slot_b', async (itemCtx) => {
+          itemCtx.addCost(0.04)
+        })
+        // Previously wiped to 0 by `recomputeTotalCost` summing only `items.costUsd`!
+        helpers.recordCost(0.025)
+      },
+    })
+
+    const multiJob = await engine.start(multiCostKind, scope, {})
+    const multiDone = await engine.waitForJob(scope, multiJob.id)
+    expect(multiDone.state).toBe('succeeded')
+    expect(multiDone.overheadCostUsd).toBeCloseTo(0.025, 4)
+    expect(multiDone.costUsd).toBeCloseTo(0.115, 4)
+
+    // Reload from disk -> overheadCostUsd & total costUsd survive restart
+    const reloadedEngine = createJobEngine({ gamesRootDir, stylesRootDir })
+    const reloadedJob = reloadedEngine.get(scope, multiJob.id)!
+    expect(reloadedJob.overheadCostUsd).toBeCloseTo(0.025, 4)
+    expect(reloadedJob.costUsd).toBeCloseTo(0.115, 4)
+
+    // 2. Cancelled job receiving late API billing via `recordCost(..., { allowAfterCancel: true })`
+    const cancelGate = deferred<void>()
+    const startedGate = deferred<void>()
+    const lateBillKind = defineJobKind({
+      kind: 'test.lateCancelBill',
+      input: z.object({}),
+      locks: () => ['prop:late_bill'],
+      run: async (_input, helpers) => {
+        await helpers.runItem('main', async () => {
+          startedGate.resolve()
+          await cancelGate.promise
+          // Simulate remote Gemini call finishing after cancel was requested
+          getJobContext()?.recordCost(0.064, { allowAfterCancel: true })
+        })
+      },
+    })
+
+    const cancelEvents: JobEvent[] = []
+    const unsub = engine.subscribeScope(scope, (ev) => cancelEvents.push(ev))
+    const lateJob = await engine.start(lateBillKind, scope, {})
+    await startedGate.promise
+    engine.cancel(scope, lateJob.id)
+    cancelGate.resolve()
+    const lateDone = await engine.waitForJob(scope, lateJob.id)
+    unsub()
+
+    expect(lateDone.state).toBe('cancelled')
+    expect(lateDone.costUsd).toBeCloseTo(0.064, 4)
+    const lateUpdateEvent = cancelEvents.find(
+      (ev) =>
+        ev.type === 'job.updated' &&
+        ev.job.id === lateJob.id &&
+        Math.abs(ev.job.costUsd - 0.064) < 1e-4
+    )
+    expect(lateUpdateEvent).toBeDefined()
+    if (lateUpdateEvent && lateUpdateEvent.type === 'job.updated') {
+      expect(lateUpdateEvent.costSummary?.totalCostUsd).toBeGreaterThanOrEqual(0.064)
+    }
+
+    // 3. Mid-item recordCost() persists to disk and broadcasts live job.item.updated BEFORE item completes
+    const midRecordedGate = deferred<void>()
+    const finishMidGate = deferred<void>()
+    const midCostKind = defineJobKind({
+      kind: 'test.midItemRecordCost',
+      input: z.object({}),
+      locks: () => ['prop:mid_cost'],
+      prepare: () => ({
+        title: '实时项计费验证',
+        items: [{ key: 'slot_live', label: '实时计费项' }],
+      }),
+      run: async (_input, helpers) => {
+        await helpers.runItem('slot_live', async () => {
+          getJobContext()?.recordCost(0.0366)
+          midRecordedGate.resolve()
+          await finishMidGate.promise
+        })
+      },
+    })
+
+    const liveEvents: JobEvent[] = []
+    const unsubLive = engine.subscribeScope(scope, (ev) => liveEvents.push(ev))
+    const liveJob = await engine.start(midCostKind, scope, {})
+    await midRecordedGate.promise
+
+    // While still running, live SSE event AND on-disk JSON already contain $0.0366
+    expect(
+      liveEvents.some(
+        (ev) =>
+          ev.type === 'job.item.updated' &&
+          ev.jobId === liveJob.id &&
+          ev.item.key === 'slot_live' &&
+          ev.item.state === 'running' &&
+          Math.abs(ev.costUsd - 0.0366) < 1e-4
+      )
+    ).toBe(true)
+    const reloadedMid = createJobEngine({ gamesRootDir, stylesRootDir }).get(scope, liveJob.id)!
+    expect(reloadedMid.costUsd).toBeCloseTo(0.0366, 4)
+
+    finishMidGate.resolve()
+    const liveDone = await engine.waitForJob(scope, liveJob.id)
+    unsubLive()
+    expect(liveDone.state).toBe('succeeded')
+    expect(liveDone.costUsd).toBeCloseTo(0.0366, 4)
   })
 })

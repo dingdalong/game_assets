@@ -34,6 +34,7 @@ import { getStylePromptText, summarizeStylePackCraftEn } from './promptBlocks.js
 import {
   callGemini,
   createGeminiClient,
+  extractInteractionCostUsd,
   extractVideoFromInteraction,
   isGeminiCircuitOpenError,
   isGeminiQuotaOrCapacityError,
@@ -1574,7 +1575,8 @@ export async function generateOmniActionStrip(params: {
   resolution?: '360p' | '720p' | '1080p'
   cellSize?: number
 }): Promise<OmniActionStripResult> {
-  const ai = createGeminiClient()
+  // Disable SDK POST auto-retries on paid background video creation to avoid duplicate remote charges
+  const ai = createGeminiClient(undefined, { maxRetries: 0 })
   const {
     anchorDataUrl,
     masterDataUrl,
@@ -1865,11 +1867,16 @@ export async function generateOmniActionStrip(params: {
           callLabel: 'drift-retry',
         })
         const retryVideo = extractVideoFromInteraction(retryInteraction)
-        extraRetryCostUsd = estimateVideoCostUsd(resolution, clampedDuration, {
-          multiViewRef: Boolean(identityRef),
-          motionTemplate: usedMotionTemplate,
-          heroAttackRef: false,
-        })
+        extraRetryCostUsd = extractInteractionCostUsd(
+          settings.videoModel,
+          retryInteraction,
+          estimateVideoCostUsd(resolution, clampedDuration, {
+            multiViewRef: Boolean(identityRef),
+            motionTemplate: usedMotionTemplate,
+            heroAttackRef: false,
+          }),
+          'video'
+        )
         if (retryVideo) {
           const retryBuf = Buffer.from(retryVideo.data, 'base64')
           const retryFrames = await decodeVideoToSquareFrames(retryBuf, {
@@ -1921,11 +1928,16 @@ export async function generateOmniActionStrip(params: {
   const effectiveCellSize = Math.max(cellSize, chosenFrames[0]?.width ?? cellSize)
   const stripBuf = stitchPngFramesHorizontal(chosenFrames, effectiveCellSize)
 
-  const baseCostUsd = estimateVideoCostUsd(resolution, clampedDuration, {
-    multiViewRef: Boolean(identityRef),
-    motionTemplate: usedMotionTemplate,
-    heroAttackRef: Boolean(heroAttackRefBuf),
-  })
+  const baseCostUsd = extractInteractionCostUsd(
+    settings.videoModel,
+    interaction,
+    estimateVideoCostUsd(resolution, clampedDuration, {
+      multiViewRef: Boolean(identityRef),
+      motionTemplate: usedMotionTemplate,
+      heroAttackRef: Boolean(heroAttackRefBuf),
+    }),
+    'video'
+  )
 
   return {
     direction,

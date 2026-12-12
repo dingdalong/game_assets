@@ -1086,9 +1086,9 @@ Frame Time: 0.1
   })
 
   it('supports Nano Banana 3 native transparent RGBA compositing and non-pixel HD 2D soft-alpha smooth pipeline', () => {
-    // 1. Nano Banana 3 pricing check
-    expect(estimateImageCostUsd('1K')).toBeCloseTo(0.0336, 4)
-    expect(estimateImageCostUsd('2K')).toBeCloseTo(0.0504, 4)
+    // 1. Nano Banana 3 calibrated pricing check (image output + medium thinking + prompt/ref input)
+    expect(estimateImageCostUsd('1K')).toBeCloseTo(0.0503, 4)
+    expect(estimateImageCostUsd('2K')).toBeCloseTo(0.0671, 4)
 
     // 2. Soft-alpha chroma matting preserves smooth intermediate alpha & unmixes green spill
     const greenShot = createPixelBuffer(64, 64)
@@ -1203,23 +1203,25 @@ Frame Time: 0.1
   })
 
   it('computes unified Nano Banana 3 & Omni 1.2 Flash unit costs and approx labels across frontend and backend', () => {
-    expect(estimateImageUnitUsd('1K')).toBe(0.0336)
-    expect(estimateImageUnitUsd('2K')).toBe(0.0504)
+    // Calibrated NB3 estimates include output image + typical medium thinking + 1 ref/prompt input
+    expect(estimateImageUnitUsd('1K')).toBeCloseTo(0.0503, 4)
+    expect(estimateImageUnitUsd('2K')).toBeCloseTo(0.0671, 4)
     expect(estimateImageCostUsd('1K')).toBe(estimateImageUnitUsd('1K'))
     expect(estimateImageCostUsd('2K')).toBe(estimateImageUnitUsd('2K'))
 
-    expect(estimateVideoUnitUsd('720p', 3)).toBe(0.21)
-    expect(estimateVideoUnitUsd('360p', 3)).toBe(0.069)
+    // Calibrated Omni 1.2 Flash estimates include video output + start frame/prompt + thinking tokens
+    expect(estimateVideoUnitUsd('720p', 3)).toBeCloseTo(0.2159, 4)
+    expect(estimateVideoUnitUsd('360p', 3)).toBeCloseTo(0.0769, 4)
     expect(estimateVideoCostUsd('720p', 3)).toBe(estimateVideoUnitUsd('720p', 3))
     expect(estimateVideoCostUsd('360p', 3)).toBe(estimateVideoUnitUsd('360p', 3))
 
     expect(formatUsdApprox(0)).toBe('$0')
     expect(formatUsdApprox(0.002)).toBe('<$0.01')
-    expect(formatUsdApprox(estimateImageUnitUsd('1K'))).toBe('~$0.03')
-    expect(formatUsdApprox(4 * estimateImageUnitUsd('1K'))).toBe('~$0.13')
-    expect(formatUsdApprox(7 * estimateImageUnitUsd('1K'))).toBe('~$0.24')
-    expect(formatUsdApprox(estimateVideoUnitUsd('720p', 3))).toBe('~$0.21')
-    expect(formatUsdApprox(5 * estimateVideoUnitUsd('720p', 3))).toBe('~$1.05')
+    expect(formatUsdApprox(estimateImageUnitUsd('1K'))).toBe('~$0.05')
+    expect(formatUsdApprox(4 * estimateImageUnitUsd('1K'))).toBe('~$0.20')
+    expect(formatUsdApprox(7 * estimateImageUnitUsd('1K'))).toBe('~$0.35')
+    expect(formatUsdApprox(estimateVideoUnitUsd('720p', 3))).toBe('~$0.22')
+    expect(formatUsdApprox(5 * estimateVideoUnitUsd('720p', 3))).toBe('~$1.08')
   })
 
   it('normalizes hex colors and formats media byte sizes cleanly', async () => {
@@ -1237,26 +1239,26 @@ Frame Time: 0.1
 
     // 5. Verified Nano Banana 3 (1K/2K/4K) & Omni 1.2 Flash (360p/720p/1080p + input refs) pricing
     expect(GEMINI_IMAGE_SIZE_PIXELS).toEqual({ '1K': 1024, '2K': 2048, '4K': 4096 })
-    expect(estimateImageUnitUsd('1K')).toBeCloseTo(0.0336, 4)
-    expect(estimateImageUnitUsd('2K')).toBeCloseTo(0.0504, 4)
-    expect(estimateImageUnitUsd('4K')).toBeCloseTo(0.1134, 4)
-    expect(estimateImageCostUsd('4K')).toBeCloseTo(0.1134, 4)
-    expect(formatUsdApprox(estimateImageUnitUsd('4K'))).toBe('~$0.11')
-    expect(estimateVideoUnitUsd('1080p', 3)).toBeCloseTo(0.312, 4)
+    expect(estimateImageUnitUsd('1K')).toBeCloseTo(0.0503, 4)
+    expect(estimateImageUnitUsd('2K')).toBeCloseTo(0.0671, 4)
+    expect(estimateImageUnitUsd('4K')).toBeCloseTo(0.1301, 4)
+    expect(estimateImageCostUsd('4K')).toBeCloseTo(0.1301, 4)
+    expect(formatUsdApprox(estimateImageUnitUsd('4K'))).toBe('~$0.13')
+    expect(estimateVideoUnitUsd('1080p', 3)).toBeCloseTo(0.3201, 4)
     expect(
       estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true })
-    ).toBeCloseTo(0.3159, 4)
+    ).toBeCloseTo(0.3245, 4)
     expect(
       estimateVideoCostUsd('720p', 3, { multiViewRef: true, motionTemplate: true })
-    ).toBeCloseTo(0.2139, 4)
+    ).toBeCloseTo(0.2203, 4)
     expect(
       estimateVideoCostUsd('720p', 3, {
         multiViewRef: true,
         motionTemplate: true,
         heroAttackRef: true,
       })
-    ).toBeCloseTo(0.2147, 4)
-    expect(formatUsdApprox(estimateVideoUnitUsd('1080p', 3))).toBe('~$0.31')
+    ).toBeCloseTo(0.222, 4)
+    expect(formatUsdApprox(estimateVideoUnitUsd('1080p', 3))).toBe('~$0.32')
     expect(
       formatUsdApprox(estimateVideoUnitUsd('1080p', 3, { multiViewRef: true, motionTemplate: true }))
     ).toBe('~$0.32')

@@ -175,8 +175,8 @@ describe('styleDirector strict extraction, evaluation validation & multimodal to
     expect(res.excludedContentTags).toContain('品红纯色背景')
     expect(res.excludedContentTags).not.toContain('洋红色纯色背景')
 
-    // Real interaction.usage tokens compute realistic cost instead of flat $0.001
-    expect(res.estimatedCostUsd).toBeGreaterThan(0.02)
+    // Real interaction.usage tokens compute exact official gemini-4-hydrogen cost (4k * $1.50/M + 1.5k * $7.50/M = $0.0173)
+    expect(res.estimatedCostUsd).toBeCloseTo(0.0173, 4)
   })
 
   it('rejects missing dimension scores or non-numeric scores instead of silently fabricating 70/75', async () => {
@@ -280,7 +280,7 @@ describe('styleDirector strict extraction, evaluation validation & multimodal to
       },
       model: 'gemini-4-hydrogen',
     })
-    // 10k * $2/M + 2k * $12/M = $0.02 + $0.024 = $0.044
-    expect(fromUsage).toBeCloseTo(0.044, 4)
+    // Official gemini-4-hydrogen rates: 10k * $1.50/M + 2k * $7.50/M = $0.015 + $0.015 = $0.030
+    expect(fromUsage).toBeCloseTo(0.03, 4)
   })
 })

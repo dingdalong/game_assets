@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Brain,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -8,20 +9,28 @@ import {
   Globe,
   KeyRound,
   Loader2,
+  Receipt,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type {
-  GeminiImageModel,
-  GeminiImageSize,
-  GeminiTextModel,
-  ModelSettings,
-  StudioStatusResponse,
-  SyncExportConfig,
-  SyncExportPreset,
+import {
+  estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
+  formatModelRateHint,
+  resolveNb3ThinkingLevel,
+  resolveTextThinkingLevel,
+  type GeminiImageModel,
+  type GeminiImageSize,
+  type GeminiTextModel,
+  type ModelSettings,
+  type Nb3ThinkingPreference,
+  type StudioStatusResponse,
+  type SyncExportConfig,
+  type SyncExportPreset,
+  type TextThinkingPreference,
 } from '@shared/types'
 import { trpc, useTRPC } from '@/app/trpc'
 import { Button } from '@/components/ui/button'
@@ -42,11 +51,13 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { formatUsd } from '@/lib/format'
 
 export interface SettingsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   onSaved?: (updatedStatus: StudioStatusResponse) => void
+  onOpenBilling?: () => void
 }
 
 const DEFAULT_MODELS: ModelSettings = {
@@ -63,7 +74,12 @@ const DEFAULT_SYNC_CONFIG: SyncExportConfig = {
   createSubfolder: true,
 }
 
-export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogProps) {
+export function SettingsDialog({
+  open,
+  onOpenChange,
+  onSaved,
+  onOpenBilling,
+}: SettingsDialogProps) {
   const trpcApi = useTRPC()
   const queryClient = useQueryClient()
 
@@ -94,6 +110,8 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
   const [syncDraft, setSyncDraft] = useState<SyncExportConfig>(DEFAULT_SYNC_CONFIG)
   const [autoCalDraft, setAutoCalDraft] = useState<boolean>(true)
   const [csdEnabledDraft, setCsdEnabledDraft] = useState<boolean>(true)
+  const [imageThinkingDraft, setImageThinkingDraft] = useState<Nb3ThinkingPreference>('auto')
+  const [textThinkingDraft, setTextThinkingDraft] = useState<TextThinkingPreference>('auto')
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -101,15 +119,23 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
   const studioConfig = studioConfigQuery.data ?? null
   const csdStatus = csdStatusQuery.data ?? null
 
+  const hydratedStatusRef = useRef(false)
+  const hydratedConfigRef = useRef(false)
+
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      hydratedStatusRef.current = false
+      hydratedConfigRef.current = false
+      return
+    }
     setApiKeyInput('')
     setTestResult(null)
     setError(null)
   }, [open])
 
   useEffect(() => {
-    if (!open || !status) return
+    if (!open || !status || hydratedStatusRef.current) return
+    hydratedStatusRef.current = true
     setProxyInput(status.network?.configuredProxyUrl || '')
     setModelsDraft({
       ...DEFAULT_MODELS,
@@ -119,47 +145,63 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
   }, [open, status])
 
   useEffect(() => {
-    if (!open || !studioConfig) return
+    if (!open || !studioConfig || hydratedConfigRef.current) return
+    hydratedConfigRef.current = true
     setSyncDraft(studioConfig.defaultSyncExport ?? DEFAULT_SYNC_CONFIG)
     setAutoCalDraft(studioConfig.autoCalibrateOnGenerate !== false)
     setCsdEnabledDraft(studioConfig.csdScoringEnabled !== false)
+    setImageThinkingDraft(studioConfig.imageThinkingLevel ?? 'auto')
+    setTextThinkingDraft(studioConfig.textThinkingLevel ?? 'auto')
   }, [open, studioConfig])
 
   const saving = saveSettingsMutation.isPending || updateStudioConfigMutation.isPending
   const testing = testConnectionMutation.isPending
+  const configLoadError = statusQuery.isError || studioConfigQuery.isError
+  const configReady = Boolean(status && studioConfig) && !configLoadError
 
   const handleSave = async () => {
+    if (!configReady) return
     setError(null)
+    let savedStatus: StudioStatusResponse | null = null
     try {
       const updated = await saveSettingsMutation.mutateAsync({
         apiKey: apiKeyInput.trim() ? apiKeyInput.trim() : undefined,
         proxyUrl: proxyInput,
         models: modelsDraft,
       })
+      savedStatus = updated
+      queryClient.setQueryData(trpc.system.status.queryKey(), updated)
+      setApiKeyInput('')
+      setProxyInput(updated.network?.configuredProxyUrl || '')
+
       const wsCfg = await updateStudioConfigMutation.mutateAsync({
         defaultSyncExport: syncDraft,
         autoCalibrateOnGenerate: autoCalDraft,
         csdScoringEnabled: csdEnabledDraft,
+        imageThinkingLevel: imageThinkingDraft,
+        textThinkingLevel: textThinkingDraft,
       })
 
-      queryClient.setQueryData(trpc.system.status.queryKey(), updated)
       queryClient.setQueryData(trpc.system.getStudioConfig.queryKey(), wsCfg)
       void queryClient.invalidateQueries({ queryKey: trpc.system.status.queryKey() })
       void queryClient.invalidateQueries({ queryKey: trpc.system.getStudioConfig.queryKey() })
       void queryClient.invalidateQueries({ queryKey: trpc.system.csdStatus.queryKey() })
 
-      setApiKeyInput('')
-      setProxyInput(updated.network?.configuredProxyUrl || '')
       setTestResult({
         ok: true,
-        message: `配置已保存（当前出口：${updated.network?.label || '自动识别'}；API Key 与代理配置仅存于本机 .env.local）。`,
+        message: `配置已保存（当前出口：${updated.network?.label || '自动识别'}；模型与思考档位已写入本地配置，API Key 与代理仅存于本机 .env.local）。`,
       })
       toast.success('设置已保存', {
-        description: '模型偏好、代理与同步导出目录已写入本地配置。',
+        description: '模型偏好、思考档位、代理与同步导出目录已写入本地配置。',
       })
       onSaved?.(updated)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setError(
+        savedStatus
+          ? `API Key / 模型已保存，但工作区配置写入失败：${msg}`
+          : msg
+      )
     }
   }
 
@@ -170,17 +212,23 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
       const res = await testConnectionMutation.mutateAsync({
         apiKey: apiKeyInput.trim() || undefined,
         proxyUrl: proxyInput,
+        textModel: modelsDraft.textModel,
       })
       if (res.ok) {
         setTestResult({
           ok: true,
-          message: `连通成功！模型响应: "${res.reply}" (${res.latencyMs}ms${res.egressLabel ? ` · 出口：${res.egressLabel}` : ''})`,
+          message: `连通成功（${res.model}）！模型响应: "${res.reply}" (${res.latencyMs}ms${res.egressLabel ? ` · 出口：${res.egressLabel}` : ''})`,
         })
       } else {
-        setTestResult({ ok: false, message: res.error || '连通测试失败' })
+        setTestResult({
+          ok: false,
+          message: `${res.model ? `[${res.model}] ` : ''}${res.error || '连通测试失败'}`,
+        })
       }
     } catch (err) {
       setTestResult({ ok: false, message: err instanceof Error ? err.message : String(err) })
+    } finally {
+      void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
     }
   }
 
@@ -201,6 +249,42 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
     if (!bytes || !Number.isFinite(bytes)) return null
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   }
+
+  const activeQualityTier = studioConfig?.qualityTier ?? 'preview_1k'
+  const effectivePreviewNb3Level = resolveNb3ThinkingLevel(
+    'character_master',
+    activeQualityTier,
+    imageThinkingDraft
+  )
+  const effectiveComplexNb3Level = resolveNb3ThinkingLevel(
+    'style_pitch',
+    activeQualityTier,
+    imageThinkingDraft
+  )
+  const est1kUsd = estimateImageUnitUsd('1K', { thinkingLevel: effectivePreviewNb3Level })
+  const est2kUsd = estimateImageUnitUsd('2K', { thinkingLevel: effectivePreviewNb3Level })
+  const est4kUsd = estimateImageUnitUsd('4K', { thinkingLevel: effectivePreviewNb3Level })
+  const effectiveLightTextLevel = resolveTextThinkingLevel(
+    'bible_generate',
+    modelsDraft.textModel,
+    textThinkingDraft
+  )
+  const effectiveHeavyTextLevel = resolveTextThinkingLevel(
+    'style_evaluate',
+    modelsDraft.textModel,
+    textThinkingDraft
+  )
+  // spriteCalibrator stitches frames into a single contact-sheet PNG (imageCount: 1)
+  const estCalibrateUsd = estimateTextCallFallbackUsd({
+    model: modelsDraft.textModel,
+    thinkingLevel: resolveTextThinkingLevel(
+      'sprite_calibrate',
+      modelsDraft.textModel,
+      textThinkingDraft
+    ),
+    imageCount: 1,
+    expectedOutputTokens: 900,
+  })
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -252,7 +336,8 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
               </li>
               <li>
                 点击 <strong className="text-white">Get API key</strong> 生成密钥并粘贴到下方。一套完整
-                8 方向角色仅消耗约 <span className="font-mono text-emerald-300">$0.25</span>。
+                8 方向 1K 角色（含参考图输入与模型思考 token）通常约{' '}
+                <span className="font-mono text-emerald-300">$0.45~$0.65</span>，实际以 Google 返回的真实 token 账单为准。
               </li>
             </ol>
           </div>
@@ -336,49 +421,132 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
             </p>
           </div>
 
-          {/* Model Selection Grid */}
+          {/* Model Selection & Thinking-Level Grid */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-200">
-                生图模型（Nano Banana 3）
-              </label>
-              <Select
-                value={modelsDraft.imageModel}
-                onValueChange={(val) =>
-                  setModelsDraft((prev) => ({ ...prev, imageModel: val as GeminiImageModel }))
-                }
-              >
-                <SelectTrigger className="w-full border-slate-700 bg-[#0B0E14] text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="gemini-nano-banana-3">
-                    gemini-nano-banana-3（原生透明底 · $0.034/1K）
-                  </SelectItem>
-                </SelectContent>
-              </Select>
+            {/* Image Model + Thinking Level */}
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-200">
+                  生图模型（Nano Banana 3）
+                </label>
+                <Select
+                  value={modelsDraft.imageModel}
+                  onValueChange={(val) =>
+                    setModelsDraft((prev) => ({ ...prev, imageModel: val as GeminiImageModel }))
+                  }
+                >
+                  <SelectTrigger className="w-full border-slate-700 bg-[#111622] text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="gemini-nano-banana-3">
+                      gemini-nano-banana-3（原生透明底）
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="font-mono text-[10px] leading-relaxed text-slate-400">
+                  {formatModelRateHint(modelsDraft.imageModel)}
+                </p>
+              </div>
+
+              <div className="space-y-1.5 border-t border-slate-800/80 pt-2.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan-200">
+                  <Brain className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                  <span>生图默认思考档位</span>
+                </label>
+                <Select
+                  value={imageThinkingDraft}
+                  onValueChange={(val) => setImageThinkingDraft(val as Nb3ThinkingPreference)}
+                >
+                  <SelectTrigger
+                    aria-label="生图默认思考档位"
+                    className="w-full border-slate-700 bg-[#111622] text-xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      自动分级（推荐：快测/道具 minimal · 常规 medium · 拆层/立项图 high）
+                    </SelectItem>
+                    <SelectItem value="minimal">
+                      极简 minimal（最省思考费 · 1K 约 {formatUsd(estimateImageUnitUsd('1K', { thinkingLevel: 'minimal' }))}/张）
+                    </SelectItem>
+                    <SelectItem value="medium">
+                      均衡 medium（质量与成本折中 · 1K 约 {formatUsd(estimateImageUnitUsd('1K', { thinkingLevel: 'medium' }))}/张）
+                    </SelectItem>
+                    <SelectItem value="high">
+                      深度 high（高思考量 · 1K 约 {formatUsd(estimateImageUnitUsd('1K', { thinkingLevel: 'high' }))}/张）
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] leading-relaxed text-slate-400">
+                  {imageThinkingDraft === 'auto'
+                    ? `当前生效：常规出图 ${effectivePreviewNb3Level}，场景拆层/立项图 ${effectiveComplexNb3Level}（UI 拆层自动封顶 medium 防爆 token）。`
+                    : `当前强制覆盖为 ${imageThinkingDraft}（UI 拆层仍自动封顶 medium 防高额思考费）。`}
+                </p>
+              </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-200">设定导演 &amp; 质检模型</label>
-              <Select
-                value={modelsDraft.textModel}
-                onValueChange={(val) =>
-                  setModelsDraft((prev) => ({ ...prev, textModel: val as GeminiTextModel }))
-                }
-              >
-                <SelectTrigger className="w-full border-slate-700 bg-[#0B0E14] text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="gemini-4-hydrogen">gemini-4-hydrogen（推荐均衡主力）</SelectItem>
-                  <SelectItem value="gemini-4-neon">gemini-4-neon（前沿高智商）</SelectItem>
-                  <SelectItem value="gemini-4-argon">gemini-4-argon（高效推理）</SelectItem>
-                  <SelectItem value="gemini-3.5-flash-lite">
-                    gemini-3.5-flash-lite（极致低成本）
-                  </SelectItem>
-                </SelectContent>
-              </Select>
+            {/* Text / Vision Model + Thinking Level */}
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0B0E14] p-3.5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-200">设定导演 &amp; 质检模型</label>
+                <Select
+                  value={modelsDraft.textModel}
+                  onValueChange={(val) =>
+                    setModelsDraft((prev) => ({ ...prev, textModel: val as GeminiTextModel }))
+                  }
+                >
+                  <SelectTrigger className="w-full border-slate-700 bg-[#111622] text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="gemini-4-hydrogen">gemini-4-hydrogen（推荐均衡主力）</SelectItem>
+                    <SelectItem value="gemini-4-neon">gemini-4-neon（前沿高智商 · 2×单价）</SelectItem>
+                    <SelectItem value="gemini-4-argon">gemini-4-argon（高效推理 · 2.7×单价）</SelectItem>
+                    <SelectItem value="gemini-3.5-flash-lite">
+                      gemini-3.5-flash-lite（极致低成本）
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="font-mono text-[10px] leading-relaxed text-slate-400">
+                  {formatModelRateHint(modelsDraft.textModel)}
+                </p>
+              </div>
+
+              <div className="space-y-1.5 border-t border-slate-800/80 pt-2.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan-200">
+                  <Brain className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                  <span>文本 / 审图默认思考档位</span>
+                </label>
+                <Select
+                  value={textThinkingDraft}
+                  onValueChange={(val) => setTextThinkingDraft(val as TextThinkingPreference)}
+                >
+                  <SelectTrigger
+                    aria-label="文本 / 审图默认思考档位"
+                    className="w-full border-slate-700 bg-[#111622] text-xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      自动分级（推荐：轻量任务 low · 深度评审 medium）
+                    </SelectItem>
+                    <SelectItem value="low">轻量 low（省思考 token，响应更快）</SelectItem>
+                    <SelectItem value="medium">均衡 medium（适合多图质检与风格拆解）</SelectItem>
+                    <SelectItem value="high">深度 high（API 原始高档，思考费显著更高）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] leading-relaxed text-slate-400">
+                  当前模型实际下发：设定/单图质检{' '}
+                  <code className="text-slate-300">{effectiveLightTextLevel}</code>，多图风格评审{' '}
+                  <code className="text-slate-300">{effectiveHeavyTextLevel}</code>
+                  {modelsDraft.textModel.startsWith('gemini-4-')
+                    ? '（已替代 Gemini 4 隐式默认 high 档，大幅降低思考费）。'
+                    : '。'}
+                </p>
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -393,9 +561,15 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="1K">1K（推荐 · 1024×1024px · ~$0.03/张）</SelectItem>
-                  <SelectItem value="2K">2K（高清 · 2048×2048px · ~$0.05/张）</SelectItem>
-                  <SelectItem value="4K">4K（超清 · 4096×4096px · ~$0.11/张）</SelectItem>
+                  <SelectItem value="1K">
+                    1K（推荐 · 1024×1024px · ~{formatUsd(est1kUsd)}/张含思考）
+                  </SelectItem>
+                  <SelectItem value="2K">
+                    2K（高清 · 2048×2048px · ~{formatUsd(est2kUsd)}/张含思考）
+                  </SelectItem>
+                  <SelectItem value="4K">
+                    4K（超清 · 4096×4096px · ~{formatUsd(est4kUsd)}/张含思考）
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -414,9 +588,15 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="1K">1K（强烈推荐 · 1024px · ~$0.03/张）</SelectItem>
-                  <SelectItem value="2K">2K（高清静态图 · 2048px · ~$0.05/张）</SelectItem>
-                  <SelectItem value="4K">4K（超清静态图 · 4096px · ~$0.11/张）</SelectItem>
+                  <SelectItem value="1K">
+                    1K（强烈推荐 · 1024px · ~{formatUsd(est1kUsd)}/张含思考）
+                  </SelectItem>
+                  <SelectItem value="2K">
+                    2K（高清静态图 · 2048px · ~{formatUsd(est2kUsd)}/张含思考）
+                  </SelectItem>
+                  <SelectItem value="4K">
+                    4K（超清静态图 · 4096px · ~{formatUsd(est4kUsd)}/张含思考）
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -432,6 +612,9 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                 value={modelsDraft.videoModel}
                 className="border-slate-800 bg-slate-900/70 font-mono text-xs text-slate-400"
               />
+              <p className="font-mono text-[10px] text-slate-400">
+                {formatModelRateHint(modelsDraft.videoModel)}
+              </p>
             </div>
 
             <div className="rounded-lg border border-cyan-500/20 bg-[#0B0E14] px-3.5 py-2.5 sm:col-span-2">
@@ -440,7 +623,7 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                   htmlFor="settings-auto-cal"
                   className="cursor-pointer text-xs font-medium text-slate-200"
                 >
-                  生成完定妆 / 8 向锚点 / 动作后自动执行 1 次 AI 视觉定标（~$0.002/批）
+                  生成完定妆 / 8 向锚点 / 动作后自动执行 1 次 AI 视觉定标（~{formatUsd(estCalibrateUsd)}/批）
                 </label>
                 <Switch
                   id="settings-auto-cal"
@@ -624,6 +807,27 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
             </div>
           )}
 
+          {configLoadError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200"
+            >
+              <span>配置加载失败，已暂时锁定保存以防误覆写本地设置。</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  void statusQuery.refetch()
+                  void studioConfigQuery.refetch()
+                }}
+                className="shrink-0 border-rose-500/40 text-rose-200 hover:bg-rose-500/15"
+              >
+                重试加载
+              </Button>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -634,20 +838,41 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
           )}
         </div>
 
-        <DialogFooter className="border-t border-slate-800 bg-[#0D111A] px-6 py-3.5">
-          <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="bg-cyan-500 font-semibold text-slate-950 hover:bg-cyan-400"
-          >
-            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-            保存配置
-          </Button>
+        <DialogFooter className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0D111A] px-6 py-3.5 sm:justify-between">
+          <div>
+            {onOpenBilling && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  onOpenChange(false)
+                  onOpenBilling()
+                }}
+                className="text-xs text-cyan-300 hover:bg-cyan-500/15 hover:text-cyan-200"
+              >
+                <Receipt className="h-3.5 w-3.5" aria-hidden="true" />
+                查看全站真实账单
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+              关闭
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void handleSave()}
+              disabled={saving || !configReady}
+              className="bg-cyan-500 font-semibold text-slate-950 hover:bg-cyan-400"
+            >
+              {(saving || (!configReady && !configLoadError)) && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              )}
+              {!configReady && !configLoadError ? '加载配置中…' : '保存配置'}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

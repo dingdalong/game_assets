@@ -413,4 +413,73 @@ describe('reduceJobStreamEvent', () => {
     })
     expect(afterRegression).toBe(state)
   })
+
+  it('prefers authoritative event.costSummary on job.updated and never double-counts late updates on hidden jobs', () => {
+    const cancelledJob = makeJob({
+      id: 'job_cancelled_hidden',
+      state: 'cancelled',
+      costUsd: 0.04,
+      overheadCostUsd: 0.01,
+      updatedAt: '2026-12-11T10:10:00.000Z',
+    })
+    let state = reduceJobStreamEvent(undefined, {
+      type: 'snapshot',
+      scope: GAME_A,
+      jobs: [cancelledJob],
+      costSummary: makeCostSummary(GAME_A, {
+        totalCostUsd: 0.04,
+        totalJobs: 1,
+        runningJobs: 0,
+      }),
+      timestamp: '2026-12-11T10:10:00.000Z',
+    })
+
+    // User hides the cancelled job from tray while cumulative cost remains $0.04
+    state = reduceJobStreamEvent(state, {
+      type: 'job.hidden',
+      scope: GAME_A,
+      jobId: 'job_cancelled_hidden',
+      hidden: true,
+      timestamp: '2026-12-11T10:10:05.000Z',
+    })
+    expect(state.jobs).toHaveLength(0)
+    expect(state.costSummary.totalCostUsd).toBe(0.04)
+
+    // Case 1: Late job.updated for the hidden job WITHOUT event.costSummary must NOT double-count
+    const afterLateNoSummary = reduceJobStreamEvent(state, {
+      type: 'job.updated',
+      scope: GAME_A,
+      job: {
+        ...cancelledJob,
+        hidden: true,
+        costUsd: 0.064,
+        updatedAt: '2026-12-11T10:10:10.000Z',
+      },
+      timestamp: '2026-12-11T10:10:10.000Z',
+    })
+    expect(afterLateNoSummary.jobs).toHaveLength(0)
+    expect(afterLateNoSummary.costSummary.totalCostUsd).toBe(0.04)
+
+    // Case 2: Late job.updated WITH authoritative event.costSummary adopts exact server total
+    const authoritativeSummary = makeCostSummary(GAME_A, {
+      totalCostUsd: 0.064,
+      totalJobs: 1,
+      runningJobs: 0,
+    })
+    const afterLateWithSummary = reduceJobStreamEvent(state, {
+      type: 'job.updated',
+      scope: GAME_A,
+      job: {
+        ...cancelledJob,
+        hidden: true,
+        costUsd: 0.064,
+        overheadCostUsd: 0.034,
+        updatedAt: '2026-12-11T10:10:15.000Z',
+      },
+      costSummary: authoritativeSummary,
+      timestamp: '2026-12-11T10:10:15.000Z',
+    })
+    expect(afterLateWithSummary.jobs).toHaveLength(0)
+    expect(afterLateWithSummary.costSummary).toEqual(authoritativeSummary)
+  })
 })

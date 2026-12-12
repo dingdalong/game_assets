@@ -1,7 +1,6 @@
 /**
  * Shared helpers reused across all 7 `server/jobs/kinds/*Jobs.ts` modules:
  * - Game scope validation & unified game/style context resolution
- * - Interaction resume detection (`isResumedInteraction`)
  * - Temporary upload verification, reading, and consumption (delegating to `uploadRoutes` + `inferImageMimeFromExt`)
  */
 
@@ -83,13 +82,6 @@ export function requireGameScope(scope: JobScope, taskLabel = '该任务'): stri
     throw new Error(`${taskLabel}必须在具体游戏项目作用域内运行。`)
   }
   return scope.gameId
-}
-
-export function isResumedInteraction(
-  prevId: string | undefined,
-  returnedId: string | undefined
-): boolean {
-  return Boolean(prevId && returnedId && prevId === returnedId)
 }
 
 export function assertUploadExists(

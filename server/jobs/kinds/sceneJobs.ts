@@ -32,7 +32,7 @@ import {
   type StyleCapabilities,
   type StylePack,
 } from '../../../shared/types.js'
-import { estimateImageCostUsd, resolveModelSettings } from '../../config.js'
+import { resolveModelSettings } from '../../config.js'
 import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
   idSchema,
@@ -54,7 +54,6 @@ import {
 } from '../../services/geminiClient.js'
 import {
   generateRelightMaps,
-  type RelightMapKind,
   type RelightMapsAuditIssue,
   type RelightMapsAuditReport,
 } from '../../services/relightDirector.js'
@@ -100,7 +99,6 @@ import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
-  isResumedInteraction,
   readUploadAsDataUrl,
   readVersionOrActiveImageDataUrl,
   requireGameScope as requireScopedGameId,
@@ -480,7 +478,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             uploadOptions
           )
           const callLabel = 'master-edit'
-          const prevId = itemCtx.getRecordedInteraction(callLabel)
           const result = await svc.editMasterScene({
             currentMasterDataUrl: baseImg.dataUrl,
             editInstruction: input.editInstruction || input.prompt,
@@ -492,9 +489,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             signal: itemCtx.signal,
             callLabel,
           })
-          if (!isResumedInteraction(prevId, result.interactionId)) {
-            itemCtx.addCost(result.estimatedCostUsd)
-          }
           if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
           const saved = ctx.sceneStore.saveMasterVersion(scene.id, {
@@ -518,7 +512,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           uploadOptions
         )
         const callLabel = 'master-image'
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateMasterScene({
           prompt: input.prompt,
           aspectRatio: input.aspectRatio,
@@ -532,9 +525,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.sceneStore.saveMasterVersion(scene.id, {
@@ -615,7 +605,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           : null
 
         const callLabel = 'tile-image'
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateSeamlessGroundTile({
           prompt: input.prompt,
           stylePack: ctx.stylePack,
@@ -627,9 +616,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const tileBuf = dataUrlToBuffer(result.imageDataUrl)
@@ -713,7 +699,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
         const size = input.imageSize || settings.imageSize || '1K'
 
         const callLabel = `fix-seam-${input.axis}`
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.mendSeamlessTileSeam({
           tileDataUrl: tileImg.dataUrl,
           axis: input.axis,
@@ -722,9 +707,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.sceneStore.saveTileVersion(scene.id, {
@@ -823,7 +805,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           : null
 
         const callLabel = `autotile-${input.mode}`
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateSceneAutoTile({
           prompt: input.prompt,
           mode: input.mode,
@@ -836,9 +817,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.sceneStore.saveAutoTileVersion(scene.id, {
@@ -980,7 +958,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
                 settings,
                 signal: itemCtx.signal,
               })
-              itemCtx.addCost(planned.estimatedCostUsd)
               itemCtx.setProgress(
                 `阶段 1/6 规划完成：共 ${planned.plan.layerCount} 层（${planned.plan.layers.map((l) => l.label).join(' / ')}）`
               )
@@ -1035,7 +1012,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           itemCtx.setProgress('阶段 2/6 部件分割：正在生成像素对齐语义分区图 (part_seg)…')
           try {
             const callLabel = 'part-seg'
-            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const segRes = await svc.generateScenePartSegMap({
               masterSceneDataUrl: masterImg.dataUrl,
               aspectRatio: scene.aspectRatio,
@@ -1044,9 +1020,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabel,
             })
-            if (!isResumedInteraction(prevId, segRes.interactionId)) {
-              itemCtx.addCost(segRes.estimatedCostUsd)
-            }
             itemCtx.setProgress('阶段 2/6 部件分割完成：已生成语义分区引导图')
             return segRes.pngBuffer
           } catch (segErr) {
@@ -1101,7 +1074,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
 
           const batch = await runGeminiBatch(plan!.layers, async (layerPlan) => {
             const callLabel = `layer-${layerPlan.id}`
-            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const res = await svc.extractSingleSceneLayer({
               masterSceneDataUrl: masterImg.dataUrl,
               aspectRatio: scene.aspectRatio,
@@ -1114,9 +1086,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabel,
             })
-            if (!isResumedInteraction(prevId, res.interactionId)) {
-              itemCtx.addCost(res.estimatedCostUsd)
-            }
             completed++
             itemCtx.setProgress(
               `阶段 3/6 各图层：已完成 ${completed}/${total}（${layerPlan.label}）`
@@ -1319,9 +1288,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             semanticGateTrimmedRatio,
             signal: itemCtx.signal,
           })
-          if (qa.estimatedCostUsd > 0) {
-            itemCtx.addCost(qa.estimatedCostUsd)
-          }
           if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
           const batchEntries: SaveLayersBatchEntry[] = extractedLayers.map((l) => ({
@@ -1453,7 +1419,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
         const partSegDataUrl = ctx.sceneStore.readDiagnosticFileDataUrl(scene.id, 'partSeg')
 
         const callLabel = `resplit-${input.layerId}`
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const extracted = await svc.extractSingleSceneLayer({
           masterSceneDataUrl: masterImg.dataUrl,
           aspectRatio: scene.aspectRatio,
@@ -1466,9 +1431,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, extracted.interactionId)) {
-          itemCtx.addCost(extracted.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         // Reload latest scene stack so parallel sibling resplits are preserved
@@ -1570,9 +1532,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           opticalAnchoringApplied: opticalAnchoringApplied || undefined,
           signal: itemCtx.signal,
         })
-        if (qa.estimatedCostUsd > 0) {
-          itemCtx.addCost(qa.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.sceneStore.saveLayerVersion(scene.id, {
@@ -1770,13 +1729,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             }
 
             const callPrefix = 'relight'
-            const kinds: RelightMapKind[] = ['normals', 'depth', 'metalness']
-            const prevIds: Record<RelightMapKind, string | undefined> = {
-              normals: itemCtx.getRecordedInteraction(`${callPrefix}-normals`),
-              depth: itemCtx.getRecordedInteraction(`${callPrefix}-depth`),
-              metalness: itemCtx.getRecordedInteraction(`${callPrefix}-metalness`),
-            }
-
             const maps = await svc.generateRelightMaps({
               sourceImageDataUrl: sourceImg.dataUrl,
               aspectRatio: scene.aspectRatio,
@@ -1785,17 +1737,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
               signal: itemCtx.signal,
               callLabelPrefix: callPrefix,
             })
-
-            const newCalls = kinds.filter(
-              (k) => !isResumedInteraction(prevIds[k], maps.interactionIds[k])
-            ).length
-            if (newCalls > 0) {
-              const billedUsd =
-                newCalls === kinds.length
-                  ? maps.estimatedCostUsd
-                  : Number((estimateImageCostUsd(imageSize) * newCalls).toFixed(4))
-              itemCtx.addCost(billedUsd)
-            }
 
             if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
@@ -1952,7 +1893,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           itemCtx.setProgress(`正在批量提取场景物件「${scene.name}」…`)
           const size = input.imageSize || '2K'
           const callLabel = 'extract-objects-batch'
-          const prevId = itemCtx.getRecordedInteraction(callLabel)
           const result = await svc.extractScenePropsBatchSheet({
             masterSceneDataUrl: masterImg.dataUrl,
             aspectRatio: scene.aspectRatio,
@@ -1964,9 +1904,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
             signal: itemCtx.signal,
             callLabel,
           })
-          if (!isResumedInteraction(prevId, result.interactionId)) {
-            itemCtx.addCost(result.estimatedCostUsd)
-          }
           if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
           if (input.updateSceneMaster && result.cleanedSceneDataUrl) {
@@ -2001,7 +1938,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
         itemCtx.setProgress(`正在提取场景物件「${targetName}」…`)
         const size = input.imageSize || settings.imageSize || '1K'
         const callLabel = input.removeFromBackdrop ? 'extract-object-2out' : 'extract-object'
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.extractSceneProp({
           masterSceneDataUrl: masterImg.dataUrl,
           aspectRatio: scene.aspectRatio,
@@ -2015,9 +1951,6 @@ export function createSceneJobKinds(deps: SceneJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         if (input.updateSceneMaster && result.cleanedSceneDataUrl) {

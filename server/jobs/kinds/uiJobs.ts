@@ -46,7 +46,6 @@ import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
   consumeUploadBuffer,
-  isResumedInteraction,
   requireGameScope as requireScopedGameId,
   resolveBaseGameJobContext,
 } from '../jobHelpers.js'
@@ -334,7 +333,6 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
           ? ctx.uiStore.readReferenceImageDataUrl(input.uiId, input.referenceVersionId)
           : null
 
-        const prevInteractionId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generateUiAsset({
           category: input.category,
           outputMode: input.outputMode,
@@ -355,9 +353,6 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
         if (itemCtx.signal.aborted) {
           throw createAbortError(itemCtx.signal)
         }
-
-        const resumed = isResumedInteraction(prevInteractionId, result.interactionId)
-        itemCtx.addCost(resumed ? 0 : result.estimatedCostUsd)
 
         const saved = ctx.uiStore.saveBaseVersion(input.uiId, {
           imageDataUrl: result.imageDataUrl,
@@ -471,7 +466,6 @@ export function createUiJobKinds(deps: UiJobsDeps = {}) {
           throw createAbortError(itemCtx.signal)
         }
 
-        itemCtx.addCost(result.estimatedCostUsd)
         ctx.uiStore.update(input.uiId, {
           lastAudit: result.audit,
           hasPreviewed: true,

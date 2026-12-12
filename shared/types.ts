@@ -282,114 +282,40 @@ export interface ModelSettings {
   batchImageSize?: GeminiImageSize
 }
 
-/** Supported `generation_config.thinking_level` values for `gemini-nano-banana-3` on `v1beta` Interactions API (`low` returns HTTP 400). */
-export type Nb3ThinkingLevel = 'minimal' | 'medium' | 'high'
-
-export type Nb3TaskKind =
-  | 'prop_single'
-  | 'equipment_single'
-  | 'quick_edit'
-  | 'expression_variant'
-  | 'palette_swap'
-  | 'character_master'
-  | 'anchor_generation'
-  | 'ui_raster'
-  | 'scene_master'
-  | 'scene_tile'
-  | 'base_body'
-  | 'prop_variant'
-  | 'relight_map'
-  | 'vfx_sheet'
-  | 'ui_svg_layering'
-  | 'style_iterate'
-  | 'style_explore'
-  | 'style_benchmark'
-  | 'style_pitch'
-  | 'character_portrait'
-  | 'modular_fusion'
-  | 'scene_decompose'
-  | 'scene_part_seg'
-  | 'scene_extract'
-  | 'action_mocap_strip'
-
-/**
- * Resolve optimal Nano Banana 3 thinking depth per task complexity & studio quality tier.
- * - Simple single-subject/local edits run `minimal` in fast preview (~40-65% faster) and `medium` in production.
- * - Standard structured generations run `medium` in preview and `high` in production.
- * - Complex spatial/multi-image tasks (style decoupling, modular fusion, scene layer decomposition,
- *   multi-object extraction, 4-color mocap strips) stay locked to `high`.
- * - `ui_svg_layering` stays capped at `medium` to avoid extreme 25K+ thinking-token blowups.
- */
-export function resolveNb3ThinkingLevel(
-  taskKind: Nb3TaskKind,
-  qualityTier: StudioQualityTier = 'preview_1k'
-): Nb3ThinkingLevel {
-  if (taskKind === 'ui_svg_layering') return 'medium'
-  if (
-    taskKind === 'style_benchmark' ||
-    taskKind === 'style_pitch' ||
-    taskKind === 'modular_fusion' ||
-    taskKind === 'scene_decompose' ||
-    taskKind === 'scene_part_seg' ||
-    taskKind === 'scene_extract' ||
-    taskKind === 'action_mocap_strip'
-  ) {
-    return 'high'
-  }
-  if (
-    taskKind === 'prop_single' ||
-    taskKind === 'equipment_single' ||
-    taskKind === 'quick_edit' ||
-    taskKind === 'expression_variant' ||
-    taskKind === 'palette_swap'
-  ) {
-    return qualityTier === 'production_2k' ? 'medium' : 'minimal'
-  }
-  return qualityTier === 'production_2k' ? 'high' : 'medium'
-}
-
-/** Conservative USD per 1M tokens for Gemini text/vision calls (Flash vs Pro/Hydrogen tiers). */
-export const GEMINI_TEXT_TOKEN_USD_PER_M = {
-  flash: { input: 0.5, output: 3.0, cachedInputMultiplier: 0.25 },
-  pro: { input: 2.0, output: 12.0, cachedInputMultiplier: 0.25 },
-} as const
-
-/** Official unit price (USD) for a single gemini-nano-banana-3 image call ($30 / 1M output image tokens) */
-export function estimateImageUnitUsd(imageSize: GeminiImageSize | '512' | '8K'): number {
-  if (imageSize === '8K') return 0.2688
-  if (imageSize === '4K') return 0.1134
-  if (imageSize === '2K') return 0.0504
-  if (imageSize === '512') return 0.022
-  return 0.0336
-}
-
-/** Realistic reference cost (USD) for `svg_layering` (high thinking + SVG output tokens; 3-5 min). */
-export function estimateSvgLayeringUnitUsd(imageSize: GeminiImageSize): number {
-  if (imageSize === '4K') return 1.2
-  if (imageSize === '2K') return 1.05
-  return 0.9
-}
-
-/** Reference unit cost (USD) for asset upscaling (`pixel_2x`/`pixel_4x` run locally at $0). */
-export function estimateUpscaleUnitUsd(targetSize: AssetUpscaleTargetSize): number {
-  if (targetSize === 'pixel_2x' || targetSize === 'pixel_4x') return 0
-  return estimateImageUnitUsd(targetSize)
-}
-
-/** Official unit price (USD) for a gemini-omni-1.2-flash video call (output video + optional reference input tokens) */
-export function estimateVideoUnitUsd(
-  resolution: GeminiVideoResolution,
-  durationSec = 3,
-  inputRefs?: { multiViewRef?: boolean; motionTemplate?: boolean; heroAttackRef?: boolean }
-): number {
-  const perSec = resolution === '360p' ? 0.023 : resolution === '1080p' ? 0.104 : 0.07
-  // Official Omni 1.2 Flash input price: $1.50/1M tokens (multi-view 1536x512 ≈ 800 tok, 3s template ≈ 1800 tok, single 512px hero peak ≈ 500 tok)
-  const inputExtra =
-    (inputRefs?.multiViewRef ? 0.0012 : 0) +
-    (inputRefs?.motionTemplate ? 0.0027 : 0) +
-    (inputRefs?.heroAttackRef ? 0.0008 : 0)
-  return Number((perSec * durationSec + inputExtra).toFixed(4))
-}
+export {
+  GEMINI_MODEL_PRICING,
+  NB3_OUTPUT_IMAGE_TOKENS,
+  OMNI_VIDEO_TOKENS_PER_SEC,
+  TOKENS_PER_INPUT_IMAGE,
+  calculateUsageCostUsd,
+  estimateImageUnitUsd,
+  estimateSvgLayeringUnitUsd,
+  estimateTextCallFallbackUsd,
+  estimateUpscaleUnitUsd,
+  estimateVideoUnitUsd,
+  formatModelRateHint,
+  getGeminiModelRate,
+  getNb3BaseImageOutputUsd,
+  resolveNb3ThinkingLevel,
+  resolveTextThinkingLevel,
+  roundMicroUsd,
+  roundUsd,
+  type BillingCostBreakdown,
+  type BillingTokenBreakdown,
+  type CalculateUsageCostOptions,
+  type EstimateImageUnitOptions,
+  type EstimateTextCallOptions,
+  type GeminiInteractionUsage,
+  type GeminiModelRate,
+  type GeminiUsageModalityTokens,
+  type Nb3TaskKind,
+  type Nb3ThinkingLevel,
+  type Nb3ThinkingPreference,
+  type TextTaskKind,
+  type TextThinkingLevel,
+  type TextThinkingPreference,
+  type UsageCostResult,
+} from './pricing.js'
 
 /** Concise approximate USD label for generation buttons (e.g. "~$0.03", "~$0.21", "<$0.01") */
 export function formatUsdApprox(usd: number): string {
@@ -760,18 +686,18 @@ export interface StudioWorkspaceConfig {
   lastOpenedGameId?: string | null
   lastOpenedStylePackId?: string | null
   lastOpenedSceneId?: string | null
-  globalColorGrade?: ColorGradeConfig
-  paperDollRig?: PaperDollRigConfig
-  uiHudBinding?: UiHudThemeBinding
-  lastBundleAudit?: CrossAssetStyleAudit | null
+  /** Persisted model & resolution preferences (`textModel`, `imageSize`, `batchImageSize`) */
+  models?: Partial<ModelSettings>
   /** Global two-tier quality preset: fast 1K+720p preview vs 2K+1080p production */
   qualityTier?: StudioQualityTier
-  /** Auto-run 1 cheap (~$0.002) Gemini 4 visual calibration immediately after generating Master, 8-dir Anchors, or Action directions (never on page load/refresh; default true) */
+  /** Default thinking level preference for Nano Banana 3 image generation (`auto` = per-task tiered) */
+  imageThinkingLevel?: import('./pricing.js').Nb3ThinkingPreference
+  /** Default thinking level preference for Gemini text/vision director & QA models (`auto` = low/medium tiered) */
+  textThinkingLevel?: import('./pricing.js').TextThinkingPreference
+  /** Auto-run 1 Gemini visual calibration immediately after generating Master, 8-dir Anchors, or Action directions (never on page load/refresh; default true) */
   autoCalibrateOnGenerate?: boolean
   /** Enable local CSD (Contrastive Style Descriptor) ONNX visual style similarity scoring in Style Lab (default true) */
   csdScoringEnabled?: boolean
-  /** Keyed by StylePack ID (or `'__all__'` for mixed-style workspace) */
-  styleProfiles?: Record<string, StylePackWorkspaceProfile>
 }
 
 export type CsdModelState = 'not_downloaded' | 'downloading' | 'ready' | 'failed'

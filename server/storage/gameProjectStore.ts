@@ -18,11 +18,17 @@ import {
   type CrossAssetStyleAudit,
   type GameProject,
   type GameProjectSummary,
+  type Nb3ThinkingPreference,
   type PaperDollRigConfig,
   type StudioWorkspaceConfig,
   type StylePackRefInfo,
+  type TextThinkingPreference,
   type UiHudThemeBinding,
 } from '../../shared/types.js'
+import {
+  invalidateBillingGameNameCache,
+  registerBillingGameNameResolver,
+} from './billingStore.js'
 import { createCharacterStore } from './characterStore.js'
 import { createModularStore } from './modularStore.js'
 import { createPropStore } from './propStore.js'
@@ -284,7 +290,9 @@ export function createGameProjectStore(
       createdAt: now,
       updatedAt: now,
     }
-    return writeGameToDir(dir, game)
+    const saved = writeGameToDir(dir, game)
+    invalidateBillingGameNameCache(safeId)
+    return saved
   }
 
   const updateGameProject = (id: string, patch: UpdateGameProjectPatch): GameProject => {
@@ -314,7 +322,9 @@ export function createGameProjectStore(
       existing.lastOpenedSceneId = patch.lastOpenedSceneId
     }
 
-    return writeGameToDir(dir, existing)
+    const saved = writeGameToDir(dir, existing)
+    invalidateBillingGameNameCache(existing.id)
+    return saved
   }
 
   const deleteGameProject = (id: string): boolean => {
@@ -323,10 +333,43 @@ export function createGameProjectStore(
     if (!fs.existsSync(dir)) return false
     fs.rmSync(dir, { recursive: true, force: true })
     scopedCache.delete(safeId)
+    invalidateBillingGameNameCache(safeId)
     return true
   }
 
   // --- Global Studio Workspace Config (`games/_studio_config.json`) ---
+
+  const ALLOWED_TEXT_MODELS = new Set([
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-argon',
+    'gemini-3.5-flash-lite',
+  ])
+  const ALLOWED_IMAGE_SIZES = new Set(['1K', '2K', '4K'])
+
+  const normalizePersistedModels = (
+    raw: unknown
+  ): StudioWorkspaceConfig['models'] | undefined => {
+    if (!raw || typeof raw !== 'object') return undefined
+    const r = raw as Record<string, unknown>
+    const out: NonNullable<StudioWorkspaceConfig['models']> = {}
+    if (typeof r.textModel === 'string' && ALLOWED_TEXT_MODELS.has(r.textModel)) {
+      out.textModel = r.textModel as NonNullable<StudioWorkspaceConfig['models']>['textModel']
+    }
+    if (typeof r.imageSize === 'string' && ALLOWED_IMAGE_SIZES.has(r.imageSize)) {
+      out.imageSize = r.imageSize as NonNullable<StudioWorkspaceConfig['models']>['imageSize']
+    }
+    if (typeof r.batchImageSize === 'string' && ALLOWED_IMAGE_SIZES.has(r.batchImageSize)) {
+      out.batchImageSize = r.batchImageSize as NonNullable<StudioWorkspaceConfig['models']>['batchImageSize']
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+
+  const normalizeImageThinking = (raw: unknown): Nb3ThinkingPreference =>
+    raw === 'minimal' || raw === 'medium' || raw === 'high' ? raw : 'auto'
+
+  const normalizeTextThinking = (raw: unknown): TextThinkingPreference =>
+    raw === 'low' || raw === 'medium' || raw === 'high' ? raw : 'auto'
 
   const getStudioConfig = (): StudioWorkspaceConfig => {
     ensureRoot()
@@ -340,6 +383,8 @@ export function createGameProjectStore(
       lastOpenedStylePackId: null,
       lastOpenedSceneId: null,
       qualityTier: 'preview_1k',
+      imageThinkingLevel: 'auto',
+      textThinkingLevel: 'auto',
       autoCalibrateOnGenerate: true,
       csdScoringEnabled: true,
     }
@@ -354,7 +399,12 @@ export function createGameProjectStore(
         lastOpenedGameId: parsed.lastOpenedGameId ?? null,
         lastOpenedStylePackId: parsed.lastOpenedStylePackId ?? null,
         lastOpenedSceneId: parsed.lastOpenedSceneId ?? null,
+        ...(normalizePersistedModels(parsed.models)
+          ? { models: normalizePersistedModels(parsed.models) }
+          : {}),
         qualityTier: parsed.qualityTier === 'production_2k' ? 'production_2k' : 'preview_1k',
+        imageThinkingLevel: normalizeImageThinking(parsed.imageThinkingLevel),
+        textThinkingLevel: normalizeTextThinking(parsed.textThinkingLevel),
         autoCalibrateOnGenerate: parsed.autoCalibrateOnGenerate !== false,
         csdScoringEnabled: parsed.csdScoringEnabled !== false,
       }
@@ -380,12 +430,28 @@ export function createGameProjectStore(
           : current.lastOpenedStylePackId,
       lastOpenedSceneId:
         patch.lastOpenedSceneId !== undefined ? patch.lastOpenedSceneId : current.lastOpenedSceneId,
+      ...(patch.models !== undefined || current.models
+        ? {
+            models: normalizePersistedModels({
+              ...(current.models || {}),
+              ...(patch.models || {}),
+            }),
+          }
+        : {}),
       qualityTier:
         patch.qualityTier !== undefined
           ? patch.qualityTier === 'production_2k'
             ? 'production_2k'
             : 'preview_1k'
           : current.qualityTier || 'preview_1k',
+      imageThinkingLevel:
+        patch.imageThinkingLevel !== undefined
+          ? normalizeImageThinking(patch.imageThinkingLevel)
+          : normalizeImageThinking(current.imageThinkingLevel),
+      textThinkingLevel:
+        patch.textThinkingLevel !== undefined
+          ? normalizeTextThinking(patch.textThinkingLevel)
+          : normalizeTextThinking(current.textThinkingLevel),
       autoCalibrateOnGenerate:
         patch.autoCalibrateOnGenerate !== undefined
           ? Boolean(patch.autoCalibrateOnGenerate)
@@ -423,3 +489,11 @@ export const getGameScopedStores = defaultGameProjectStore.getScopedStores
 export const findGamesReferencingStylePack = defaultGameProjectStore.findGamesReferencingStylePack
 export const getStudioConfig = defaultGameProjectStore.getStudioConfig
 export const updateStudioConfig = defaultGameProjectStore.updateStudioConfig
+
+registerBillingGameNameResolver((gameId) => {
+  try {
+    return loadGameProject(gameId)?.name ?? null
+  } catch {
+    return null
+  }
+})

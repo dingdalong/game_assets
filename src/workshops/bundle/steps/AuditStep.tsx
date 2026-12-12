@@ -21,6 +21,7 @@ import {
 } from '@shared/types'
 import { AuditBanner, adaptBundleCrossAssetAudit } from '@/components/AuditBanner'
 import { GenerateButton } from '@/components/GenerateButton'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { AssetUpscaleCard, type BlockedDeleteInfo } from '../components/AssetUpscaleCard'
 import {
   BUNDLE_WORKSHOP_LABELS,
@@ -107,6 +108,8 @@ export function AuditStep({
   onGoToGrade,
   apiKeyMissing,
 }: AuditStepProps) {
+  const { estimateText } = useStudioPricing()
+  const auditEstUsd = estimateText('bundle_audit', { imageCount: 1, expectedOutputTokens: 1400 })
   const adaptedAuditReport = useMemo(() => {
     if (!bundleAudit) return null
     return adaptBundleCrossAssetAudit(bundleAudit, (issue) => {
@@ -266,7 +269,7 @@ export function AuditStep({
 
           <GenerateButton
             label={bundleAudit ? '重新执行跨资产巡检' : '启动跨资产画风巡检'}
-            estimatedCostUsd={0.002}
+            estimatedCostUsd={auditEstUsd}
             apiKeyMissing={apiKeyMissing}
             submitting={isStartingAudit}
             job={auditJob}

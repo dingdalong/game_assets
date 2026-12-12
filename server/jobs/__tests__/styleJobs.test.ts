@@ -18,11 +18,13 @@ import {
   type StyleScoredDimensionId,
   type StyleTag,
 } from '../../../shared/types.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { getUploadsDirForScope } from '../../storage/fsUtils.js'
 import { createGameProjectStore } from '../../storage/gameProjectStore.js'
 import { createStylePackStore, styleBenchmarkSlot } from '../../storage/stylePackStore.js'
 import { createCallerFactory, router } from '../../trpc/trpc.js'
 import { geminiScheduler } from '../geminiScheduler.js'
+import { getJobContext } from '../jobContext.js'
 import { createJobEngine, JobLockConflictError } from '../jobEngine.js'
 
 const mockSdkState = vi.hoisted(() => ({
@@ -148,6 +150,7 @@ function createHarness(services?: Partial<StyleJobServices>) {
 beforeEach(() => {
   mockSdkState.client = null
   geminiScheduler.resetCircuit()
+  billingStore.reset({ clearTombstones: true })
 })
 
 afterEach(() => {
@@ -162,22 +165,25 @@ afterEach(() => {
 
 describe('styleJobs & stylesRouter — v2 tags, iterate loop, 7-slot benchmarks, locks & resume', () => {
   it('persists style jobs strictly under styles/_jobs/ and rejects game scope', async () => {
-    const refineMock = vi.fn(async ({ pack }) => ({
-      tags: [
-        ...pack.tags,
-        {
-          id: 'tag_refined_ink',
-          dimension: 'linework',
-          label: '锐利青铜描边',
-          promptEn: 'Refined crisp 2px ink contour with subtle cool tint',
-          strength: 'dominant',
-          locked: false,
-          source: 'user',
-        } as StyleTag,
-      ],
-      excludedContentTags: pack.excludedContentTags,
-      estimatedCostUsd: 0.001,
-    }))
+    const refineMock = vi.fn(async ({ pack }) => {
+      getJobContext()?.recordCost(0.012)
+      return {
+        tags: [
+          ...pack.tags,
+          {
+            id: 'tag_refined_ink',
+            dimension: 'linework',
+            label: '锐利青铜描边',
+            promptEn: 'Refined crisp 2px ink contour with subtle cool tint',
+            strength: 'dominant',
+            locked: false,
+            source: 'user',
+          } as StyleTag,
+        ],
+        excludedContentTags: pack.excludedContentTags,
+        estimatedCostUsd: 0.012,
+      }
+    })
     const h = createHarness({ refineStyleTagsWithInstruction: refineMock })
 
     const created = await h.caller.styles.create({ name: '青铜浮雕风格' })
@@ -189,7 +195,7 @@ describe('styleJobs & stylesRouter — v2 tags, iterate loop, 7-slot benchmarks,
 
     expect(finished.state).toBe('succeeded')
     expect(finished.scope).toEqual({ kind: 'styles' })
-    expect(finished.costUsd).toBe(0.001)
+    expect(finished.costUsd).toBe(0.012)
 
     const diskJobPath = path.join(h.stylesRootDir, '_jobs', `${started.jobId}.json`)
     expect(fs.existsSync(diskJobPath)).toBe(true)
@@ -714,7 +720,10 @@ describe('styleJobs & stylesRouter — v2 tags, iterate loop, 7-slot benchmarks,
     const finishedResume = await engine.waitForJob(STYLES_SCOPE, resumedJob.id)
 
     expect(finishedResume.state).toBe('succeeded')
-    expect(finishedResume.costUsd).toBe(0)
+    // Interrupted job had $0 billed prior to crash, so resumed completion bills ONCE (never created twice)
+    expect(finishedResume.costUsd).toBeGreaterThan(0.03)
+    expect(finishedResume.costUsd).toBeLessThan(0.1)
+    expect(billingStore.hasInteraction('int_bench_resume_001')).toBe(true)
     expect(getSpy).toHaveBeenCalledWith('int_bench_resume_001', null, expect.anything())
     expect(createSpy).not.toHaveBeenCalled()
 

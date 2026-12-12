@@ -8,6 +8,7 @@ import {
   GEMINI_LANE_CONCURRENCY,
 } from '../../jobs/geminiScheduler.js'
 import { isAbortError, runWithJobContext } from '../../jobs/jobContext.js'
+import { createBillingStore } from '../../storage/billingStore.js'
 import {
   buildSdkRetryOptions,
   callGemini,
@@ -792,5 +793,267 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
       )
     ).rejects.toThrow(/503/)
     expect(createCalls).toBe(1)
+  })
+
+  it('auto-bills exact Google usage in callGemini & runBackgroundInteraction across succeeded, failed, cancelled, and deduped resume paths', async () => {
+    const scheduler = createGeminiScheduler()
+    const billing = createBillingStore({ ledgerPath: null })
+    const jobCosts: number[] = []
+    const ac = new AbortController()
+
+    // 1. Foreground text call with real Google usage -> bills exact official USD to ledger AND JobContext
+    const fgClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({
+          id: 'int_fg_usage_1',
+          status: 'completed',
+          output_text: '{"ok":true}',
+          usage: {
+            total_input_tokens: 4000,
+            total_output_tokens: 1000,
+            total_thought_tokens: 2000,
+          },
+        }),
+        get: async () => ({ id: 'int_fg_usage_1', status: 'completed' }),
+      },
+    }
+    await runWithJobContext(
+      {
+        jobId: 'job_billing_1',
+        scope: { kind: 'styles' },
+        signal: ac.signal,
+        recordCost: (usd) => jobCosts.push(usd),
+      },
+      () =>
+        callGemini(
+          { model: 'gemini-4-hydrogen', input: 'hello' },
+          { client: fgClient, scheduler, billingStore: billing, callLabel: 'fg-test' }
+        )
+    )
+    // 4k * $1.50/M ($0.006) + 3k * $7.50/M ($0.0225) = $0.0285
+    expect(jobCosts).toEqual([0.0285])
+    expect(billing.getOverview('all').allTimeUsd).toBeCloseTo(0.0285, 4)
+
+    // 2. Background failed interaction that carries usage STILL records real spend (never swallowed!)
+    const failUsageClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_bg_fail_usage', status: 'in_progress' }),
+        get: async () => ({
+          id: 'int_bg_fail_usage',
+          status: 'failed',
+          errors: [{ code: 'SAFETY', message: 'blocked' }],
+          usage: {
+            total_input_tokens: 2000,
+            total_output_tokens: 0,
+            total_thought_tokens: 4000,
+          },
+        }),
+      },
+    }
+    await expect(
+      runWithJobContext(
+        {
+          jobId: 'job_billing_1',
+          scope: { kind: 'styles' },
+          signal: ac.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            failUsageClient,
+            { model: 'gemini-nano-banana-3', input: 'fail-with-usage' },
+            { pollIntervalMs: 20, scheduler, billingStore: billing, callLabel: 'bg-fail' }
+          )
+      )
+    ).rejects.toThrow(/SAFETY/)
+    // 2k * $1.50/M ($0.003) + 4k * $7.50/M ($0.03) = $0.033
+    expect(jobCosts[1]).toBeCloseTo(0.033, 4)
+    expect(billing.getOverview('all').allTimeUsd).toBeCloseTo(0.0615, 4)
+
+    // 3. Resumed interaction whose interactionId was ALREADY billed deduplicates cleanly at $0
+    const resumeClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          throw new Error('should not call create when resuming')
+        },
+        get: async () => ({
+          id: 'int_fg_usage_1',
+          status: 'completed',
+          output_text: '{"ok":true}',
+          usage: {
+            total_input_tokens: 4000,
+            total_output_tokens: 1000,
+            total_thought_tokens: 2000,
+          },
+        }),
+      },
+    }
+    await runWithJobContext(
+      {
+        jobId: 'job_billing_2',
+        scope: { kind: 'styles' },
+        signal: ac.signal,
+        getRecordedInteraction: () => 'int_fg_usage_1',
+        recordCost: (usd) => jobCosts.push(usd),
+      },
+      () =>
+        runBackgroundInteraction(
+          resumeClient,
+          { model: 'gemini-4-hydrogen', input: 'hello' },
+          { pollIntervalMs: 20, scheduler, billingStore: billing, callLabel: 'resume-dedup' }
+        )
+    )
+    expect(jobCosts).toHaveLength(2) // $0 duplicate charge!
+    expect(billing.getOverview('all').rangeCalls).toBe(2)
+
+    // 4. Remote cancel returning non-zero usage records spend even after AbortSignal fires
+    const cancelAc = new AbortController()
+    const cancelClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          queueMicrotask(() => cancelAc.abort())
+          return { id: 'int_bg_cancel_usage', status: 'in_progress' }
+        },
+        get: async () => ({ id: 'int_bg_cancel_usage', status: 'in_progress' }),
+        cancel: async () => ({
+          id: 'int_bg_cancel_usage',
+          status: 'cancelled',
+          usage: {
+            total_input_tokens: 1000,
+            total_output_tokens: 0,
+            total_thought_tokens: 2000,
+          },
+        }),
+      },
+    }
+    await expect(
+      runWithJobContext(
+        {
+          jobId: 'job_billing_3',
+          scope: { kind: 'styles' },
+          signal: cancelAc.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            cancelClient,
+            { model: 'gemini-nano-banana-3', input: 'cancel-me' },
+            { pollIntervalMs: 20, scheduler, billingStore: billing, callLabel: 'bg-cancel' }
+          )
+      )
+    ).rejects.toThrow()
+    // 1k * $1.50/M ($0.0015) + 2k * $7.50/M ($0.015) = $0.0165
+    expect(jobCosts[2]).toBeCloseTo(0.0165, 4)
+    expect(billing.getOverview('all').rangeCalls).toBe(3)
+    expect(billing.getOverview('all').allTimeUsd).toBeCloseTo(0.078, 4)
+  })
+
+  it('records sub-$0.00005 Flash-Lite verified usage at 6-decimal precision and probes interactions.get when remote cancel fails', async () => {
+    const scheduler = createGeminiScheduler()
+    const billing = createBillingStore({ ledgerPath: null })
+    const jobCosts: number[] = []
+    const ac = new AbortController()
+
+    // 1. Sub-$0.00005 Flash-Lite call (40 input * $0.30/M + 10 output * $2.50/M = $0.000037)
+    const liteClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({
+          id: 'int_flash_lite_tiny',
+          status: 'completed',
+          output_text: 'OK',
+          usage: {
+            total_input_tokens: 40,
+            total_output_tokens: 10,
+            total_thought_tokens: 0,
+          },
+        }),
+        get: async () => ({ id: 'int_flash_lite_tiny', status: 'completed' }),
+      },
+    }
+    await runWithJobContext(
+      {
+        jobId: 'job_lite_tiny',
+        scope: { kind: 'styles' },
+        signal: ac.signal,
+        recordCost: (usd) => jobCosts.push(usd),
+      },
+      () =>
+        callGemini(
+          { model: 'gemini-3.5-flash-lite', input: 'ping' },
+          { client: liteClient, scheduler, billingStore: billing, callLabel: 'connection_test' }
+        )
+    )
+    expect(jobCosts[0]).toBeCloseTo(0.000037, 6)
+    expect(billing.hasInteraction('int_flash_lite_tiny')).toBe(true)
+    const tinyEntry = billing.getEntryByInteractionId('int_flash_lite_tiny')
+    expect(tinyEntry?.costUsd).toBeCloseTo(0.000037, 6)
+    expect(tinyEntry?.costSource).toBe('usage')
+
+    // 2. When cancel() throws/times out, cancelRemoteInteraction probes interactions.get() to capture real spend
+    const cancelFailAc = new AbortController()
+    const getSpy = vi.fn(async (id: string) => ({
+      id,
+      status: 'completed',
+      usage: {
+        total_input_tokens: 2000,
+        total_output_tokens: 1120,
+        output_tokens_by_modality: [{ modality: 'image', tokens: 1120 }],
+      },
+    }))
+    const cancelFailClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          queueMicrotask(() => cancelFailAc.abort('user cancelled'))
+          return { id: 'int_cancel_probe_fallback', status: 'in_progress' }
+        },
+        get: getSpy,
+        cancel: async () => {
+          throw new Error('504 Gateway Timeout on cancel')
+        },
+      },
+    }
+
+    await expect(
+      runWithJobContext(
+        {
+          jobId: 'job_cancel_probe',
+          scope: { kind: 'styles' },
+          signal: cancelFailAc.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            cancelFailClient,
+            { model: 'gemini-nano-banana-3', input: 'draw' },
+            { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'probe-on-cancel' }
+          )
+      )
+    ).rejects.toSatisfy(isAbortError)
+
+    expect(getSpy).toHaveBeenCalledWith('int_cancel_probe_fallback', null, expect.anything())
+    expect(billing.hasInteraction('int_cancel_probe_fallback')).toBe(true)
+    // 2k * $1.50/M ($0.003) + 1120 * $30/M ($0.0336) = $0.0366
+    expect(jobCosts[1]).toBeCloseTo(0.0366, 4)
+    expect(billing.getEntryByInteractionId('int_cancel_probe_fallback')?.status).toBe('completed')
+
+    // 3. callGemini(background: true) without explicit maxRetries defaults to 0 retries (never doubles paid submits)
+    let bgCreateAttempts = 0
+    const flakyBgClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          bgCreateAttempts++
+          throw new Error('HTTP 503 Service Unavailable')
+        },
+        get: async () => ({ id: 'never', status: 'completed' }),
+      },
+    }
+    scheduler.resetCircuit()
+    await expect(
+      callGemini(
+        { model: 'gemini-nano-banana-3', input: 'no-implicit-retry' },
+        { client: flakyBgClient, scheduler, background: true, pollIntervalMs: 50 }
+      )
+    ).rejects.toThrow(/503/)
+    expect(bgCreateAttempts).toBe(1)
   })
 })

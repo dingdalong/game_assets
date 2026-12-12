@@ -9,6 +9,7 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Receipt,
   Settings,
   Shirt,
   Sparkles,
@@ -29,6 +30,7 @@ export interface AppNavProps {
   activeModule: WorkshopKind | null
   activeJobScope: JobScope | null
   onOpenSettings: () => void
+  onOpenBilling: () => void
   onOpenGameDialog: (tab: 'create' | 'manage', preselectStyleId?: string | null) => void
 }
 
@@ -114,6 +116,7 @@ export function AppNav({
   activeModule,
   activeJobScope,
   onOpenSettings,
+  onOpenBilling,
   onOpenGameDialog,
 }: AppNavProps) {
   const trpc = useTRPC()
@@ -135,11 +138,18 @@ export function AppNav({
     enabled: activeJobScope !== null,
     staleTime: Infinity,
   })
+  const billingQuery = useQuery(
+    trpc.jobs.billingOverview.queryOptions({ range: '30d' })
+  )
 
   const status = statusQuery.data ?? null
   const games = gamesQuery.data ?? []
   const stylePacks = stylePacksQuery.data ?? []
   const costSummary = (activeJobScope ? (costQuery.data ?? null) : null) as JobCostSummary | null
+  const billingReady = billingQuery.data !== undefined
+  const globalAllTimeUsd = billingQuery.data?.allTimeUsd ?? 0
+  const globalTodayUsd = billingQuery.data?.todayUsd ?? 0
+  const globalAllTimeLabel = billingReady ? formatUsd(globalAllTimeUsd) : '—'
 
   const activeGameSummary = effectiveGameId
     ? (games.find((g) => g.id === effectiveGameId) ?? null)
@@ -386,7 +396,43 @@ export function AppNav({
           )
         })()}
 
-        {/* Server-side Cost Summary (clicks to toggle TaskTray) + Settings */}
+        {/* Global Real API Billing Ledger Button */}
+        {(() => {
+          const billingBtn = (
+            <button
+              type="button"
+              onClick={onOpenBilling}
+              aria-label={`全站真实 API 账单，历史累计 ${formatUsd(globalAllTimeUsd)}`}
+              title={`查看全站真实 API 账单（今日 ${formatUsd(globalTodayUsd)} · 累计 ${formatUsd(globalAllTimeUsd)}）`}
+              className={`flex w-full cursor-pointer items-center rounded-lg border border-cyan-500/25 bg-[#111622] text-left transition-colors hover:border-cyan-400/50 hover:bg-cyan-500/10 ${
+                collapsed ? 'justify-center px-2 py-2' : 'justify-between gap-2 px-2.5 py-1.5'
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Receipt className="h-3.5 w-3.5 shrink-0 text-cyan-300" aria-hidden="true" />
+                {!collapsed && (
+                  <span className="truncate text-[11px] font-medium text-slate-200">全站账单</span>
+                )}
+              </div>
+              {!collapsed && (
+                <span className="shrink-0 font-mono text-[11px] font-semibold text-cyan-200 tabular-nums">
+                  {globalAllTimeLabel}
+                </span>
+              )}
+            </button>
+          )
+          if (!collapsed) return billingBtn
+          return (
+            <Tooltip>
+              <TooltipTrigger asChild>{billingBtn}</TooltipTrigger>
+              <TooltipContent side="right">
+                全站真实账单：累计 {formatUsd(globalAllTimeUsd)}（今日 {formatUsd(globalTodayUsd)}）
+              </TooltipContent>
+            </Tooltip>
+          )
+        })()}
+
+        {/* Server-side Scoped Task Queue + Settings */}
         <div className={collapsed ? 'flex flex-col gap-1.5' : 'grid grid-cols-2 gap-1.5'}>
           {(() => {
             const costBtn = (
@@ -396,10 +442,10 @@ export function AppNav({
                 disabled={!activeJobScope}
                 aria-label={
                   runningCount > 0
-                    ? `后台任务运行中（${runningCount} 个），近 30 天花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
-                    : `近 30 天花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
+                    ? `后台任务运行中（${runningCount} 个），当前队列花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
+                    : `当前队列近 30 天花费 ${formatUsd(totalCostUsd)}，点击展开任务托盘`
                 }
-                title="查看后台任务队列与近 30 天 API 花费"
+                title={`当前作用域队列近 30 天：${formatUsd(totalCostUsd)}（全站累计 ${formatUsd(globalAllTimeUsd)}）`}
                 className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   runningCount > 0
                     ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20'
@@ -414,7 +460,7 @@ export function AppNav({
                 />
                 {!collapsed && (
                   <span className="truncate tabular-nums">
-                    {totalCostUsd > 0 ? formatUsd(totalCostUsd) : '任务'}
+                    {runningCount > 0 ? `运行 ${runningCount}` : totalCostUsd > 0 ? formatUsd(totalCostUsd) : '任务'}
                   </span>
                 )}
               </button>
@@ -425,7 +471,7 @@ export function AppNav({
                 <TooltipTrigger asChild>{costBtn}</TooltipTrigger>
                 <TooltipContent side="right">
                   {activeJobScope
-                    ? `任务与近 30 天花费：${formatUsd(totalCostUsd)}${runningCount > 0 ? `（${runningCount} 运行中）` : ''}`
+                    ? `当前队列近 30 天：${formatUsd(totalCostUsd)} · 全站累计：${formatUsd(globalAllTimeUsd)}${runningCount > 0 ? `（${runningCount} 运行中）` : ''}`
                     : '请先选择或创建游戏项目'}
                 </TooltipContent>
               </Tooltip>

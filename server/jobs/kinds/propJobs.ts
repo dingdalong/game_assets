@@ -59,7 +59,6 @@ import { readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
   assertUploadExists,
-  isResumedInteraction,
   readUploadAsDataUrl,
   readVersionOrActiveImageDataUrl,
   requireGameScope as requireScopedGameId,
@@ -416,7 +415,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
             uploadOptions
           )
           const callLabel = 'prop-base-edit'
-          const prevId = itemCtx.getRecordedInteraction(callLabel)
           const result = await svc.editPropIconAsset({
             currentImageDataUrl: baseImg.dataUrl,
             editInstruction: input.editInstruction || input.prompt,
@@ -429,9 +427,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
             signal: itemCtx.signal,
             callLabel,
           })
-          if (!isResumedInteraction(prevId, result.interactionId)) {
-            itemCtx.addCost(result.estimatedCostUsd)
-          }
           if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
           const saved = ctx.propStore.saveBaseVersion(prop.id, {
@@ -469,7 +464,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
         }
 
         const callLabel = 'prop-base'
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generatePropIconAsset({
           category: input.category,
           framing: input.framing,
@@ -488,9 +482,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.propStore.saveBaseVersion(prop.id, {
@@ -620,7 +611,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           input.imageSize || (prop.category === 'vfx_sheet' ? '2K' : settings.imageSize || '1K')
 
         const callLabel = `prop-variant-${input.variantId}`
-        const prevId = itemCtx.getRecordedInteraction(callLabel)
         const result = await svc.generatePropStateVariant({
           baseImageDataUrl: baseImg.dataUrl,
           category: prop.category,
@@ -633,9 +623,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel,
         })
-        if (!isResumedInteraction(prevId, result.interactionId)) {
-          itemCtx.addCost(result.estimatedCostUsd)
-        }
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         const saved = ctx.propStore.saveVariantVersion(prop.id, {
@@ -732,7 +719,6 @@ export function createPropJobKinds(deps: PropJobsDeps = {}) {
           signal: itemCtx.signal,
           callLabel: 'prop-audit',
         })
-        itemCtx.addCost(result.estimatedCostUsd)
         if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
         ctx.propStore.update(prop.id, {

@@ -8,10 +8,11 @@ import {
   type ModelSettings,
   type SpriteCalibrationAnchor,
 } from '../../shared/types.js'
-import { estimateTextCostUsd } from '../config.js'
+import { estimateTextCostUsd, getTextThinkingLevel } from '../config.js'
 import { safeParseJsonObject } from './characterDirector.js'
 import {
   callGemini,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   parseDataUrl,
   toUserInput,
@@ -480,6 +481,9 @@ CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different vi
           text: prompt,
         },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('sprite_calibrate', settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -501,6 +505,14 @@ CRITICAL CONSISTENCY RULE: All cells depict the SAME character from different vi
     calibrations,
     fallbackDirs,
     model: settings.textModel,
-    estimatedCostUsd: estimateTextCostUsd(decoded.length > 1 ? 2 : 1),
+    estimatedCostUsd: extractInteractionCostUsd(
+      settings.textModel,
+      interaction,
+      estimateTextCostUsd(1, {
+        model: settings.textModel,
+        taskKind: 'sprite_calibrate',
+        imageCount: 1,
+      })
+    ),
   }
 }

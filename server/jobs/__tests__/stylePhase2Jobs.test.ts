@@ -12,7 +12,9 @@ import type {
   generateStylePitchImage,
   proposeExploreVariants,
 } from '../../services/styleDirector.js'
+import { billingStore } from '../../storage/billingStore.js'
 import { createStylePackStore, type StylePackStore } from '../../storage/stylePackStore.js'
+import { getJobContext } from '../jobContext.js'
 import { createJobEngine, type JobEngine } from '../jobEngine.js'
 import { registerStyleJobKinds, type StylePitchCharacterRef } from '../kinds/styleJobs.js'
 
@@ -74,6 +76,7 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
   let engine: JobEngine
 
   beforeEach(() => {
+    billingStore.reset({ clearTombstones: true })
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-style-p2-'))
     const stylesRootDir = path.join(tmpRoot, 'styles')
     const gamesRootDir = path.join(tmpRoot, 'games')
@@ -361,31 +364,37 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     const kinds = registerStyleJobKinds(engine, {
       styleStore: store,
       services: {
-        generateIterationSampleImage: vi.fn(async () => ({
-          interactionId: 'int_cap',
-          imageDataUrl: makeTestPngDataUrl(100, 100, 200),
-          costUsd: 0.05,
-        })),
-        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => ({
-          overallScore: 72,
-          dimensionScores: [{ dimension: 'medium', score: 72, gap: 'low' }],
-          summary: '未达标',
-          suggestions: [
-            {
-              id: `sug_${Math.random().toString(36).slice(2, 6)}`,
-              action: 'add',
-              dimension: 'texture',
-              reason: '继续补强',
-              proposedTag: {
-                label: `补强_${Math.random().toString(36).slice(2, 5)}`,
-                promptEn: 'refined texture',
-                strength: 'subtle',
+        generateIterationSampleImage: vi.fn(async () => {
+          getJobContext()?.recordCost(0.06)
+          return {
+            interactionId: 'int_cap',
+            imageDataUrl: makeTestPngDataUrl(100, 100, 200),
+            costUsd: 0.06,
+          }
+        }),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          getJobContext()?.recordCost(0.03)
+          return {
+            overallScore: 72,
+            dimensionScores: [{ dimension: 'medium', score: 72, gap: 'low' }],
+            summary: '未达标',
+            suggestions: [
+              {
+                id: `sug_${Math.random().toString(36).slice(2, 6)}`,
+                action: 'add',
+                dimension: 'texture',
+                reason: '继续补强',
+                proposedTag: {
+                  label: `补强_${Math.random().toString(36).slice(2, 5)}`,
+                  promptEn: 'refined texture',
+                  strength: 'subtle',
+                },
+                status: 'pending',
               },
-              status: 'pending',
-            },
-          ],
-          estimatedCostUsd: 0.01,
-        })),
+            ],
+            estimatedCostUsd: 0.03,
+          }
+        }),
         scoreImageAgainstReferences: vi.fn(async () => ({
           score: null,
           refCount: 0,
@@ -409,14 +418,14 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     expect(viewA.lastAutoLoop?.stopReason).toBe('max_rounds')
     expect(viewA.lastAutoLoop?.roundsExecuted).toBe(2)
 
-    // 2. max_budget = $0.10 (each round costs 2 * $0.05 + $0.01 = $0.11 -> stops after Round 1)
+    // 2. max_budget = $0.18 (projected 1 round ~$0.13, actual round costs 2 * $0.06 + $0.03 = $0.15 -> stops after Round 1)
     const jobB = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
       stylePackId: packB.id,
       config: {
         categories: ['character'],
         targetOverallScore: 95,
         maxRounds: null,
-        maxBudgetUsd: 0.1,
+        maxBudgetUsd: 0.18,
       },
     })
     expect((await waitForJobTerminal(engine, STYLES_SCOPE, jobB.id)).state).toBe('succeeded')
@@ -495,5 +504,187 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     expect(md).toContain('日系赛璐璐')
     expect(md).toContain('白发')
     expect(md).toContain('世界尺寸与工程标尺')
+  })
+
+  it('persists finished style.explore variants incrementally and recovers them on retry without losing completed images', async () => {
+    const pack = store.createStylePack({ name: '渐进保存探索包', tags: BASE_TAGS })
+    let failSecond = true
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        proposeExploreVariants: vi.fn<typeof proposeExploreVariants>(async () => ({
+          variants: [
+            {
+              id: 'var_a',
+              title: '高对比暖光',
+              changeSummary: '暖光强化',
+              mutatedDimensions: ['lighting'],
+              tagChanges: [],
+              vote: null,
+            },
+            {
+              id: 'var_b',
+              title: '冷青月光',
+              changeSummary: '冷调月光',
+              mutatedDimensions: ['mood'],
+              tagChanges: [],
+              vote: null,
+            },
+          ],
+          estimatedCostUsd: 0.01,
+        })),
+        generateIterationSampleImage: vi.fn(async (params) => {
+          const isSecond = params.callLabel === 'explore-1'
+          if (isSecond && failSecond) {
+            throw new Error('transient network failure on variant B')
+          }
+          getJobContext()?.recordCost(0.036)
+          return {
+            interactionId: isSecond ? 'int_exp_b' : 'int_exp_a',
+            imageDataUrl: makeTestPngDataUrl(isSecond ? 40 : 200, 100, 120),
+            costUsd: 0.036,
+          }
+        }),
+      },
+    })
+
+    // First run: variant A succeeds & is persisted immediately; variant B fails
+    const job1 = await engine.start(kinds.explore, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      count: 2,
+      category: 'character',
+    })
+    const done1 = await waitForJobTerminal(engine, STYLES_SCOPE, job1.id)
+    expect(done1.state).toBe('partial')
+
+    const midView = store.getView(pack.id)!
+    expect(midView.exploreRounds).toHaveLength(1)
+    const renderedAfterFail = midView.exploreRounds![0].variants.filter((v) => Boolean(v.imageUrl))
+    expect(renderedAfterFail).toHaveLength(1)
+    expect(renderedAfterFail[0].title).toBe('高对比暖光')
+
+    // Retry: variant A is skipped (recovered from vStore), variant B finishes & joins the same round
+    failSecond = false
+    const job2 = await engine.retry(STYLES_SCOPE, job1.id)
+    const done2 = await waitForJobTerminal(engine, STYLES_SCOPE, job2.id)
+    expect(done2.state).toBe('succeeded')
+
+    const finalView = store.getView(pack.id)!
+    expect(finalView.exploreRounds).toHaveLength(1)
+    expect(finalView.exploreRounds![0].variants.filter((v) => Boolean(v.imageUrl))).toHaveLength(2)
+  })
+
+  it('includes previously billed interaction costs in autoIterate budget cap when samples resume at $0', async () => {
+    const pack = store.createStylePack({ name: '续传预算守卫包', tags: BASE_TAGS })
+    let failEvalOnce = true
+    const intIdByLabel = new Map<string, string>()
+    let nextIntNum = 1
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => {
+          const callLabel = params.callLabel ?? 'sample'
+          let intId = intIdByLabel.get(callLabel)
+          if (!intId) {
+            intId = `int_resumed_budget_${nextIntNum++}`
+            intIdByLabel.set(callLabel, intId)
+          }
+          // Simulate real geminiClient behavior: record interactionId in JobContext & bill ONCE in billingStore
+          const alreadyBilled = billingStore.hasInteraction(intId)
+          await getJobContext()?.recordInteraction(callLabel, intId)
+          if (!alreadyBilled) {
+            billingStore.record({
+              interactionId: intId,
+              model: 'gemini-nano-banana-3',
+              lane: 'image',
+              label: callLabel,
+              scopeKey: 'styles',
+              costUsd: 0.07,
+              costSource: 'usage',
+              status: 'completed',
+              breakdown: {
+                inputUsd: 0.004,
+                outputMediaUsd: 0.0504,
+                outputTextUsd: 0,
+                thoughtUsd: 0.0156,
+              },
+              tokens: {
+                input: 2667,
+                cached: 0,
+                outputImage: 1680,
+                outputVideo: 0,
+                outputText: 0,
+                thought: 2080,
+                total: 6427,
+              },
+            })
+          }
+          return {
+            interactionId: intId,
+            imageDataUrl: makeTestPngDataUrl(80, 120, 200),
+            costUsd: alreadyBilled ? 0 : 0.07,
+          }
+        }),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          if (failEvalOnce) {
+            failEvalOnce = false
+            throw new Error('simulated crash after samples paid in billingStore')
+          }
+          getJobContext()?.recordCost(0.02)
+          return {
+            overallScore: 70,
+            dimensionScores: [{ dimension: 'medium', score: 70, gap: 'low' }],
+            summary: '未达标',
+            suggestions: [
+              {
+                id: `sug_${Math.random().toString(36).slice(2, 6)}`,
+                action: 'add',
+                dimension: 'texture',
+                reason: '继续补强',
+                proposedTag: {
+                  label: `精细纹理_${Math.random().toString(36).slice(2, 5)}`,
+                  promptEn: 'refined texture',
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.02,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: null,
+          refCount: 0,
+          status: 'no_category_refs' as const,
+        })),
+      },
+    })
+
+    // Attempt 1: generates & pays $0.14 for both samples in billingStore, then crashes abruptly before lastAutoLoop saved
+    const first = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        maxRounds: 5,
+        maxBudgetUsd: 0.18,
+      },
+    })
+    const firstDone = await waitForJobTerminal(engine, STYLES_SCOPE, first.id)
+    expect(firstDone.state).toBe('failed')
+    // Clear `lastAutoLoop` to simulate a hard kill -9 crash during Round 1 where catch() never ran
+    store.updateStylePack(pack.id, { lastAutoLoop: null })
+
+    // Retry: samples resume at $0 from prior interactions, eval costs $0.02.
+    // Total round spend must count $0.14 (prior billed) + $0.02 (eval) = $0.16, so next round would exceed $0.18 -> stops after Round 1!
+    const retried = await engine.retry(STYLES_SCOPE, first.id)
+    const done = await waitForJobTerminal(engine, STYLES_SCOPE, retried.id)
+    expect(done.state).toBe('succeeded')
+    const view = store.getView(pack.id)!
+    expect(view.lastAutoLoop?.stopReason).toBe('max_budget')
+    expect(view.lastAutoLoop?.roundsExecuted).toBe(1)
+    expect(view.lastAutoLoop?.totalCostUsd).toBeCloseTo(0.16, 4)
   })
 })

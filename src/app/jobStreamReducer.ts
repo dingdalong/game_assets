@@ -190,7 +190,15 @@ export function reduceJobStreamEvent(
         return current
       }
       const nextJobs = upsertVisibleJob(current.jobs, event.job)
-      const nextCostSummary = applyCostDelta(current.costSummary, existing, event.job)
+      // Prefer authoritative server `costSummary` when attached (especially for post-cancel /
+      // overhead / hidden-job cost updates); otherwise skip delta when updating an already-hidden
+      // job that is absent from `current.jobs` to prevent double-counting its prior spend.
+      const nextCostSummary =
+        event.type === 'job.updated' && event.costSummary
+          ? event.costSummary
+          : !existing && event.job.hidden
+            ? current.costSummary
+            : applyCostDelta(current.costSummary, existing, event.job)
       return {
         ...current,
         jobs: nextJobs,

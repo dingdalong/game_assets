@@ -54,11 +54,13 @@ import {
   estimateImageCostUsd,
   estimateMultimodalTextCostUsd,
   getNb3ThinkingLevel,
+  getTextThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
 import {
   callGemini,
   extractImageFromInteraction,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   extractUsageFromInteraction,
   parseDataUrl,
@@ -477,10 +479,12 @@ ${buildCompactPresetCatalogForPrompt()}`
 
   input.push({ type: 'text', text: prompt })
 
+  const extractThinking = getTextThinkingLevel('style_extract', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput(input),
+      generation_config: { thinking_level: extractThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -606,6 +610,7 @@ ${buildCompactPresetCatalogForPrompt()}`
       promptChars: prompt.length,
       expectedOutputTokens: 1600,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_extract', settings.textModel),
     }),
   }
 }
@@ -666,10 +671,12 @@ User Adjustment Request:
 
 Return the updated tags list (you may omit or include locked tags; locked tags will be preserved verbatim by the system) and updated excludedContentTags.`
 
+  const refineThinking = getTextThinkingLevel('style_refine', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput([{ type: 'text', text: prompt }]),
+      generation_config: { thinking_level: refineThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -708,6 +715,7 @@ Return the updated tags list (you may omit or include locked tags; locked tags w
       promptChars: prompt.length,
       expectedOutputTokens: 1200,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_refine', settings.textModel),
     }),
   }
 }
@@ -811,7 +819,11 @@ ${framingNoteForCategory(category)}`
   return {
     interactionId: (interaction as { id?: string })?.id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    costUsd: estimateImageCostUsd(imageSize),
+    costUsd: extractInteractionCostUsd(
+      IMAGE_MODEL,
+      interaction,
+      estimateImageCostUsd(imageSize, { thinkingLevel: getNb3ThinkingLevel(taskKind) })
+    ),
   }
 }
 
@@ -961,10 +973,12 @@ EVALUATION INSTRUCTIONS:
 
   input.push({ type: 'text', text: prompt })
 
+  const evalThinking = getTextThinkingLevel('style_evaluate', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput(input),
+      generation_config: { thinking_level: evalThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -1080,6 +1094,7 @@ EVALUATION INSTRUCTIONS:
       promptChars: prompt.length,
       expectedOutputTokens: 1600,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_evaluate', settings.textModel),
     }),
   }
 }
@@ -1187,7 +1202,11 @@ ${framingNoteForCategory(category)}`
   return {
     interactionId: (interaction as { id?: string })?.id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    costUsd: estimateImageCostUsd(imageSize),
+    costUsd: extractInteractionCostUsd(
+      IMAGE_MODEL,
+      interaction,
+      estimateImageCostUsd(imageSize, { thinkingLevel: getNb3ThinkingLevel('style_benchmark') })
+    ),
   }
 }
 
@@ -1276,10 +1295,12 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
 
   input.push({ type: 'text', text: prompt })
 
+  const auditThinking = getTextThinkingLevel('style_benchmark_audit', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput(input),
+      generation_config: { thinking_level: auditThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -1327,6 +1348,7 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
       promptChars: prompt.length,
       expectedOutputTokens: 900,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_benchmark_audit', settings.textModel),
     }),
   }
 }
@@ -1413,10 +1435,12 @@ RULES:
 CURATED PRESET LIBRARY:
 ${buildCompactPresetCatalogForPrompt()}`
 
+  const brainstormThinking = getTextThinkingLevel('style_brainstorm', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput([{ type: 'text', text: aiPrompt }]),
+      generation_config: { thinking_level: brainstormThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -1482,6 +1506,7 @@ ${buildCompactPresetCatalogForPrompt()}`
       promptChars: aiPrompt.length,
       expectedOutputTokens: 2000,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_brainstorm', settings.textModel),
     }),
   }
 }
@@ -1721,10 +1746,12 @@ RULES:
 4. Every \`tagChanges\` entry with \`action="update"\` or \`action="remove"\` MUST reference an existing unlocked \`targetTagId\` from the JSON above.
 5. Keep all tag wording strictly about HOW to draw (ZERO subject/content elements).`
 
+  const exploreThinking = getTextThinkingLevel('style_explore', settings.textModel)
   const interaction = await callGemini(
     {
       model: settings.textModel,
       input: toUserInput([{ type: 'text', text: aiPrompt }]),
+      generation_config: { thinking_level: exploreThinking },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -1837,6 +1864,7 @@ RULES:
       promptChars: aiPrompt.length,
       expectedOutputTokens: 1400,
       model: settings.textModel,
+      thinkingLevel: getTextThinkingLevel('style_explore', settings.textModel),
     }),
   }
 }
@@ -1955,6 +1983,10 @@ FRAMING: Full-bleed 16:9 opaque widescreen composition filling edge-to-edge clea
   return {
     interactionId: (interaction as { id?: string })?.id || '',
     imageDataUrl: toDataUrl(img.data, img.mimeType),
-    costUsd: estimateImageCostUsd(imageSize),
+    costUsd: extractInteractionCostUsd(
+      IMAGE_MODEL,
+      interaction,
+      estimateImageCostUsd(imageSize, { thinkingLevel: getNb3ThinkingLevel('style_pitch') })
+    ),
   }
 }

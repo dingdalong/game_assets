@@ -2,22 +2,30 @@ import fs from 'node:fs'
 import path from 'node:path'
 import dotenv from 'dotenv'
 import {
+  calculateUsageCostUsd,
   estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
   estimateVideoUnitUsd,
-  GEMINI_TEXT_TOKEN_USD_PER_M,
   resolveNb3ThinkingLevel,
+  resolveTextThinkingLevel,
+  type EstimateImageUnitOptions,
   type GeminiImageModel,
   type GeminiImageSize,
+  type GeminiInteractionUsage,
   type GeminiTextModel,
   type GeminiVideoModel,
   type GeminiVideoResolution,
   type ModelSettings,
   type Nb3TaskKind,
   type Nb3ThinkingLevel,
+  type Nb3ThinkingPreference,
   type NetworkProxyStatus,
   type StudioQualityTier,
+  type TextTaskKind,
+  type TextThinkingLevel,
+  type TextThinkingPreference,
 } from '../shared/types.js'
-import { getStudioConfig } from './storage/gameProjectStore.js'
+import { getStudioConfig, updateStudioConfig } from './storage/gameProjectStore.js'
 import {
   invalidateMacOsProxyCache,
   maskProxyUrl,
@@ -80,14 +88,58 @@ let runtimeConfiguredProxyUrl: string = (() => {
 })()
 
 export const IMAGE_MODEL = 'gemini-nano-banana-3' as const satisfies GeminiImageModel
-export const TEXT_CALL_UNIT_USD = 0.001
 
-let runtimeModels: ModelSettings = {
-  imageModel: IMAGE_MODEL,
-  textModel: (process.env.GEMINI_TEXT_MODEL as GeminiTextModel) || 'gemini-4-hydrogen',
-  videoModel: (process.env.GEMINI_VIDEO_MODEL as GeminiVideoModel) || 'gemini-omni-1.2-flash',
-  imageSize: '1K',
-  batchImageSize: '1K',
+const ALLOWED_TEXT_MODELS = new Set<GeminiTextModel>([
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-3.5-flash-lite',
+])
+
+function buildDefaultModels(): ModelSettings {
+  const envText = (process.env.GEMINI_TEXT_MODEL || '').trim() as GeminiTextModel
+  return {
+    imageModel: IMAGE_MODEL,
+    textModel: ALLOWED_TEXT_MODELS.has(envText) ? envText : 'gemini-4-hydrogen',
+    videoModel: (process.env.GEMINI_VIDEO_MODEL as GeminiVideoModel) || 'gemini-omni-1.2-flash',
+    imageSize: '1K',
+    batchImageSize: '1K',
+  }
+}
+
+let runtimeModels: ModelSettings = buildDefaultModels()
+let hydratedModelsFromDisk = false
+
+/** Hydrate `runtimeModels` once from `games/_studio_config.json` outside Vitest so model choices survive restarts. */
+export function hydrateModelSettingsFromConfig(
+  cfg?: ReturnType<typeof getStudioConfig>
+): ModelSettings {
+  const source = cfg ?? getStudioConfig()
+  const persisted = source.models
+  if (persisted) {
+    runtimeModels = {
+      ...runtimeModels,
+      ...(persisted.textModel && ALLOWED_TEXT_MODELS.has(persisted.textModel)
+        ? { textModel: persisted.textModel }
+        : {}),
+      ...(persisted.imageSize ? { imageSize: persisted.imageSize } : {}),
+      ...(persisted.batchImageSize ? { batchImageSize: persisted.batchImageSize } : {}),
+      imageModel: IMAGE_MODEL,
+      videoModel: 'gemini-omni-1.2-flash',
+    }
+  }
+  hydratedModelsFromDisk = true
+  return { ...runtimeModels }
+}
+
+function ensureModelsHydrated(): void {
+  if (hydratedModelsFromDisk || Boolean(process.env.VITEST)) return
+  hydratedModelsFromDisk = true
+  try {
+    hydrateModelSettingsFromConfig()
+  } catch {
+    // Non-fatal: keep defaults if disk config unavailable
+  }
 }
 
 function readEnvFileKey(filePath: string, keyName: string): string {
@@ -149,6 +201,7 @@ export function getMaskedApiKey(): string | null {
 }
 
 export function getModelSettings(): ModelSettings {
+  ensureModelsHydrated()
   return { ...runtimeModels }
 }
 
@@ -157,18 +210,44 @@ export function resolveModelSettings(overrides?: Partial<ModelSettings> | null):
   if (!overrides) return base
   return {
     imageModel: IMAGE_MODEL,
-    textModel: overrides.textModel ?? base.textModel,
-    videoModel: overrides.videoModel ?? base.videoModel,
+    textModel:
+      overrides.textModel && ALLOWED_TEXT_MODELS.has(overrides.textModel)
+        ? overrides.textModel
+        : base.textModel,
+    videoModel: 'gemini-omni-1.2-flash',
     imageSize: overrides.imageSize ?? base.imageSize,
     batchImageSize: overrides.batchImageSize ?? base.batchImageSize,
   }
 }
 
-export function updateModelSettings(patch: Partial<ModelSettings>): ModelSettings {
+export function updateModelSettings(
+  patch: Partial<ModelSettings>,
+  options?: { persist?: boolean }
+): ModelSettings {
+  ensureModelsHydrated()
   runtimeModels = {
     ...runtimeModels,
-    ...patch,
+    ...(patch.textModel && ALLOWED_TEXT_MODELS.has(patch.textModel)
+      ? { textModel: patch.textModel }
+      : {}),
+    ...(patch.imageSize ? { imageSize: patch.imageSize } : {}),
+    ...(patch.batchImageSize ? { batchImageSize: patch.batchImageSize } : {}),
     imageModel: IMAGE_MODEL,
+    videoModel: 'gemini-omni-1.2-flash',
+  }
+  const shouldPersist = options?.persist ?? !Boolean(process.env.VITEST)
+  if (shouldPersist) {
+    try {
+      updateStudioConfig({
+        models: {
+          textModel: runtimeModels.textModel,
+          imageSize: runtimeModels.imageSize,
+          batchImageSize: runtimeModels.batchImageSize,
+        },
+      })
+    } catch (err) {
+      console.error('[config] Failed to persist model settings to studio config:', err)
+    }
   }
   return { ...runtimeModels }
 }
@@ -183,81 +262,81 @@ export function saveApiKeyToLocalEnv(newKey: string): void {
 
 export function getNb3ThinkingLevel(
   taskKind: Nb3TaskKind,
-  overrideTier?: StudioQualityTier
+  overrideTier?: StudioQualityTier,
+  overridePreference?: Nb3ThinkingPreference
 ): Nb3ThinkingLevel {
-  const tier = overrideTier ?? getStudioConfig().qualityTier ?? 'preview_1k'
-  return resolveNb3ThinkingLevel(taskKind, tier)
+  const studio = getStudioConfig()
+  const tier = overrideTier ?? studio.qualityTier ?? 'preview_1k'
+  const pref = overridePreference ?? studio.imageThinkingLevel ?? 'auto'
+  return resolveNb3ThinkingLevel(taskKind, tier, pref)
 }
 
-export function estimateTextCostUsd(units = 1): number {
+export function getTextThinkingLevel(
+  taskKind: TextTaskKind,
+  overrideModel?: string,
+  overridePreference?: TextThinkingPreference
+): TextThinkingLevel {
+  const studio = getStudioConfig()
+  const model = overrideModel ?? runtimeModels.textModel ?? 'gemini-4-hydrogen'
+  const pref = overridePreference ?? studio.textThinkingLevel ?? 'auto'
+  return resolveTextThinkingLevel(taskKind, model, pref)
+}
+
+export function estimateTextCostUsd(
+  units = 1,
+  options?: { model?: string; taskKind?: TextTaskKind; imageCount?: number }
+): number {
   const safeUnits = Number.isFinite(units) && units > 0 ? units : 1
-  return Number((TEXT_CALL_UNIT_USD * safeUnits).toFixed(4))
+  const model = options?.model || runtimeModels.textModel
+  const thinkingLevel = getTextThinkingLevel(options?.taskKind ?? 'bible_sync', model)
+  const unitUsd = estimateTextCallFallbackUsd({
+    model,
+    thinkingLevel,
+    imageCount: options?.imageCount ?? 0,
+  })
+  return Number((unitUsd * safeUnits).toFixed(4))
 }
 
 export interface MultimodalTextCostInput {
   /** Optional Gemini `interaction.usage` token breakdown returned by the SDK */
-  usage?: {
-    total_input_tokens?: number
-    total_output_tokens?: number
-    total_thought_tokens?: number
-    total_cached_tokens?: number
-  } | null
-  /** Number of attached 512px reference/candidate images when `usage` is absent */
+  usage?: GeminiInteractionUsage | null
+  /** Number of attached reference/candidate images when `usage` is absent */
   imageCount?: number
   /** Prompt text length in characters when `usage` is absent */
   promptChars?: number
-  /** Expected output + thought tokens when `usage` is absent (default 1200) */
+  /** Expected text output tokens when `usage` is absent (default 1200) */
   expectedOutputTokens?: number
-  /** Model identifier for rate selection (Flash vs Pro/Hydrogen) */
+  /** Model identifier for official rate selection */
   model?: string
+  /** Optional thinking level used for accurate fallback estimation when `usage` is absent */
+  thinkingLevel?: TextThinkingLevel
 }
 
 /**
- * Estimate or compute multimodal text/vision API call cost in USD.
- * Prefers real `interaction.usage` token counts when returned by Gemini; otherwise uses a
- * conservative image-count + prompt-length fallback so auto-loop budget guards never under-estimate.
+ * Compute exact multimodal text/vision API call cost in USD.
+ * Uses real `interaction.usage` token counts with official model rates when returned by Gemini;
+ * otherwise falls back to realistic token estimation (1120 tok/image + thinking tokens).
  */
 export function estimateMultimodalTextCostUsd(params: MultimodalTextCostInput = {}): number {
-  const modelName = (params.model || runtimeModels.textModel || '').toLowerCase()
-  const isFlashTier = modelName.includes('flash') && !modelName.includes('pro')
-  const rate = isFlashTier ? GEMINI_TEXT_TOKEN_USD_PER_M.flash : GEMINI_TEXT_TOKEN_USD_PER_M.pro
-
-  const usage = params.usage
-  const rawIn = Number(usage?.total_input_tokens)
-  const rawOut = Number(usage?.total_output_tokens)
-  const rawThought = Number(usage?.total_thought_tokens)
-  const rawCached = Number(usage?.total_cached_tokens)
-
-  if (
-    usage &&
-    ((Number.isFinite(rawIn) && rawIn > 0) || (Number.isFinite(rawOut) && rawOut > 0))
-  ) {
-    const totalIn = Number.isFinite(rawIn) && rawIn > 0 ? rawIn : 0
-    const cachedIn = Number.isFinite(rawCached) && rawCached > 0 ? Math.min(totalIn, rawCached) : 0
-    const billableIn = Math.max(0, totalIn - cachedIn)
-    const billableOut =
-      (Number.isFinite(rawOut) && rawOut > 0 ? rawOut : 0) +
-      (Number.isFinite(rawThought) && rawThought > 0 ? rawThought : 0)
-    const usd =
-      (billableIn * rate.input +
-        cachedIn * rate.input * rate.cachedInputMultiplier +
-        billableOut * rate.output) /
-      1_000_000
-    return Number(Math.max(0.0005, usd).toFixed(4))
+  const model = params.model || runtimeModels.textModel || 'gemini-4-hydrogen'
+  const fromUsage = calculateUsageCostUsd(model, params.usage)
+  if (fromUsage) {
+    return fromUsage.costUsd
   }
-
-  const images = Math.max(0, Math.floor(params.imageCount ?? 0))
-  const chars = Math.max(0, Math.floor(params.promptChars ?? 2000))
-  const estInTokens = Math.ceil(chars / 3) + images * 560
-  const estOutTokens = Math.max(256, Math.floor(params.expectedOutputTokens ?? 1200))
-  const usd = (estInTokens * rate.input + estOutTokens * rate.output) / 1_000_000
-  return Number(Math.max(TEXT_CALL_UNIT_USD, usd).toFixed(4))
+  return estimateTextCallFallbackUsd({
+    model,
+    thinkingLevel: params.thinkingLevel ?? 'medium',
+    imageCount: params.imageCount,
+    promptChars: params.promptChars,
+    expectedOutputTokens: params.expectedOutputTokens,
+  })
 }
 
 export function estimateImageCostUsd(
-  imageSize: GeminiImageSize | '512' | '8K'
+  imageSize: GeminiImageSize | '512' | '8K',
+  options?: EstimateImageUnitOptions
 ): number {
-  return estimateImageUnitUsd(imageSize)
+  return estimateImageUnitUsd(imageSize, options)
 }
 
 export function estimateVideoCostUsd(

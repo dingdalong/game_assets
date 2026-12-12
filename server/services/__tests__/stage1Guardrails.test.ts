@@ -109,14 +109,17 @@ describe('Stage 1: Nano Banana 3 Thinking Tier & Guardrails', () => {
     expect(resolveNb3ThinkingLevel('scene_master', 'preview_1k')).toBe('medium')
     expect(resolveNb3ThinkingLevel('scene_master', 'production_2k')).toBe('high')
 
-    // High spatial complexity tasks remain high across tiers
+    // High spatial complexity tasks remain high across tiers; preview 7-slot benchmarks default to medium (high on 2K or explicit override)
     expect(resolveNb3ThinkingLevel('scene_decompose', 'preview_1k')).toBe('high')
-    expect(resolveNb3ThinkingLevel('style_benchmark', 'preview_1k')).toBe('high')
+    expect(resolveNb3ThinkingLevel('style_benchmark', 'preview_1k')).toBe('medium')
+    expect(resolveNb3ThinkingLevel('style_benchmark', 'production_2k')).toBe('high')
+    expect(resolveNb3ThinkingLevel('style_benchmark', 'preview_1k', 'high')).toBe('high')
     expect(resolveNb3ThinkingLevel('action_mocap_strip', 'preview_1k')).toBe('high')
 
-    // SVG layering stays capped at medium to prevent runaway thinking tokens
+    // SVG layering stays capped at medium even when user overrides default to high
     expect(resolveNb3ThinkingLevel('ui_svg_layering', 'preview_1k')).toBe('medium')
     expect(resolveNb3ThinkingLevel('ui_svg_layering', 'production_2k')).toBe('medium')
+    expect(resolveNb3ThinkingLevel('ui_svg_layering', 'preview_1k', 'high')).toBe('medium')
   })
 
   it('upscalePixelArtIntegerNearest replicates every pixel identically with zero interpolation blur', () => {

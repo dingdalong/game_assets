@@ -1,6 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { JobScope } from '../../shared/jobs.js'
 
+export interface RecordCostOptions {
+  /** Allow attributing real billed API usage even if the job was just marked cancelled */
+  allowAfterCancel?: boolean
+}
+
 export interface JobContext {
   jobId: string
   scope: JobScope
@@ -9,7 +14,7 @@ export interface JobContext {
   inSlot?: boolean
   recordInteraction: (callLabel: string, interactionId: string) => void | Promise<void>
   getRecordedInteraction: (callLabel: string) => string | undefined
-  recordCost: (usd: number) => void
+  recordCost: (usd: number, options?: RecordCostOptions) => void
   reportProgress: (message: string) => void
   markItemCancellable: (cancellable: boolean) => void
 }
@@ -22,7 +27,7 @@ export interface JobContextInit {
   inSlot?: boolean
   recordInteraction?: (callLabel: string, interactionId: string) => void | Promise<void>
   getRecordedInteraction?: (callLabel: string) => string | undefined
-  recordCost?: (usd: number) => void
+  recordCost?: (usd: number, options?: RecordCostOptions) => void
   reportProgress?: (message: string) => void
   markItemCancellable?: (cancellable: boolean) => void
 }

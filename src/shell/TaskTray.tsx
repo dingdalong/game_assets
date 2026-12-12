@@ -7,6 +7,7 @@ import {
   ChevronUp,
   EyeOff,
   Loader2,
+  Receipt,
   RotateCcw,
   Square,
   Trash2,
@@ -25,6 +26,7 @@ import { formatRelativeTime, formatUsd } from '@/lib/format'
 
 export interface TaskTrayProps {
   scope: JobScope | null
+  onOpenBilling?: () => void
 }
 
 function isJobRemotelyCancellable(job: JobRecord): boolean {
@@ -100,7 +102,7 @@ function JobStateIcon({ state }: { state: JobRecord['state'] }) {
   }
 }
 
-export function TaskTray({ scope }: TaskTrayProps) {
+export function TaskTray({ scope, onOpenBilling }: TaskTrayProps) {
   const trpc = useTRPC()
   const trayExpanded = usePrefsStore((s) => s.trayExpanded)
   const toggleTrayExpanded = usePrefsStore((s) => s.toggleTrayExpanded)
@@ -109,7 +111,10 @@ export function TaskTray({ scope }: TaskTrayProps) {
     useJobStream(scope)
 
   const statusQuery = useQuery(trpc.system.status.queryOptions())
+  const billingQuery = useQuery(trpc.jobs.billingOverview.queryOptions({ range: '30d' }))
   const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
+  const globalAllTimeLabel =
+    billingQuery.data !== undefined ? formatUsd(billingQuery.data.allTimeUsd) : '—'
 
   const cancelMutation = useMutation(trpc.jobs.cancel.mutationOptions())
   const retryMutation = useMutation(trpc.jobs.retry.mutationOptions())
@@ -125,6 +130,16 @@ export function TaskTray({ scope }: TaskTrayProps) {
           <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-600" />
           <span>请先选择或创建游戏项目以启用服务端后台任务托盘</span>
         </div>
+        {onOpenBilling && (
+          <button
+            type="button"
+            onClick={onOpenBilling}
+            className="inline-flex cursor-pointer items-center gap-1 rounded bg-cyan-500/12 px-2 py-0.5 font-mono text-[10px] text-cyan-200 tabular-nums transition-colors hover:bg-cyan-500/20"
+          >
+            <Receipt className="h-3 w-3" aria-hidden="true" />
+            <span>全站总账 {globalAllTimeLabel}</span>
+          </button>
+        )}
       </footer>
     )
   }
@@ -200,9 +215,19 @@ export function TaskTray({ scope }: TaskTrayProps) {
                 </Badge>
               )}
               {costSummary && costSummary.totalCostUsd > 0 && (
-                <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
-                  累计 {formatUsd(costSummary.totalCostUsd)}
+                <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                  当前队列 {formatUsd(costSummary.totalCostUsd)}
                 </span>
+              )}
+              {onOpenBilling && (
+                <button
+                  type="button"
+                  onClick={onOpenBilling}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-200 tabular-nums transition-colors hover:bg-cyan-500/20"
+                >
+                  <Receipt className="h-3 w-3" aria-hidden="true" />
+                  <span>全站总账 {globalAllTimeLabel}</span>
+                </button>
               )}
             </div>
 
@@ -478,10 +503,21 @@ export function TaskTray({ scope }: TaskTrayProps) {
             <button
               type="button"
               onClick={toggleTrayExpanded}
-              title="当前作用域近 30 天 API 花费"
-              className="hidden cursor-pointer rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 tabular-nums hover:bg-slate-800 md:inline-block"
+              title="当前作用域队列近 30 天 API 花费"
+              className="hidden cursor-pointer rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums hover:bg-slate-800 lg:inline-block"
             >
-              {formatUsd(costSummary.totalCostUsd)}
+              当前队列 {formatUsd(costSummary.totalCostUsd)}
+            </button>
+          )}
+          {onOpenBilling && (
+            <button
+              type="button"
+              onClick={onOpenBilling}
+              title="点击查看全站真实 API 账单与思考 token 明细"
+              className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200 tabular-nums transition-colors hover:bg-cyan-500/20"
+            >
+              <Receipt className="h-3 w-3" aria-hidden="true" />
+              <span>全站总账 {globalAllTimeLabel}</span>
             </button>
           )}
           <button

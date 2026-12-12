@@ -19,6 +19,7 @@ import {
 import {
   computeCanonicalBodyPx,
   estimateImageUnitUsd,
+  estimateTextCallFallbackUsd,
   normalizeStyleCapabilities,
   PERSPECTIVE_LABELS_ZH,
   resolveWorldMetrics,
@@ -34,6 +35,8 @@ import type { StyleStepId } from '@shared/pipelines'
 import { GenerateButton } from '@/components/GenerateButton'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
+import { formatUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import {
   isStyleChassisLocked,
@@ -103,6 +106,12 @@ export function StyleParamsTab({
   onCancelJob,
 }: StyleParamsTabProps) {
   const [refineInput, setRefineInput] = useState('')
+  const { estimateImage, estimateText } = useStudioPricing()
+  const refineEstUsd = estimateText('style_refine', { expectedOutputTokens: 1200 })
+  const iterateRoundEstUsd =
+    estimateImage('1K', 'style_iterate') * 2 +
+    estimateText('style_evaluate', { imageCount: 4, expectedOutputTokens: 1600 })
+  const benchmarkUnitEstUsd = estimateImage('1K', 'style_benchmark')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [submittingRefine, setSubmittingRefine] = useState(false)
   const [metricsExpanded, setMetricsExpanded] = useState(false)
@@ -570,7 +579,7 @@ export function StyleParamsTab({
         <GenerateButton
           label="AI 微调风格标签"
           icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
-          estimatedCostUsd={0.001}
+          estimatedCostUsd={refineEstUsd}
           apiKeyMissing={apiKeyMissing}
           submitting={submittingRefine}
           job={refineJob}
@@ -661,13 +670,13 @@ export function StyleParamsTab({
         )}
         {currentStep === 'iterate' && (
           <p>
-            提示：打磨阶段只发文字标签不发参考图，单品类专注每轮画 2 张固定测试题（约 $
-            {(estimateImageUnitUsd('1K') * 2 + 0.002).toFixed(3)}），便于对照改进。
+            提示：打磨阶段只发文字标签不发参考图，单品类专注每轮画 2 张固定测试题（约{' '}
+            {formatUsd(iterateRoundEstUsd)}，含思考与打分），便于对照改进。
           </p>
         )}
         {currentStep === 'benchmark' && (
           <p>
-            提示：单张 1K 样板约 ${estimateImageUnitUsd('1K').toFixed(3)}，每个样板槽激活的版本直接供下游工坊复用；可在「版本」页切换或星标保护。
+            提示：单张 1K 样板约 {formatUsd(benchmarkUnitEstUsd)}（含思考），每个样板槽激活的版本直接供下游工坊复用；可在「版本」页切换或星标保护。
           </p>
         )}
         {currentStep === 'lock' && (

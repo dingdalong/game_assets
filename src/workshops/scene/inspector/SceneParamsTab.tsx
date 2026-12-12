@@ -12,6 +12,7 @@ import {
 } from '@shared/types'
 import { GenerateButton } from '@/components/GenerateButton'
 import { ResolutionPicker } from '@/components/ResolutionPicker'
+import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
 
 export interface SceneParamsTabProps {
@@ -75,9 +76,17 @@ export function SceneParamsTab({
   onOpenStyleLab,
   onSelectStep,
 }: SceneParamsTabProps) {
-  const unitCost = estimateImageUnitUsd(imageSize)
+  const { estimateImage, estimateText } = useStudioPricing()
+  const unitCost = estimateImage(imageSize, 'scene_master')
+  const decomposeUnitCost = estimateImage(imageSize, 'scene_decompose')
   const estimatedLayerCount = decomposeCount === 'auto' ? 4 : decomposeCount
-  const decomposeCostUsd = Number((unitCost * estimatedLayerCount + 0.002).toFixed(4))
+  const decomposeCostUsd = Number(
+    (
+      decomposeUnitCost * estimatedLayerCount +
+      estimateText('scene_plan', { imageCount: 1, expectedOutputTokens: 1200 }) +
+      estimateText('scene_audit', { imageCount: estimatedLayerCount, expectedOutputTokens: 900 })
+    ).toFixed(4)
+  )
 
   const sceneLock = scene.id ? [`scene:${scene.id}`] : undefined
   const tileLock = scene.id ? [`scene:${scene.id}/tile`] : undefined

@@ -268,6 +268,7 @@ describe('Phase 0B tRPC system router', () => {
       reply: 'OK:gemini-4-hydrogen',
       latencyMs: 25,
       egressLabel: '直连（未检测到代理）',
+      model: 'gemini-4-hydrogen',
     })
     expect(testConnectionSpy).toHaveBeenCalledWith(savedKey, 'gemini-4-hydrogen', undefined)
 

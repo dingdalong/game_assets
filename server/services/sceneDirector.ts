@@ -35,6 +35,7 @@ import {
   estimateImageCostUsd,
   estimateTextCostUsd,
   getNb3ThinkingLevel,
+  getTextThinkingLevel,
   IMAGE_MODEL,
   redactSensitiveText,
 } from '../config.js'
@@ -44,6 +45,7 @@ import {
   callGemini,
   extractAllImagesFromInteraction,
   extractImageFromInteraction,
+  extractInteractionCostUsd,
   extractTextFromInteraction,
   getInteractionId,
   parseDataUrl,
@@ -541,6 +543,9 @@ Return STRICT JSON matching the schema.`
         { type: 'image', data: compactMaster.data, mime_type: compactMaster.mime_type },
         { type: 'text', text: prompt },
       ]),
+      generation_config: {
+        thinking_level: getTextThinkingLevel('scene_plan', params.settings.textModel),
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -565,7 +570,18 @@ Return STRICT JSON matching the schema.`
   const plan = parsed
     ? normalizeSceneDecompositionPlan(parsed, explicitCount)
     : buildFallbackScenePlan(explicitCount)
-  return { plan, estimatedCostUsd: estimateTextCostUsd() }
+  return {
+    plan,
+    estimatedCostUsd: extractInteractionCostUsd(
+      params.settings.textModel,
+      interaction,
+      estimateTextCostUsd(1, {
+        model: params.settings.textModel,
+        taskKind: 'scene_plan',
+        imageCount: 1,
+      })
+    ),
+  }
 }
 
 /**
@@ -1373,6 +1389,9 @@ Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
         {
           model: params.settings.textModel,
           input: toUserInput(qaInput),
+          generation_config: {
+            thinking_level: getTextThinkingLevel('scene_audit', params.settings.textModel),
+          },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -1437,7 +1456,15 @@ Return strict JSON with concise Chinese summary, suggestions, and autoActions.`,
           }
         }
       }
-      auditCost = estimateTextCostUsd()
+      auditCost = extractInteractionCostUsd(
+        params.settings.textModel,
+        qaResp,
+        estimateTextCostUsd(1, {
+          model: params.settings.textModel,
+          taskKind: 'scene_audit',
+          imageCount: Math.max(1, qaInput.length - 1),
+        })
+      )
     } catch (err) {
       if (params.signal?.aborted || isAbortError(err)) {
         throw err
@@ -1616,7 +1643,11 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
           propRaw.mimeType.toLowerCase().includes('png') ? 'image/png' : propRaw.mimeType
         ),
         interactionId,
-        estimatedCostUsd: Number((estimateImageCostUsd(imageSize) * 1.5).toFixed(4)),
+        estimatedCostUsd: extractInteractionCostUsd(
+          IMAGE_MODEL,
+          interaction,
+          Number((estimateImageCostUsd(imageSize, { thinkingLevel: getNb3ThinkingLevel('scene_extract') }) * 1.5).toFixed(4))
+        ),
       }
     }
     const only = imgs[0]
@@ -1626,7 +1657,11 @@ STRICTLY ZERO red circles, ZERO arrows, ZERO text labels in either output image.
     return {
       imageDataUrl: toDataUrl(cleanPropB64, 'image/png'),
       interactionId,
-      estimatedCostUsd: estimateImageCostUsd(imageSize),
+      estimatedCostUsd: extractInteractionCostUsd(
+        IMAGE_MODEL,
+        interaction,
+        estimateImageCostUsd(imageSize, { thinkingLevel: getNb3ThinkingLevel('scene_extract') })
+      ),
     }
   }
 
