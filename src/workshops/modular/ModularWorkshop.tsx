@@ -131,6 +131,7 @@ export function ModularWorkshop() {
   // ---------------- Queries ----------------
 
   const statusQuery = useQuery(trpcApi.system.status.queryOptions())
+  const apiKeyMissing = useApiKeyMissing()
 
   const gameQuery = useQuery({
     ...trpcApi.games.get.queryOptions({ id: gameId ?? '__none__' }),
@@ -1060,7 +1061,6 @@ export function ModularWorkshop() {
     )
   }
 
-  const apiKeyMissing = useApiKeyMissing()
   const selectedBodyJob = selectedBody
     ? rawJobs.findByLock(`modular:body:${selectedBody.id}`)
     : null

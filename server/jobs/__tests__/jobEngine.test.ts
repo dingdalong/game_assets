@@ -6,7 +6,7 @@ import * as trpcExpress from '@trpc/server/adapters/express'
 import express from 'express'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import type { JobEvent, JobRecord, JobScope } from '../../../shared/jobs.js'
+import { isLocalOnlyJob, type JobEvent, type JobRecord, type JobScope } from '../../../shared/jobs.js'
 import {
   runBackgroundInteraction,
   type BackgroundInteractionClient,
@@ -22,7 +22,7 @@ import { createCallerFactory, createTrpcContext, gameProcedure, redactSensitiveT
 import { createGeminiScheduler, GeminiCircuitOpenError } from '../geminiScheduler.js'
 import { createBillingStore } from '../../storage/billingStore.js'
 import { getJobContext } from '../jobContext.js'
-import { createJobEngine, defineJobKind, JobLockConflictError } from '../jobEngine.js'
+import { createJobEngine, defineJobKind, JobLockConflictError, toWireJobRecord } from '../jobEngine.js'
 
 function createTempRoots() {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixelforge-job-engine-test-'))
@@ -1180,5 +1180,46 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
     }
     const reloadedFailed = createJobEngine({ gamesRootDir, stylesRootDir }).get(scope, failedJob.id)!
     expect(reloadedFailed.costUsd).toBeCloseTo(0.048, 4)
+  })
+
+  it('preserves targetResolution in toWireJobRecord so browser TaskTray recognizes local pixel upscale jobs', () => {
+    const baseJob: JobRecord = {
+      id: 'job_upscale_px',
+      kind: 'bundle.upscale',
+      scope: { kind: 'game', gameId: 'game_alpha' },
+      title: '资产超分「骑士」(像素 2× 无损放大)',
+      input: {
+        ref: { kind: 'character', id: 'hero_1', slot: 'master' },
+        targetResolution: 'pixel_2x',
+        isPixelStyle: true,
+        bulkyPromptBlob: 'should-be-stripped',
+      },
+      locks: ['character:hero_1/master'],
+      state: 'interrupted',
+      items: [],
+      costUsd: 0,
+      retryable: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+
+    const wirePixel2x = toWireJobRecord(baseJob)
+    expect(wirePixel2x.input).toEqual({
+      ref: { kind: 'character', id: 'hero_1', slot: 'master' },
+      targetResolution: 'pixel_2x',
+    })
+    expect(isLocalOnlyJob(wirePixel2x)).toBe(true)
+
+    const wirePixel4x = toWireJobRecord({
+      ...baseJob,
+      input: { ...(baseJob.input as Record<string, unknown>), targetResolution: 'pixel_4x' },
+    })
+    expect(isLocalOnlyJob(wirePixel4x)).toBe(true)
+
+    const wireAi4k = toWireJobRecord({
+      ...baseJob,
+      input: { ...(baseJob.input as Record<string, unknown>), targetResolution: '4K' },
+    })
+    expect(isLocalOnlyJob(wireAi4k)).toBe(false)
   })
 })

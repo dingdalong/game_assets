@@ -63,6 +63,7 @@ const WIRE_INPUT_SCALAR_KEYS = new Set<string>([
   'slot',
   'mode',
   'targetSize',
+  'targetResolution',
   'variantId',
 ])
 
