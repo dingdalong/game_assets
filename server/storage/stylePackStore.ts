@@ -2009,6 +2009,50 @@ export function createStylePackStore(
     return { view, appliedCount, skippedLockedCount }
   }
 
+  /**
+   * Restore `tags` and `excludedContentTags` from a persisted historical `StyleIterationRound` snapshot.
+   * Respects `status === 'locked'` read-only protection and derived pack sparse override diffing.
+   */
+  const restoreIterationRound = (
+    id: string,
+    roundId: string,
+    referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
+  ): StylePackView => {
+    base.ensureRoot()
+    const allMap = readAllRawPacksMap()
+    const { safeId } = getPackDir(id)
+    const raw = allMap.get(safeId)
+    if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '恢复历史打磨轮次标签快照')
+
+    const rounds = Array.isArray(raw.iterations) ? raw.iterations : []
+    const targetRound = rounds.find((r) => r.id === roundId)
+    if (!targetRound) throw new Error(`未找到打磨轮次 "${roundId}"。`)
+
+    const restoredTags: StyleTag[] = (targetRound.tagsSnapshot || []).map((t) => ({
+      ...t,
+      ...(t.categories ? { categories: [...t.categories] } : {}),
+    }))
+    const restoredExcluded = Array.isArray(targetRound.excludedContentSnapshot)
+      ? [...targetRound.excludedContentSnapshot]
+      : []
+
+    updateStylePack(
+      safeId,
+      {
+        tags: restoredTags,
+        excludedContentTags: restoredExcluded,
+        lastAudit: null,
+      },
+      { referencedGames: referencedGamesLookup?.(safeId) },
+      referencedGamesLookup
+    )
+
+    const view = getView(safeId, referencedGamesLookup)
+    if (!view) throw new Error(`风格包 "${safeId}" 加载失败。`)
+    return view
+  }
+
   const saveBrainstormPreviewImage = (
     id: string,
     params: {
@@ -2695,6 +2739,7 @@ export function createStylePackStore(
     appendIterationRound,
     decideIterationSuggestion,
     autoAcceptUnlockedSuggestions,
+    restoreIterationRound,
     saveBrainstormPreviewImage,
     saveBrainstormProposals,
     applyBrainstormProposal,

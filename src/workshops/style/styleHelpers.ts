@@ -1,5 +1,6 @@
 import {
   buildStyleArtBibleMarkdown,
+  STYLE_ASSET_CATEGORIES,
   STYLE_BENCHMARK_META_BY_SLOT,
   STYLE_BENCHMARK_SLOT_METAS,
   STYLE_BENCHMARK_SLOTS as SHARED_STYLE_BENCHMARK_SLOTS,
@@ -15,11 +16,15 @@ import {
   type PerspectiveMode,
   type StyleArtRoute,
   type StyleAssetCategory,
+  type StyleAutoLoopConfig,
+  type StyleAutoLoopStopReason,
   type StyleBenchmarkSlot,
   type StyleCapabilities,
   type StyleDimensionId,
+  type StyleIterationRound,
   type StylePack,
   type StylePackOverrides,
+  type StyleReferenceCategory,
   type StyleTag,
   type StyleTagStrength,
   type StyleTechSpecs,
@@ -626,4 +631,188 @@ export function computeRetinaPhysicalCssPx(naturalPx: number, dpr?: number): num
         ? Math.max(1, window.devicePixelRatio)
         : 1
   return Math.max(1, Math.floor(naturalPx / ratio))
+}
+
+// ============================================================================
+// Auto Mode Config Validation, Best-Round Lookup & Rules Summary Helpers
+// ============================================================================
+
+export const AUTO_STOP_REASON_LABELS: Readonly<
+  Record<StyleAutoLoopStopReason, { label: string; cls: string }>
+> = {
+  target_reached: {
+    label: '已达目标分数',
+    cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200',
+  },
+  max_rounds: {
+    label: '达到轮次上限',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  max_budget: {
+    label: '达到预算上限',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  max_stale_rounds: {
+    label: '连续无提升早停',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  no_applicable_suggestions: {
+    label: '无更多未锁建议',
+    cls: 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200',
+  },
+  cancelled: {
+    label: '已手动停止',
+    cls: 'border-slate-600 bg-slate-800 text-slate-300',
+  },
+  interrupted: {
+    label: '中途中断（可重试）',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  error: {
+    label: '中途出错停止',
+    cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+  },
+}
+
+export type NullableNumberParseResult =
+  | { ok: true; value: number | null }
+  | { ok: false; error: string }
+
+/**
+ * Parse a free-form numeric text input where empty string means `null` (unlimited).
+ * Validates strictly without snapping mid-typing so decimals like `0.2` and large values like `250` work cleanly.
+ */
+export function parseNullableNumberInput(
+  raw: string,
+  opts: {
+    min: number
+    max?: number
+    integer?: boolean
+    decimals?: number
+    label: string
+  }
+): NullableNumberParseResult {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: true, value: null }
+  }
+  const num = Number(trimmed)
+  if (!Number.isFinite(num)) {
+    return { ok: false, error: `${opts.label}请输入有效数字，或留空表示不设上限` }
+  }
+  if (opts.integer && !Number.isInteger(num)) {
+    return { ok: false, error: `${opts.label}请输入正整数` }
+  }
+  if (num < opts.min) {
+    return { ok: false, error: `${opts.label}不能小于 ${opts.min}` }
+  }
+  if (opts.max !== undefined && num > opts.max) {
+    return { ok: false, error: `${opts.label}不能大于 ${opts.max}` }
+  }
+  const normalized =
+    opts.integer
+      ? Math.round(num)
+      : opts.decimals !== undefined
+        ? Number(num.toFixed(opts.decimals))
+        : num
+  return { ok: true, value: normalized }
+}
+
+/**
+ * Pick the most represented labeled reference category as the default iteration/explore category
+ * (falling back to `'character'` when no labeled references exist).
+ */
+export function pickDefaultStyleCategory(
+  references: readonly { category: StyleReferenceCategory }[]
+): StyleAssetCategory {
+  const counts = new Map<StyleAssetCategory, number>()
+  for (const r of references) {
+    if (r.category !== 'auto') {
+      counts.set(r.category, (counts.get(r.category) ?? 0) + 1)
+    }
+  }
+  let best: StyleAssetCategory = 'character'
+  let bestCount = 0
+  for (const cat of STYLE_ASSET_CATEGORIES) {
+    const c = counts.get(cat.id) ?? 0
+    if (c > bestCount) {
+      bestCount = c
+      best = cat.id
+    }
+  }
+  return best
+}
+
+/**
+ * Pick the highest-scoring historical iteration round for best-round highlight & jump-to-review.
+ * When `opts.preferCsd` is true (pure-CSD Auto mode), ranks by CSD score first and breaks ties
+ * by Gemini `overallScore`, then most recent `roundNumber`; otherwise ranks by `overallScore` first.
+ */
+export function findBestIterationRound(
+  rounds: readonly StyleIterationRound[],
+  opts?: { preferCsd?: boolean }
+): StyleIterationRound | null {
+  const preferCsd = Boolean(opts?.preferCsd)
+  let best: StyleIterationRound | null = null
+  for (const round of rounds) {
+    if (!best) {
+      best = round
+      continue
+    }
+    const curCsd = typeof round.csdAvgScore === 'number' ? round.csdAvgScore : -1
+    const bestCsd = typeof best.csdAvgScore === 'number' ? best.csdAvgScore : -1
+    if (preferCsd) {
+      if (
+        curCsd > bestCsd ||
+        (curCsd === bestCsd && round.overallScore > best.overallScore) ||
+        (curCsd === bestCsd &&
+          round.overallScore === best.overallScore &&
+          round.roundNumber > best.roundNumber)
+      ) {
+        best = round
+      }
+      continue
+    }
+    if (round.overallScore > best.overallScore) {
+      best = round
+      continue
+    }
+    if (round.overallScore === best.overallScore) {
+      if (curCsd > bestCsd || (curCsd === bestCsd && round.roundNumber > best.roundNumber)) {
+        best = round
+      }
+    }
+  }
+  return best
+}
+
+/**
+ * Build a concise one-line human-readable preview of the active Auto Mode stages and stop conditions.
+ */
+export function formatAutoLoopRulesSummary(
+  config: StyleAutoLoopConfig,
+  opts?: { autoCategoryHint?: boolean }
+): string {
+  const stages: string[] = []
+  if (config.autoExtractFirst) stages.push('反推参考图')
+  const catDesc =
+    config.categories.length > 0
+      ? config.categories.map((c) => STYLE_CATEGORY_BY_ID[c].shortLabel).join('+')
+      : opts?.autoCategoryHint
+        ? '自动识别品类'
+        : '选定品类'
+  stages.push(`循环打磨(${catDesc})`)
+  if (config.autoRunBenchmark) {
+    stages.push(config.benchmarkMode === 'character_pair' ? '双角色快测试样' : '7槽试样体检')
+  }
+
+  const limits: string[] = [
+    config.targetOverallScore != null ? `Gemini ≥${config.targetOverallScore}` : 'Gemini 不限',
+    config.targetCsdScore != null ? `CSD ≥${config.targetCsdScore}` : 'CSD 不限',
+    config.maxRounds != null ? `≤${config.maxRounds} 轮` : '轮次不限',
+    config.maxBudgetUsd != null ? `≤$${config.maxBudgetUsd.toFixed(2)}` : '预算不限',
+    config.maxStaleRounds != null ? `连续 ${config.maxStaleRounds} 轮无提升早停` : '无提升不早停',
+  ]
+
+  return `流程：${stages.join(' → ')} ｜ 条件：${limits.join(' · ')}`
 }

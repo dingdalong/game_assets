@@ -7,8 +7,11 @@ import type { JobScope } from '../../../shared/jobs.js'
 import { buildStyleArtBibleMarkdown } from '../../../shared/styleTagPresets.js'
 import type { StyleTag } from '../../../shared/types.js'
 import type {
+  auditStyleBenchmarks,
   brainstormStyleDirections,
   evaluateIterationRound,
+  extractStyleFromReferences,
+  generateSingleBenchmarkImage,
   generateStylePitchImage,
   proposeExploreVariants,
 } from '../../services/styleDirector.js'
@@ -17,6 +20,7 @@ import { createStylePackStore, type StylePackStore } from '../../storage/stylePa
 import { getJobContext } from '../jobContext.js'
 import { createJobEngine, type JobEngine } from '../jobEngine.js'
 import { registerStyleJobKinds, type StylePitchCharacterRef } from '../kinds/styleJobs.js'
+import { createStylesRouter } from '../../trpc/routers/styles.js'
 
 function makeTestPngDataUrl(r: number, g: number, b: number): string {
   const png = new PNG({ width: 8, height: 8 })
@@ -686,5 +690,693 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     expect(view.lastAutoLoop?.stopReason).toBe('max_budget')
     expect(view.lastAutoLoop?.roundsExecuted).toBe(1)
     expect(view.lastAutoLoop?.totalCostUsd).toBeCloseTo(0.16, 4)
+  })
+
+  it('autoIterate supports nullable targetOverallScore (all-unlimited, pure CSD target, and >100 finite limits)', async () => {
+    const packNoTarget = store.createStylePack({ name: '无目标分自由打磨包', tags: BASE_TAGS })
+    const packCsdOnly = store.createStylePack({ name: '纯CSD目标包', tags: BASE_TAGS })
+    const refPng = Buffer.from(makeTestPngDataUrl(90, 120, 150).split(',')[1], 'base64')
+    store.addReferenceImage(packCsdOnly.id, {
+      buffer: refPng,
+      mimeType: 'image/png',
+      label: '角色参考',
+      category: 'character',
+    })
+
+    let evalCount = 0
+    let csdCallCount = 0
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => ({
+          interactionId: `int_null_target_${params.callLabel}_${Date.now()}`,
+          imageDataUrl: makeTestPngDataUrl(70, 140, 200),
+          costUsd: 0.04,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          evalCount += 1
+          return {
+            overallScore: 68 + evalCount,
+            dimensionScores: [{ dimension: 'medium', score: 68 + evalCount, gap: 'ok' }],
+            summary: `轮次 ${evalCount}`,
+            suggestions:
+              evalCount === 2
+                ? []
+                : [
+                    {
+                      id: `sug_nt_${evalCount}`,
+                      action: 'add',
+                      dimension: 'texture',
+                      reason: '细节微调',
+                      proposedTag: {
+                        label: `细节_${evalCount}`,
+                        promptEn: `crisp texture ${evalCount}`,
+                        strength: 'subtle',
+                      },
+                      status: 'pending',
+                    },
+                  ],
+            estimatedCostUsd: 0.01,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async (params) => {
+          if (params.referenceBuffers.length === 0) {
+            return { score: null, refCount: 0, status: 'no_category_refs' as const }
+          }
+          csdCallCount += 1
+          // Round 1 (2 samples) -> 72; Round 2 (2 samples) -> 84 (>= 80 target)
+          return { score: csdCallCount <= 2 ? 72 : 84, refCount: 1, status: 'scored' as const }
+        }),
+      },
+    })
+
+    // 1. All limits null (including targetOverallScore: null) -> MUST NOT stop spuriously on Round 1; stops on Round 2 when suggestions run out
+    const job1 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: packNoTarget.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: null,
+        targetCsdScore: null,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, job1.id)).state).toBe('succeeded')
+    const view1 = store.getView(packNoTarget.id)!
+    expect(view1.lastAutoLoop?.stopReason).toBe('no_applicable_suggestions')
+    expect(view1.lastAutoLoop?.roundsExecuted).toBe(2)
+
+    // 2. Pure CSD target (targetOverallScore: null, targetCsdScore: 80) + finite limits > 100 (250 rounds, $500)
+    evalCount = 0
+    const job2 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: packCsdOnly.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: null,
+        targetCsdScore: 80,
+        maxRounds: 250,
+        maxBudgetUsd: 500,
+        maxStaleRounds: null,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, job2.id)).state).toBe('succeeded')
+    const view2 = store.getView(packCsdOnly.id)!
+    expect(view2.lastAutoLoop?.stopReason).toBe('target_reached')
+    expect(view2.lastAutoLoop?.roundsExecuted).toBe(2)
+    expect(view2.lastAutoLoop?.finalCsdScore).toBe(84)
+  })
+
+  it('autoIterate stops on maxStaleRounds, tracks bestRoundId without auto-overwriting tags, and supports restoreIterationRound with lock guard', async () => {
+    const pack = store.createStylePack({
+      name: '连续无提升止损与快照恢复包',
+      tags: BASE_TAGS,
+      excludedContentTags: ['白发'],
+    })
+
+    const scoreSeq = [82, 80, 79]
+    let roundIdx = 0
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => ({
+          interactionId: `int_stale_${params.callLabel}`,
+          imageDataUrl: makeTestPngDataUrl(110, 90, 170),
+          costUsd: 0.04,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          const s = scoreSeq[roundIdx] ?? 75
+          roundIdx += 1
+          return {
+            overallScore: s,
+            dimensionScores: [{ dimension: 'medium', score: s, gap: 'ok' }],
+            summary: `得分 ${s}`,
+            suggestions: [
+              {
+                id: `sug_stale_${roundIdx}`,
+                action: 'add',
+                dimension: 'mood',
+                reason: '氛围微调',
+                proposedTag: {
+                  label: `氛围变体_${roundIdx}`,
+                  promptEn: `mood shift ${roundIdx}`,
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.01,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: null,
+          refCount: 0,
+          status: 'no_category_refs' as const,
+        })),
+      },
+    })
+
+    const started = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        targetCsdScore: null,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: 2,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, started.id)).state).toBe('succeeded')
+
+    const afterRun = store.getView(pack.id)!
+    expect(afterRun.lastAutoLoop?.stopReason).toBe('max_stale_rounds')
+    expect(afterRun.lastAutoLoop?.roundsExecuted).toBe(3)
+    expect(afterRun.lastAutoLoop?.bestScore).toBe(82)
+    expect(afterRun.lastAutoLoop?.bestRoundNumber).toBe(1)
+    expect(afterRun.lastAutoLoop?.bestRoundId).toBe(afterRun.iterations![0].id)
+    // Auto run does NOT silently overwrite latest tags (Round 1 & 2 suggestions remain applied)
+    expect(afterRun.tags.some((t) => t.label === '氛围变体_1')).toBe(true)
+
+    // User manually restores Round 1's snapshot via history review
+    const restored = store.restoreIterationRound(pack.id, afterRun.lastAutoLoop!.bestRoundId!)
+    expect(restored.tags.map((t) => t.id)).toEqual(BASE_TAGS.map((t) => t.id))
+    expect(restored.excludedContentTags).toEqual(['白发'])
+
+    // Locked style pack blocks restoreIterationRound
+    store.saveBenchmarkVersion(pack.id, {
+      slot: 'neutral_char',
+      pngBuffer: Buffer.from(makeTestPngDataUrl(20, 20, 20).split(',')[1], 'base64'),
+      labelZh: '中立标杆',
+      prompt: 'traveler',
+    })
+    store.updateStylePack(pack.id, { status: 'locked' })
+    expect(() =>
+      store.restoreIterationRound(pack.id, afterRun.lastAutoLoop!.bestRoundId!)
+    ).toThrow(/已锁定/)
+  })
+
+  it('autoIterate supports full-flow extract -> iterate -> benchmark on a 0-tag pack, skips benchmark when budget is tight, and resumes Stage 3 on retry', async () => {
+    const pack = store.createStylePack({ name: '全流程一条龙包', tags: [] })
+    const refPng = Buffer.from(makeTestPngDataUrl(40, 140, 90).split(',')[1], 'base64')
+    store.addReferenceImage(pack.id, {
+      buffer: refPng,
+      mimeType: 'image/png',
+      label: '森林场景参考',
+      category: 'auto',
+    })
+
+    const extractSpy = vi.fn<typeof extractStyleFromReferences>(async () => ({
+      suggestedName: '森林手绘风',
+      techSpecs: pack.techSpecs,
+      tags: BASE_TAGS,
+      excludedContentTags: ['现代路灯'],
+      referenceCategories: [{ refIndex: 0, category: 'scene' }],
+      estimatedCostUsd: 0.01,
+    }))
+    const evalSpy = vi.fn<typeof evaluateIterationRound>(async () => {
+      getJobContext()?.recordCost(0.01)
+      return {
+        overallScore: 89,
+        dimensionScores: [{ dimension: 'medium', score: 89, gap: '极佳' }],
+        summary: '首轮即达标',
+        suggestions: [],
+        estimatedCostUsd: 0.01,
+      }
+    })
+    let failBenchOnce = true
+    const benchSpy = vi.fn<typeof generateSingleBenchmarkImage>(async (params) => {
+      if (params.slot === 'contrast_char' && failBenchOnce) {
+        failBenchOnce = false
+        throw new Error('simulated transient Stage 3 error')
+      }
+      getJobContext()?.recordCost(0.05)
+      return {
+        interactionId: `int_bench_${params.slot}_${Date.now()}`,
+        imageDataUrl: makeTestPngDataUrl(80, 160, 120),
+        costUsd: 0.05,
+      }
+    })
+    const auditSpy = vi.fn<typeof auditStyleBenchmarks>(async () => ({
+      audit: {
+        styleConsistencyScore: 91,
+        antiBleedScore: 94,
+        passed: true,
+        summary: '试样通过',
+        leakedElements: [],
+        suggestions: [],
+      },
+      estimatedCostUsd: 0.01,
+    }))
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        extractStyleFromReferences: extractSpy,
+        generateIterationSampleImage: vi.fn(async (params) => {
+          getJobContext()?.recordCost(0.05)
+          return {
+            interactionId: `int_ff_${params.callLabel}`,
+            imageDataUrl: makeTestPngDataUrl(60, 130, 80),
+            costUsd: 0.05,
+          }
+        }),
+        evaluateIterationRound: evalSpy,
+        generateSingleBenchmarkImage: benchSpy,
+        auditStyleBenchmarks: auditSpy,
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: 82,
+          refCount: 1,
+          status: 'scored' as const,
+        })),
+      },
+    })
+
+    // Attempt 1: Stage 1 extracts & classifies 'auto' -> 'scene', Stage 2 hits 89 >= 85 on ['scene'], Stage 3 fails on contrast_char
+    const first = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: [],
+        targetOverallScore: 85,
+        targetCsdScore: 75,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: 3,
+        autoExtractFirst: true,
+        autoRunBenchmark: true,
+        benchmarkMode: 'character_pair',
+      },
+    })
+    const firstDone = await waitForJobTerminal(engine, STYLES_SCOPE, first.id)
+    expect(firstDone.state).toBe('failed')
+    expect(extractSpy).toHaveBeenCalledTimes(1)
+    expect(evalSpy).toHaveBeenCalledTimes(1)
+
+    // Retry: MUST skip Stage 1 & Stage 2 and finish Stage 3 cleanly!
+    const retried = await engine.retry(STYLES_SCOPE, first.id)
+    const retryDone = await waitForJobTerminal(engine, STYLES_SCOPE, retried.id)
+    expect(retryDone.state).toBe('succeeded')
+    expect(extractSpy).toHaveBeenCalledTimes(1)
+    expect(evalSpy).toHaveBeenCalledTimes(1)
+    expect(auditSpy).toHaveBeenCalledTimes(1)
+
+    const finalView = store.getView(pack.id)!
+    expect(finalView.lastAutoLoop?.extractedFirst).toBe(true)
+    expect(finalView.lastAutoLoop?.effectiveCategories).toEqual(['scene'])
+    expect(finalView.lastAutoLoop?.stopReason).toBe('target_reached')
+    expect(finalView.lastAutoLoop?.benchmarkCompleted).toBe(true)
+    expect(finalView.benchmarks.neutral_char?.imageUrl).toContain('/api/assets/style/')
+    expect(finalView.benchmarks.contrast_char?.imageUrl).toContain('/api/assets/style/')
+    expect(finalView.lastAudit?.passed).toBe(true)
+
+    // Verify Stage 3 retry skipped already-completed `neutral_char` (only 1 neutral_char version & 2 contrast_char attempts total: 1 failed + 1 succeeded)
+    const neutralCalls = benchSpy.mock.calls.filter(([p]) => p.slot === 'neutral_char')
+    expect(neutralCalls).toHaveLength(1)
+    expect(finalView.lastAutoLoop?.completedBenchmarkSlots).toEqual(
+      expect.arrayContaining(['neutral_char', 'contrast_char'])
+    )
+
+    // Tight budget skips Stage 3 benchmark instead of overshooting
+    benchSpy.mockClear()
+    const tightPack = store.createStylePack({ name: '预算跳过试样包', tags: BASE_TAGS })
+    const tightJob = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: tightPack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 85,
+        targetCsdScore: null,
+        maxRounds: 3,
+        maxBudgetUsd: 0.18,
+        maxStaleRounds: null,
+        autoRunBenchmark: true,
+        benchmarkMode: 'full_7_panel',
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, tightJob.id)).state).toBe('succeeded')
+    expect(benchSpy).not.toHaveBeenCalled()
+    const tightView = store.getView(tightPack.id)!
+    expect(tightView.lastAutoLoop?.stopReason).toBe('target_reached')
+    expect(tightView.lastAutoLoop?.benchmarkCompleted).toBeFalsy()
+    expect(tightView.lastAutoLoop?.message).toContain('跳过自动试样')
+  })
+
+  it('aborts sibling sample immediately on Stage 2 partial failure and waits for full settlement before releasing lock (P0-1)', async () => {
+    const pack = store.createStylePack({ name: '并发失败清理包', tags: BASE_TAGS })
+    let siblingAborted = false
+    let siblingSettled = false
+    let sampleIdx = 0
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => {
+          sampleIdx += 1
+          if (sampleIdx === 1) {
+            await new Promise((r) => setTimeout(r, 15))
+            throw new Error('simulated sample 1 failure')
+          }
+          // Sibling waits for abort signal and simulates cleanup delay before settling
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              siblingAborted = true
+              setTimeout(() => {
+                siblingSettled = true
+                const err = new Error('aborted')
+                err.name = 'AbortError'
+                reject(err)
+              }, 25)
+            }
+            if (params.signal?.aborted) {
+              onAbort()
+              return
+            }
+            params.signal?.addEventListener('abort', onAbort, { once: true })
+          })
+          return {
+            interactionId: 'unreachable',
+            imageDataUrl: makeTestPngDataUrl(10, 10, 10),
+            costUsd: 0.05,
+          }
+        }),
+      },
+    })
+
+    const job = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 85,
+        targetCsdScore: null,
+        maxRounds: 2,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+      },
+    })
+    const done = await waitForJobTerminal(engine, STYLES_SCOPE, job.id)
+    expect(done.state).toBe('failed')
+    expect(siblingAborted).toBe(true)
+    expect(siblingSettled).toBe(true)
+    expect(store.getView(pack.id)?.lastAutoLoop?.stopReason).toBe('error')
+  })
+
+  it('persists character master reference on Stage 1 autoExtractFirst and enforces prepare CSD category guard (P0-3 & P1-6)', async () => {
+    // 1. Character master ref persisted as 'character' and passed to Stage 2 evaluation + CSD
+    const charPack = store.createStylePack({ name: '角色起手 Auto 包', tags: [] })
+    const evalRefsSeen: number[] = []
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      readCharacterMasterDataUrl: vi.fn(() => makeTestPngDataUrl(180, 90, 40)),
+      services: {
+        extractStyleFromReferences: vi.fn<typeof extractStyleFromReferences>(async () => ({
+          suggestedName: '角色起手风',
+          techSpecs: charPack.techSpecs,
+          tags: BASE_TAGS,
+          excludedContentTags: [],
+          referenceCategories: [{ refIndex: 0, category: 'character' }],
+          estimatedCostUsd: 0.01,
+        })),
+        generateIterationSampleImage: vi.fn(async (params) => ({
+          interactionId: `int_char_${params.callLabel}`,
+          imageDataUrl: makeTestPngDataUrl(170, 95, 45),
+          costUsd: 0.04,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async (params) => {
+          evalRefsSeen.push(params.references.length)
+          return {
+            overallScore: 90,
+            dimensionScores: [{ dimension: 'medium', score: 90, gap: 'ok' }],
+            summary: 'ok',
+            suggestions: [],
+            estimatedCostUsd: 0.01,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async (params) => ({
+          score: params.referenceBuffers.length > 0 ? 85 : null,
+          refCount: params.referenceBuffers.length,
+          status: params.referenceBuffers.length > 0 ? ('scored' as const) : ('no_category_refs' as const),
+        })),
+      },
+    })
+
+    const charJob = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: charPack.id,
+      sourceGameId: 'game_hero',
+      sourceCharacterId: 'hero_01',
+      config: {
+        categories: [],
+        targetOverallScore: 85,
+        targetCsdScore: 80,
+        maxRounds: 2,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+        autoExtractFirst: true,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, charJob.id)).state).toBe('succeeded')
+    const charView = store.getView(charPack.id)!
+    expect(charView.references).toHaveLength(1)
+    expect(charView.references[0].category).toBe('character')
+    expect(evalRefsSeen).toEqual([1])
+    expect(charView.lastAutoLoop?.stopReason).toBe('target_reached')
+
+    // 2. P1-6: Reject autoExtractFirst + explicit categories ['ui'] + targetCsdScore when only 'character' ref exists
+    await expect(
+      engine.start(kinds.autoIterate, STYLES_SCOPE, {
+        stylePackId: charPack.id,
+        config: {
+          categories: ['ui'],
+          targetOverallScore: 85,
+          targetCsdScore: 80,
+          maxRounds: 2,
+          maxBudgetUsd: null,
+          maxStaleRounds: null,
+          autoExtractFirst: true,
+        },
+      })
+    ).rejects.toThrow(/同品类参考图/)
+  })
+
+  it('tracks bestRoundScore and bestRoundCsdScore accurately in pure-CSD mode (P1-4)', async () => {
+    const pack = store.createStylePack({ name: '纯 CSD 最高轮追踪包', tags: BASE_TAGS })
+    store.addReferenceImage(pack.id, {
+      buffer: Buffer.from(makeTestPngDataUrl(40, 80, 120).split(',')[1], 'base64'),
+      mimeType: 'image/png',
+      label: '角色图',
+      category: 'character',
+    })
+
+    // Round 1: Gemini 70, CSD 84 (best CSD!)
+    // Round 2: Gemini 92, CSD 78 (higher Gemini, worse CSD -> stale 1)
+    // Round 3: Gemini 88, CSD 76 (worse CSD -> stale 2 -> stop!)
+    const geminiSeq = [70, 92, 88]
+    const csdSeq = [84, 78, 76]
+    let evalIdx = 0
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => ({
+          interactionId: `int_pure_csd_${params.callLabel}`,
+          imageDataUrl: makeTestPngDataUrl(40, 80, 120),
+          costUsd: 0.04,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          const score = geminiSeq[evalIdx] ?? 70
+          evalIdx += 1
+          return {
+            overallScore: score,
+            dimensionScores: [{ dimension: 'medium', score, gap: 'ok' }],
+            summary: `r${evalIdx}`,
+            suggestions: [
+              {
+                id: `sug_pcsd_${evalIdx}`,
+                action: 'add',
+                dimension: 'texture',
+                reason: '微调',
+                proposedTag: {
+                  label: `质感_${evalIdx}`,
+                  promptEn: `texture ${evalIdx}`,
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.01,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: csdSeq[Math.max(0, evalIdx - 1)] ?? 70,
+          refCount: 1,
+          status: 'scored' as const,
+        })),
+      },
+    })
+
+    const job = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: null,
+        targetCsdScore: 95,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: 2,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, job.id)).state).toBe('succeeded')
+    const view = store.getView(pack.id)!
+    expect(view.lastAutoLoop?.stopReason).toBe('max_stale_rounds')
+    expect(view.lastAutoLoop?.bestRoundNumber).toBe(1)
+    expect(view.lastAutoLoop?.bestRoundScore).toBe(70)
+    expect(view.lastAutoLoop?.bestRoundCsdScore).toBe(84)
+    expect(view.lastAutoLoop?.bestScore).toBe(92)
+    expect(view.lastAutoLoop?.message).toContain('CSD 84')
+  })
+
+  it('rejects concurrent tRPC mutations while autoIterate runs, handles cancellation, and restores derived pack snapshots via tRPC (P0-4 & P2-3)', async () => {
+    const parent = store.createStylePack({ name: '父风格', tags: BASE_TAGS })
+    const derived = store.deriveStylePack(parent.id, { name: '派生风格' })
+
+    let releaseRound!: () => void
+    const roundBlockingPromise = new Promise<void>((resolve) => {
+      releaseRound = resolve
+    })
+    let enteredGenerate!: () => void
+    const generateEntered = new Promise<void>((resolve) => {
+      enteredGenerate = resolve
+    })
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => {
+          enteredGenerate()
+          await Promise.race([
+            roundBlockingPromise,
+            new Promise<void>((_res, rej) => {
+              params.signal?.addEventListener(
+                'abort',
+                () => {
+                  const err = new Error('cancelled')
+                  err.name = 'AbortError'
+                  rej(err)
+                },
+                { once: true }
+              )
+            }),
+          ])
+          return {
+            interactionId: `int_lock_${params.callLabel}`,
+            imageDataUrl: makeTestPngDataUrl(90, 90, 90),
+            costUsd: 0.04,
+          }
+        }),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => ({
+          overallScore: 76,
+          dimensionScores: [{ dimension: 'medium', score: 76, gap: 'ok' }],
+          summary: 'r1',
+          suggestions: [
+            {
+              id: 'sug_drv_1',
+              action: 'add',
+              dimension: 'mood',
+              reason: '加点氛围',
+              proposedTag: {
+                label: '薄雾清晨',
+                promptEn: 'misty morning atmosphere',
+                strength: 'subtle',
+              },
+              status: 'pending',
+            },
+          ],
+          estimatedCostUsd: 0.01,
+        })),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: null,
+          refCount: 0,
+          status: 'no_category_refs' as const,
+        })),
+      },
+    })
+
+    const router = createStylesRouter({
+      styleStore: store,
+      engine,
+      kinds,
+      findGamesReferencingStylePack: () => [],
+      getStudioConfig: () => ({
+        defaultSyncExport: { targetDir: '', preset: 'all', createSubfolder: true },
+        lastOpenedStylePackId: null,
+        csdScoringEnabled: true,
+      }),
+      updateStudioConfig: () => ({
+        defaultSyncExport: { targetDir: '', preset: 'all', createSubfolder: true },
+        lastOpenedStylePackId: null,
+        csdScoringEnabled: true,
+      }),
+    })
+    const caller = router.createCaller({})
+
+    // Start Auto job on derived pack; wait until it enters Stage 2
+    const runningJob = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: derived.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        targetCsdScore: null,
+        maxRounds: 2,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+      },
+    })
+    await generateEntered
+
+    // While running, styles.update MUST throw CONFLICT
+    await expect(
+      caller.update({ id: derived.id, name: '竞态改名' })
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    // Cancel mid-flight -> wait for draining teardown to settle & verify lastAutoLoop reflects cancellation
+    engine.cancel(STYLES_SCOPE, runningJob.id)
+    const cancelledJob = await engine.waitForJob(STYLES_SCOPE, runningJob.id)
+    expect(cancelledJob.state).toBe('cancelled')
+    expect(store.getView(derived.id)?.lastAutoLoop?.stopReason).toBe('cancelled')
+
+    // Now let a full 1-round Auto run finish on the derived pack, add a tag via auto-accept/manual update, then restore via tRPC
+    releaseRound()
+    const run2 = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: derived.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        targetCsdScore: null,
+        maxRounds: 1,
+        maxBudgetUsd: null,
+        maxStaleRounds: null,
+      },
+    })
+    expect((await waitForJobTerminal(engine, STYLES_SCOPE, run2.id)).state).toBe('succeeded')
+    const afterRound1 = store.getView(derived.id)!
+    const r1Id = afterRound1.iterations![0].id
+
+    // Accept suggestion on derived pack (adds a sparse tag override)
+    await caller.decideSuggestion({
+      id: derived.id,
+      roundId: r1Id,
+      suggestionId: 'sug_drv_1',
+      decision: 'accepted',
+    })
+    expect(store.getView(derived.id)!.tags.some((t) => t.label === '薄雾清晨')).toBe(true)
+
+    // Restore Round 1 snapshot via tRPC -> removes the added override cleanly while keeping parent inheritance intact!
+    const restoredView = await caller.restoreIterationRound({
+      id: derived.id,
+      roundId: r1Id,
+    })
+    expect(restoredView.parentStylePackId).toBe(parent.id)
+    expect(restoredView.tags.some((t) => t.label === '薄雾清晨')).toBe(false)
+    expect(restoredView.tags.map((t) => t.id)).toEqual(BASE_TAGS.map((t) => t.id))
   })
 })

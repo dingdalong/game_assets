@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
+  Bot,
   Check,
   Compass,
   Expand,
@@ -18,10 +19,9 @@ import {
   STYLE_DIMENSION_BY_ID,
 } from '@shared/styleTagPresets'
 import {
-  estimateImageUnitUsd,
-  estimateTextCallFallbackUsd,
   type StyleArtRoute,
   type StyleAssetCategory,
+  type StyleAutoLoopConfig,
   type StyleDirectionProposal,
   type StylePack,
   type StyleReferenceCategory,
@@ -39,6 +39,7 @@ import {
 } from '@/components/ui/dialog'
 import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { cn } from '@/lib/utils'
+import { StyleAutoModePanel } from '../components/StyleAutoModePanel'
 import { TagBoard } from '../components/TagBoard'
 import {
   countPackOverrides,
@@ -73,7 +74,9 @@ export interface StartStepProps {
   uploadingRef: boolean
   extractJob: JobRecord | null
   brainstormJob: JobRecord | null
+  autoIterateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
+  csdEnabled: boolean
   onNameChange: (name: string) => void
   onUnlockPack?: () => void | Promise<void>
   onAddTag: (tag: StyleTag) => void
@@ -100,10 +103,20 @@ export interface StartStepProps {
     previewCategory: StyleAssetCategory
     artRoute?: StyleArtRoute
   }) => Promise<void>
+  onRunAutoIterate: (params: {
+    config: StyleAutoLoopConfig
+    referenceIds?: string[]
+    sourceGameId?: string
+    sourceCharacterId?: string
+    extractNote?: string
+    preferredArtRoute?: StyleArtRoute
+    customSubjects?: Record<string, string>
+  }) => Promise<void>
   onApplyBrainstormProposal: (proposalId: string) => Promise<void>
   onDeriveBrainstormProposal: (proposalId: string) => Promise<void>
   onCancelJob: (jobId: string) => Promise<void>
   onJumpToStep: (step: 'iterate' | 'benchmark') => void
+  onJumpToRound: (roundId: string) => void
 }
 
 const BRAINSTORM_SAMPLE_PROMPTS = [
@@ -124,7 +137,9 @@ export function StartStep({
   uploadingRef,
   extractJob,
   brainstormJob,
+  autoIterateJob,
   activeJobs,
+  csdEnabled,
   onNameChange,
   onUnlockPack,
   onAddTag,
@@ -141,13 +156,18 @@ export function StartStep({
   onRemoveReference,
   onExtractStyle,
   onBrainstormDirections,
+  onRunAutoIterate,
   onApplyBrainstormProposal,
   onDeriveBrainstormProposal,
   onCancelJob,
   onJumpToStep,
+  onJumpToRound,
 }: StartStepProps) {
   const [startMode, setStartMode] = useState<'refs' | 'brainstorm'>(() =>
     references.length === 0 && (pack.brainstormProposals?.length ?? 0) > 0 ? 'brainstorm' : 'refs'
+  )
+  const [autoModeOpen, setAutoModeOpen] = useState<boolean>(() =>
+    Boolean(autoIterateJob || pack.lastAutoLoop)
   )
   const [extractNote, setExtractNote] = useState('')
   const [selectedCharKey, setSelectedCharKey] = useState('')
@@ -182,6 +202,16 @@ export function StartStep({
 
   const canExtract = references.length > 0 || Boolean(selectedChar)
   const canProceed = Boolean(pack.name.trim() && pack.tags.length > 0)
+
+  const prevAutoJobIdRef = useRef<string | null>(autoIterateJob?.id ?? null)
+  useEffect(() => {
+    const curId = autoIterateJob?.id ?? null
+    if (curId && curId !== prevAutoJobIdRef.current) {
+      setStartMode('refs')
+      setAutoModeOpen(true)
+    }
+    prevAutoJobIdRef.current = curId
+  }, [autoIterateJob?.id])
 
   const handleSubmitExtract = async () => {
     if (!canExtract || apiKeyMissing) return
@@ -297,7 +327,7 @@ export function StartStep({
             <input
               id="style-pack-name"
               type="text"
-              disabled={isStyleLocked}
+              disabled={isStyleLocked || isTagMutatingJobRunning}
               value={pack.name}
               onChange={(e) => onNameChange(e.target.value)}
               placeholder="输入本游戏风格包名称，如：东方水墨仙侠 v1"
@@ -420,7 +450,22 @@ export function StartStep({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={uploadingRef || isJobRunning || references.length >= MAX_STYLE_REFERENCES}
+                aria-expanded={autoModeOpen}
+                onClick={() => setAutoModeOpen((v) => !v)}
+                className={cn(
+                  autoModeOpen || autoIterateJob
+                    ? 'border-emerald-400/65 bg-emerald-500/18 text-emerald-100'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+                )}
+              >
+                <Bot className="size-3.5" aria-hidden="true" />
+                <span>{autoIterateJob ? 'Auto 全流程运行中…' : '一键 Auto 全流程'}</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isStyleLocked || uploadingRef || isJobRunning || references.length >= MAX_STYLE_REFERENCES}
                 onClick={() => fileInputRef.current?.click()}
                 className="border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
               >
@@ -879,6 +924,49 @@ export function StartStep({
               当前已锁定 {lockedTagsCount} 条标签：再次点击反推时会自动进入<strong>增量模式</strong>，已锁标签原封不动，只补充新上传品类的专属标签与防抄黑名单。
             </span>
           </p>
+        )}
+
+        {/* End-to-End Auto Mode Panel (Extract -> Auto Iterate -> Optional Benchmark) */}
+        {autoModeOpen && (
+          <StyleAutoModePanel
+            context="start"
+            pack={pack}
+            references={references}
+            hasExtractSource={canExtract}
+            hasCharacterRef={Boolean(selectedChar)}
+            apiKeyMissing={apiKeyMissing}
+            isStyleLocked={isStyleLocked}
+            csdEnabled={csdEnabled}
+            autoIterateJob={autoIterateJob}
+            activeJobs={activeJobs}
+            onRunAutoIterate={(payload) =>
+              onRunAutoIterate({
+                ...payload,
+                referenceIds:
+                  payload.config.autoExtractFirst && !selectedChar
+                    ? references.slice(0, MAX_STYLE_REFERENCES).map((r) => r.id)
+                    : undefined,
+                sourceGameId:
+                  payload.config.autoExtractFirst && selectedChar
+                    ? selectedChar.gameId
+                    : undefined,
+                sourceCharacterId:
+                  payload.config.autoExtractFirst && selectedChar
+                    ? selectedChar.characterId
+                    : undefined,
+                extractNote:
+                  payload.config.autoExtractFirst ? extractNote.trim() || undefined : undefined,
+                preferredArtRoute: payload.config.autoExtractFirst
+                  ? pack.techSpecs.artRoute
+                  : undefined,
+              })
+            }
+            onCancelJob={onCancelJob}
+            onJumpToStep={(step) => {
+              if (step === 'iterate' || step === 'benchmark') onJumpToStep(step)
+            }}
+            onJumpToRound={onJumpToRound}
+          />
         )}
           </>
         )}

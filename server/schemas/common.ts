@@ -159,10 +159,19 @@ export const stylePitchSlotSchema = z.enum(['mockup_16_9', 'key_visual'])
 
 export const characterPortraitKindSchema = z.enum(['full_body', 'bust', 'expression'])
 
-export const styleAutoLoopConfigSchema = z.object({
-  categories: z.array(styleAssetCategorySchema).min(1).max(6),
-  targetOverallScore: z.number().min(1).max(100),
-  targetCsdScore: z.number().min(1).max(100).nullable().optional(),
-  maxRounds: z.number().int().min(1).max(100).nullable(),
-  maxBudgetUsd: z.number().min(0.05).max(100).nullable(),
-})
+export const styleAutoLoopConfigSchema = z
+  .object({
+    categories: z.array(styleAssetCategorySchema).max(6),
+    targetOverallScore: z.number().finite().min(1).max(100).nullable(),
+    targetCsdScore: z.number().finite().min(1).max(100).nullable().optional(),
+    maxRounds: z.number().int().min(1).nullable(),
+    maxBudgetUsd: z.number().finite().min(0.05).nullable(),
+    maxStaleRounds: z.number().int().min(1).nullable().optional(),
+    autoExtractFirst: z.boolean().optional(),
+    autoRunBenchmark: z.boolean().optional(),
+    benchmarkMode: z.enum(['character_pair', 'full_7_panel']).optional(),
+  })
+  .refine(
+    (cfg) => cfg.autoExtractFirst === true || cfg.categories.length >= 1,
+    { message: '请至少选择一个打磨品类，或开启「先自动反推参考图」。', path: ['categories'] }
+  )

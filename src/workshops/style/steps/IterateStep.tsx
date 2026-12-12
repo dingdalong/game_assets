@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,8 +9,9 @@ import {
   ChevronUp,
   Expand,
   FlaskConical,
-  Infinity as InfinityIcon,
+  History,
   Lock,
+  RotateCcw,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -18,6 +19,7 @@ import {
   ThumbsUp,
   TrendingDown,
   TrendingUp,
+  Trophy,
   X,
   XCircle,
 } from 'lucide-react'
@@ -28,12 +30,9 @@ import {
   STYLE_DIMENSION_BY_ID,
 } from '@shared/styleTagPresets'
 import {
-  estimateImageUnitUsd,
-  estimateTextCallFallbackUsd,
   formatUsdApprox,
   type StyleAssetCategory,
   type StyleAutoLoopConfig,
-  type StyleAutoLoopStopReason,
   type StyleExploreRound,
   type StyleExploreVariant,
   type StyleExploreVote,
@@ -57,9 +56,12 @@ import {
 import { useStudioPricing } from '@/hooks/useStudioPricing'
 import { formatUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { StyleAutoModePanel } from '../components/StyleAutoModePanel'
 import { TagBoard } from '../components/TagBoard'
 import {
+  findBestIterationRound,
   isPixelCategoryRender,
+  pickDefaultStyleCategory,
   TAG_STRENGTH_LABELS_ZH,
   type OverrideRevertSection,
 } from '../styleHelpers'
@@ -77,6 +79,8 @@ export interface IterateStepProps {
   autoIterateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   csdEnabled: boolean
+  initialRoundId?: string | null
+  onConsumeInitialRoundId?: () => void
   onUnlockPack?: () => void | Promise<void>
   onRunIterate: (params: {
     categories: StyleAssetCategory[]
@@ -102,6 +106,7 @@ export interface IterateStepProps {
     suggestionId: string,
     decision: 'accepted' | 'rejected'
   ) => Promise<void>
+  onRestoreIterationRound: (roundId: string) => Promise<void>
   onAddTag: (tag: StyleTag) => void
   onUpdateTag: (tagId: string, patch: Partial<Omit<StyleTag, 'id'>>) => void
   onRemoveTag: (tagId: string) => void
@@ -113,56 +118,6 @@ export interface IterateStepProps {
   onCancelJob: (jobId: string) => Promise<void>
   onOpenSettings: () => void
   onJumpToStep: (step: 'start' | 'benchmark') => void
-}
-
-const AUTO_STOP_REASON_LABELS: Record<StyleAutoLoopStopReason, { label: string; cls: string }> = {
-  target_reached: {
-    label: '已达目标分数',
-    cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200',
-  },
-  max_rounds: {
-    label: '达到轮次上限',
-    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
-  },
-  max_budget: {
-    label: '达到预算上限',
-    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
-  },
-  no_applicable_suggestions: {
-    label: '无更多未锁建议',
-    cls: 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200',
-  },
-  cancelled: {
-    label: '已手动停止',
-    cls: 'border-slate-600 bg-slate-800 text-slate-300',
-  },
-  interrupted: {
-    label: '中途中断（可重试）',
-    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
-  },
-  error: {
-    label: '中途出错停止',
-    cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
-  },
-}
-
-function pickDefaultCategory(references: readonly StyleReferenceItem[]): StyleAssetCategory {
-  const counts = new Map<StyleAssetCategory, number>()
-  for (const r of references) {
-    if (r.category !== 'auto') {
-      counts.set(r.category, (counts.get(r.category) ?? 0) + 1)
-    }
-  }
-  let best: StyleAssetCategory = 'character'
-  let bestCount = 0
-  for (const cat of STYLE_ASSET_CATEGORIES) {
-    const c = counts.get(cat.id) ?? 0
-    if (c > bestCount) {
-      bestCount = c
-      best = cat.id
-    }
-  }
-  return best
 }
 
 function scoreColorClass(score: number): string {
@@ -189,12 +144,15 @@ export function IterateStep({
   autoIterateJob,
   activeJobs,
   csdEnabled,
+  initialRoundId,
+  onConsumeInitialRoundId,
   onUnlockPack,
   onRunIterate,
   onRunAutoIterate,
   onRunExplore,
   onVoteExploreVariant,
   onDecideSuggestion,
+  onRestoreIterationRound,
   onAddTag,
   onUpdateTag,
   onRemoveTag,
@@ -207,32 +165,23 @@ export function IterateStep({
   onOpenSettings,
   onJumpToStep,
 }: IterateStepProps) {
-  const [subMode, setSubMode] = useState<'restore' | 'explore'>('restore')
+  const [subMode, setSubMode] = useState<'auto' | 'manual' | 'explore'>('auto')
   const [selectionMode, setSelectionMode] = useState<'single' | 'mixed'>('single')
   const [selectedCategories, setSelectedCategories] = useState<StyleAssetCategory[]>(() => [
-    pickDefaultCategory(references),
+    pickDefaultStyleCategory(references),
   ])
   const [customSubjectsOpen, setCustomSubjectsOpen] = useState(false)
   const [customSubjects, setCustomSubjects] = useState<Record<string, string>>({})
   const [submitting, setSubmitting] = useState(false)
   const [decidingId, setDecidingId] = useState<string | null>(null)
+  const [restoringRoundId, setRestoringRoundId] = useState<string | null>(null)
+  const [showRoundSnapshot, setShowRoundSnapshot] = useState(false)
   const [showTagBoard, setShowTagBoard] = useState(false)
   const [lightboxSample, setLightboxSample] = useState<StyleIterationSample | null>(null)
 
-  // Full Auto-Loop state
-  const [autoPanelOpen, setAutoPanelOpen] = useState(
-    Boolean(autoIterateJob || pack.lastAutoLoop)
-  )
-  const [autoTargetScore, setAutoTargetScore] = useState<number>(85)
-  const [autoUseCsdTarget, setAutoUseCsdTarget] = useState<boolean>(false)
-  const [autoTargetCsd, setAutoTargetCsd] = useState<number>(75)
-  const [autoMaxRounds, setAutoMaxRounds] = useState<number | null>(5)
-  const [autoMaxBudget, setAutoMaxBudget] = useState<number | null>(0.5)
-  const [submittingAuto, setSubmittingAuto] = useState(false)
-
   // Micro-Variant Explore state
   const [exploreCategory, setExploreCategory] = useState<StyleAssetCategory>(() =>
-    pickDefaultCategory(references)
+    pickDefaultStyleCategory(references)
   )
   const [exploreSubject, setExploreSubject] = useState('')
   const [exploreInstruction, setExploreInstruction] = useState('')
@@ -243,16 +192,38 @@ export function IterateStep({
 
   const rounds = pack.iterations ?? []
   const exploreRounds = pack.exploreRounds ?? []
+  const preferCsdBest = Boolean(
+    pack.lastAutoLoop &&
+      pack.lastAutoLoop.config.targetOverallScore === null &&
+      pack.lastAutoLoop.config.targetCsdScore != null
+  )
+  const bestRound = useMemo(
+    () => findBestIterationRound(rounds, { preferCsd: preferCsdBest }),
+    [rounds, preferCsdBest]
+  )
   const [selectedRoundId, setSelectedRoundId] = useState<string | null>(
-    rounds.length > 0 ? rounds[rounds.length - 1].id : null
+    initialRoundId || (rounds.length > 0 ? rounds[rounds.length - 1].id : null)
   )
   const [selectedExploreRoundId, setSelectedExploreRoundId] = useState<string | null>(
     exploreRounds.length > 0 ? exploreRounds[exploreRounds.length - 1].id : null
   )
 
+  const prevAutoJobIdRef = useRef<string | null>(autoIterateJob?.id ?? null)
   useEffect(() => {
-    if (autoIterateJob) setAutoPanelOpen(true)
-  }, [autoIterateJob])
+    const curId = autoIterateJob?.id ?? null
+    if (curId && curId !== prevAutoJobIdRef.current) {
+      setSubMode('auto')
+    }
+    prevAutoJobIdRef.current = curId
+  }, [autoIterateJob?.id])
+
+  useEffect(() => {
+    if (initialRoundId && rounds.some((r) => r.id === initialRoundId)) {
+      setSelectedRoundId(initialRoundId)
+      setSubMode((cur) => (cur === 'explore' ? 'auto' : cur))
+      onConsumeInitialRoundId?.()
+    }
+  }, [initialRoundId, rounds, onConsumeInitialRoundId])
 
   const latestExploreRoundId =
     exploreRounds.length > 0 ? exploreRounds[exploreRounds.length - 1].id : null
@@ -263,19 +234,24 @@ export function IterateStep({
   // Reset default focus category when switching packs
   useEffect(() => {
     setSelectionMode('single')
-    setSelectedCategories([pickDefaultCategory(references)])
+    setSelectedCategories([pickDefaultStyleCategory(references)])
     setCustomSubjects({})
   }, [pack.id])
 
-  // Auto-focus latest round whenever a new round finishes
+  // Auto-focus latest round ONLY when pack switches or a brand-new round finishes (never overriding a jump-to-round)
   const latestRoundId = rounds.length > 0 ? rounds[rounds.length - 1].id : null
+  const prevPackIdRef = useRef<string>(pack.id)
+  const prevLatestRoundIdRef = useRef<string | null>(latestRoundId)
   useEffect(() => {
-    if (latestRoundId) {
+    const packChanged = prevPackIdRef.current !== pack.id
+    const roundChanged = prevLatestRoundIdRef.current !== latestRoundId
+    prevPackIdRef.current = pack.id
+    prevLatestRoundIdRef.current = latestRoundId
+    if (initialRoundId) return
+    if (packChanged || roundChanged) {
       setSelectedRoundId(latestRoundId)
-    } else {
-      setSelectedRoundId(null)
     }
-  }, [latestRoundId, pack.id])
+  }, [latestRoundId, pack.id, initialRoundId])
 
   const refCountByCategory = useMemo(() => {
     const map = new Map<StyleAssetCategory, number>()
@@ -286,11 +262,6 @@ export function IterateStep({
     }
     return map
   }, [references])
-
-  const canRequireCsd = useMemo(
-    () => csdEnabled && selectedCategories.some((cat) => (refCountByCategory.get(cat) ?? 0) > 0),
-    [csdEnabled, selectedCategories, refCountByCategory]
-  )
 
   const activeRound: StyleIterationRound | null = useMemo(() => {
     if (rounds.length === 0) return null
@@ -372,30 +343,13 @@ export function IterateStep({
     }
   }
 
-  const handleRunAutoLoop = async () => {
-    if (apiKeyMissing || selectedCategories.length === 0) return
-    setSubmittingAuto(true)
+  const handleRestoreRound = async (roundId: string) => {
+    if (isStyleLocked || isJobRunning) return
+    setRestoringRoundId(roundId)
     try {
-      const filteredCustom: Record<string, string> = {}
-      for (const s of plannedSubjects) {
-        const val = customSubjects[s.key]?.trim()
-        if (val) filteredCustom[s.key] = val
-      }
-      await onRunAutoIterate({
-        config: {
-          categories: selectedCategories,
-          targetOverallScore: Math.max(50, Math.min(99, Math.round(autoTargetScore || 85))),
-          targetCsdScore:
-            canRequireCsd && autoUseCsdTarget
-              ? Math.max(40, Math.min(99, Math.round(autoTargetCsd || 75)))
-              : null,
-          maxRounds: autoMaxRounds,
-          maxBudgetUsd: autoMaxBudget,
-        },
-        ...(Object.keys(filteredCustom).length > 0 ? { customSubjects: filteredCustom } : {}),
-      })
+      await onRestoreIterationRound(roundId)
     } finally {
-      setSubmittingAuto(false)
+      setRestoringRoundId(null)
     }
   }
 
@@ -468,27 +422,45 @@ export function IterateStep({
         </div>
       )}
 
-      {/* Sub-mode Tab Bar: Restoration Loop vs Micro-Variant Taste Explore */}
+      {/* Primary Mode Tab Bar: Auto Mode vs Manual Single-Round vs Micro-Variant Taste Explore */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#111622] px-4 py-2.5">
         <div
           role="tablist"
           aria-label="风格打磨与探索模式"
-          className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
         >
           <button
             type="button"
             role="tab"
-            aria-selected={subMode === 'restore'}
-            onClick={() => setSubMode('restore')}
+            aria-selected={subMode === 'auto'}
+            onClick={() => setSubMode('auto')}
             className={cn(
               'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
-              subMode === 'restore'
+              subMode === 'auto'
+                ? 'bg-emerald-500/20 text-emerald-200'
+                : 'text-slate-400 hover:text-slate-200'
+            )}
+          >
+            <Bot className="size-3.5" aria-hidden="true" />
+            <span>Auto 全自动</span>
+            {autoIterateJob && (
+              <span className="size-1.5 rounded-full bg-emerald-400" aria-label="运行中" />
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subMode === 'manual'}
+            onClick={() => setSubMode('manual')}
+            className={cn(
+              'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
+              subMode === 'manual'
                 ? 'bg-amber-500/20 text-amber-200'
                 : 'text-slate-400 hover:text-slate-200'
             )}
           >
             <FlaskConical className="size-3.5" aria-hidden="true" />
-            <span>还原打磨（对标参考图 · {rounds.length} 轮）</span>
+            <span>手动单轮打磨（{rounds.length} 轮）</span>
           </button>
           <button
             type="button"
@@ -503,7 +475,7 @@ export function IterateStep({
             )}
           >
             <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-            <span>微变体探索（👍/👎 调口味 · {exploreRounds.length} 轮）</span>
+            <span>微变体探索（👍/👎 · {exploreRounds.length} 轮）</span>
           </button>
         </div>
 
@@ -829,57 +801,47 @@ export function IterateStep({
               <div className="min-w-[240px] flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-semibold text-white">
-                    第 2 步 · 分品类还原打磨（可选）
+                    {subMode === 'auto'
+                      ? '第 2 步 · Auto 全自动还原打磨'
+                      : '第 2 步 · 手动单轮还原打磨（可选）'}
                   </h2>
                   <Badge variant="outline" className="h-5 border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-200">
                     仅用文字标签出图 · 绝不偷看参考图
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  建议先挑 1 个品类专门跑，手动单轮验证或开启「全自动连跑」一直刷到目标分数达标，满意后锁住全局标签 🔒 再换下一个品类。
+                  {subMode === 'auto'
+                    ? '先选好要打磨的品类，再设置目标评分、预算、轮次或连续无提升早停（全部支持不设上限），系统会自动循环并保留每轮历史记录供回看。'
+                    : '建议先挑 1 个品类逐轮验证，手工挑选采纳或拒绝建议，满意后锁住全局标签 🔒 再换下一个品类。'}
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  aria-expanded={autoPanelOpen}
-                  onClick={() => setAutoPanelOpen((v) => !v)}
-                  className={cn(
-                    autoPanelOpen || autoIterateJob
-                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
-                      : 'border-slate-700 bg-[#0D111A] text-slate-200 hover:border-emerald-400/50'
-                  )}
-                >
-                  <Bot className="size-3.5" aria-hidden="true" />
-                  <span>{autoIterateJob ? '全自动运行中…' : '全自动连跑设置'}</span>
-                </Button>
-
-                <GenerateButton
-                  label={rounds.length > 0 ? `手动跑第 ${rounds.length + 1} 轮` : '跑第 1 轮还原验证'}
-                  icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
-                  estimatedCostUsd={estimatedRoundCostUsd}
-                  apiKeyMissing={apiKeyMissing}
-                  submitting={submitting}
-                  job={iterateJob}
-                  requestedLocks={[iterateLockPath]}
-                  activeJobs={activeJobs}
-                  disabled={isStyleLocked || selectedCategories.length === 0 || pack.tags.length === 0}
-                  disabledReason={
-                    isStyleLocked
-                      ? '该风格包已锁定，请先点击「解锁继续微调」'
-                      : pack.tags.length === 0
-                        ? '请先在第 1 步添加或反推风格标签'
-                        : undefined
-                  }
-                  onClick={handleRunRound}
-                  onCancel={iterateJob ? () => onCancelJob(iterateJob.id) : undefined}
-                  variant="primary"
-                  size="sm"
-                />
-              </div>
+              {subMode === 'manual' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <GenerateButton
+                    label={rounds.length > 0 ? `手动跑第 ${rounds.length + 1} 轮` : '跑第 1 轮还原验证'}
+                    icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
+                    estimatedCostUsd={estimatedRoundCostUsd}
+                    apiKeyMissing={apiKeyMissing}
+                    submitting={submitting}
+                    job={iterateJob}
+                    requestedLocks={[iterateLockPath]}
+                    activeJobs={activeJobs}
+                    disabled={isStyleLocked || selectedCategories.length === 0 || pack.tags.length === 0}
+                    disabledReason={
+                      isStyleLocked
+                        ? '该风格包已锁定，请先点击「解锁继续微调」'
+                        : pack.tags.length === 0
+                          ? '请先在第 1 步添加或反推风格标签'
+                          : undefined
+                    }
+                    onClick={handleRunRound}
+                    onCancel={iterateJob ? () => onCancelJob(iterateJob.id) : undefined}
+                    variant="primary"
+                    size="sm"
+                  />
+                </div>
+              )}
             </div>
 
         {/* Mode & Category Picker */}
@@ -1016,290 +978,26 @@ export function IterateStep({
           </div>
         )}
 
-        {/* Full-Auto Configurable Restoration Loop Panel */}
-        {autoPanelOpen && (
-          <fieldset className="space-y-3 rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <legend className="flex items-center gap-1.5 text-xs font-semibold text-emerald-100">
-                <Bot className="size-3.5 text-emerald-300" aria-hidden="true" />
-                <span>全自动连跑打磨（自动出图 → 评分 → 采纳未锁建议 → 循环直到达标）</span>
-              </legend>
-              <span className="text-[11px] text-emerald-200/80">
-                每轮结束立刻落盘保存 · 随时可手动停止
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {/* Target Gemini Overall Score */}
-              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
-                <div className="flex items-center justify-between gap-1">
-                  <label htmlFor="auto-target-score" className="text-[11px] font-medium text-slate-200">
-                    目标 Gemini 综合分
-                  </label>
-                  <span className="font-mono text-xs font-semibold text-emerald-300 tabular-nums">
-                    ≥ {autoTargetScore}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <input
-                    id="auto-target-score"
-                    type="number"
-                    min={50}
-                    max={99}
-                    value={autoTargetScore}
-                    onChange={(e) => setAutoTargetScore(Number(e.target.value) || 85)}
-                    className="w-16 rounded border border-slate-700 bg-[#111622] px-2 py-1 font-mono text-xs text-white outline-none focus-visible:border-emerald-400"
-                  />
-                  {([80, 85, 90] as const).map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      aria-pressed={autoTargetScore === preset}
-                      onClick={() => setAutoTargetScore(preset)}
-                      className={cn(
-                        'cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px]',
-                        autoTargetScore === preset
-                          ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
-                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                      )}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Optional Target CSD Score */}
-              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
-                <div className="flex items-center justify-between gap-1">
-                  <label htmlFor="auto-csd-toggle" className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-200">
-                    <input
-                      id="auto-csd-toggle"
-                      type="checkbox"
-                      disabled={!canRequireCsd}
-                      checked={canRequireCsd && autoUseCsdTarget}
-                      onChange={(e) => setAutoUseCsdTarget(e.target.checked)}
-                      className="accent-violet-400"
-                    />
-                    <span>同时要求 CSD 达标</span>
-                  </label>
-                  {canRequireCsd && autoUseCsdTarget && (
-                    <span className="font-mono text-xs font-semibold text-violet-300 tabular-nums">
-                      ≥ {autoTargetCsd}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <label htmlFor="auto-target-csd" className="sr-only">
-                    目标 CSD 分数
-                  </label>
-                  <input
-                    id="auto-target-csd"
-                    type="number"
-                    min={40}
-                    max={99}
-                    disabled={!canRequireCsd || !autoUseCsdTarget}
-                    value={autoTargetCsd}
-                    onChange={(e) => setAutoTargetCsd(Number(e.target.value) || 75)}
-                    className="w-16 rounded border border-slate-700 bg-[#111622] px-2 py-1 font-mono text-xs text-white outline-none focus-visible:border-violet-400 disabled:opacity-40"
-                  />
-                  <span className="text-[10px] text-slate-400">
-                    {!csdEnabled
-                      ? '设置中已关闭 CSD'
-                      : !canRequireCsd
-                        ? '选定品类暂无同品类参考图，无法设为停止条件'
-                        : autoUseCsdTarget
-                          ? '须两项同时达标才停'
-                          : '仅作参考，按 Gemini 停'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Max Rounds (with Unlimited null option + custom numeric input) */}
-              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
-                <div className="flex items-center justify-between gap-1">
-                  <label htmlFor="auto-max-rounds" className="text-[11px] font-medium text-slate-200">
-                    最大轮次上限
-                  </label>
-                  <span className="font-mono text-[11px] text-amber-200">
-                    {autoMaxRounds == null ? '无上限' : `≤ ${autoMaxRounds} 轮`}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1">
-                  <input
-                    id="auto-max-rounds"
-                    type="number"
-                    min={1}
-                    max={100}
-                    placeholder="∞"
-                    value={autoMaxRounds ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim()
-                      if (!raw) {
-                        setAutoMaxRounds(null)
-                      } else {
-                        const n = Math.max(1, Math.min(100, Math.round(Number(raw) || 1)))
-                        setAutoMaxRounds(n)
-                      }
-                    }}
-                    aria-label="自定义最大轮次（留空为无上限）"
-                    className="w-14 rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 font-mono text-[11px] text-white outline-none focus-visible:border-amber-400"
-                  />
-                  {([2, 3, 5, 10, null] as const).map((r) => (
-                    <button
-                      key={String(r)}
-                      type="button"
-                      aria-pressed={autoMaxRounds === r}
-                      onClick={() => setAutoMaxRounds(r)}
-                      className={cn(
-                        'inline-flex cursor-pointer items-center gap-0.5 rounded border px-2 py-0.5 text-[10px]',
-                        autoMaxRounds === r
-                          ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
-                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                      )}
-                    >
-                      {r == null ? (
-                        <>
-                          <InfinityIcon className="size-2.5" aria-hidden="true" />
-                          <span>无上限</span>
-                        </>
-                      ) : (
-                        <span>{r} 轮</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Max Budget USD (with Unlimited null option + custom numeric input) */}
-              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
-                <div className="flex items-center justify-between gap-1">
-                  <label htmlFor="auto-max-budget" className="text-[11px] font-medium text-slate-200">
-                    预算上限 (USD)
-                  </label>
-                  <span className="font-mono text-[11px] text-amber-200">
-                    {autoMaxBudget == null ? '无上限' : `≤ $${autoMaxBudget.toFixed(2)}`}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1">
-                  <input
-                    id="auto-max-budget"
-                    type="number"
-                    min={0.05}
-                    max={100}
-                    step={0.1}
-                    placeholder="∞"
-                    value={autoMaxBudget ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim()
-                      if (!raw) {
-                        setAutoMaxBudget(null)
-                      } else {
-                        const n = Math.max(0.05, Math.min(100, Number(raw) || 0.5))
-                        setAutoMaxBudget(Number(n.toFixed(2)))
-                      }
-                    }}
-                    aria-label="自定义预算上限美元（留空为无上限）"
-                    className="w-16 rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 font-mono text-[11px] text-white outline-none focus-visible:border-amber-400"
-                  />
-                  {([0.3, 0.5, 1.0, 2.0, null] as const).map((b) => (
-                    <button
-                      key={String(b)}
-                      type="button"
-                      aria-pressed={autoMaxBudget === b}
-                      onClick={() => setAutoMaxBudget(b)}
-                      className={cn(
-                        'inline-flex cursor-pointer items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[10px]',
-                        autoMaxBudget === b
-                          ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
-                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
-                      )}
-                    >
-                      {b == null ? (
-                        <>
-                          <InfinityIcon className="size-2.5" aria-hidden="true" />
-                          <span>无上限</span>
-                        </>
-                      ) : (
-                        <span>${b.toFixed(2)}</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Live running status OR Launch CTA */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div role="status" className="min-w-[220px] flex-1 text-[11px] leading-relaxed text-emerald-200/90">
-                {autoIterateJob ? (
-                  <span>
-                    {autoIterateJob.items[0]?.progressMessage || '正在执行全自动循环打磨…'}（当前累计花费{' '}
-                    <span className="font-mono font-semibold">{formatUsd(autoIterateJob.costUsd)}</span>）
-                  </span>
-                ) : autoMaxRounds == null && autoMaxBudget == null ? (
-                  <span className="text-amber-200">
-                    当前轮次与预算均设为「无上限」：系统会持续连跑，直到分数达标、没有可自动应用的新建议，或你手动点击停止。
-                  </span>
-                ) : (
-                  <span>
-                    每轮约 {formatUsdApprox(estimatedRoundCostUsd)}，只自动采纳未锁定标签建议，所有已锁标签 🔒 绝对不动。
-                  </span>
-                )}
-              </div>
-
-              <div className="shrink-0">
-                <GenerateButton
-                  label="启动全自动连跑打磨"
-                  icon={<Bot className="size-3.5 shrink-0" aria-hidden="true" />}
-                  estimatedCostUsd={
-                    autoMaxRounds != null
-                      ? estimatedRoundCostUsd * autoMaxRounds
-                      : estimatedRoundCostUsd
-                  }
-                  apiKeyMissing={apiKeyMissing}
-                  submitting={submittingAuto}
-                  job={autoIterateJob}
-                  requestedLocks={[`style:${pack.id}`]}
-                  activeJobs={activeJobs}
-                  disabled={selectedCategories.length === 0 || pack.tags.length === 0}
-                  disabledReason={
-                    pack.tags.length === 0 ? '请先在第 1 步设置基础风格标签' : undefined
-                  }
-                  onClick={handleRunAutoLoop}
-                  onCancel={autoIterateJob ? () => onCancelJob(autoIterateJob.id) : undefined}
-                  variant="primary"
-                  size="sm"
-                />
-              </div>
-            </div>
-
-            {/* Last Auto-Loop Summary Banner */}
-            {pack.lastAutoLoop && !autoIterateJob && (
-              <div
-                role="status"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-2 text-[11px]"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={cn(
-                      'rounded border px-1.5 py-0.5 text-[10px] font-semibold',
-                      AUTO_STOP_REASON_LABELS[pack.lastAutoLoop.stopReason].cls
-                    )}
-                  >
-                    上次自动连跑：{AUTO_STOP_REASON_LABELS[pack.lastAutoLoop.stopReason].label}
-                  </span>
-                  <span className="text-slate-200">{pack.lastAutoLoop.message}</span>
-                </div>
-                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                  自动采纳 {pack.lastAutoLoop.appliedSuggestionCount} 条建议
-                  {pack.lastAutoLoop.skippedLockedSuggestionCount > 0
-                    ? ` · 跳过 ${pack.lastAutoLoop.skippedLockedSuggestionCount} 条锁定项`
-                    : ''}
-                </span>
-              </div>
-            )}
-          </fieldset>
+        {/* Shared Full-Auto Configurable Panel (shown prominently in Auto tab) */}
+        {subMode === 'auto' && (
+          <StyleAutoModePanel
+            context="iterate"
+            pack={pack}
+            references={references}
+            selectedCategories={selectedCategories}
+            customSubjects={customSubjects}
+            apiKeyMissing={apiKeyMissing}
+            isStyleLocked={isStyleLocked}
+            csdEnabled={csdEnabled}
+            autoIterateJob={autoIterateJob}
+            activeJobs={activeJobs}
+            onRunAutoIterate={onRunAutoIterate}
+            onCancelJob={onCancelJob}
+            onJumpToStep={(step) => {
+              if (step === 'start' || step === 'benchmark') onJumpToStep(step)
+            }}
+            onJumpToRound={(rid) => setSelectedRoundId(rid)}
+          />
         )}
       </section>
 
@@ -1309,57 +1007,107 @@ export function IterateStep({
           <FlaskConical className="mx-auto size-8 text-slate-600" aria-hidden="true" />
           <h3 className="mt-2.5 text-sm font-semibold text-slate-200">还没有还原打磨记录</h3>
           <p className="mx-auto mt-1 max-w-lg text-xs leading-relaxed text-slate-400">
-            点击上方「跑第 1 轮还原验证」，系统会只看你的文字标签画 2 张固定测试图，再和参考图并排做 8 维度还原打分与 CSD 客观相似度评估，并给出可一键采纳的标签修改建议。
+            {subMode === 'auto'
+              ? '配置上方 Auto 目标与限制条件后点击「启动 Auto 自动打磨」，系统会自动仅用标签画图、8 维度打分与 CSD 评估，并按规则循环优化。'
+              : '点击上方「跑第 1 轮还原验证」，系统会只看你的文字标签画 2 张固定测试图，再和参考图并排做 8 维度还原打分与 CSD 客观相似度评估，并给出可一键采纳的标签修改建议。'}
           </p>
         </section>
       ) : (
         activeRound && (
           <div className="space-y-4">
-            {/* Round Switcher Pills */}
-            <div
-              role="tablist"
-              aria-label="历史打磨轮次"
-              className="flex flex-wrap items-center gap-2"
-            >
-              {rounds.map((round) => {
-                const isActive = round.id === activeRound.id
-                const catsText = round.categories
-                  .map((c) => STYLE_CATEGORY_BY_ID[c].shortLabel)
-                  .join('+')
-                return (
-                  <button
-                    key={round.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={() => setSelectedRoundId(round.id)}
-                    className={cn(
-                      'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition-colors',
-                      isActive
-                        ? 'border-amber-400/70 bg-amber-500/18 text-amber-100'
-                        : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
-                    )}
-                  >
-                    <span className="font-semibold">第 {round.roundNumber} 轮</span>
-                    <span className="text-[11px] text-slate-400">{catsText}</span>
-                    <span
+            {/* Round Switcher Pills with Best-Score Highlight & Delta */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                role="tablist"
+                aria-label="历史打磨轮次"
+                className="flex flex-wrap items-center gap-2"
+              >
+                {rounds.map((round, idx) => {
+                  const isActive = round.id === activeRound.id
+                  const isBest = bestRound?.id === round.id && rounds.length > 1
+                  const isAutoRound = round.id.startsWith('auto_')
+                  const prevRound = idx > 0 ? rounds[idx - 1] : null
+                  const scoreDelta = prevRound ? round.overallScore - prevRound.overallScore : null
+                  const catsText = round.categories
+                    .map((c) => STYLE_CATEGORY_BY_ID[c].shortLabel)
+                    .join('+')
+                  return (
+                    <button
+                      key={round.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setSelectedRoundId(round.id)}
                       className={cn(
-                        'font-mono text-[11px] font-semibold tabular-nums',
-                        scoreColorClass(round.overallScore)
+                        'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors',
+                        isActive
+                          ? 'border-amber-400/70 bg-amber-500/18 text-amber-100'
+                          : isBest
+                            ? 'border-emerald-500/45 bg-emerald-950/20 text-slate-200 hover:border-emerald-400/70'
+                            : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
                       )}
                     >
-                      {round.overallScore}分
-                    </span>
-                    {csdEnabled &&
-                      round.csdStatus === 'scored' &&
-                      typeof round.csdAvgScore === 'number' && (
-                        <span className="rounded bg-violet-500/20 px-1.5 py-0 font-mono text-[10px] text-violet-200 tabular-nums">
-                          CSD {round.csdAvgScore}
+                      {isBest && (
+                        <Trophy
+                          className="size-3 shrink-0 text-amber-300"
+                          aria-label="历史最高分轮次"
+                        />
+                      )}
+                      <span className="font-semibold">第 {round.roundNumber} 轮</span>
+                      {isAutoRound && (
+                        <span className="rounded bg-emerald-500/20 px-1 py-0 font-mono text-[9px] text-emerald-200">
+                          Auto
                         </span>
                       )}
-                  </button>
-                )
-              })}
+                      <span className="text-[11px] text-slate-400">{catsText}</span>
+                      <span
+                        className={cn(
+                          'font-mono text-[11px] font-semibold tabular-nums',
+                          scoreColorClass(round.overallScore)
+                        )}
+                      >
+                        {round.overallScore}分
+                      </span>
+                      {scoreDelta !== null && scoreDelta !== 0 && (
+                        <span
+                          className={cn(
+                            'font-mono text-[10px] tabular-nums',
+                            scoreDelta > 0 ? 'text-emerald-300' : 'text-rose-300'
+                          )}
+                        >
+                          {scoreDelta > 0 ? `+${scoreDelta}` : scoreDelta}
+                        </span>
+                      )}
+                      {csdEnabled &&
+                        round.csdStatus === 'scored' &&
+                        typeof round.csdAvgScore === 'number' && (
+                          <span className="rounded bg-violet-500/20 px-1.5 py-0 font-mono text-[10px] text-violet-200 tabular-nums">
+                            CSD {round.csdAvgScore}
+                          </span>
+                        )}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {bestRound && activeRound.id !== bestRound.id && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setSelectedRoundId(bestRound.id)}
+                  className="shrink-0 border-amber-400/50 bg-amber-500/12 text-amber-100 hover:bg-amber-500/22"
+                >
+                  <Trophy className="size-3 text-amber-300" aria-hidden="true" />
+                  <span>
+                    直达最高分（第 {bestRound.roundNumber} 轮 ·{' '}
+                    {preferCsdBest && typeof bestRound.csdAvgScore === 'number'
+                      ? `CSD ${bestRound.csdAvgScore}分`
+                      : `${bestRound.overallScore}分`}
+                    ）
+                  </span>
+                </Button>
+              )}
             </div>
 
             {/* Explicit CSD Error Alert (Never Silently Hidden When Enabled & Broken) */}
@@ -1422,10 +1170,89 @@ export function IterateStep({
                     )}
                   </p>
                 </div>
-                <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                  本轮实付 {formatUsd(activeRound.costUsd)}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    aria-expanded={showRoundSnapshot}
+                    onClick={() => setShowRoundSnapshot((v) => !v)}
+                    className="border-slate-700 bg-[#0D111A] text-slate-200 hover:border-cyan-400/50 hover:text-cyan-200"
+                  >
+                    <History className="size-3" aria-hidden="true" />
+                    <span>
+                      {showRoundSnapshot
+                        ? '收起该轮标签快照'
+                        : `查看该轮标签快照 (${activeRound.tagsSnapshot.length})`}
+                    </span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={
+                      isStyleLocked ||
+                      isJobRunning ||
+                      restoringRoundId === activeRound.id ||
+                      activeRound.tagsSnapshot.length === 0
+                    }
+                    title={
+                      isStyleLocked
+                        ? '该风格包已锁定，请先解锁再恢复历史轮次标签'
+                        : `将当前风格包标签恢复为第 ${activeRound.roundNumber} 轮时的快照`
+                    }
+                    onClick={() => void handleRestoreRound(activeRound.id)}
+                    className="border-amber-500/40 bg-amber-500/12 text-amber-100 hover:bg-amber-500/22 disabled:opacity-45"
+                  >
+                    <RotateCcw className="size-3" aria-hidden="true" />
+                    <span>
+                      {restoringRoundId === activeRound.id
+                        ? '恢复中…'
+                        : `恢复第 ${activeRound.roundNumber} 轮标签`}
+                    </span>
+                  </Button>
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                    本轮实付 {formatUsd(activeRound.costUsd)}
+                  </span>
+                </div>
               </div>
+
+              {showRoundSnapshot && (
+                <div className="space-y-2 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                    <span className="font-semibold">
+                      第 {activeRound.roundNumber} 轮出图时的风格标签快照（共 {activeRound.tagsSnapshot.length} 条）
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      如需回退到此轮画风，点右侧「恢复第 {activeRound.roundNumber} 轮标签」即可
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeRound.tagsSnapshot.map((tag) => (
+                      <span
+                        key={tag.id}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]',
+                          tag.locked
+                            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                            : 'border-slate-700/90 bg-[#111622] text-slate-200'
+                        )}
+                      >
+                        {tag.locked && <Lock className="size-2.5 text-emerald-300" aria-hidden="true" />}
+                        <span className="text-slate-400">
+                          {STYLE_DIMENSION_BY_ID[tag.dimension]?.label}:
+                        </span>
+                        <span>{tag.label}</span>
+                      </span>
+                    ))}
+                  </div>
+                  {activeRound.excludedContentSnapshot.length > 0 && (
+                    <div className="text-[10px] text-slate-400">
+                      防抄内容黑名单：{activeRound.excludedContentSnapshot.join('、')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {activeRound.samples.map((sample) => {

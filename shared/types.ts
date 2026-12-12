@@ -1140,21 +1140,34 @@ export interface StyleExploreRound {
 }
 
 export interface StyleAutoLoopConfig {
+  /**
+   * Categories to iterate on. May be empty only when `autoExtractFirst` is true, in which case
+   * categories are auto-resolved from uploaded/extracted references right after Stage 1.
+   */
   categories: StyleAssetCategory[]
-  /** Stop when Gemini 8-dim overall score reaches or exceeds this threshold (1-100) */
-  targetOverallScore: number
+  /** Optional Gemini 8-dim overall score stop target (1-100); null = no Gemini score threshold */
+  targetOverallScore: number | null
   /** Optional local CSD similarity target (1-100); null/undefined = do not gate on CSD */
   targetCsdScore?: number | null
-  /** Maximum rounds to execute in this auto run; null = unlimited */
+  /** Maximum iteration rounds to execute in this auto run; null = unlimited */
   maxRounds: number | null
-  /** Maximum USD budget for this auto run; null = unlimited */
+  /** Maximum total USD budget for this auto run (extract + iterate + benchmark); null = unlimited */
   maxBudgetUsd: number | null
+  /** Stop early after this many consecutive rounds fail to beat best score; null/undefined = unlimited */
+  maxStaleRounds?: number | null
+  /** Stage 1: run reference extraction before entering the iteration loop */
+  autoExtractFirst?: boolean
+  /** Stage 3: automatically generate benchmark suite & audit after loop ends cleanly */
+  autoRunBenchmark?: boolean
+  /** Benchmark mode when `autoRunBenchmark` is enabled (defaults to `'full_7_panel'`) */
+  benchmarkMode?: StyleBenchmarkMode
 }
 
 export type StyleAutoLoopStopReason =
   | 'target_reached'
   | 'max_rounds'
   | 'max_budget'
+  | 'max_stale_rounds'
   | 'no_applicable_suggestions'
   | 'cancelled'
   | 'interrupted'
@@ -1166,11 +1179,31 @@ export interface StyleAutoLoopSummary {
   startedAt: string
   finishedAt: string
   config: StyleAutoLoopConfig
+  /** Effective iteration categories resolved after optional Stage 1 extraction (persisted across retries) */
+  effectiveCategories?: StyleAssetCategory[]
+  /** True once optional Stage 1 extraction completed for this batch */
+  extractedFirst?: boolean
+  /** True once Stage 2 iteration loop reached a clean exit (allows retry to resume straight into Stage 3) */
+  loopCompleted?: boolean
+  loopStopReason?: StyleAutoLoopStopReason
+  loopStopMessage?: string
+  /** True once optional Stage 3 benchmark suite completed for this batch */
+  benchmarkCompleted?: boolean
+  /** Benchmark slots already completed & persisted in Stage 3 (prevents re-charging/duplicating on retry) */
+  completedBenchmarkSlots?: StyleBenchmarkSlot[]
   roundsExecuted: number
   initialScore: number | null
   finalScore: number | null
   bestScore: number | null
+  bestRoundId?: string | null
+  bestRoundNumber?: number | null
+  /** Gemini overall score of `bestRoundId` (stays accurate even in pure-CSD mode) */
+  bestRoundScore?: number | null
+  /** CSD average score of `bestRoundId` (when scored) */
+  bestRoundCsdScore?: number | null
   finalCsdScore?: number | null
+  bestCsdScore?: number | null
+  staleRounds?: number
   totalCostUsd: number
   appliedSuggestionCount: number
   skippedLockedSuggestionCount: number

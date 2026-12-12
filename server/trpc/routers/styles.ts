@@ -1,6 +1,6 @@
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
-import type { JobScope } from '../../../shared/jobs.js'
+import { findLockConflict, type JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import type {
   StudioWorkspaceConfig,
@@ -137,6 +137,23 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
 
   const startJob = createJobStarter(engine)
 
+  const assertNoConflictingStyleJob = (safeId: string, actionLabel: string): void => {
+    const conflict = engine
+      .list(STYLES_SCOPE, { includeHidden: true })
+      .find(
+        (job) =>
+          job.state === 'running' &&
+          job.kind !== 'style.pitch' &&
+          findLockConflict([`style:${safeId}`], job.locks) !== null
+      )
+    if (conflict) {
+      throw new TRPCError({
+        code: 'CONFLICT',
+        message: `无法${actionLabel}：该风格包正在运行「${conflict.title}」，请等待完成或先取消该任务。`,
+      })
+    }
+  }
+
   return router({
     list: publicProcedure.query((): StylePackSummaryWithProgress[] =>
       styleStore.listStylePacks(findReferencingGames)
@@ -200,6 +217,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '保存风格包修改')
         const { id: _omit, ...patch } = input
         const updated = styleStore.updateStylePack(
           safeId,
@@ -311,6 +329,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): UploadStyleReferenceResult => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '上传参考图')
         loadViewOrThrow(safeId)
         const { buffer, extension, mimeType } = consumeUploadedFile(
           STYLES_SCOPE,
@@ -340,6 +359,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '修改参考图品类')
         return styleStore.updateReferenceCategory(
           safeId,
           input.refId,
@@ -352,6 +372,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .input(z.object({ id: styleIdInputSchema, refId: refIdInputSchema }))
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '移除参考图')
         return styleStore.removeReferenceImage(safeId, input.refId, findReferencingGames)
       }),
 
@@ -366,6 +387,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '处理标签建议')
         return styleStore.decideIterationSuggestion(
           safeId,
           {
@@ -377,10 +399,24 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         )
       }),
 
+    restoreIterationRound: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          roundId: idSchema('轮次 ID'),
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '恢复历史打磨轮次标签')
+        return styleStore.restoreIterationRound(safeId, input.roundId, findReferencingGames)
+      }),
+
     lock: publicProcedure
       .input(z.object({ id: styleIdInputSchema, locked: z.boolean().default(true) }))
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, input.locked ? '锁定风格包' : '解锁风格包')
         const current = loadViewOrThrow(safeId)
         if (input.locked) {
           assertStepReady(STYLE_STEPS, current.progress, 'lock')
@@ -486,6 +522,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '采用备选风格方向')
         return styleStore.applyBrainstormProposal(safeId, input.proposalId, findReferencingGames)
       }),
 
@@ -528,6 +565,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       )
       .mutation(({ input }): StylePackView => {
         const safeId = assertSafeStylePackId(input.id)
+        assertNoConflictingStyleJob(safeId, '记录微变体偏好')
         return styleStore.voteExploreVariant(
           safeId,
           {

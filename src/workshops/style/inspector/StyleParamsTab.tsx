@@ -18,8 +18,6 @@ import {
 } from 'lucide-react'
 import {
   computeCanonicalBodyPx,
-  estimateImageUnitUsd,
-  estimateTextCallFallbackUsd,
   normalizeStyleCapabilities,
   PERSPECTIVE_LABELS_ZH,
   resolveWorldMetrics,
@@ -204,7 +202,7 @@ export function StyleParamsTab({
 
       {/* Technical Settings (Art Route, Portrait Route, Perspective, Sprite/Tile Sizes) */}
       <section className="space-y-3 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
-        <fieldset disabled={isStyleLocked} className="space-y-3 disabled:opacity-65">
+        <fieldset disabled={isStyleLocked || hasRunningPackJob} className="space-y-3 disabled:opacity-65">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
             <Sliders className="size-3.5 text-cyan-300" aria-hidden="true" />
@@ -437,7 +435,7 @@ export function StyleParamsTab({
           type="button"
           size="xs"
           variant={hasUnsavedChanges ? 'default' : 'outline'}
-          disabled={saving || mutatingAction || isStyleLocked}
+          disabled={saving || mutatingAction || isStyleLocked || hasRunningPackJob}
           onClick={() => void onSavePack()}
           className={
             hasUnsavedChanges
@@ -569,7 +567,7 @@ export function StyleParamsTab({
         </p>
         <textarea
           rows={3}
-          disabled={isStyleLocked}
+          disabled={isStyleLocked || hasRunningPackJob}
           value={refineInput}
           onChange={(e) => setRefineInput(e.target.value)}
           placeholder="例：外轮廓墨线再细 30%，暗部改用青灰冷阴影，降低高饱和荧光感"
@@ -613,6 +611,7 @@ export function StyleParamsTab({
             size="xs"
             disabled={
               isStyleLocked ||
+              hasRunningPackJob ||
               uploadingReference ||
               mutatingAction ||
               references.length >= MAX_STYLE_REFERENCES
@@ -648,7 +647,7 @@ export function StyleParamsTab({
                 />
                 <button
                   type="button"
-                  disabled={mutatingAction || isStyleLocked}
+                  disabled={mutatingAction || isStyleLocked || hasRunningPackJob}
                   onClick={() => void onRemoveReference(ref.id)}
                   aria-label={`删除参考图 ${ref.label || ref.id}`}
                   className="absolute top-1 right-1 cursor-pointer rounded bg-slate-950/85 p-0.5 text-slate-300 opacity-0 transition-opacity hover:text-rose-300 focus-visible:opacity-100 group-hover:opacity-100"

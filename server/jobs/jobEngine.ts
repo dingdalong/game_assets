@@ -203,7 +203,7 @@ export interface JobItemRunContext<TInput = unknown> {
   job: Readonly<JobRecord<TInput>>
   item: Readonly<JobItem>
   signal: AbortSignal
-  setProgress: (message: string) => void
+  setProgress: (message: string, options?: { force?: boolean }) => void
   setVersionId: (versionId: string) => void
   addCost: (usd: number) => void
   recordInteraction: (callLabel: string, interactionId: string) => void
@@ -786,7 +786,8 @@ export class JobEngine {
   private emitThrottledProgress(
     active: ActiveJobRuntime,
     message: string,
-    itemKey?: string
+    itemKey?: string,
+    force = false
   ): void {
     if (active.cancelled || active.purged || !message) return
     const target = itemKey
@@ -800,7 +801,7 @@ export class JobEngine {
     const throttleKey = `${active.job.id}:${itemKey ?? ''}`
     const currentMs = this.now()
     const lastMs = this.progressLastEmitMs.get(throttleKey)
-    if (lastMs !== undefined && currentMs - lastMs < this.progressThrottleMs) {
+    if (!force && lastMs !== undefined && currentMs - lastMs < this.progressThrottleMs) {
       return
     }
     this.progressLastEmitMs.set(throttleKey, currentMs)
@@ -1182,7 +1183,8 @@ export class JobEngine {
           return cloneItem(item)
         },
         signal: active.controller.signal,
-        setProgress: (message: string) => callbacks.reportProgress!(message),
+        setProgress: (message: string, options?: { force?: boolean }) =>
+          engine.emitThrottledProgress(active, message, item.key, Boolean(options?.force)),
         setVersionId: (versionId: string) => {
           if (active.cancelled || active.purged || active.controller.signal.aborted) return
           item.versionId = versionId

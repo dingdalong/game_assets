@@ -256,7 +256,12 @@ export function StyleWorkshop() {
   const [routeFilter, setRouteFilter] = useState<RouteFilter>('all')
   const [mutatingAction, setMutatingAction] = useState(false)
   const [uploadingRef, setUploadingRef] = useState(false)
+  const [focusedRoundId, setFocusedRoundId] = useState<string | null>(null)
   const prevAiJobActiveRef = useRef(false)
+
+  useEffect(() => {
+    setFocusedRoundId(null)
+  }, [routeStyleId])
 
   const syncServerViewToCaches = useCallback(
     (updated: NonNullable<typeof serverView>) => {
@@ -940,6 +945,11 @@ export function StyleWorkshop() {
   const handleRunAutoIterate = useCallback(
     async (payload: {
       config: StyleAutoLoopConfig
+      referenceIds?: string[]
+      sourceGameId?: string
+      sourceCharacterId?: string
+      extractNote?: string
+      preferredArtRoute?: StyleArtRoute
       customSubjects?: Record<string, string>
     }) => {
       if (!activePack) return
@@ -948,17 +958,68 @@ export function StyleWorkshop() {
         await trpcClient.styles.autoIterate.mutate({
           stylePackId: activePack.id,
           config: payload.config,
+          referenceIds: payload.referenceIds,
+          sourceGameId: payload.sourceGameId,
+          sourceCharacterId: payload.sourceCharacterId,
+          extractNote: payload.extractNote,
+          preferredArtRoute: payload.preferredArtRoute,
           customSubjects: payload.customSubjects,
           imageSize: '1K',
         })
-        toast.info(`已启动全自动连跑打磨（目标 ≥${payload.config.targetOverallScore} 分）`, {
-          description: '每轮自动落盘，可在进度栏或底部任务托盘随时取消。',
+        const scoreHint =
+          payload.config.targetOverallScore != null
+            ? `目标 ≥${payload.config.targetOverallScore} 分`
+            : payload.config.targetCsdScore != null
+              ? `CSD ≥${payload.config.targetCsdScore} 分`
+              : '目标分不设上限'
+        const flowLabel =
+          payload.config.autoExtractFirst || payload.config.autoRunBenchmark
+            ? '全流程 Auto 模式'
+            : 'Auto 自动打磨'
+        toast.info(`已启动${flowLabel}（${scoreHint}）`, {
+          description: '每阶段与每轮均自动落盘，可在进度栏或底部任务托盘随时取消。',
         })
       } catch (err) {
-        toast.error('启动全自动打磨失败', { description: formatErrorMessage(err) })
+        toast.error('启动 Auto 模式失败', { description: formatErrorMessage(err) })
       }
     },
     [activePack, flushDraftNow]
+  )
+
+  const handleRestoreIterationRound = useCallback(
+    async (roundId: string) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      setMutatingAction(true)
+      try {
+        const updated = await trpcClient.styles.restoreIterationRound.mutate({
+          id: activePack.id,
+          roundId,
+        })
+        resetFromServer(updated)
+        syncServerViewToCaches(updated)
+        const matched = updated.iterations?.find((r) => r.id === roundId)
+        toast.success(
+          matched
+            ? `已恢复第 ${matched.roundNumber} 轮的风格标签快照`
+            : '已恢复历史打磨轮次的风格标签快照'
+        )
+      } catch (err) {
+        toast.error('恢复历史轮次标签失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches]
+  )
+
+  const handleJumpToRound = useCallback(
+    async (roundId: string) => {
+      if (!activePack) return
+      setFocusedRoundId(roundId)
+      await handleSelectStep('iterate')
+    },
+    [activePack, handleSelectStep]
   )
 
   const handleGeneratePitch = useCallback(
@@ -1413,7 +1474,7 @@ export function StyleWorkshop() {
           hasRunningPackJob={hasRunningPackJob}
           activeJobs={jobsState.activeJobs}
           onPatchTechSpecs={(patch) => {
-            if (isStyleLocked) return
+            if (isStyleLocked || hasRunningPackJob) return
             updateDraftLocal((prev) => applyTechSpecsPatch(prev, patch))
           }}
           onRevertOverrideSection={
@@ -1436,13 +1497,13 @@ export function StyleWorkshop() {
       postContent={
         <StyleCapabilitiesTab
           pack={activePack}
-          disabled={mutatingAction || isStyleLocked}
+          disabled={mutatingAction || isStyleLocked || hasRunningPackJob}
           onPatchCapabilities={(patch) => {
-            if (isStyleLocked) return
+            if (isStyleLocked || hasRunningPackJob) return
             updateDraftLocal((prev) => applyCapabilitiesPatch(prev, patch))
           }}
           onResetRouteDefault={() => {
-            if (isStyleLocked) return
+            if (isStyleLocked || hasRunningPackJob) return
             updateDraftLocal((prev) =>
               applyCapabilitiesPatch(
                 prev,
@@ -1489,20 +1550,34 @@ export function StyleWorkshop() {
   )
 
   const tagHandlers = {
-    onAddTag: (tag: StylePack['tags'][number]) =>
-      updateDraftLocal((prev) => applyTagAdd(prev, tag)),
-    onUpdateTag: (tagId: string, patch: Partial<Omit<StylePack['tags'][number], 'id'>>) =>
-      updateDraftLocal((prev) => applyTagUpdate(prev, tagId, patch)),
-    onRemoveTag: (tagId: string) =>
-      updateDraftLocal((prev) => applyTagRemove(prev, tagId)),
-    onToggleTagLock: (tagId: string) =>
-      updateDraftLocal((prev) => applyTagToggleLock(prev, tagId)),
-    onSetAllTagsLocked: (locked: boolean) =>
-      updateDraftLocal((prev) => applySetAllTagsLocked(prev, locked)),
-    onAddBlacklistTag: (tag: string) =>
-      updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag)),
-    onRemoveBlacklistTag: (tag: string) =>
-      updateDraftLocal((prev) => applyBlacklistTagRemove(prev, tag)),
+    onAddTag: (tag: StylePack['tags'][number]) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyTagAdd(prev, tag))
+    },
+    onUpdateTag: (tagId: string, patch: Partial<Omit<StylePack['tags'][number], 'id'>>) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyTagUpdate(prev, tagId, patch))
+    },
+    onRemoveTag: (tagId: string) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyTagRemove(prev, tagId))
+    },
+    onToggleTagLock: (tagId: string) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyTagToggleLock(prev, tagId))
+    },
+    onSetAllTagsLocked: (locked: boolean) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applySetAllTagsLocked(prev, locked))
+    },
+    onAddBlacklistTag: (tag: string) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
+    },
+    onRemoveBlacklistTag: (tag: string) => {
+      if (isStyleLocked || hasActiveTagMutatingJob) return
+      updateDraftLocal((prev) => applyBlacklistTagRemove(prev, tag))
+    },
   }
 
   return (
@@ -1546,9 +1621,11 @@ export function StyleWorkshop() {
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
           brainstormJob={jobsState.brainstormJob}
+          autoIterateJob={jobsState.autoIterateJob}
           activeJobs={jobsState.activeJobs}
+          csdEnabled={csdEnabled}
           onNameChange={(name) => {
-            if (isStyleLocked) return
+            if (isStyleLocked || hasActiveTagMutatingJob) return
             updateDraftLocal((prev) => ({ ...prev, name }))
           }}
           {...tagHandlers}
@@ -1560,10 +1637,12 @@ export function StyleWorkshop() {
           onRemoveReference={handleRemoveReference}
           onExtractStyle={handleExtractStyle}
           onBrainstormDirections={handleBrainstormDirections}
+          onRunAutoIterate={handleRunAutoIterate}
           onApplyBrainstormProposal={handleApplyBrainstormProposal}
           onDeriveBrainstormProposal={handleDeriveBrainstormProposal}
           onCancelJob={jobsState.cancelJob}
           onJumpToStep={(step) => void handleSelectStep(step)}
+          onJumpToRound={(roundId) => void handleJumpToRound(roundId)}
         />
       )}
 
@@ -1581,11 +1660,14 @@ export function StyleWorkshop() {
           autoIterateJob={jobsState.autoIterateJob}
           activeJobs={jobsState.activeJobs}
           csdEnabled={csdEnabled}
+          initialRoundId={focusedRoundId}
+          onConsumeInitialRoundId={() => setFocusedRoundId(null)}
           onRunIterate={handleRunIterate}
           onRunAutoIterate={handleRunAutoIterate}
           onRunExplore={handleRunExplore}
           onVoteExploreVariant={handleVoteExploreVariant}
           onDecideSuggestion={handleDecideSuggestion}
+          onRestoreIterationRound={handleRestoreIterationRound}
           {...tagHandlers}
           onUnlockPack={handleToggleLock}
           onRevertOverrideSection={handleRevertOverrideSection}
@@ -1612,7 +1694,7 @@ export function StyleWorkshop() {
           onRefineStyle={handleRefineStyle}
           onUnlockPack={handleToggleLock}
           onAddBlacklistTag={(tag) => {
-            if (isStyleLocked) return
+            if (isStyleLocked || hasActiveTagMutatingJob) return
             updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
             toast.success(`已将「${tag}」加入内容防抄黑名单`)
           }}

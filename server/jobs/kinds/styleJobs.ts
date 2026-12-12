@@ -6,7 +6,7 @@
  * - `style.benchmark`   (lock `style:<id>/benchmarks` or `style:<id>/benchmarks/<slot>`) — 7-slot benchmark suite + dual-route Vision audit + CSD per-slot scoring
  * - `style.brainstorm`  (lock `style:<id>`) — no-ref 1-sentence start generating 4 distinct style directions + rendered previews
  * - `style.explore`     (lock `style:<id>/iterate`) — controlled 1–2 unlocked dimension micro-variants on fixed subject (👍/👎 taste tuning)
- * - `style.autoIterate` (lock `style:<id>`) — full-auto restoration loop with configurable score/CSD targets, round cap, and USD budget cap (including unlimited)
+ * - `style.autoIterate` (lock `style:<id>`) — end-to-end Auto mode: optional Stage 1 reference extraction -> Stage 2 configurable restoration loop (nullable targets, unlimited rounds/budget/stale-stop) -> optional Stage 3 benchmark & audit
  * - `style.pitch`       (lock `style:<id>/pitch/<slot>`) — 16:9 gameplay mockup & promotional key visual pitch sheets
  */
 
@@ -18,6 +18,7 @@ import type { JobScope } from '../../../shared/jobs.js'
 import { assertStepReady, STYLE_STEPS } from '../../../shared/pipelines.js'
 import {
   DEFAULT_ITERATION_SUBJECTS,
+  STYLE_ASSET_CATEGORIES,
   STYLE_BENCHMARK_META_BY_SLOT,
   STYLE_CATEGORY_BY_ID,
 } from '../../../shared/styleTagPresets.js'
@@ -31,6 +32,7 @@ import {
   StyleAutoLoopStopReason,
   StyleAutoLoopSummary,
   StyleBenchmarkCsdScore,
+  StyleBenchmarkMode,
   StyleBenchmarkSlot,
   StyleCsdScoreStatus,
   StyleDirectionProposal,
@@ -263,6 +265,72 @@ export function buildIterationSubjectKey(sample: {
   return `${sample.category}::${sample.key}::${sample.subjectPrompt.replace(/\s+/g, ' ').trim().toLowerCase()}`
 }
 
+/**
+ * Run async workers in parallel with fail-fast sibling cancellation and full settlement wait.
+ * Unlike raw `Promise.all`, on the first rejection it immediately aborts all sibling workers via
+ * a linked `AbortController` and waits for `Promise.allSettled` before rethrowing, guaranteeing
+ * zero detached writes after lock release and full billing settlement before summary persistence.
+ */
+async function runParallelFailFast<T, R>(
+  items: readonly T[],
+  parentSignal: AbortSignal,
+  worker: (item: T, signal: AbortSignal) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort(parentSignal.reason)
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason)
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  }
+
+  let firstError: unknown = null
+  let hasError = false
+  try {
+    const settled = await Promise.allSettled(
+      items.map(async (item) => {
+        try {
+          return await worker(item, controller.signal)
+        } catch (err) {
+          if (!hasError || (isAbortError(firstError) && !isAbortError(err))) {
+            hasError = true
+            firstError = err
+          }
+          if (!controller.signal.aborted) {
+            controller.abort(err)
+          }
+          throw err
+        }
+      })
+    )
+    if (hasError) {
+      throw firstError
+    }
+    const results: R[] = []
+    for (const entry of settled) {
+      if (entry.status === 'fulfilled') {
+        results.push(entry.value)
+      } else {
+        throw entry.reason
+      }
+    }
+    return results
+  } finally {
+    parentSignal.removeEventListener('abort', onParentAbort)
+  }
+}
+
+function estimateExtractCostUsd(params: { referenceCount: number; model?: string }): number {
+  return estimateMultimodalTextCostUsd({
+    imageCount: Math.max(1, Math.min(MAX_STYLE_EXTRACT_REFERENCES, params.referenceCount)),
+    promptChars: 3500,
+    expectedOutputTokens: 1600,
+    model: params.model,
+    thinkingLevel: getTextThinkingLevel('style_extract', params.model),
+  })
+}
+
 function estimateIterationRoundCostUsd(params: {
   sampleCount: number
   referenceCount: number
@@ -282,6 +350,41 @@ function estimateIterationRoundCostUsd(params: {
     thinkingLevel: getTextThinkingLevel('style_evaluate', params.model),
   })
   return Number((imagesUsd + evalUsd).toFixed(4))
+}
+
+function estimateBenchmarkCostUsd(params: {
+  slotCount: number
+  auditImageCount?: number
+  imageSize: GeminiImageSize
+  model?: string
+}): number {
+  const imagesUsd =
+    params.slotCount *
+    estimateImageUnitUsd(params.imageSize, {
+      thinkingLevel: getNb3ThinkingLevel('style_benchmark'),
+    })
+  const auditUsd = estimateMultimodalTextCostUsd({
+    imageCount: params.auditImageCount ?? params.slotCount,
+    promptChars: 3500,
+    expectedOutputTokens: 1400,
+    model: params.model,
+    thinkingLevel: getTextThinkingLevel('style_benchmark_audit', params.model),
+  })
+  return Number((imagesUsd + auditUsd).toFixed(4))
+}
+
+function resolveAutoIterationCategories(
+  explicitCategories: readonly StyleAssetCategory[],
+  references: readonly { category: StyleReferenceCategory }[]
+): StyleAssetCategory[] {
+  const uniqueExplicit = Array.from(new Set(explicitCategories))
+  if (uniqueExplicit.length > 0) return uniqueExplicit
+  const present = new Set<StyleAssetCategory>()
+  for (const r of references) {
+    if (r.category !== 'auto') present.add(r.category)
+  }
+  const ordered = STYLE_ASSET_CATEGORIES.map((c) => c.id).filter((id) => present.has(id))
+  return ordered.length > 0 ? ordered : ['character']
 }
 
 // ============================================================================
@@ -359,6 +462,12 @@ export const styleExploreInputSchema = z.object({
 export const styleAutoIterateInputSchema = z.object({
   stylePackId: stylePackIdSchema,
   config: styleAutoLoopConfigSchema,
+  /** Optional Stage 1 extraction inputs used when `config.autoExtractFirst` is true */
+  referenceIds: z.array(z.string().trim().min(1).max(64)).max(MAX_STYLE_EXTRACT_REFERENCES).optional(),
+  sourceGameId: z.string().trim().min(1).max(64).optional(),
+  sourceCharacterId: z.string().trim().min(1).max(64).optional(),
+  extractNote: z.string().max(1000).optional(),
+  preferredArtRoute: z.enum(['hd_2d', 'pixel']).optional(),
   customSubjects: z
     .record(z.string().max(64), z.string().max(1000))
     .refine((r) => Object.keys(r).length <= 12, '自定义测试题数量超限。')
@@ -437,6 +546,256 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
   // 1. style.extract (<= 10 references, auto category guess, incremental locked-tag preservation)
   // --------------------------------------------------------------------------
   type StyleExtractPrepared = z.infer<typeof styleExtractInputSchema>
+
+  /**
+   * Shared reference extraction helper reused by both `style.extract` and `style.autoIterate` (Stage 1).
+   * Preserves locked tags & chassis lock and writes back AI-guessed categories for `'auto'` references.
+   */
+  async function executeExtractIntoStylePack(params: {
+    scope: JobScope
+    stylePackId?: string
+    name?: string
+    uploadIds?: readonly string[]
+    uploadCategories?: Record<string, StyleReferenceCategory>
+    referenceIds?: readonly string[]
+    sourceGameId?: string
+    sourceCharacterId?: string
+    note?: string
+    incremental?: boolean
+    preferredArtRoute?: StyleArtRoute
+    /** When true, persist a character-master source into the style pack's references (`category: 'character'`) for Stage 2 evaluation & CSD */
+    persistCharacterRef?: boolean
+    settings: ModelSettings
+    signal: AbortSignal
+    callLabel: string
+    isCancelled: () => boolean
+  }): Promise<{ targetPackId: string; tagCount: number; refCount: number } | null> {
+    const existingView = params.stylePackId
+      ? styleStore.getView(params.stylePackId, findReferencingGames)
+      : null
+    if (params.stylePackId && !existingView) {
+      throw new Error(`风格包 "${params.stylePackId}" 不存在。`)
+    }
+
+    const existingRefMap = new Map(
+      (existingView?.references || []).map((r) => [r.refId, r])
+    )
+
+    const refEntries: Array<{
+      source: 'upload' | 'saved' | 'character'
+      uploadId?: string
+      refId?: string
+      buffer?: Buffer
+      mimeType?: string
+      extension?: string
+      label: string
+      category: StyleReferenceCategory
+      dataUrl: string
+    }> = []
+
+    for (let idx = 0; idx < (params.uploadIds || []).length; idx++) {
+      if (refEntries.length >= MAX_STYLE_EXTRACT_REFERENCES) break
+      const uid = params.uploadIds![idx]
+      const loaded = readStyleUploadBuffer(params.scope, uid, uploadOptions)
+      const refId = sanitizeId(path.basename(uid, loaded.extension), 'ref', 48)
+      const userCat = params.uploadCategories?.[uid] ?? 'auto'
+      refEntries.push({
+        source: 'upload',
+        uploadId: uid,
+        refId,
+        buffer: loaded.buffer,
+        mimeType: loaded.mimeType,
+        extension: loaded.extension,
+        label: `参考图 ${refEntries.length + 1}`,
+        category: userCat,
+        dataUrl: loaded.dataUrl,
+      })
+    }
+
+    if (params.stylePackId) {
+      for (const refId of params.referenceIds || []) {
+        if (refEntries.length >= MAX_STYLE_EXTRACT_REFERENCES) break
+        const dataUrl = styleStore.readReferenceDataUrl(params.stylePackId, refId)
+        if (!dataUrl) continue
+        const meta = existingRefMap.get(refId)
+        refEntries.push({
+          source: 'saved',
+          refId,
+          label: meta?.label || refId,
+          category: meta?.category || 'auto',
+          dataUrl,
+        })
+      }
+    }
+
+    if (refEntries.length === 0 && params.sourceGameId && params.sourceCharacterId) {
+      const charMaster = readCharacterMaster(params.sourceGameId, params.sourceCharacterId)
+      if (charMaster) {
+        refEntries.push({
+          source: 'character',
+          label: '角色定妆图',
+          category: 'character',
+          dataUrl: charMaster,
+        })
+      }
+    }
+
+    if (refEntries.length === 0) {
+      throw new Error('未能读取到任何有效参考图，请重新上传后再试。')
+    }
+
+    const effectivePreferredRoute = existingView?.isChassisLocked
+      ? existingView.techSpecs.artRoute
+      : params.preferredArtRoute
+
+    const hasLockedTags = Boolean(existingView?.tags.some((t) => t.locked))
+    const isIncremental = Boolean(params.incremental || hasLockedTags)
+
+    const extracted = await svc.extractStyleFromReferences({
+      references: refEntries.map((r) => ({
+        dataUrl: r.dataUrl,
+        category: r.category,
+        label: r.label,
+      })),
+      note: params.note,
+      preferredArtRoute: effectivePreferredRoute,
+      existingTags: existingView?.tags,
+      existingExcludedContentTags: existingView?.excludedContentTags,
+      incremental: isIncremental,
+      settings: params.settings,
+      signal: params.signal,
+      callLabel: params.callLabel,
+    })
+    if (params.isCancelled() || params.signal.aborted) return null
+
+    const guessedCatByIdx = new Map<number, StyleAssetCategory>(
+      extracted.referenceCategories.map((rc) => [rc.refIndex, rc.category])
+    )
+
+    let targetPackId: string
+    let tagCount: number
+    if (existingView) {
+      // Re-read fresh pack state right before saving so tags locked by the user mid-flight are never lost
+      const latestPack =
+        styleStore.loadStylePack(existingView.id, findReferencingGames) ?? existingView
+      const safeTags = mergeExtractedTagsPreservingLocked(
+        latestPack.tags,
+        extracted.tags,
+        isIncremental,
+        extracted.removedTagIds
+      )
+      const safeTechSpecs = existingView.isChassisLocked
+        ? {
+            ...extracted.techSpecs,
+            artRoute: existingView.techSpecs.artRoute,
+            perspective: existingView.techSpecs.perspective,
+            sourceRenderMode: existingView.techSpecs.sourceRenderMode,
+          }
+        : extracted.techSpecs
+
+      const updated = styleStore.updateStylePack(
+        existingView.id,
+        {
+          ...(params.name?.trim() ? { name: params.name.trim() } : {}),
+          techSpecs: safeTechSpecs,
+          tags: safeTags,
+          excludedContentTags: extracted.excludedContentTags,
+          lastAudit: null,
+          sourceSummary: isIncremental
+            ? `增量反推 ${refEntries.length} 张参考图（保留锁定标签）`
+            : `AI 从 ${refEntries.length} 张参考图反推风格标签`,
+        },
+        { referencedGames: findReferencingGames(existingView.id) },
+        findReferencingGames
+      )
+      targetPackId = updated.id
+      tagCount = safeTags.length
+    } else {
+      const created = styleStore.createStylePack({
+        name: params.name?.trim() || extracted.suggestedName,
+        status: 'draft',
+        techSpecs: extracted.techSpecs,
+        tags: extracted.tags,
+        excludedContentTags: extracted.excludedContentTags,
+        sourceSummary: `AI 从 ${refEntries.length} 张参考图反推风格标签`,
+      })
+      targetPackId = created.id
+      tagCount = extracted.tags.length
+    }
+
+    // Persist uploaded references with AI-guessed categories & update existing 'auto' references
+    const existingRefIds = new Set(
+      styleStore.listReferences(targetPackId).map((ref) => ref.refId)
+    )
+    const categoryUpdates: Record<string, StyleReferenceCategory> = {}
+
+    for (let idx = 0; idx < refEntries.length; idx++) {
+      const entry = refEntries[idx]
+      const resolvedCategory: StyleReferenceCategory =
+        entry.category !== 'auto'
+          ? entry.category
+          : guessedCatByIdx.get(idx) ?? 'character'
+
+      if (entry.source === 'upload' && entry.buffer && entry.refId) {
+        if (!existingRefIds.has(entry.refId)) {
+          styleStore.addReferenceImage(
+            targetPackId,
+            {
+              refId: entry.refId,
+              buffer: entry.buffer,
+              mimeType: entry.mimeType,
+              extension: entry.extension,
+              label: entry.label,
+              category: resolvedCategory,
+            },
+            findReferencingGames
+          )
+          existingRefIds.add(entry.refId)
+        } else {
+          categoryUpdates[entry.refId] = resolvedCategory
+        }
+      } else if (entry.source === 'saved' && entry.refId && entry.category === 'auto') {
+        categoryUpdates[entry.refId] = resolvedCategory
+      } else if (entry.source === 'character' && params.persistCharacterRef) {
+        const charRefId = sanitizeId(`char_${params.sourceCharacterId || 'master'}`, 'ref', 48)
+        if (!existingRefIds.has(charRefId)) {
+          const mimeMatch = entry.dataUrl.match(/^data:([^;]+);base64,/i)
+          const mimeType = mimeMatch?.[1] || 'image/png'
+          const extension =
+            mimeType.includes('jpeg') || mimeType.includes('jpg')
+              ? '.jpg'
+              : mimeType.includes('webp')
+                ? '.webp'
+                : '.png'
+          styleStore.addReferenceImage(
+            targetPackId,
+            {
+              refId: charRefId,
+              buffer: dataUrlToBuffer(entry.dataUrl),
+              mimeType,
+              extension,
+              label: entry.label || '角色定妆参考',
+              category: 'character',
+            },
+            findReferencingGames
+          )
+          existingRefIds.add(charRefId)
+        } else {
+          categoryUpdates[charRefId] = 'character'
+        }
+      }
+    }
+
+    if (Object.keys(categoryUpdates).length > 0) {
+      styleStore.updateReferenceCategoriesBatch(
+        targetPackId,
+        categoryUpdates,
+        findReferencingGames
+      )
+    }
+
+    return { targetPackId, tagCount, refCount: refEntries.length }
+  }
 
   const extractJob = defineJobKind<z.infer<typeof styleExtractInputSchema>, StyleExtractPrepared>({
     kind: 'style.extract',
@@ -521,202 +880,26 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       await helpers.runItem('extract', async (itemCtx) => {
         itemCtx.setProgress('正在压缩参考图并反推 8 维度风格标签…')
         const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
-
-        const existingView = input.stylePackId
-          ? styleStore.getView(input.stylePackId, findReferencingGames)
-          : null
-        if (input.stylePackId && !existingView) {
-          throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
-        }
-
-        const existingRefMap = new Map(
-          (existingView?.references || []).map((r) => [r.refId, r])
-        )
-
-        const refEntries: Array<{
-          source: 'upload' | 'saved' | 'character'
-          uploadId?: string
-          refId?: string
-          buffer?: Buffer
-          mimeType?: string
-          extension?: string
-          label: string
-          category: StyleReferenceCategory
-          dataUrl: string
-        }> = []
-
-        for (let idx = 0; idx < (input.uploadIds || []).length; idx++) {
-          if (refEntries.length >= MAX_STYLE_EXTRACT_REFERENCES) break
-          const uid = input.uploadIds![idx]
-          const loaded = readStyleUploadBuffer(helpers.scope, uid, uploadOptions)
-          const refId = sanitizeId(path.basename(uid, loaded.extension), 'ref', 48)
-          const userCat = input.uploadCategories?.[uid] ?? 'auto'
-          refEntries.push({
-            source: 'upload',
-            uploadId: uid,
-            refId,
-            buffer: loaded.buffer,
-            mimeType: loaded.mimeType,
-            extension: loaded.extension,
-            label: `参考图 ${refEntries.length + 1}`,
-            category: userCat,
-            dataUrl: loaded.dataUrl,
-          })
-        }
-
-        if (input.stylePackId) {
-          for (const refId of input.referenceIds || []) {
-            if (refEntries.length >= MAX_STYLE_EXTRACT_REFERENCES) break
-            const dataUrl = styleStore.readReferenceDataUrl(input.stylePackId, refId)
-            if (!dataUrl) continue
-            const meta = existingRefMap.get(refId)
-            refEntries.push({
-              source: 'saved',
-              refId,
-              label: meta?.label || refId,
-              category: meta?.category || 'auto',
-              dataUrl,
-            })
-          }
-        }
-
-        if (refEntries.length === 0 && input.sourceGameId && input.sourceCharacterId) {
-          const charMaster = readCharacterMaster(input.sourceGameId, input.sourceCharacterId)
-          if (charMaster) {
-            refEntries.push({
-              source: 'character',
-              label: '角色定妆图',
-              category: 'character',
-              dataUrl: charMaster,
-            })
-          }
-        }
-
-        if (refEntries.length === 0) {
-          throw new Error('未能读取到任何有效参考图，请重新上传后再试。')
-        }
-
-        const effectivePreferredRoute = existingView?.isChassisLocked
-          ? existingView.techSpecs.artRoute
-          : input.preferredArtRoute
-
-        const hasLockedTags = Boolean(existingView?.tags.some((t) => t.locked))
-        const isIncremental = Boolean(input.incremental || hasLockedTags)
-
-        const extracted = await svc.extractStyleFromReferences({
-          references: refEntries.map((r) => ({
-            dataUrl: r.dataUrl,
-            category: r.category,
-            label: r.label,
-          })),
+        const outcome = await executeExtractIntoStylePack({
+          scope: helpers.scope,
+          stylePackId: input.stylePackId,
+          name: input.name,
+          uploadIds: input.uploadIds,
+          uploadCategories: input.uploadCategories,
+          referenceIds: input.referenceIds,
+          sourceGameId: input.sourceGameId,
+          sourceCharacterId: input.sourceCharacterId,
           note: input.note,
-          preferredArtRoute: effectivePreferredRoute,
-          existingTags: existingView?.tags,
-          existingExcludedContentTags: existingView?.excludedContentTags,
-          incremental: isIncremental,
+          incremental: input.incremental,
+          preferredArtRoute: input.preferredArtRoute,
           settings,
           signal: itemCtx.signal,
           callLabel: 'style-extract',
+          isCancelled: helpers.isCancelled,
         })
-        if (helpers.isCancelled()) return
-
-        const guessedCatByIdx = new Map<number, StyleAssetCategory>(
-          extracted.referenceCategories.map((rc) => [rc.refIndex, rc.category])
-        )
-
-        let targetPackId: string
-        if (existingView) {
-          // Re-read fresh pack state right before saving so tags locked by the user mid-flight are never lost
-          const latestPack =
-            styleStore.loadStylePack(existingView.id, findReferencingGames) ?? existingView
-          const safeTags = mergeExtractedTagsPreservingLocked(
-            latestPack.tags,
-            extracted.tags,
-            isIncremental,
-            extracted.removedTagIds
-          )
-          const safeTechSpecs = existingView.isChassisLocked
-            ? {
-                ...extracted.techSpecs,
-                artRoute: existingView.techSpecs.artRoute,
-                perspective: existingView.techSpecs.perspective,
-                sourceRenderMode: existingView.techSpecs.sourceRenderMode,
-              }
-            : extracted.techSpecs
-
-          const updated = styleStore.updateStylePack(
-            existingView.id,
-            {
-              ...(input.name?.trim() ? { name: input.name.trim() } : {}),
-              techSpecs: safeTechSpecs,
-              tags: safeTags,
-              excludedContentTags: extracted.excludedContentTags,
-              lastAudit: null,
-              sourceSummary: isIncremental
-                ? `增量反推 ${refEntries.length} 张参考图（保留锁定标签）`
-                : `AI 从 ${refEntries.length} 张参考图反推风格标签`,
-            },
-            { referencedGames: findReferencingGames(existingView.id) },
-            findReferencingGames
-          )
-          targetPackId = updated.id
-        } else {
-          const created = styleStore.createStylePack({
-            name: input.name?.trim() || extracted.suggestedName,
-            status: 'draft',
-            techSpecs: extracted.techSpecs,
-            tags: extracted.tags,
-            excludedContentTags: extracted.excludedContentTags,
-            sourceSummary: `AI 从 ${refEntries.length} 张参考图反推风格标签`,
-          })
-          targetPackId = created.id
+        if (outcome) {
+          itemCtx.setVersionId(outcome.targetPackId)
         }
-
-        // Persist uploaded references with AI-guessed categories & update existing 'auto' references
-        const existingRefIds = new Set(
-          styleStore.listReferences(targetPackId).map((ref) => ref.refId)
-        )
-        const categoryUpdates: Record<string, StyleReferenceCategory> = {}
-
-        for (let idx = 0; idx < refEntries.length; idx++) {
-          const entry = refEntries[idx]
-          const resolvedCategory: StyleReferenceCategory =
-            entry.category !== 'auto'
-              ? entry.category
-              : guessedCatByIdx.get(idx) ?? 'character'
-
-          if (entry.source === 'upload' && entry.buffer && entry.refId) {
-            if (!existingRefIds.has(entry.refId)) {
-              styleStore.addReferenceImage(
-                targetPackId,
-                {
-                  refId: entry.refId,
-                  buffer: entry.buffer,
-                  mimeType: entry.mimeType,
-                  extension: entry.extension,
-                  label: entry.label,
-                  category: resolvedCategory,
-                },
-                findReferencingGames
-              )
-              existingRefIds.add(entry.refId)
-            } else {
-              categoryUpdates[entry.refId] = resolvedCategory
-            }
-          } else if (entry.source === 'saved' && entry.refId && entry.category === 'auto') {
-            categoryUpdates[entry.refId] = resolvedCategory
-          }
-        }
-
-        if (Object.keys(categoryUpdates).length > 0) {
-          styleStore.updateReferenceCategoriesBatch(
-            targetPackId,
-            categoryUpdates,
-            findReferencingGames
-          )
-        }
-
-        itemCtx.setVersionId(targetPackId)
       })
     },
   })
@@ -1212,6 +1395,249 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
+  /**
+   * Shared benchmark suite runner (Wave 1 `neutral_char` -> Wave 2 parallel rest -> Wave 3 Vision + CSD Audit)
+   * reused by both `style.benchmark` and `style.autoIterate` (Stage 3).
+   */
+  async function executeBenchmarkSuite(params: {
+    pack: StylePack
+    slots: readonly StyleBenchmarkSlot[]
+    customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
+    skipAudit?: boolean
+    imageSize: GeminiImageSize
+    settings: ModelSettings
+    jobId: string
+    signal: AbortSignal
+    isCancelled: () => boolean
+    hasSkippedQuotaItems?: () => boolean
+    /** When true, Wave 2 aborts siblings on first rejection and waits for full settlement before throwing */
+    failFast?: boolean
+    /** When true, Wave 3 audit still runs when all requested slots were already persisted on disk */
+    allowAuditWithDiskOnly?: boolean
+    onAuditProgress: (msg: string) => void
+    runSlot: (
+      slot: StyleBenchmarkSlot,
+      fn: (slotCtx: {
+        signal: AbortSignal
+        setProgress: (msg: string) => void
+        setVersionId?: (versionId: string) => void
+        getRecordedInteraction?: (callLabel: string) => string | undefined
+      }) => Promise<void>,
+      overrideSignal?: AbortSignal
+    ) => Promise<void>
+    onSlotCompleted?: (slot: StyleBenchmarkSlot) => void
+    buildCallLabel?: (slot: StyleBenchmarkSlot) => string
+    onRecoveredBilledInteraction?: (interactionId: string) => void
+  }): Promise<{ completedSlots: StyleBenchmarkSlot[] }> {
+    const { pack, slots, customPrompts, skipAudit, imageSize, settings, jobId } = params
+    const allRefs = styleStore.readReferenceBuffers(pack.id)
+
+    let neutralAnchorUrl = styleStore.readStyleAnchorDataUrl(pack.id, 'neutral_char')
+    const wave1 = slots.filter((slot) => slot === 'neutral_char')
+    const wave2 = slots.filter((slot) => slot !== 'neutral_char')
+
+    const succeededSamples: Array<{
+      slot: StyleBenchmarkSlot
+      labelZh: string
+      imageDataUrl: string
+      pngBuffer: Buffer
+    }> = []
+
+    const executeOneSlot = async (
+      slot: StyleBenchmarkSlot,
+      opts: { allowNeutralAnchor: boolean; signal: AbortSignal }
+    ): Promise<void> => {
+      await params.runSlot(
+        slot,
+        async (slotCtx) => {
+          const meta = STYLE_BENCHMARK_META_BY_SLOT[slot]
+          const labelZh = meta.labelZh
+          const prompt = customPrompts?.[slot]?.trim() || meta.defaultPromptEn
+          slotCtx.setProgress(`正在生成${labelZh}…`)
+
+          // Select up to 3 same-category uploaded references (except contrast_char, which uses neutral anchor to test anti-copy)
+          const sameCatRefs =
+            slot === 'contrast_char'
+              ? []
+              : allRefs
+                  .filter((r) => r.category === meta.category)
+                  .slice(0, 3)
+                  .map((r) => r.dataUrl)
+
+          const isHdPortraitDualRoute =
+            slot === 'portrait' &&
+            pack.techSpecs.artRoute === 'pixel' &&
+            pack.techSpecs.portraitRoute === 'hd_illustration'
+          const callLabel = params.buildCallLabel ? params.buildCallLabel(slot) : 'benchmark-image'
+          const prevRecordedId = slotCtx.getRecordedInteraction?.(callLabel)
+          const wasPreBilled = Boolean(prevRecordedId && billingStore.hasInteraction(prevRecordedId))
+
+          const res = await svc.generateSingleBenchmarkImage({
+            pack,
+            slot,
+            subjectPrompt: prompt,
+            imageSize,
+            categoryRefDataUrls: sameCatRefs,
+            styleAnchorDataUrl:
+              opts.allowNeutralAnchor && !isHdPortraitDualRoute ? neutralAnchorUrl : null,
+            signal: slotCtx.signal,
+            callLabel,
+          })
+
+          if (wasPreBilled && res.interactionId && res.interactionId === prevRecordedId) {
+            params.onRecoveredBilledInteraction?.(res.interactionId)
+          }
+          if (params.isCancelled() || slotCtx.signal.aborted) return
+
+          const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+          const saved = styleStore.saveBenchmarkVersion(
+            pack.id,
+            {
+              slot,
+              pngBuffer,
+              labelZh,
+              prompt,
+              jobId,
+              interactionId: res.interactionId || undefined,
+            },
+            findReferencingGames
+          )
+          slotCtx.setVersionId?.(saved.version.id)
+          if (slot === 'neutral_char') {
+            neutralAnchorUrl = res.imageDataUrl
+          }
+          succeededSamples.push({ slot, labelZh, imageDataUrl: res.imageDataUrl, pngBuffer })
+          params.onSlotCompleted?.(slot)
+        },
+        opts.signal
+      )
+    }
+
+    // Wave 1: Mint `neutral_char` first so Wave 2 slots can fall back to it when a category has no uploaded refs
+    for (const slot of wave1) {
+      if (params.isCancelled() || params.signal.aborted) break
+      await executeOneSlot(slot, { allowNeutralAnchor: false, signal: params.signal })
+    }
+
+    // Wave 2: Generate remaining slots in parallel (image lane concurrency throttled by scheduler)
+    if (wave2.length > 0 && !params.isCancelled() && !params.signal.aborted) {
+      if (params.failFast) {
+        await runParallelFailFast(wave2, params.signal, (slot, linkedSignal) =>
+          executeOneSlot(slot, { allowNeutralAnchor: true, signal: linkedSignal })
+        )
+      } else {
+        await Promise.all(
+          wave2.map((slot) =>
+            executeOneSlot(slot, { allowNeutralAnchor: true, signal: params.signal })
+          )
+        )
+      }
+    }
+
+    // Wave 3: Non-fatal Gemini Vision audit + CSD per-slot same-category scoring
+    const skippedQuota = params.hasSkippedQuotaItems?.() ?? false
+    if (
+      !skipAudit &&
+      !params.isCancelled() &&
+      !params.signal.aborted &&
+      !skippedQuota &&
+      (succeededSamples.length > 0 || params.allowAuditWithDiskOnly)
+    ) {
+      const auditMap = new Map<
+        StyleBenchmarkSlot,
+        { slot: StyleBenchmarkSlot; labelZh: string; imageDataUrl: string; pngBuffer: Buffer }
+      >()
+      for (const sample of succeededSamples) {
+        auditMap.set(sample.slot, sample)
+      }
+      for (const candidate of STYLE_BENCHMARK_SLOTS) {
+        if (auditMap.has(candidate)) continue
+        const existingUrl = styleStore.readStyleAnchorDataUrl(pack.id, candidate)
+        if (existingUrl) {
+          auditMap.set(candidate, {
+            slot: candidate,
+            labelZh: STYLE_BENCHMARK_LABELS_ZH[candidate],
+            imageDataUrl: existingUrl,
+            pngBuffer: dataUrlToBuffer(existingUrl),
+          })
+        }
+      }
+
+      const auditSamples = Array.from(auditMap.values())
+      if (auditSamples.length >= 2) {
+        try {
+          params.onAuditProgress('正在执行跨品类风格体检与 CSD 相似度打分…')
+          const latestPack = styleStore.loadStylePack(pack.id, findReferencingGames) || pack
+          const auditRes = await svc.auditStyleBenchmarks({
+            pack: latestPack,
+            samples: auditSamples.map((s) => ({
+              slot: s.slot,
+              labelZh: s.labelZh,
+              imageDataUrl: s.imageDataUrl,
+            })),
+            settings,
+            signal: params.signal,
+            callLabel: 'style-audit',
+          })
+
+          // Compute CSD same-category score for every present slot
+          const csdScores: StyleBenchmarkCsdScore[] = []
+          let firstCsdError: string | null = null
+          for (const s of auditSamples) {
+            const slotCat = STYLE_BENCHMARK_META_BY_SLOT[s.slot].category
+            const sameCatRefs = allRefs.filter((r) => r.category === slotCat)
+            const csdRes = await svc.scoreImageAgainstReferences({
+              candidateBuffer: s.pngBuffer,
+              referenceBuffers: sameCatRefs.map((r) => ({
+                buffer: r.buffer,
+                hintExt: r.extension,
+              })),
+              isPixel: isPixelCategorySample(
+                latestPack.techSpecs.artRoute,
+                latestPack.techSpecs.portraitRoute,
+                slotCat
+              ),
+              signal: params.signal,
+            })
+            if (csdRes.status === 'failed' && csdRes.error) {
+              firstCsdError = firstCsdError ?? csdRes.error
+            }
+            csdScores.push({
+              slot: s.slot,
+              category: slotCat,
+              score: csdRes.score,
+              refCount: csdRes.refCount,
+              status: csdRes.status,
+              error: csdRes.error ?? null,
+            })
+          }
+
+          if (!params.isCancelled() && !params.signal.aborted) {
+            styleStore.updateStylePack(
+              pack.id,
+              {
+                lastAudit: {
+                  ...auditRes.audit,
+                  csdScores,
+                  csdError: firstCsdError,
+                },
+              },
+              { referencedGames: findReferencingGames(pack.id) },
+              findReferencingGames
+            )
+          }
+        } catch (auditErr) {
+          if (isAbortError(auditErr) || params.isCancelled()) throw auditErr
+          console.warn(
+            `[styleJobs] auditStyleBenchmarks skipped (non-fatal): ${formatGeminiError(auditErr)}`
+          )
+        }
+      }
+    }
+
+    return { completedSlots: succeededSamples.map((s) => s.slot) }
+  }
+
   const benchmarkJob = defineJobKind<
     z.infer<typeof styleBenchmarkInputSchema>,
     StyleBenchmarkPrepared
@@ -1282,188 +1708,26 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
-      const allRefs = styleStore.readReferenceBuffers(pack.id)
-
-      let neutralAnchorUrl = styleStore.readStyleAnchorDataUrl(pack.id, 'neutral_char')
       const scheduledSlots = input.slots.filter((slot) => Boolean(helpers.getItem(slot)))
-      const wave1 = scheduledSlots.filter((slot) => slot === 'neutral_char')
-      const wave2 = scheduledSlots.filter((slot) => slot !== 'neutral_char')
 
-      const succeededSamples: Array<{
-        slot: StyleBenchmarkSlot
-        labelZh: string
-        imageDataUrl: string
-        pngBuffer: Buffer
-      }> = []
-
-      const runSlot = async (
-        slot: StyleBenchmarkSlot,
-        opts: { allowNeutralAnchor: boolean }
-      ): Promise<void> => {
-        await helpers.runItem(slot, async (itemCtx) => {
-          const meta = STYLE_BENCHMARK_META_BY_SLOT[slot]
-          const labelZh = meta.labelZh
-          const prompt = input.customPrompts?.[slot]?.trim() || meta.defaultPromptEn
-          itemCtx.setProgress(`正在生成${labelZh}…`)
-
-          // Select up to 3 same-category uploaded references (except contrast_char, which uses neutral anchor to test anti-copy)
-          const sameCatRefs =
-            slot === 'contrast_char'
-              ? []
-              : allRefs
-                  .filter((r) => r.category === meta.category)
-                  .slice(0, 3)
-                  .map((r) => r.dataUrl)
-
-          const isHdPortraitDualRoute =
-            slot === 'portrait' &&
-            pack.techSpecs.artRoute === 'pixel' &&
-            pack.techSpecs.portraitRoute === 'hd_illustration'
-          const res = await svc.generateSingleBenchmarkImage({
-            pack,
-            slot,
-            subjectPrompt: prompt,
-            imageSize: input.imageSize,
-            categoryRefDataUrls: sameCatRefs,
-            styleAnchorDataUrl:
-              opts.allowNeutralAnchor && !isHdPortraitDualRoute ? neutralAnchorUrl : null,
-            signal: itemCtx.signal,
-            callLabel: 'benchmark-image',
+      await executeBenchmarkSuite({
+        pack,
+        slots: scheduledSlots,
+        customPrompts: input.customPrompts,
+        skipAudit: input.skipAudit,
+        imageSize: input.imageSize,
+        settings,
+        jobId: helpers.job.id,
+        signal: helpers.signal,
+        isCancelled: helpers.isCancelled,
+        hasSkippedQuotaItems: () => helpers.job.items.some((item) => item.state === 'skipped'),
+        onAuditProgress: (msg) => helpers.reportProgress(msg),
+        runSlot: async (slot, fn) => {
+          await helpers.runItem(slot, async (itemCtx) => {
+            await fn(itemCtx)
           })
-
-          if (helpers.isCancelled()) return
-
-          const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
-          const saved = styleStore.saveBenchmarkVersion(
-            pack.id,
-            {
-              slot,
-              pngBuffer,
-              labelZh,
-              prompt,
-              jobId: helpers.job.id,
-              interactionId: res.interactionId || undefined,
-            },
-            findReferencingGames
-          )
-          itemCtx.setVersionId(saved.version.id)
-          if (slot === 'neutral_char') {
-            neutralAnchorUrl = res.imageDataUrl
-          }
-          succeededSamples.push({ slot, labelZh, imageDataUrl: res.imageDataUrl, pngBuffer })
-        })
-      }
-
-      // Wave 1: Mint `neutral_char` first so Wave 2 slots can fall back to it when a category has no uploaded refs
-      for (const slot of wave1) {
-        if (helpers.isCancelled()) break
-        await runSlot(slot, { allowNeutralAnchor: false })
-      }
-
-      // Wave 2: Generate remaining slots in parallel (image lane concurrency throttled by scheduler)
-      if (wave2.length > 0 && !helpers.isCancelled()) {
-        await Promise.all(wave2.map((slot) => runSlot(slot, { allowNeutralAnchor: true })))
-      }
-
-      // Wave 3: Non-fatal Gemini Vision audit + CSD per-slot same-category scoring
-      const hasSkippedQuotaItems = helpers.job.items.some((item) => item.state === 'skipped')
-      if (
-        !input.skipAudit &&
-        !helpers.isCancelled() &&
-        !hasSkippedQuotaItems &&
-        succeededSamples.length > 0
-      ) {
-        const auditMap = new Map<
-          StyleBenchmarkSlot,
-          { slot: StyleBenchmarkSlot; labelZh: string; imageDataUrl: string; pngBuffer: Buffer }
-        >()
-        for (const sample of succeededSamples) {
-          auditMap.set(sample.slot, sample)
-        }
-        for (const candidate of STYLE_BENCHMARK_SLOTS) {
-          if (auditMap.has(candidate)) continue
-          const existingUrl = styleStore.readStyleAnchorDataUrl(pack.id, candidate)
-          if (existingUrl) {
-            auditMap.set(candidate, {
-              slot: candidate,
-              labelZh: STYLE_BENCHMARK_LABELS_ZH[candidate],
-              imageDataUrl: existingUrl,
-              pngBuffer: dataUrlToBuffer(existingUrl),
-            })
-          }
-        }
-
-        const auditSamples = Array.from(auditMap.values())
-        if (auditSamples.length >= 2) {
-          try {
-            helpers.reportProgress('正在执行跨品类风格体检与 CSD 相似度打分…')
-            const latestPack = styleStore.loadStylePack(pack.id, findReferencingGames) || pack
-            const auditRes = await svc.auditStyleBenchmarks({
-              pack: latestPack,
-              samples: auditSamples.map((s) => ({
-                slot: s.slot,
-                labelZh: s.labelZh,
-                imageDataUrl: s.imageDataUrl,
-              })),
-              settings,
-              signal: helpers.signal,
-              callLabel: 'style-audit',
-            })
-
-            // Compute CSD same-category score for every present slot
-            const csdScores: StyleBenchmarkCsdScore[] = []
-            let firstCsdError: string | null = null
-            for (const s of auditSamples) {
-              const slotCat = STYLE_BENCHMARK_META_BY_SLOT[s.slot].category
-              const sameCatRefs = allRefs.filter((r) => r.category === slotCat)
-              const csdRes = await svc.scoreImageAgainstReferences({
-                candidateBuffer: s.pngBuffer,
-                referenceBuffers: sameCatRefs.map((r) => ({
-                  buffer: r.buffer,
-                  hintExt: r.extension,
-                })),
-                isPixel: isPixelCategorySample(
-                  latestPack.techSpecs.artRoute,
-                  latestPack.techSpecs.portraitRoute,
-                  slotCat
-                ),
-                signal: helpers.signal,
-              })
-              if (csdRes.status === 'failed' && csdRes.error) {
-                firstCsdError = firstCsdError ?? csdRes.error
-              }
-              csdScores.push({
-                slot: s.slot,
-                category: slotCat,
-                score: csdRes.score,
-                refCount: csdRes.refCount,
-                status: csdRes.status,
-                error: csdRes.error ?? null,
-              })
-            }
-
-            if (!helpers.isCancelled()) {
-              styleStore.updateStylePack(
-                pack.id,
-                {
-                  lastAudit: {
-                    ...auditRes.audit,
-                    csdScores,
-                    csdError: firstCsdError,
-                  },
-                },
-                { referencedGames: findReferencingGames(pack.id) },
-                findReferencingGames
-              )
-            }
-          } catch (auditErr) {
-            if (isAbortError(auditErr) || helpers.isCancelled()) throw auditErr
-            console.warn(
-              `[styleJobs] auditStyleBenchmarks skipped (non-fatal): ${formatGeminiError(auditErr)}`
-            )
-          }
-        }
-      }
+        },
+      })
     },
   })
 
@@ -1841,12 +2105,17 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
   })
 
   // --------------------------------------------------------------------------
-  // 7. style.autoIterate (Full-auto configurable restoration loop: score / rounds / budget)
+  // 7. style.autoIterate (End-to-end Auto Mode: optional Extract -> Auto Loop -> optional Benchmark)
   // --------------------------------------------------------------------------
   interface StyleAutoIteratePrepared {
     stylePackId: string
     batchId: string
     config: StyleAutoLoopConfig
+    referenceIds?: string[]
+    sourceGameId?: string
+    sourceCharacterId?: string
+    extractNote?: string
+    preferredArtRoute?: StyleArtRoute
     customSubjects?: Record<string, string>
     imageSize: GeminiImageSize
     models?: z.infer<typeof modelSettingsOverrideSchema>
@@ -1864,87 +2133,186 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       requireStylesScope(scope)
       const view = styleStore.getView(input.stylePackId, findReferencingGames)
       if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
-      assertStylePackEditable(view, '启动全自动连跑打磨')
-      assertStepReady(STYLE_STEPS, view.progress, 'iterate')
+      assertStylePackEditable(view, '启动 Auto 模式')
 
-      const categories = Array.from(new Set(input.config.categories))
-      if (categories.length === 0) {
+      const autoExtractFirst = Boolean(input.config.autoExtractFirst)
+      const autoRunBenchmark = Boolean(input.config.autoRunBenchmark)
+      const benchmarkMode: StyleBenchmarkMode = input.config.benchmarkMode ?? 'full_7_panel'
+
+      if (autoExtractFirst) {
+        assertStepReady(STYLE_STEPS, view.progress, 'start')
+      } else {
+        assertStepReady(STYLE_STEPS, view.progress, 'iterate')
+      }
+
+      if (input.sourceGameId && hasUnsafeRawId(input.sourceGameId)) {
+        throw new Error('非法来源游戏项目 ID。')
+      }
+      if (input.sourceCharacterId && hasUnsafeRawId(input.sourceCharacterId)) {
+        throw new Error('非法来源角色 ID。')
+      }
+
+      const explicitCategories = Array.from(new Set(input.config.categories))
+      if (!autoExtractFirst && explicitCategories.length === 0) {
         throw new Error('请至少选择一个要自动打磨的品类。')
       }
 
+      const referenceIds = Array.from(
+        new Set(
+          input.referenceIds && input.referenceIds.length > 0
+            ? input.referenceIds
+            : autoExtractFirst && !(input.sourceGameId && input.sourceCharacterId)
+              ? view.references.map((r) => r.refId)
+              : []
+        )
+      ).slice(0, MAX_STYLE_EXTRACT_REFERENCES)
+
+      const hasCharRef = Boolean(input.sourceGameId && input.sourceCharacterId)
+      if (autoExtractFirst) {
+        if (referenceIds.length === 0 && !hasCharRef) {
+          throw new Error('开启「自动反推参考图」时，请先上传 1~10 张参考图或选择已有角色定妆图。')
+        }
+        for (const refId of referenceIds) {
+          if (!styleStore.readReferenceDataUrl(view.id, refId)) {
+            throw new Error(`未找到参考图 "${refId}"。`)
+          }
+        }
+      }
+
       const config: StyleAutoLoopConfig = {
-        categories,
-        targetOverallScore: Math.max(1, Math.min(100, Math.round(input.config.targetOverallScore))),
+        categories: explicitCategories,
+        targetOverallScore:
+          input.config.targetOverallScore == null
+            ? null
+            : Math.max(1, Math.min(100, Math.round(input.config.targetOverallScore))),
         targetCsdScore:
           input.config.targetCsdScore != null
             ? Math.max(1, Math.min(100, Math.round(input.config.targetCsdScore)))
             : null,
-        maxRounds: input.config.maxRounds == null ? null : Math.max(1, Math.round(input.config.maxRounds)),
+        maxRounds:
+          input.config.maxRounds == null ? null : Math.max(1, Math.round(input.config.maxRounds)),
         maxBudgetUsd:
           input.config.maxBudgetUsd == null
             ? null
             : Number(Math.max(0.05, input.config.maxBudgetUsd).toFixed(2)),
+        maxStaleRounds:
+          input.config.maxStaleRounds == null
+            ? null
+            : Math.max(1, Math.round(input.config.maxStaleRounds)),
+        ...(autoExtractFirst ? { autoExtractFirst: true } : {}),
+        ...(autoRunBenchmark ? { autoRunBenchmark: true, benchmarkMode } : {}),
       }
 
       // Guard against unmeetable CSD stop criteria that would cause an infinite paid loop
       if (config.targetCsdScore != null) {
         if (!svc.isCsdScoringEnabled()) {
           throw new Error(
-            '无法开启「同时要求 CSD 达标」：本地 CSD 评分已在设置中关闭，请先开启或取消勾选 CSD 目标。'
+            '无法开启「目标 CSD 相似度」：本地 CSD 评分已在设置中关闭，请先开启或设为不设上限。'
           )
         }
-        const hasScorableRef = view.references.some(
-          (r) => r.category !== 'auto' && categories.includes(r.category)
-        )
-        if (!hasScorableRef) {
-          throw new Error(
-            '无法开启「同时要求 CSD 达标」：当前选定品类下暂无同品类参考图，请先上传并标注参考图品类，或取消勾选 CSD 目标。'
+        if (autoExtractFirst) {
+          const effectiveRefCategories: StyleReferenceCategory[] = view.references.map(
+            (r) => r.category
           )
+          // When starting from a character master without saved refs, Stage 1 persists it as 'character'
+          if (referenceIds.length === 0 && hasCharRef) {
+            effectiveRefCategories.push('character')
+          }
+          if (effectiveRefCategories.length === 0) {
+            throw new Error(
+              '无法开启「目标 CSD 相似度」：当前风格包尚未上传参考图，请先上传参考图或将 CSD 目标设为不设上限。'
+            )
+          }
+          if (explicitCategories.length > 0) {
+            const couldMatchCategory = effectiveRefCategories.some(
+              (cat) => cat === 'auto' || explicitCategories.includes(cat)
+            )
+            if (!couldMatchCategory) {
+              throw new Error(
+                '无法开启「目标 CSD 相似度」：当前选定品类下暂无同品类参考图（含自动识别参考图），请先补充对应品类参考图或将 CSD 目标设为不设上限。'
+              )
+            }
+          }
+        } else {
+          const hasScorableRef = view.references.some(
+            (r) => r.category !== 'auto' && explicitCategories.includes(r.category)
+          )
+          if (!hasScorableRef) {
+            throw new Error(
+              '无法开启「目标 CSD 相似度」：当前选定品类下暂无同品类参考图，请先上传并标注参考图品类，或将 CSD 目标设为不设上限。'
+            )
+          }
         }
       }
 
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
       const imageSize: GeminiImageSize = input.imageSize ?? '1K'
-      const plannedCount = buildPlannedIterationSamples(categories, input.customSubjects).length
+      const previewCategories = resolveAutoIterationCategories(explicitCategories, view.references)
+      const plannedCount = buildPlannedIterationSamples(previewCategories, input.customSubjects).length
+      const estimatedExtractCost = autoExtractFirst
+        ? estimateExtractCostUsd({
+            referenceCount: Math.max(1, referenceIds.length || (hasCharRef ? 1 : 1)),
+            model: settings.textModel,
+          })
+        : 0
       const estimatedRoundCost = estimateIterationRoundCostUsd({
         sampleCount: plannedCount,
-        referenceCount: view.references.length,
+        referenceCount: Math.max(view.references.length, referenceIds.length === 0 && hasCharRef ? 1 : 0),
         imageSize,
         model: settings.textModel,
       })
-      if (config.maxBudgetUsd != null && estimatedRoundCost > config.maxBudgetUsd + 1e-6) {
+      const minFirstStepCost = Number((estimatedExtractCost + estimatedRoundCost).toFixed(4))
+      if (config.maxBudgetUsd != null && minFirstStepCost > config.maxBudgetUsd + 1e-6) {
         throw new Error(
-          `单轮预估费用约 $${estimatedRoundCost.toFixed(2)} 已超过设定的预算上限 $${config.maxBudgetUsd.toFixed(2)}，请调高预算上限或减少品类/分辨率。`
+          `首轮预估费用约 $${minFirstStepCost.toFixed(2)} 已超过设定的预算上限 $${config.maxBudgetUsd.toFixed(2)}，请调高预算上限或设为不设上限。`
         )
       }
 
       const batchId = `auto_batch_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
+      const scoreTag =
+        config.targetOverallScore != null && config.targetCsdScore != null
+          ? `Gemini ≥${config.targetOverallScore} & CSD ≥${config.targetCsdScore}`
+          : config.targetOverallScore != null
+            ? `目标 ≥${config.targetOverallScore} 分`
+            : config.targetCsdScore != null
+              ? `CSD ≥${config.targetCsdScore} 分`
+              : '目标分不限'
       const roundsTag = config.maxRounds == null ? '轮次不限' : `≤${config.maxRounds} 轮`
       const budgetTag = config.maxBudgetUsd == null ? '预算不限' : `≤$${config.maxBudgetUsd.toFixed(2)}`
+      const modePrefix = autoExtractFirst || autoRunBenchmark ? '全流程 Auto' : 'Auto 打磨'
 
       return {
-        title: `全自动打磨（目标 ≥${config.targetOverallScore} 分 · ${roundsTag} · ${budgetTag}）：${view.name}`,
+        title: `${modePrefix}（${scoreTag} · ${roundsTag} · ${budgetTag}）：${view.name}`,
         target: { workshop: 'style', assetId: view.id, step: 'iterate' },
         input: {
           stylePackId: view.id,
           batchId,
           config,
+          ...(referenceIds.length > 0 ? { referenceIds } : {}),
+          ...(input.sourceGameId ? { sourceGameId: input.sourceGameId } : {}),
+          ...(input.sourceCharacterId ? { sourceCharacterId: input.sourceCharacterId } : {}),
+          ...(input.extractNote?.trim() ? { extractNote: input.extractNote.trim() } : {}),
+          ...(input.preferredArtRoute ? { preferredArtRoute: input.preferredArtRoute } : {}),
           ...(input.customSubjects ? { customSubjects: input.customSubjects } : {}),
           imageSize,
           ...(input.models ? { models: input.models } : {}),
         },
-        items: [{ key: 'auto_loop', label: '全自动循环打磨直到达标或触及上限' }],
+        items: [
+          {
+            key: 'auto_loop',
+            label:
+              autoExtractFirst || autoRunBenchmark
+                ? '全流程 Auto（反推 → 循环打磨 → 试样）'
+                : 'Auto 循环打磨直到达标或触及限制条件',
+          },
+        ],
       }
     },
     run: async (input, helpers) => {
       requireStylesScope(helpers.scope)
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
-      const plannedSamples = buildPlannedIterationSamples(
-        input.config.categories,
-        input.customSubjects
-      )
 
-      // Resume cumulative rounds & spend when retrying the same auto-loop batch
+      // Resume cumulative stage state, rounds & spend when retrying the same auto-loop batch
       const initialPack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
       const priorBatch =
         initialPack?.lastAutoLoop &&
@@ -1954,17 +2322,41 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           : null
 
       const startedAt = priorBatch?.startedAt ?? new Date().toISOString()
+      let extractedFirst = priorBatch?.extractedFirst ?? false
+      let effectiveCategories: StyleAssetCategory[] =
+        priorBatch?.effectiveCategories && priorBatch.effectiveCategories.length > 0
+          ? [...priorBatch.effectiveCategories]
+          : [...input.config.categories]
+      let loopCompleted = priorBatch?.loopCompleted ?? false
+      let loopStopReason: StyleAutoLoopStopReason | undefined = priorBatch?.loopStopReason
+      let loopStopMessage: string | undefined = priorBatch?.loopStopMessage
+      let benchmarkCompleted = priorBatch?.benchmarkCompleted ?? false
+      const completedBenchmarkSlots = new Set<StyleBenchmarkSlot>(
+        priorBatch?.completedBenchmarkSlots ?? []
+      )
       let roundsExecuted = priorBatch?.roundsExecuted ?? 0
       let initialScore: number | null = priorBatch?.initialScore ?? null
       let finalScore: number | null = priorBatch?.finalScore ?? null
       let bestScore: number | null = priorBatch?.bestScore ?? null
+      let bestRoundId: string | null = priorBatch?.bestRoundId ?? null
+      let bestRoundNumber: number | null = priorBatch?.bestRoundNumber ?? null
+      let bestRoundScore: number | null = priorBatch?.bestRoundScore ?? null
+      let bestRoundCsdScore: number | null = priorBatch?.bestRoundCsdScore ?? null
       let finalCsdScore: number | null = priorBatch?.finalCsdScore ?? null
+      let bestCsdScore: number | null = priorBatch?.bestCsdScore ?? null
+      let staleRounds = priorBatch?.staleRounds ?? 0
+
+      const pureCsdMode =
+        input.config.targetOverallScore === null && input.config.targetCsdScore != null
+      const formatBestRoundHint = () =>
+        pureCsdMode
+          ? `最高第 #${bestRoundNumber ?? '-'} 轮 · CSD ${bestRoundCsdScore ?? bestCsdScore ?? '-'}（Gemini ${bestRoundScore ?? '-'} 分）`
+          : `最高第 #${bestRoundNumber ?? '-'} 轮 · ${bestRoundScore ?? bestScore ?? '-'} 分`
+
       const priorTotalCostUsd = priorBatch?.totalCostUsd ?? 0
       const jobCostAtRunStart = helpers.job.costUsd
-      // If a prior run crashed abruptly mid-round (either before Round 1 wrote any checkpoint,
-      // or after an earlier `interrupted` checkpoint before `catch` could save in-flight sample
-      // spend), `$0`-resumed sample IDs from that crashed round are recovered here so
-      // `maxBudgetUsd` can never be bypassed.
+      // Recover `$0`-resumed sample/benchmark interaction spend after an abrupt mid-step crash so
+      // `maxBudgetUsd` can never be bypassed across retries.
       const recoveredCrashedRoundIds = new Set<string>()
       const shouldAccountResumedIntoBatch = !priorBatch || priorBatch.stopReason === 'interrupted'
       const getCurrentTotalCostUsd = () => {
@@ -1982,8 +2374,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
       let appliedSuggestionCount = priorBatch?.appliedSuggestionCount ?? 0
       let skippedLockedSuggestionCount = priorBatch?.skippedLockedSuggestionCount ?? 0
-      let stopReason: StyleAutoLoopStopReason = 'target_reached'
-      let stopMessage = ''
+      let stopReason: StyleAutoLoopStopReason = loopStopReason ?? 'target_reached'
+      let stopMessage = loopStopMessage ?? ''
 
       const persistSummary = (reason: StyleAutoLoopStopReason, message: string) => {
         const summary: StyleAutoLoopSummary = {
@@ -1991,11 +2383,26 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           startedAt,
           finishedAt: new Date().toISOString(),
           config: input.config,
+          ...(effectiveCategories.length > 0 ? { effectiveCategories } : {}),
+          ...(extractedFirst ? { extractedFirst: true } : {}),
+          ...(loopCompleted ? { loopCompleted: true } : {}),
+          ...(loopStopReason ? { loopStopReason } : {}),
+          ...(loopStopMessage ? { loopStopMessage } : {}),
+          ...(benchmarkCompleted ? { benchmarkCompleted: true } : {}),
+          ...(completedBenchmarkSlots.size > 0
+            ? { completedBenchmarkSlots: Array.from(completedBenchmarkSlots) }
+            : {}),
           roundsExecuted,
           initialScore,
           finalScore,
           bestScore,
+          bestRoundId,
+          bestRoundNumber,
+          bestRoundScore,
+          bestRoundCsdScore,
           finalCsdScore,
+          bestCsdScore,
+          staleRounds,
           totalCostUsd: Number(getCurrentTotalCostUsd().toFixed(4)),
           appliedSuggestionCount,
           skippedLockedSuggestionCount,
@@ -2014,188 +2421,453 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         }
       }
 
-      const getEstimatedRoundCostUsd = (refCount: number) =>
-        estimateIterationRoundCostUsd({
-          sampleCount: plannedSamples.length,
-          referenceCount: refCount,
-          imageSize: input.imageSize,
-          model: settings.textModel,
-        })
-
       await helpers.runItem('auto_loop', async (itemCtx) => {
         try {
-          while (true) {
+          // ------------------------------------------------------------------
+          // Stage 1 (Optional): Extract initial/incremental tags from references
+          // ------------------------------------------------------------------
+          if (input.config.autoExtractFirst && !extractedFirst) {
             if (helpers.isCancelled() || itemCtx.signal.aborted) {
-              stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
-              break
+              persistSummary('cancelled', '已手动停止，尚未完成参考图反推。')
+              return
             }
+            const packCheck = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+            if (!packCheck) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+            assertStylePackEditable(packCheck, '执行 Auto 模式参考图反推')
 
-            if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
-              stopReason = 'max_rounds'
-              stopMessage = `已达最大轮次上限（${input.config.maxRounds} 轮），最新 ${finalScore ?? '-'} 分（最高 ${bestScore ?? '-'} 分）。`
-              break
-            }
-
-            const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
-            if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
-            assertStylePackEditable(pack, '继续执行全自动连跑打磨')
-
-            const packView = styleStore.getView(input.stylePackId, findReferencingGames)
-            const estimatedRoundCostUsd = getEstimatedRoundCostUsd(packView?.references.length ?? 0)
-            const spentBeforeRoundUsd = getCurrentTotalCostUsd()
-            if (
-              input.config.maxBudgetUsd !== null &&
-              (roundsExecuted > 0 || spentBeforeRoundUsd > 0) &&
-              spentBeforeRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
-            ) {
-              stopReason = 'max_budget'
-              stopMessage = `下一轮预估将超过预算上限（已花 $${spentBeforeRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
-              break
-            }
-
-            const roundStartJobCostUsd = helpers.job.costUsd
-            const roundNumber = (pack.iterations?.length ?? 0) + 1
-            const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
-            const stepPrefix = `自动第 ${roundsExecuted + 1} 轮（累计 #${roundNumber}）`
-
-            itemCtx.setProgress(`${stepPrefix}：正在仅用标签生成 ${plannedSamples.length} 张样本…`)
-
-            const genResults = await Promise.all(
-              plannedSamples.map((plan) =>
-                generateAndPersistIterationSample({
-                  pack,
-                  roundId,
-                  plan,
-                  imageSize: input.imageSize,
-                  callLabel: `auto-r${roundNumber}-${plan.key}`,
-                  jobId: helpers.job.id,
-                  itemCtx,
-                  isCancelled: helpers.isCancelled,
-                })
-              )
-            )
-            const generatedList = genResults.filter(
-              (item): item is GeneratedIterationSample => Boolean(item)
-            )
-            for (const sample of generatedList) {
-              if (sample.priorBilledInteractionId) {
-                recoveredCrashedRoundIds.add(sample.priorBilledInteractionId)
-              }
-            }
-
-            if (helpers.isCancelled() || itemCtx.signal.aborted || generatedList.length === 0) {
-              stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
-              break
-            }
-
-            itemCtx.setProgress(`${stepPrefix}：正在进行 8 维度打分与 CSD 相似度校验…`)
-            const evalOutcome = await evaluateScoreAndPersistIterationRound({
-              pack,
-              roundId,
-              roundNumber,
-              categories: input.config.categories,
-              generatedList,
+            itemCtx.setProgress('阶段 1 · 正在从参考图反推 8 维度风格标签与品类…')
+            const extractOutcome = await executeExtractIntoStylePack({
+              scope: helpers.scope,
+              stylePackId: input.stylePackId,
+              referenceIds: input.referenceIds,
+              sourceGameId: input.sourceGameId,
+              sourceCharacterId: input.sourceCharacterId,
+              note: input.extractNote,
+              preferredArtRoute: input.preferredArtRoute,
+              persistCharacterRef: true,
               settings,
-              callLabel: `auto-r${roundNumber}-eval`,
-              roundStartJobCostUsd,
-              getJobCostUsd: () => helpers.job.costUsd,
-              itemCtx,
+              signal: itemCtx.signal,
+              callLabel: `auto-extract-${input.batchId}`,
               isCancelled: helpers.isCancelled,
             })
-            if (!evalOutcome) {
-              stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
-              break
+            if (!extractOutcome || helpers.isCancelled() || itemCtx.signal.aborted) {
+              persistSummary('cancelled', '已手动停止（阶段 1 参考图反推已取消）。')
+              return
             }
-
-            const { round, csdAvgScore, csdStatus, firstCsdError } = evalOutcome
-            const spentAfterRoundUsd = getCurrentTotalCostUsd()
-            roundsExecuted += 1
-            if (initialScore === null) initialScore = round.overallScore
-            finalScore = round.overallScore
-            bestScore =
-              bestScore === null ? round.overallScore : Math.max(bestScore, round.overallScore)
-            finalCsdScore = csdAvgScore
-
-            // Checkpoint cumulative rounds & budget after every completed round so retries never reset to 0
+            extractedFirst = true
+            const freshViewAfterExtract = styleStore.getView(input.stylePackId, findReferencingGames)
+            effectiveCategories = resolveAutoIterationCategories(
+              input.config.categories,
+              freshViewAfterExtract?.references ?? []
+            )
             persistSummary(
               'interrupted',
-              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
+              `已完成参考图反推（共 ${extractOutcome.tagCount} 条标签），累计花费 $${getCurrentTotalCostUsd().toFixed(2)}，准备进入自动打磨。`
             )
+            itemCtx.setProgress(
+              `已完成参考图反推（${extractOutcome.tagCount} 条标签），开始自动循环打磨…`,
+              { force: true }
+            )
+          }
 
-            // Guard against runtime CSD failure when targetCsdScore is required
-            if (input.config.targetCsdScore != null && csdStatus !== 'scored') {
+          // Resolve effective categories if still unset (e.g. non-extract path or resumed batch)
+          if (effectiveCategories.length === 0) {
+            const viewNow = styleStore.getView(input.stylePackId, findReferencingGames)
+            effectiveCategories = resolveAutoIterationCategories(
+              input.config.categories,
+              viewNow?.references ?? []
+            )
+          }
+
+          // Post-extract CSD guard: make sure effectiveCategories actually have same-category refs
+          if (input.config.targetCsdScore != null && !loopCompleted) {
+            const viewNow = styleStore.getView(input.stylePackId, findReferencingGames)
+            const hasScorableRef = Boolean(
+              viewNow?.references.some(
+                (r) => r.category !== 'auto' && effectiveCategories.includes(r.category)
+              )
+            )
+            if (!svc.isCsdScoringEnabled() || !hasScorableRef) {
               stopReason = 'error'
-              stopMessage = `第 ${roundsExecuted} 轮无法计算 CSD 相似度（${
-                firstCsdError || (csdStatus === 'disabled' ? 'CSD 已关闭' : '缺少同品类参考图')
-              }），为避免无止境空跑已自动停止。`
-              break
+              stopMessage = !svc.isCsdScoringEnabled()
+                ? '本地 CSD 评分已关闭，无法验证目标 CSD 相似度，已自动停止。'
+                : '反推后选定打磨品类下仍无同品类参考图，无法计算 CSD 相似度，已自动停止。'
+              persistSummary(stopReason, stopMessage)
+              return
+            }
+          }
+
+          const plannedSamples = buildPlannedIterationSamples(
+            effectiveCategories,
+            input.customSubjects
+          )
+          const getEstimatedRoundCostUsd = (refCount: number) =>
+            estimateIterationRoundCostUsd({
+              sampleCount: plannedSamples.length,
+              referenceCount: refCount,
+              imageSize: input.imageSize,
+              model: settings.textModel,
+            })
+
+          // ------------------------------------------------------------------
+          // Stage 2: Configurable Auto Restoration Loop
+          // ------------------------------------------------------------------
+          if (!loopCompleted) {
+            while (true) {
+              if (helpers.isCancelled() || itemCtx.signal.aborted) {
+                stopReason = 'cancelled'
+                stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+                break
+              }
+
+              if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
+                stopReason = 'max_rounds'
+                stopMessage = `已达最大轮次上限（${input.config.maxRounds} 轮），最新 ${finalScore ?? '-'} 分（${formatBestRoundHint()}）。`
+                break
+              }
+
+              if (
+                input.config.maxStaleRounds != null &&
+                roundsExecuted > 0 &&
+                staleRounds >= input.config.maxStaleRounds
+              ) {
+                stopReason = 'max_stale_rounds'
+                stopMessage = `连续 ${staleRounds} 轮未超过历史最高分（${formatBestRoundHint()}），已自动止损停止，共跑 ${roundsExecuted} 轮，花费 $${getCurrentTotalCostUsd().toFixed(2)}。`
+                break
+              }
+
+              const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+              if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+              assertStylePackEditable(pack, '继续执行 Auto 模式打磨')
+
+              const packView = styleStore.getView(input.stylePackId, findReferencingGames)
+              const estimatedRoundCostUsd = getEstimatedRoundCostUsd(packView?.references.length ?? 0)
+              const spentBeforeRoundUsd = getCurrentTotalCostUsd()
+              if (
+                input.config.maxBudgetUsd !== null &&
+                (roundsExecuted > 0 || spentBeforeRoundUsd > 0) &&
+                spentBeforeRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+              ) {
+                stopReason = 'max_budget'
+                stopMessage = `下一轮预估将超过预算上限（已花 $${spentBeforeRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
+                break
+              }
+
+              const roundStartJobCostUsd = helpers.job.costUsd
+              const batchRoundIdx = roundsExecuted + 1
+              const roundNumber = (pack.iterations?.length ?? 0) + 1
+              const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
+              const stepPrefix = `Auto 第 ${batchRoundIdx} 轮（累计 #${roundNumber}）`
+
+              itemCtx.setProgress(`${stepPrefix}：正在仅用标签生成 ${plannedSamples.length} 张样本…`)
+
+              const genResults = await runParallelFailFast(
+                plannedSamples,
+                itemCtx.signal,
+                (plan, linkedSignal) =>
+                  generateAndPersistIterationSample({
+                    pack,
+                    roundId,
+                    plan,
+                    imageSize: input.imageSize,
+                    callLabel: `auto-${input.batchId}-r${batchRoundIdx}-${plan.key}`,
+                    jobId: helpers.job.id,
+                    itemCtx: { ...itemCtx, signal: linkedSignal },
+                    isCancelled: helpers.isCancelled,
+                  })
+              )
+              const generatedList = genResults.filter(
+                (item): item is GeneratedIterationSample => Boolean(item)
+              )
+              for (const sample of generatedList) {
+                if (sample.priorBilledInteractionId) {
+                  recoveredCrashedRoundIds.add(sample.priorBilledInteractionId)
+                }
+              }
+
+              if (helpers.isCancelled() || itemCtx.signal.aborted || generatedList.length === 0) {
+                stopReason = 'cancelled'
+                stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+                break
+              }
+
+              itemCtx.setProgress(`${stepPrefix}：正在进行 8 维度打分与 CSD 相似度校验…`)
+              const evalOutcome = await evaluateScoreAndPersistIterationRound({
+                pack,
+                roundId,
+                roundNumber,
+                categories: effectiveCategories,
+                generatedList,
+                settings,
+                callLabel: `auto-${input.batchId}-r${batchRoundIdx}-eval`,
+                roundStartJobCostUsd,
+                getJobCostUsd: () => helpers.job.costUsd,
+                itemCtx,
+                isCancelled: helpers.isCancelled,
+              })
+              if (!evalOutcome) {
+                stopReason = 'cancelled'
+                stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+                break
+              }
+
+              const { round, csdAvgScore, csdStatus, firstCsdError } = evalOutcome
+              const spentAfterRoundUsd = getCurrentTotalCostUsd()
+
+              // Update plateau (consecutive non-improving rounds) & best-round metadata BEFORE updating bestScore
+              const improvedOverall = bestScore === null || round.overallScore > bestScore
+              const improvedCsd =
+                typeof csdAvgScore === 'number' &&
+                (bestCsdScore === null || csdAvgScore > bestCsdScore)
+
+              if (roundsExecuted === 0) {
+                staleRounds = 0
+              } else {
+                const improved = pureCsdMode
+                  ? improvedCsd
+                  : input.config.targetCsdScore != null
+                    ? improvedOverall || improvedCsd
+                    : improvedOverall
+                staleRounds = improved ? 0 : staleRounds + 1
+              }
+
+              const isNewBest = pureCsdMode
+                ? bestRoundId == null ||
+                  improvedCsd ||
+                  (typeof csdAvgScore === 'number' &&
+                    bestRoundCsdScore !== null &&
+                    csdAvgScore === bestRoundCsdScore &&
+                    round.overallScore > (bestRoundScore ?? -1))
+                : bestScore === null ||
+                  round.overallScore > bestScore ||
+                  (round.overallScore === bestScore &&
+                    typeof csdAvgScore === 'number' &&
+                    csdAvgScore > (bestRoundCsdScore ?? -1))
+
+              if (isNewBest) {
+                bestRoundId = round.id
+                bestRoundNumber = round.roundNumber
+                bestRoundScore = round.overallScore
+                bestRoundCsdScore = csdAvgScore
+              }
+
+              roundsExecuted += 1
+              if (initialScore === null) initialScore = round.overallScore
+              finalScore = round.overallScore
+              bestScore =
+                bestScore === null ? round.overallScore : Math.max(bestScore, round.overallScore)
+              finalCsdScore = csdAvgScore
+              if (typeof csdAvgScore === 'number') {
+                bestCsdScore =
+                  bestCsdScore === null ? csdAvgScore : Math.max(bestCsdScore, csdAvgScore)
+              }
+
+              // Checkpoint cumulative rounds & budget after every completed round so retries never reset to 0
+              persistSummary(
+                'interrupted',
+                `Auto 进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
+              )
+
+              // Guard against runtime CSD failure when targetCsdScore is required
+              if (input.config.targetCsdScore != null && csdStatus !== 'scored') {
+                stopReason = 'error'
+                stopMessage = `第 ${roundsExecuted} 轮无法计算 CSD 相似度（${
+                  firstCsdError || (csdStatus === 'disabled' ? 'CSD 已关闭' : '缺少同品类参考图')
+                }），为避免无止境空跑已自动停止。`
+                break
+              }
+
+              // Check score targets (only when at least one score threshold is enabled)
+              const hasScoreTarget =
+                input.config.targetOverallScore != null || input.config.targetCsdScore != null
+              const geminiMet =
+                input.config.targetOverallScore == null ||
+                round.overallScore >= input.config.targetOverallScore
+              const csdMet =
+                input.config.targetCsdScore == null ||
+                (typeof csdAvgScore === 'number' && csdAvgScore >= input.config.targetCsdScore)
+
+              if (hasScoreTarget && geminiMet && csdMet) {
+                stopReason = 'target_reached'
+                const metParts: string[] = []
+                if (input.config.targetOverallScore != null) {
+                  metParts.push(`Gemini ${round.overallScore}/${input.config.targetOverallScore}`)
+                }
+                if (input.config.targetCsdScore != null) {
+                  metParts.push(`CSD ${csdAvgScore}/${input.config.targetCsdScore}`)
+                }
+                stopMessage = `已达到目标分数（${metParts.join(' · ')}），共跑 ${roundsExecuted} 轮，花费 $${spentAfterRoundUsd.toFixed(2)}。`
+                break
+              }
+
+              if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
+                stopReason = 'max_rounds'
+                stopMessage = `已跑满 ${input.config.maxRounds} 轮上限，最新 ${finalScore} 分（${formatBestRoundHint()}），花费 $${spentAfterRoundUsd.toFixed(2)}。`
+                break
+              }
+
+              if (input.config.maxStaleRounds != null && staleRounds >= input.config.maxStaleRounds) {
+                stopReason = 'max_stale_rounds'
+                stopMessage = `连续 ${staleRounds} 轮未超过历史最高分（${formatBestRoundHint()}），已自动止损停止，共跑 ${roundsExecuted} 轮，花费 $${spentAfterRoundUsd.toFixed(2)}。`
+                break
+              }
+
+              if (
+                input.config.maxBudgetUsd !== null &&
+                spentAfterRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+              ) {
+                stopReason = 'max_budget'
+                stopMessage = `下一轮将超过预算上限（已花 $${spentAfterRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分（${formatBestRoundHint()}）。`
+                break
+              }
+
+              if (helpers.isCancelled() || itemCtx.signal.aborted) {
+                stopReason = 'cancelled'
+                stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+                break
+              }
+
+              // Apply all unlocked suggestions to prepare next round
+              const applied = styleStore.autoAcceptUnlockedSuggestions(
+                pack.id,
+                roundId,
+                findReferencingGames
+              )
+              appliedSuggestionCount += applied.appliedCount
+              skippedLockedSuggestionCount += applied.skippedLockedCount
+
+              if (applied.appliedCount === 0) {
+                stopReason = 'no_applicable_suggestions'
+                stopMessage = `第 ${roundsExecuted} 轮（${finalScore} 分）没有可自动应用的未锁定标签建议，已自动停止。`
+                break
+              }
+
+              // Checkpoint again after auto-accept so suggestion counts stay accurate across retries
+              persistSummary(
+                'interrupted',
+                `Auto 进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
+              )
+
+              // Force-emit progress marker `已完成` so live UI refreshes `styles.get` even on fast rounds (<1s)
+              itemCtx.setProgress(
+                `已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分${
+                  typeof csdAvgScore === 'number' ? ` / CSD ${csdAvgScore}` : ''
+                }），已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`,
+                { force: true }
+              )
             }
 
-            // Check stop criteria
-            const geminiMet = round.overallScore >= input.config.targetOverallScore
-            const csdMet =
-              input.config.targetCsdScore == null ||
-              (typeof csdAvgScore === 'number' && csdAvgScore >= input.config.targetCsdScore)
-
-            if (geminiMet && csdMet) {
-              stopReason = 'target_reached'
-              stopMessage = `已达到目标分数（Gemini ${round.overallScore}/${input.config.targetOverallScore}${
-                input.config.targetCsdScore != null ? ` · CSD ${csdAvgScore}/${input.config.targetCsdScore}` : ''
-              }），共跑 ${roundsExecuted} 轮，花费 $${spentAfterRoundUsd.toFixed(2)}。`
-              break
+            if (stopReason !== 'cancelled' && stopReason !== 'error') {
+              loopCompleted = true
+              loopStopReason = stopReason
+              loopStopMessage = stopMessage
             }
+          }
 
-            if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
-              stopReason = 'max_rounds'
-              stopMessage = `已跑满 ${input.config.maxRounds} 轮上限，最新 ${finalScore} 分（最高 ${bestScore} 分），花费 $${spentAfterRoundUsd.toFixed(2)}。`
-              break
-            }
+          // ------------------------------------------------------------------
+          // Stage 3 (Optional): Automatically generate benchmark suite & audit
+          // ------------------------------------------------------------------
+          if (
+            input.config.autoRunBenchmark &&
+            loopCompleted &&
+            !benchmarkCompleted &&
+            stopReason !== 'cancelled' &&
+            stopReason !== 'error' &&
+            !helpers.isCancelled() &&
+            !itemCtx.signal.aborted
+          ) {
+            const benchMode: StyleBenchmarkMode = input.config.benchmarkMode ?? 'full_7_panel'
+            const benchSlots: StyleBenchmarkSlot[] =
+              benchMode === 'character_pair'
+                ? ['neutral_char', 'contrast_char']
+                : orderBenchmarkSlots(STYLE_BENCHMARK_SLOTS)
+            // Skip slots already finished and persisted on disk from an earlier Stage 3 attempt
+            const remainingBenchSlots = benchSlots.filter(
+              (slot) =>
+                !completedBenchmarkSlots.has(slot) ||
+                !styleStore.readStyleAnchorDataUrl(input.stylePackId, slot)
+            )
+            const estBenchmarkUsd = estimateBenchmarkCostUsd({
+              slotCount: remainingBenchSlots.length,
+              auditImageCount: benchSlots.length,
+              imageSize: input.imageSize,
+              model: settings.textModel,
+            })
+            const spentBeforeBenchUsd = getCurrentTotalCostUsd()
 
             if (
               input.config.maxBudgetUsd !== null &&
-              spentAfterRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+              spentBeforeBenchUsd + estBenchmarkUsd > input.config.maxBudgetUsd + 1e-6
             ) {
-              stopReason = 'max_budget'
-              stopMessage = `下一轮将超过预算上限（已花 $${spentAfterRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
-              break
+              stopMessage = `${stopMessage} 剩余预算不足以完成${
+                remainingBenchSlots.length < benchSlots.length
+                  ? `剩余 ${remainingBenchSlots.length} 槽`
+                  : ` ${benchSlots.length} 槽`
+              }试样（预估约 $${estBenchmarkUsd.toFixed(2)}），已跳过自动试样。`
+            } else {
+              const latestPackForBench = styleStore.loadStylePack(
+                input.stylePackId,
+                findReferencingGames
+              )
+              if (!latestPackForBench) {
+                throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+              }
+              assertStylePackEditable(latestPackForBench, 'Auto 模式自动生成试样')
+
+              // Checkpoint loop completion BEFORE Stage 3 so a Stage-3 retry skips Stage 1 & Stage 2
+              persistSummary(
+                'interrupted',
+                `${stopMessage} 正在生成 ${benchSlots.length} 槽风格试样并体检…`
+              )
+              itemCtx.setProgress(
+                `已完成打磨（${roundsExecuted} 轮 · ${formatBestRoundHint()}），正在自动生成 ${benchSlots.length} 槽试样…`,
+                { force: true }
+              )
+
+              await executeBenchmarkSuite({
+                pack: latestPackForBench,
+                slots: remainingBenchSlots,
+                imageSize: input.imageSize,
+                settings,
+                jobId: helpers.job.id,
+                signal: itemCtx.signal,
+                isCancelled: helpers.isCancelled,
+                failFast: true,
+                allowAuditWithDiskOnly: completedBenchmarkSlots.size > 0,
+                onAuditProgress: (msg) => itemCtx.setProgress(`阶段 3 试样：${msg}`),
+                buildCallLabel: (slot) => `auto-bench-${input.batchId}-${slot}`,
+                onRecoveredBilledInteraction: (id) => recoveredCrashedRoundIds.add(id),
+                onSlotCompleted: (slot) => {
+                  completedBenchmarkSlots.add(slot)
+                  persistSummary(
+                    'interrupted',
+                    `${stopMessage} 已完成 ${completedBenchmarkSlots.size}/${benchSlots.length} 槽试样，正在继续…`
+                  )
+                },
+                runSlot: async (_slot, fn, overrideSignal) => {
+                  await fn({
+                    signal: overrideSignal ?? itemCtx.signal,
+                    getRecordedInteraction: itemCtx.getRecordedInteraction,
+                    setProgress: (msg) =>
+                      itemCtx.setProgress(
+                        `阶段 3 试样（${completedBenchmarkSlots.size}/${benchSlots.length}）：${msg}`
+                      ),
+                  })
+                },
+              })
+
+              if (helpers.isCancelled() || itemCtx.signal.aborted) {
+                stopReason = 'cancelled'
+                stopMessage = `已手动停止（打磨已完成 ${roundsExecuted} 轮，自动试样中途取消）。`
+              } else {
+                benchmarkCompleted = true
+                const finalSpentUsd = getCurrentTotalCostUsd()
+                stopMessage = `${stopMessage} 已自动生成 ${benchSlots.length} 槽试样并完成体检（累计花费 $${finalSpentUsd.toFixed(2)}）。`
+                itemCtx.setProgress(`已完成自动试样与跨品类体检（${benchSlots.length} 槽）。`, {
+                  force: true,
+                })
+              }
             }
-
-            if (helpers.isCancelled() || itemCtx.signal.aborted) {
-              stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
-              break
-            }
-
-            // Apply all unlocked suggestions to prepare next round
-            const applied = styleStore.autoAcceptUnlockedSuggestions(
-              pack.id,
-              roundId,
-              findReferencingGames
-            )
-            appliedSuggestionCount += applied.appliedCount
-            skippedLockedSuggestionCount += applied.skippedLockedCount
-
-            if (applied.appliedCount === 0) {
-              stopReason = 'no_applicable_suggestions'
-              stopMessage = `第 ${roundsExecuted} 轮（${finalScore} 分）没有可自动应用的未锁定标签建议，已自动停止。`
-              break
-            }
-
-            // Checkpoint again after auto-accept so suggestion counts stay accurate across retries
-            persistSummary(
-              'interrupted',
-              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${spentAfterRoundUsd.toFixed(2)}。`
-            )
-
-            // Progress marker `已完成第 N 轮` triggers live UI refresh of `styles.get` between rounds!
-            itemCtx.setProgress(
-              `已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分${
-                typeof csdAvgScore === 'number' ? ` / CSD ${csdAvgScore}` : ''
-              }），已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`
-            )
           }
 
           persistSummary(stopReason, stopMessage)
@@ -2207,9 +2879,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             )
             return
           }
+          const stageHint =
+            input.config.autoExtractFirst && !extractedFirst
+              ? '阶段 1（参考图反推）'
+              : loopCompleted && !benchmarkCompleted
+                ? '阶段 3（自动试样）'
+                : `第 ${roundsExecuted + 1} 轮`
           persistSummary(
             'error',
-            `自动打磨在第 ${roundsExecuted + 1} 轮中断：${formatGeminiError(err)}`
+            `Auto 模式在${stageHint}中断：${formatGeminiError(err)}`
           )
           throw err
         }

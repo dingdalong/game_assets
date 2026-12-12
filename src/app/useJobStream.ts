@@ -192,8 +192,8 @@ export function handleJobStreamEvent({
     return
   }
 
-  // Live per-round UI refresh while `style.autoIterate` runs multiple rounds inside `auto_loop`
-  if (event.type === 'job.progress' && event.message.includes('已完成第')) {
+  // Live per-stage & per-round UI refresh while `style.autoIterate` runs inside `auto_loop`
+  if (event.type === 'job.progress' && event.message.includes('已完成')) {
     void queryClient.invalidateQueries({ queryKey: trpc.jobs.billingOverview.queryKey() })
     const owner = nextState?.jobs.find((j) => j.id === event.jobId)
     if (owner && owner.kind === 'style.autoIterate') {

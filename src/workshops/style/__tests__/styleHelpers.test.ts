@@ -3,6 +3,7 @@ import { createStarterHdAnimeTags } from '@shared/styleTagPresets'
 import {
   DEFAULT_HD_STYLE_CAPABILITIES,
   DEFAULT_STYLE_TECH_SPECS,
+  type StyleIterationRound,
   type StylePack,
 } from '@shared/types'
 import {
@@ -18,9 +19,13 @@ import {
   computeRetinaPhysicalCssPx,
   countPackOverrides,
   createCustomStyleTag,
+  findBestIterationRound,
+  formatAutoLoopRulesSummary,
   formatStyleVersionSlotLabel,
   isPixelBenchmarkSlot,
   orderStylePacksAsTree,
+  parseNullableNumberInput,
+  pickDefaultStyleCategory,
 } from '../styleHelpers'
 
 function makeTestPack(overrides: Partial<StylePack> = {}): StylePack {
@@ -187,5 +192,104 @@ describe('styleHelpers', () => {
     expect(computeRetinaPhysicalCssPx(1024, 2)).toBe(512)
     expect(computeRetinaPhysicalCssPx(128, 2)).toBe(64)
     expect(computeRetinaPhysicalCssPx(64, 1)).toBe(64)
+  })
+
+  it('parses nullable numeric Auto inputs without artificial upper caps and rejects malformed values', () => {
+    expect(parseNullableNumberInput('', { min: 1, integer: true, label: '最大轮次' })).toEqual({
+      ok: true,
+      value: null,
+    })
+    expect(parseNullableNumberInput('   ', { min: 0.05, decimals: 2, label: '预算上限' })).toEqual({
+      ok: true,
+      value: null,
+    })
+    expect(parseNullableNumberInput('0.2', { min: 0.05, decimals: 2, label: '预算上限' })).toEqual({
+      ok: true,
+      value: 0.2,
+    })
+    expect(parseNullableNumberInput('250', { min: 1, integer: true, label: '最大轮次' })).toEqual({
+      ok: true,
+      value: 250,
+    })
+    expect(parseNullableNumberInput('500.556', { min: 0.05, decimals: 2, label: '预算上限' })).toEqual({
+      ok: true,
+      value: 500.56,
+    })
+
+    expect(parseNullableNumberInput('0.01', { min: 0.05, decimals: 2, label: '预算上限' }).ok).toBe(
+      false
+    )
+    expect(parseNullableNumberInput('3.5', { min: 1, integer: true, label: '最大轮次' }).ok).toBe(
+      false
+    )
+    expect(
+      parseNullableNumberInput('105', { min: 1, max: 100, integer: true, label: '目标分' }).ok
+    ).toBe(false)
+    expect(parseNullableNumberInput('abc', { min: 1, integer: true, label: '最大轮次' }).ok).toBe(
+      false
+    )
+  })
+
+  it('picks the best historical iteration round and formats Auto rules summaries clearly', () => {
+    const mkRound = (
+      roundNumber: number,
+      overallScore: number,
+      csdAvgScore: number | null = null
+    ): StyleIterationRound => ({
+      id: `auto_r${roundNumber}`,
+      roundNumber,
+      createdAt: '2026-12-12T00:00:00.000Z',
+      categories: ['character'],
+      tagsSnapshot: [],
+      excludedContentSnapshot: [],
+      samples: [],
+      overallScore,
+      dimensionScores: [],
+      summary: '',
+      suggestions: [],
+      csdAvgScore,
+      costUsd: 0.1,
+    })
+
+    expect(findBestIterationRound([])).toBeNull()
+    const sampleRounds = [
+      mkRound(1, 78, 70),
+      mkRound(2, 86, 75),
+      mkRound(3, 86, 81),
+      mkRound(4, 83, 84),
+    ]
+    expect(findBestIterationRound(sampleRounds)?.id).toBe('auto_r3')
+    expect(findBestIterationRound(sampleRounds, { preferCsd: true })?.id).toBe('auto_r4')
+
+    expect(pickDefaultStyleCategory([])).toBe('character')
+    expect(
+      pickDefaultStyleCategory([
+        { category: 'auto' },
+        { category: 'scene' },
+        { category: 'ui' },
+        { category: 'scene' },
+      ])
+    ).toBe('scene')
+
+    const summary = formatAutoLoopRulesSummary(
+      {
+        categories: [],
+        targetOverallScore: null,
+        targetCsdScore: 80,
+        maxRounds: null,
+        maxBudgetUsd: null,
+        maxStaleRounds: 3,
+        autoExtractFirst: true,
+        autoRunBenchmark: true,
+        benchmarkMode: 'full_7_panel',
+      },
+      { autoCategoryHint: true }
+    )
+    expect(summary).toContain('反推参考图 → 循环打磨(自动识别品类) → 7槽试样体检')
+    expect(summary).toContain('Gemini 不限')
+    expect(summary).toContain('CSD ≥80')
+    expect(summary).toContain('轮次不限')
+    expect(summary).toContain('预算不限')
+    expect(summary).toContain('连续 3 轮无提升早停')
   })
 })
