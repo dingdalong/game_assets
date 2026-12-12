@@ -348,6 +348,12 @@ export function resolveNb3ThinkingLevel(
   return qualityTier === 'production_2k' ? 'high' : 'medium'
 }
 
+/** Conservative USD per 1M tokens for Gemini text/vision calls (Flash vs Pro/Hydrogen tiers). */
+export const GEMINI_TEXT_TOKEN_USD_PER_M = {
+  flash: { input: 0.5, output: 3.0, cachedInputMultiplier: 0.25 },
+  pro: { input: 2.0, output: 12.0, cachedInputMultiplier: 0.25 },
+} as const
+
 /** Official unit price (USD) for a single gemini-nano-banana-3 image call ($30 / 1M output image tokens) */
 export function estimateImageUnitUsd(imageSize: GeminiImageSize | '512' | '8K'): number {
   if (imageSize === '8K') return 0.2688
@@ -1225,6 +1231,7 @@ export type StyleAutoLoopStopReason =
   | 'max_budget'
   | 'no_applicable_suggestions'
   | 'cancelled'
+  | 'interrupted'
   | 'error'
 
 export interface StyleAutoLoopSummary {

@@ -847,6 +847,7 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
     // Issue #5: autoIterate retry accumulates roundsExecuted & totalCostUsd across retry (never resets to 0)
     const retryPack = styleStore.createStylePack({ name: '自动连跑重试累计测试', tags: SAMPLE_TAGS })
     let autoEvalCalls = 0
+    let checkpointStopReasonDuringRun: string | undefined
     const retryKinds = registerStyleJobKinds(engine, {
       styleStore,
       services: {
@@ -858,6 +859,8 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
         evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
           autoEvalCalls += 1
           if (autoEvalCalls === 2) {
+            // Capture the intermediate checkpoint persisted right after Round 1 before Round 2 fails
+            checkpointStopReasonDuringRun = styleStore.getView(retryPack.id)!.lastAutoLoop?.stopReason
             throw new Error('simulated transient eval timeout on Round 2')
           }
           return {
@@ -910,6 +913,7 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
     })
     const termFail = await engine.waitForJob(STYLES_SCOPE, autoJob1.id)
     expect(termFail.state).toBe('failed')
+    expect(checkpointStopReasonDuringRun).toBe('interrupted')
 
     const midSummary = styleStore.getView(retryPack.id)!.lastAutoLoop!
     expect(midSummary.batchId).toBeTruthy()

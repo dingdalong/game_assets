@@ -133,6 +133,10 @@ const AUTO_STOP_REASON_LABELS: Record<StyleAutoLoopStopReason, { label: string; 
     label: '已手动停止',
     cls: 'border-slate-600 bg-slate-800 text-slate-300',
   },
+  interrupted: {
+    label: '中途中断（可重试）',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
   error: {
     label: '中途出错停止',
     cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',

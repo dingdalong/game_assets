@@ -4,6 +4,7 @@ import dotenv from 'dotenv'
 import {
   estimateImageUnitUsd,
   estimateVideoUnitUsd,
+  GEMINI_TEXT_TOKEN_USD_PER_M,
   resolveNb3ThinkingLevel,
   type GeminiImageModel,
   type GeminiImageSize,
@@ -219,9 +220,7 @@ export interface MultimodalTextCostInput {
 export function estimateMultimodalTextCostUsd(params: MultimodalTextCostInput = {}): number {
   const modelName = (params.model || runtimeModels.textModel || '').toLowerCase()
   const isFlashTier = modelName.includes('flash') && !modelName.includes('pro')
-  // Conservative USD per 1M tokens (Flash vs Pro/Hydrogen)
-  const inputRatePerM = isFlashTier ? 0.5 : 2.0
-  const outputRatePerM = isFlashTier ? 3.0 : 12.0
+  const rate = isFlashTier ? GEMINI_TEXT_TOKEN_USD_PER_M.flash : GEMINI_TEXT_TOKEN_USD_PER_M.pro
 
   const usage = params.usage
   const rawIn = Number(usage?.total_input_tokens)
@@ -240,7 +239,9 @@ export function estimateMultimodalTextCostUsd(params: MultimodalTextCostInput = 
       (Number.isFinite(rawOut) && rawOut > 0 ? rawOut : 0) +
       (Number.isFinite(rawThought) && rawThought > 0 ? rawThought : 0)
     const usd =
-      (billableIn * inputRatePerM + cachedIn * inputRatePerM * 0.25 + billableOut * outputRatePerM) /
+      (billableIn * rate.input +
+        cachedIn * rate.input * rate.cachedInputMultiplier +
+        billableOut * rate.output) /
       1_000_000
     return Number(Math.max(0.0005, usd).toFixed(4))
   }
@@ -249,7 +250,7 @@ export function estimateMultimodalTextCostUsd(params: MultimodalTextCostInput = 
   const chars = Math.max(0, Math.floor(params.promptChars ?? 2000))
   const estInTokens = Math.ceil(chars / 3) + images * 560
   const estOutTokens = Math.max(256, Math.floor(params.expectedOutputTokens ?? 1200))
-  const usd = (estInTokens * inputRatePerM + estOutTokens * outputRatePerM) / 1_000_000
+  const usd = (estInTokens * rate.input + estOutTokens * rate.output) / 1_000_000
   return Number(Math.max(TEXT_CALL_UNIT_USD, usd).toFixed(4))
 }
 

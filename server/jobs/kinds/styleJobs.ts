@@ -2073,8 +2073,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
             // Checkpoint cumulative rounds & budget after every completed round so retries never reset to 0
             persistSummary(
-              'target_reached',
-              `正在连跑：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${totalCostUsd.toFixed(2)}。`
+              'interrupted',
+              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${totalCostUsd.toFixed(2)}。`
             )
 
             // Guard against runtime CSD failure when targetCsdScore is required
@@ -2138,8 +2138,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
             // Checkpoint again after auto-accept so suggestion counts stay accurate across retries
             persistSummary(
-              'target_reached',
-              `已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${totalCostUsd.toFixed(2)}。`
+              'interrupted',
+              `自动连跑进度已保存：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${totalCostUsd.toFixed(2)}。`
             )
 
             // Progress marker `已完成第 N 轮` triggers live UI refresh of `styles.get` between rounds!
