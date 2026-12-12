@@ -15,9 +15,10 @@ import {
 } from 'lucide-react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
-import type { JobItem, JobRecord, JobScope } from '@shared/jobs'
+import { isLocalOnlyJob, type JobItem, type JobRecord, type JobScope } from '@shared/jobs'
 import { usePrefsStore } from '@/app/prefsStore'
 import { useTRPC } from '@/app/trpc'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import { buildJobTargetHref, useJobStream } from '@/app/useJobStream'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -110,9 +111,8 @@ export function TaskTray({ scope, onOpenBilling }: TaskTrayProps) {
   const { jobs, costSummary, connected, runningJobs, completedCount, failedCount } =
     useJobStream(scope)
 
-  const statusQuery = useQuery(trpc.system.status.queryOptions())
+  const apiKeyMissing = useApiKeyMissing()
   const billingQuery = useQuery(trpc.jobs.billingOverview.queryOptions({ range: '30d' }))
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
   const globalAllTimeLabel =
     billingQuery.data !== undefined ? formatUsd(billingQuery.data.allTimeUsd) : '—'
 
@@ -274,6 +274,7 @@ export function TaskTray({ scope, onOpenBilling }: TaskTrayProps) {
                       job.state === 'partial' ||
                       job.state === 'interrupted' ||
                       job.state === 'cancelled')
+                  const retryRequiresKey = apiKeyMissing && !isLocalOnlyJob(job)
 
                   return (
                     <div key={job.id} className="flex flex-col gap-1.5 py-2.5">
@@ -336,8 +337,8 @@ export function TaskTray({ scope, onOpenBilling }: TaskTrayProps) {
                               type="button"
                               variant="outline"
                               size="xs"
-                              disabled={retryMutation.isPending || apiKeyMissing}
-                              title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
+                              disabled={retryMutation.isPending || retryRequiresKey}
+                              title={retryRequiresKey ? '配置 API Key 后可用' : undefined}
                               onClick={() => void handleRetryJob(job)}
                               className="border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/15"
                             >

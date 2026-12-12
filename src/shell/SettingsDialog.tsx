@@ -56,7 +56,6 @@ import { formatUsd } from '@/lib/format'
 export interface SettingsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSaved?: (updatedStatus: StudioStatusResponse) => void
   onOpenBilling?: () => void
 }
 
@@ -77,7 +76,6 @@ const DEFAULT_SYNC_CONFIG: SyncExportConfig = {
 export function SettingsDialog({
   open,
   onOpenChange,
-  onSaved,
   onOpenBilling,
 }: SettingsDialogProps) {
   const trpcApi = useTRPC()
@@ -194,7 +192,6 @@ export function SettingsDialog({
       toast.success('设置已保存', {
         description: '模型偏好、思考档位、代理与同步导出目录已写入本地配置。',
       })
-      onSaved?.(updated)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setError(

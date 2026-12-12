@@ -26,6 +26,7 @@ import {
 } from '@shared/types'
 import { usePrefsStore } from '@/app/prefsStore'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import {
   buildFullGameBundleFiles,
   exportFullGameBundleZipBlob,
@@ -151,7 +152,7 @@ export function BundleWorkshop() {
 
   // ---------------- Core Queries (ALL Hooks strictly before any early return!) ----------------
 
-  const statusQuery = useQuery(trpcApi.system.status.queryOptions())
+  const apiKeyMissing = useApiKeyMissing()
 
   const manifestQuery = useQuery({
     ...trpcApi.bundle.manifest.queryOptions({ gameId: gameId ?? '__none__' }),
@@ -225,8 +226,6 @@ export function BundleWorkshop() {
     enabled: Boolean(gameId && effectiveSceneId),
     staleTime: 15_000,
   })
-
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle =

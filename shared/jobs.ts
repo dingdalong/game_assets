@@ -47,6 +47,19 @@ export function isRetryableJobItemState(state: JobItemState): boolean {
   )
 }
 
+/**
+ * Returns true when a background job executes strictly locally without calling Gemini API
+ * (e.g. `bundle.upscale` with integer-nearest `pixel_2x` / `pixel_4x`), so retrying it
+ * stays enabled even when no Gemini API Key is configured.
+ */
+export function isLocalOnlyJob(job: Pick<JobRecord, 'kind' | 'input'>): boolean {
+  if (job.kind === 'bundle.upscale') {
+    const input = job.input as { targetResolution?: unknown } | null | undefined
+    return input?.targetResolution === 'pixel_2x' || input?.targetResolution === 'pixel_4x'
+  }
+  return false
+}
+
 export interface JobItem {
   key: string
   label: string

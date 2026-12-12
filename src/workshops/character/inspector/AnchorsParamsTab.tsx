@@ -151,7 +151,6 @@ export function AnchorsParamsTab({
             icon={<Compass className="h-3.5 w-3.5" aria-hidden="true" />}
             label={`先出主轴 ${missingAxis.join(' + ')}`}
             estimatedCostUsd={missingAxis.length * unitCost}
-            apiKeyMissing={apiKeyMissing}
             requestedLocks={requestedLocks}
             activeJobs={activeJobs}
             onClick={() => onGenerateAnchors(missingAxis)}
@@ -165,7 +164,6 @@ export function AnchorsParamsTab({
             icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
             label={`保留 S+N 重刷其余 ${nonBack.length} 向`}
             estimatedCostUsd={nonBack.length * unitCost}
-            apiKeyMissing={apiKeyMissing}
             requestedLocks={requestedLocks}
             activeJobs={activeJobs}
             onClick={() => onGenerateAnchors(nonBack)}

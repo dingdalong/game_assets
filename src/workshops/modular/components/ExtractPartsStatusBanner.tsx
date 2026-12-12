@@ -80,7 +80,7 @@ export function ExtractPartsStatusBanner({
               type="button"
               size="xs"
               disabled={retrying || apiKeyMissing}
-              title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
+              title={apiKeyMissing ? '配置 API Key 后可用' : undefined}
               onClick={() => void onRetryFailed(job.id)}
               className="bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300"
             >

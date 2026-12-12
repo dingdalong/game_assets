@@ -380,7 +380,6 @@ export function ActionParamsTab({
             icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
             label={readySet.has('E') ? '单独重刷侧面 E' : '先低成本试跑侧面 E'}
             estimatedCostUsd={perDirCostUsd}
-            apiKeyMissing={apiKeyMissing}
             requestedLocks={
               characterId ? [`character:${characterId}/actions/${activeAction}/E`] : undefined
             }

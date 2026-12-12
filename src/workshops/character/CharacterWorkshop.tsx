@@ -58,6 +58,7 @@ import {
 } from '@shared/pipelines'
 import { composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { usePrefsStore } from '@/app/prefsStore'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
 import { clearActionBuildCache } from '@/lib/pixelEngine'
@@ -192,7 +193,7 @@ export function CharacterWorkshop({
   // ---------------- Queries ----------------
 
   const statusQuery = useQuery(trpcApi.system.status.queryOptions())
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
+  const apiKeyMissing = useApiKeyMissing()
 
   const gameQuery = useQuery({
     ...trpcApi.games.get.queryOptions({ id: gameId ?? '__none__' }),
@@ -1464,6 +1465,10 @@ export function CharacterWorkshop({
     }
   }
 
+  if (!gameId) {
+    return <Navigate to="/" replace />
+  }
+
   // 1. `/g/:gameId/character/new` spinner
   if (isNewRoute) {
     return (
@@ -2015,8 +2020,8 @@ export function CharacterWorkshop({
           className="mb-3"
           message={
             isMotionMode
-              ? '尚未配置 Gemini API Key：可继续调整后期参数、标尺、单帧像素、试玩与导出；配置 Key 后可生成 8 向锚点与动作序列。'
-              : '尚未配置 Gemini API Key：可新建角色、编辑设定与后期参数、浏览版本与导出；配置 Key 后可调用 AI 生成立绘与定妆图。'
+              ? '当前未配置 Gemini API Key：可继续调整后期参数、标尺、单帧像素、试玩与导出；配置 Key 后可生成 8 向锚点与动作序列。'
+              : '当前未配置 Gemini API Key：可新建角色、编辑设定与后期参数、浏览版本与导出；配置 Key 后可调用 AI 生成立绘与定妆图。'
           }
           onOpenSettings={openSettings}
         />

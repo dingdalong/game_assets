@@ -337,7 +337,7 @@ export function RelightStatusPanel({
                 size="xs"
                 variant="outline"
                 disabled={retrying || apiKeyMissing}
-                title={apiKeyMissing ? '配置 Gemini API Key 后可用' : undefined}
+                title={apiKeyMissing ? '配置 API Key 后可用' : undefined}
                 onClick={() => void onRetryRelightJob(trackedJob.id)}
                 className="border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
               >

@@ -28,6 +28,7 @@ import {
   type ModularStepId,
 } from '@shared/pipelines'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import { uploadFile } from '@/app/uploadFile'
 import type { CanvasOverlayExport } from '@/components/CanvasMarkupMaskOverlay'
 import { EmptyState } from '@/components/EmptyState'
@@ -1059,7 +1060,7 @@ export function ModularWorkshop() {
     )
   }
 
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
+  const apiKeyMissing = useApiKeyMissing()
   const selectedBodyJob = selectedBody
     ? rawJobs.findByLock(`modular:body:${selectedBody.id}`)
     : null
@@ -1261,7 +1262,7 @@ export function ModularWorkshop() {
       {apiKeyMissing && (
         <WorkshopNoKeyBanner
           className="mx-4 mt-4"
-          message="尚未配置 Gemini API Key：您仍可浏览已有资产、检验 RPG 背包图标、上传自绘素体/装备并配置 PaperDoll 挂点；配置 Key 后可调用 AI 生成与融合。"
+          message="当前未配置 Gemini API Key：您仍可浏览已有资产、检验 RPG 背包图标、上传自绘素体/装备并配置 PaperDoll 挂点；配置 Key 后可调用 AI 生成与融合。"
           onOpenSettings={openSettings}
         />
       )}

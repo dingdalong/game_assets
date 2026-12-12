@@ -144,7 +144,7 @@ export function GenerateButton({
           </span>
         </TooltipTrigger>
         <TooltipContent side="top">
-          尚未配置 Gemini API Key，无法调用 Gemini AI；请点击左下角「Key / 设置」配置本地 API Key。
+          当前未配置 Gemini API Key，无法调用 Gemini AI；请点击左下角「Key / 设置」配置本地 API Key。
         </TooltipContent>
       </Tooltip>
     )

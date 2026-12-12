@@ -34,7 +34,7 @@ import { ResolutionPicker } from '@/components/ResolutionPicker'
 import { BibleInlineEditor } from './BibleInlineEditor'
 
 export interface MasterParamsTabProps {
-  gameId: string | null
+  gameId: string
   characterId: string | null
   characterName: string
   onCharacterNameChange: (name: string) => void
@@ -106,11 +106,6 @@ export function MasterParamsTab({
   const handleUploadReference = async (file: File | undefined) => {
     if (!file) return
     setUploadError(null)
-    if (!gameId) {
-      const url = URL.createObjectURL(file)
-      onReferenceUploaded(null, url)
-      return
-    }
     setUploadingRef(true)
     try {
       const res = await uploadFile(file, gameId, { filename: file.name })

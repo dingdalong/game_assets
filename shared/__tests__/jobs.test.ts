@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   findLockConflict,
   hasLockConflict,
+  isLocalOnlyJob,
   isLockConflict,
   isRetryableJobItemState,
   isSameJobScope,
@@ -137,5 +138,22 @@ describe('shared/jobs scope and state helpers', () => {
     for (const s of nonRetryable) {
       expect(isRetryableJobItemState(s)).toBe(false)
     }
+  })
+
+  it('identifies local-only pixel upscale jobs that do not require a Gemini API Key', () => {
+    expect(isLocalOnlyJob({ kind: 'bundle.upscale', input: { targetResolution: 'pixel_2x' } })).toBe(
+      true
+    )
+    expect(isLocalOnlyJob({ kind: 'bundle.upscale', input: { targetResolution: 'pixel_4x' } })).toBe(
+      true
+    )
+    expect(isLocalOnlyJob({ kind: 'bundle.upscale', input: { targetResolution: '2K' } })).toBe(
+      false
+    )
+    expect(isLocalOnlyJob({ kind: 'bundle.upscale', input: { targetResolution: '4K' } })).toBe(
+      false
+    )
+    expect(isLocalOnlyJob({ kind: 'bundle.audit', input: {} })).toBe(false)
+    expect(isLocalOnlyJob({ kind: 'character.master', input: {} })).toBe(false)
   })
 })

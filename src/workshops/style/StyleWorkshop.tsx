@@ -36,6 +36,7 @@ import {
   type StyleStepId,
 } from '@shared/pipelines'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -133,7 +134,7 @@ export function StyleWorkshop() {
 
   // ---------------- Core Queries ----------------
 
-  const statusQuery = useQuery(trpcApi.system.status.queryOptions())
+  const apiKeyMissing = useApiKeyMissing()
   const studioConfigQuery = useQuery(trpcApi.system.getStudioConfig.queryOptions())
   const stylesListQuery = useQuery({
     ...trpcApi.styles.list.queryOptions(),
@@ -161,7 +162,6 @@ export function StyleWorkshop() {
     })),
   })
 
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
   const csdEnabled = studioConfigQuery.data?.csdScoringEnabled !== false
 
   // ---------------- Background Jobs (`{ kind: 'styles' }`) ----------------

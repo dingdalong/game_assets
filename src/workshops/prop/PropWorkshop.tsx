@@ -29,6 +29,7 @@ import {
 } from '@shared/types'
 import { syncExportFiles } from '@/app/syncExportClient'
 import { trpc, trpcClient, useTRPC } from '@/app/trpc'
+import { useApiKeyMissing } from '@/app/useApiKeyMissing'
 import { uploadFile } from '@/app/uploadFile'
 import { EmptyState } from '@/components/EmptyState'
 import type { VersionPanelEntry } from '@/components/VersionPanel'
@@ -225,7 +226,7 @@ export function PropWorkshop() {
     staleTime: 4_000,
   })
 
-  const apiKeyMissing = statusQuery.data !== undefined && !statusQuery.data.configured
+  const apiKeyMissing = useApiKeyMissing()
 
   const activeStylePack = stylePackQuery.data ?? null
   const isPixelStyle = activeStylePack?.techSpecs.artRoute === 'pixel'
