@@ -193,6 +193,66 @@ export function estimateTextCostUsd(units = 1): number {
   return Number((TEXT_CALL_UNIT_USD * safeUnits).toFixed(4))
 }
 
+export interface MultimodalTextCostInput {
+  /** Optional Gemini `interaction.usage` token breakdown returned by the SDK */
+  usage?: {
+    total_input_tokens?: number
+    total_output_tokens?: number
+    total_thought_tokens?: number
+    total_cached_tokens?: number
+  } | null
+  /** Number of attached 512px reference/candidate images when `usage` is absent */
+  imageCount?: number
+  /** Prompt text length in characters when `usage` is absent */
+  promptChars?: number
+  /** Expected output + thought tokens when `usage` is absent (default 1200) */
+  expectedOutputTokens?: number
+  /** Model identifier for rate selection (Flash vs Pro/Hydrogen) */
+  model?: string
+}
+
+/**
+ * Estimate or compute multimodal text/vision API call cost in USD.
+ * Prefers real `interaction.usage` token counts when returned by Gemini; otherwise uses a
+ * conservative image-count + prompt-length fallback so auto-loop budget guards never under-estimate.
+ */
+export function estimateMultimodalTextCostUsd(params: MultimodalTextCostInput = {}): number {
+  const modelName = (params.model || runtimeModels.textModel || '').toLowerCase()
+  const isFlashTier = modelName.includes('flash') && !modelName.includes('pro')
+  // Conservative USD per 1M tokens (Flash vs Pro/Hydrogen)
+  const inputRatePerM = isFlashTier ? 0.5 : 2.0
+  const outputRatePerM = isFlashTier ? 3.0 : 12.0
+
+  const usage = params.usage
+  const rawIn = Number(usage?.total_input_tokens)
+  const rawOut = Number(usage?.total_output_tokens)
+  const rawThought = Number(usage?.total_thought_tokens)
+  const rawCached = Number(usage?.total_cached_tokens)
+
+  if (
+    usage &&
+    ((Number.isFinite(rawIn) && rawIn > 0) || (Number.isFinite(rawOut) && rawOut > 0))
+  ) {
+    const totalIn = Number.isFinite(rawIn) && rawIn > 0 ? rawIn : 0
+    const cachedIn = Number.isFinite(rawCached) && rawCached > 0 ? Math.min(totalIn, rawCached) : 0
+    const billableIn = Math.max(0, totalIn - cachedIn)
+    const billableOut =
+      (Number.isFinite(rawOut) && rawOut > 0 ? rawOut : 0) +
+      (Number.isFinite(rawThought) && rawThought > 0 ? rawThought : 0)
+    const usd =
+      (billableIn * inputRatePerM + cachedIn * inputRatePerM * 0.25 + billableOut * outputRatePerM) /
+      1_000_000
+    return Number(Math.max(0.0005, usd).toFixed(4))
+  }
+
+  const images = Math.max(0, Math.floor(params.imageCount ?? 0))
+  const chars = Math.max(0, Math.floor(params.promptChars ?? 2000))
+  const estInTokens = Math.ceil(chars / 3) + images * 560
+  const estOutTokens = Math.max(256, Math.floor(params.expectedOutputTokens ?? 1200))
+  const usd = (estInTokens * inputRatePerM + estOutTokens * outputRatePerM) / 1_000_000
+  return Number(Math.max(TEXT_CALL_UNIT_USD, usd).toFixed(4))
+}
+
 export function estimateImageCostUsd(
   imageSize: GeminiImageSize | '512' | '8K'
 ): number {

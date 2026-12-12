@@ -38,12 +38,13 @@ import {
   StyleExploreVariant,
   StyleIterationRound,
   StyleIterationSample,
+  StylePack,
   StylePackRefInfo,
   StylePitchSlot,
   StylePortraitRoute,
   StyleReferenceCategory,
 } from '../../../shared/types.js'
-import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
+import { estimateMultimodalTextCostUsd, resolveModelSettings } from '../../config.js'
 import {
   benchmarkSlotSchema,
   idSchema,
@@ -242,6 +243,34 @@ function isPixelCategorySample(
   if (artRoute !== 'pixel') return false
   if (category === 'portrait' && portraitRoute === 'hd_illustration') return false
   return true
+}
+
+/**
+ * Stable subject identity key so CSD deltas compare the EXACT same fixed test subject
+ * across rounds (never cross-comparing Subject A against Subject B within the same category).
+ */
+export function buildIterationSubjectKey(sample: {
+  key: string
+  category: StyleAssetCategory
+  subjectPrompt: string
+}): string {
+  return `${sample.category}::${sample.key}::${sample.subjectPrompt.replace(/\s+/g, ' ').trim().toLowerCase()}`
+}
+
+function estimateIterationRoundCostUsd(params: {
+  sampleCount: number
+  referenceCount: number
+  imageSize: GeminiImageSize
+  model?: string
+}): number {
+  const imagesUsd = params.sampleCount * estimateImageUnitUsd(params.imageSize)
+  const evalUsd = estimateMultimodalTextCostUsd({
+    imageCount: Math.min(8, Math.max(0, params.referenceCount)) + params.sampleCount,
+    promptChars: 4500,
+    expectedOutputTokens: 1600,
+    model: params.model,
+  })
+  return Number((imagesUsd + evalUsd).toFixed(4))
 }
 
 // ============================================================================
@@ -593,7 +622,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           const safeTags = mergeExtractedTagsPreservingLocked(
             latestPack.tags,
             extracted.tags,
-            isIncremental
+            isIncremental,
+            extracted.removedTagIds
           )
           const safeTechSpecs = existingView.isChassisLocked
             ? {
@@ -763,6 +793,267 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     models?: z.infer<typeof modelSettingsOverrideSchema>
   }
 
+  interface GeneratedIterationSample {
+    plan: PlannedIterationSample
+    imageDataUrl: string
+    pngBuffer: Buffer
+    versionId: string
+    slot: string
+    imageUrl: string
+    costUsd: number
+  }
+
+  /**
+   * Shared single-sample generation helper used by both `style.iterate` and `style.autoIterate`.
+   * Handles `$0` interaction resume cost dedup and incremental sample persistence.
+   */
+  async function generateAndPersistIterationSample(params: {
+    pack: StylePack
+    roundId: string
+    plan: PlannedIterationSample
+    imageSize: GeminiImageSize
+    callLabel: string
+    jobId: string
+    itemCtx: {
+      signal: AbortSignal
+      getRecordedInteraction: (label: string) => string | undefined
+      addCost: (usd: number) => void
+      setVersionId?: (versionId: string) => void
+    }
+    isCancelled: () => boolean
+  }): Promise<GeneratedIterationSample | null> {
+    const { pack, roundId, plan, imageSize, callLabel, jobId, itemCtx, isCancelled } = params
+    const prevId = itemCtx.getRecordedInteraction(callLabel)
+    const res = await svc.generateIterationSampleImage({
+      pack,
+      category: plan.category,
+      subjectPrompt: plan.subjectPrompt,
+      imageSize,
+      signal: itemCtx.signal,
+      callLabel,
+    })
+    const resumed = isResumedInteraction(prevId, res.interactionId)
+    const chargedUsd = resumed ? 0 : res.costUsd
+    if (!resumed) {
+      itemCtx.addCost(res.costUsd)
+    }
+    if (isCancelled() || itemCtx.signal.aborted) {
+      return null
+    }
+    const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+    const saved = styleStore.saveIterationSampleImage(pack.id, {
+      roundId,
+      sampleKey: plan.key,
+      category: plan.category,
+      labelZh: plan.labelZh,
+      subjectPrompt: plan.subjectPrompt,
+      pngBuffer,
+      jobId,
+      interactionId: res.interactionId || undefined,
+    })
+    itemCtx.setVersionId?.(saved.version.id)
+    return {
+      plan,
+      imageDataUrl: res.imageDataUrl,
+      pngBuffer,
+      versionId: saved.version.id,
+      slot: saved.slot,
+      imageUrl: saved.imageUrl,
+      costUsd: chargedUsd,
+    }
+  }
+
+  /**
+   * Shared Wave-2 evaluation, subject-matched CSD scoring, and round persistence helper
+   * used by both `style.iterate` and `style.autoIterate` (eliminating duplicate round logic
+   * and keeping per-subject / round-average CSD deltas strictly consistent).
+   */
+  async function evaluateScoreAndPersistIterationRound(params: {
+    pack: StylePack
+    roundId: string
+    roundNumber: number
+    categories: StyleAssetCategory[]
+    generatedList: readonly GeneratedIterationSample[]
+    settings: ModelSettings
+    callLabel: string
+    itemCtx: {
+      signal: AbortSignal
+      addCost: (usd: number) => void
+    }
+    isCancelled: () => boolean
+  }): Promise<{
+    round: StyleIterationRound
+    evalCostUsd: number
+    csdAvgScore: number | null
+    csdStatus: StyleCsdScoreStatus
+    firstCsdError: string | null
+  } | null> {
+    const {
+      pack,
+      roundId,
+      roundNumber,
+      categories,
+      generatedList,
+      settings,
+      callLabel,
+      itemCtx,
+      isCancelled,
+    } = params
+
+    const allRefs = styleStore.readReferenceBuffers(pack.id)
+    const previousRounds = pack.iterations || []
+
+    const evalRes = await svc.evaluateIterationRound({
+      pack,
+      categories,
+      references: allRefs.map((r) => ({
+        label: r.label,
+        category: r.category,
+        dataUrl: r.dataUrl,
+      })),
+      samples: generatedList.map((g) => ({
+        key: g.plan.key,
+        category: g.plan.category,
+        labelZh: g.plan.labelZh,
+        imageDataUrl: g.imageDataUrl,
+      })),
+      previousRounds,
+      settings,
+      signal: itemCtx.signal,
+      callLabel,
+    })
+    itemCtx.addCost(evalRes.estimatedCostUsd)
+    if (isCancelled() || itemCtx.signal.aborted) return null
+
+    // Track last scored CSD strictly per fixed test subject (`category + key + subjectPrompt`)
+    const lastCsdBySubject = new Map<string, number>()
+    for (const prev of previousRounds) {
+      for (const s of prev.samples) {
+        if (typeof s.csdScore === 'number') {
+          lastCsdBySubject.set(buildIterationSubjectKey(s), s.csdScore)
+        }
+      }
+    }
+
+    const samples: StyleIterationSample[] = []
+    const scoredValues: number[] = []
+    const matchedPrevScores: number[] = []
+    let firstCsdError: string | null = null
+    let sawDisabled = false
+    let sawNoRefs = false
+
+    for (const g of generatedList) {
+      if (isCancelled() || itemCtx.signal.aborted) return null
+      const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
+      const csdRes = await svc.scoreImageAgainstReferences({
+        candidateBuffer: g.pngBuffer,
+        referenceBuffers: sameCatRefs.map((r) => ({
+          buffer: r.buffer,
+          hintExt: r.extension,
+        })),
+        isPixel: isPixelCategorySample(
+          pack.techSpecs.artRoute,
+          pack.techSpecs.portraitRoute,
+          g.plan.category
+        ),
+        signal: itemCtx.signal,
+      })
+      if (isCancelled() || itemCtx.signal.aborted) return null
+
+      let delta: number | null = null
+      if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
+        scoredValues.push(csdRes.score)
+        const prevSubjScore = lastCsdBySubject.get(buildIterationSubjectKey(g.plan))
+        if (typeof prevSubjScore === 'number') {
+          delta = csdRes.score - prevSubjScore
+          matchedPrevScores.push(prevSubjScore)
+        }
+      } else if (csdRes.status === 'failed' && csdRes.error) {
+        firstCsdError = firstCsdError ?? csdRes.error
+      } else if (csdRes.status === 'disabled') {
+        sawDisabled = true
+      } else if (csdRes.status === 'no_category_refs') {
+        sawNoRefs = true
+      }
+
+      samples.push({
+        key: g.plan.key,
+        category: g.plan.category,
+        labelZh: g.plan.labelZh,
+        subjectPrompt: g.plan.subjectPrompt,
+        versionId: g.versionId,
+        slot: g.slot,
+        imageUrl: g.imageUrl,
+        csdScore: csdRes.score,
+        csdDelta: delta,
+        csdRefCount: csdRes.refCount,
+        csdStatus: csdRes.status,
+        csdError: csdRes.error ?? null,
+      })
+    }
+
+    if (isCancelled() || itemCtx.signal.aborted) return null
+
+    const csdAvgScore =
+      scoredValues.length > 0
+        ? Math.round(scoredValues.reduce((a, b) => a + b, 0) / scoredValues.length)
+        : null
+
+    // Compute round-level CSD delta ONLY when every scored sample in this round has a matched
+    // same-subject prior baseline, ensuring apples-to-apples comparison across identical subjects.
+    const csdDelta =
+      csdAvgScore !== null && matchedPrevScores.length === scoredValues.length
+        ? csdAvgScore -
+          Math.round(matchedPrevScores.reduce((a, b) => a + b, 0) / matchedPrevScores.length)
+        : null
+
+    const csdStatus: StyleCsdScoreStatus =
+      scoredValues.length > 0
+        ? 'scored'
+        : firstCsdError
+          ? 'failed'
+          : sawDisabled
+            ? 'disabled'
+            : sawNoRefs
+              ? 'no_category_refs'
+              : 'no_category_refs'
+
+    const roundCost =
+      generatedList.reduce((sum, g) => sum + g.costUsd, 0) + evalRes.estimatedCostUsd
+
+    const round: StyleIterationRound = {
+      id: roundId,
+      roundNumber,
+      createdAt: new Date().toISOString(),
+      categories,
+      tagsSnapshot: pack.tags.map((t) => ({
+        ...t,
+        ...(t.categories ? { categories: [...t.categories] } : {}),
+      })),
+      excludedContentSnapshot: [...pack.excludedContentTags],
+      samples,
+      overallScore: evalRes.overallScore,
+      dimensionScores: evalRes.dimensionScores,
+      summary: evalRes.summary,
+      suggestions: evalRes.suggestions,
+      csdAvgScore,
+      csdDelta,
+      csdStatus,
+      csdError: firstCsdError,
+      costUsd: Number(roundCost.toFixed(4)),
+    }
+
+    if (isCancelled() || itemCtx.signal.aborted) return null
+    styleStore.appendIterationRound(pack.id, round, findReferencingGames)
+    return {
+      round,
+      evalCostUsd: evalRes.estimatedCostUsd,
+      csdAvgScore,
+      csdStatus,
+      firstCsdError,
+    }
+  }
+
   const iterateJob = defineJobKind<z.infer<typeof styleIterateInputSchema>, StyleIteratePrepared>({
     kind: 'style.iterate',
     step: 'iterate',
@@ -815,18 +1106,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
 
-      const generatedByKey = new Map<
-        string,
-        {
-          plan: PlannedIterationSample
-          imageDataUrl: string
-          pngBuffer: Buffer
-          versionId: string
-          slot: string
-          imageUrl: string
-          costUsd: number
-        }
-      >()
+      const generatedByKey = new Map<string, GeneratedIterationSample>()
 
       // Wave 1: Generate tag-only restoration samples in parallel
       await Promise.all(
@@ -834,41 +1114,19 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           if (!helpers.getItem(plan.key)) return
           await helpers.runItem(plan.key, async (itemCtx) => {
             itemCtx.setProgress(`正在仅用标签生成 ${plan.labelZh}…`)
-            const prevId = itemCtx.getRecordedInteraction(`iterate-${plan.key}`)
-            const res = await svc.generateIterationSampleImage({
+            const sample = await generateAndPersistIterationSample({
               pack,
-              category: plan.category,
-              subjectPrompt: plan.subjectPrompt,
-              imageSize: input.imageSize,
-              signal: itemCtx.signal,
-              callLabel: `iterate-${plan.key}`,
-            })
-            if (!isResumedInteraction(prevId, res.interactionId)) {
-              itemCtx.addCost(res.costUsd)
-            }
-            if (helpers.isCancelled()) return
-
-            const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
-            const saved = styleStore.saveIterationSampleImage(pack.id, {
               roundId: input.roundId,
-              sampleKey: plan.key,
-              category: plan.category,
-              labelZh: plan.labelZh,
-              subjectPrompt: plan.subjectPrompt,
-              pngBuffer,
-              jobId: helpers.job.id,
-              interactionId: res.interactionId || undefined,
-            })
-            itemCtx.setVersionId(saved.version.id)
-            generatedByKey.set(plan.key, {
               plan,
-              imageDataUrl: res.imageDataUrl,
-              pngBuffer,
-              versionId: saved.version.id,
-              slot: saved.slot,
-              imageUrl: saved.imageUrl,
-              costUsd: res.costUsd,
+              imageSize: input.imageSize,
+              callLabel: `iterate-${plan.key}`,
+              jobId: helpers.job.id,
+              itemCtx,
+              isCancelled: helpers.isCancelled,
             })
+            if (sample) {
+              generatedByKey.set(plan.key, sample)
+            }
           })
         })
       )
@@ -899,154 +1157,26 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
       const generatedList = input.plannedSamples
         .map((p) => generatedByKey.get(p.key))
-        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .filter((x): x is GeneratedIterationSample => Boolean(x))
 
       if (generatedList.length === 0) {
         throw new Error('本轮没有成功生成任何候选图，请检查网络或配额后重试。')
       }
 
-      // Wave 2: Gemini 8-dimension evaluation + CSD same-category scoring
+      // Wave 2: Gemini 8-dimension evaluation + CSD same-subject scoring
       await helpers.runItem('evaluate', async (itemCtx) => {
         itemCtx.setProgress('正在对比参考图进行 8 维度打分并计算 CSD 相似度…')
-        const allRefs = styleStore.readReferenceBuffers(pack.id)
-        const previousRounds = pack.iterations || []
-
-        const evalRes = await svc.evaluateIterationRound({
+        await evaluateScoreAndPersistIterationRound({
           pack,
-          categories: input.categories,
-          references: allRefs.map((r) => ({
-            label: r.label,
-            category: r.category,
-            dataUrl: r.dataUrl,
-          })),
-          samples: generatedList.map((g) => ({
-            key: g.plan.key,
-            category: g.plan.category,
-            labelZh: g.plan.labelZh,
-            imageDataUrl: g.imageDataUrl,
-          })),
-          previousRounds,
-          settings,
-          signal: itemCtx.signal,
-          callLabel: 'iterate-eval',
-        })
-        itemCtx.addCost(evalRes.estimatedCostUsd)
-        if (helpers.isCancelled()) return
-
-        // Find last scored CSD per category to compute trend delta
-        const lastCsdByCategory = new Map<StyleAssetCategory, number>()
-        for (const prev of previousRounds) {
-          for (const s of prev.samples) {
-            if (typeof s.csdScore === 'number') {
-              lastCsdByCategory.set(s.category, s.csdScore)
-            }
-          }
-        }
-        const prevOverallCsd = [...previousRounds]
-          .reverse()
-          .find((r) => typeof r.csdAvgScore === 'number')?.csdAvgScore
-
-        const samples: StyleIterationSample[] = []
-        const scoredValues: number[] = []
-        let firstCsdError: string | null = null
-        let sawDisabled = false
-        let sawNoRefs = false
-
-        for (const g of generatedList) {
-          if (helpers.isCancelled() || itemCtx.signal.aborted) return
-          const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
-          const csdRes = await svc.scoreImageAgainstReferences({
-            candidateBuffer: g.pngBuffer,
-            referenceBuffers: sameCatRefs.map((r) => ({
-              buffer: r.buffer,
-              hintExt: r.extension,
-            })),
-            isPixel: isPixelCategorySample(
-              pack.techSpecs.artRoute,
-              pack.techSpecs.portraitRoute,
-              g.plan.category
-            ),
-            signal: itemCtx.signal,
-          })
-          if (helpers.isCancelled() || itemCtx.signal.aborted) return
-
-          let delta: number | null = null
-          if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
-            scoredValues.push(csdRes.score)
-            const prevCatScore = lastCsdByCategory.get(g.plan.category)
-            if (typeof prevCatScore === 'number') {
-              delta = csdRes.score - prevCatScore
-            }
-          } else if (csdRes.status === 'failed' && csdRes.error) {
-            firstCsdError = firstCsdError ?? csdRes.error
-          } else if (csdRes.status === 'disabled') {
-            sawDisabled = true
-          } else if (csdRes.status === 'no_category_refs') {
-            sawNoRefs = true
-          }
-
-          samples.push({
-            key: g.plan.key,
-            category: g.plan.category,
-            labelZh: g.plan.labelZh,
-            subjectPrompt: g.plan.subjectPrompt,
-            versionId: g.versionId,
-            slot: g.slot,
-            imageUrl: g.imageUrl,
-            csdScore: csdRes.score,
-            csdDelta: delta,
-            csdRefCount: csdRes.refCount,
-            csdStatus: csdRes.status,
-            csdError: csdRes.error ?? null,
-          })
-        }
-
-        const csdAvgScore =
-          scoredValues.length > 0
-            ? Math.round(scoredValues.reduce((a, b) => a + b, 0) / scoredValues.length)
-            : null
-        const csdDelta =
-          csdAvgScore !== null && typeof prevOverallCsd === 'number'
-            ? csdAvgScore - prevOverallCsd
-            : null
-        const csdStatus: StyleCsdScoreStatus =
-          scoredValues.length > 0
-            ? 'scored'
-            : firstCsdError
-              ? 'failed'
-              : sawDisabled
-                ? 'disabled'
-                : sawNoRefs
-                  ? 'no_category_refs'
-                  : 'no_category_refs'
-
-        const roundCost =
-          generatedList.reduce((sum, g) => sum + g.costUsd, 0) + evalRes.estimatedCostUsd
-
-        const round: StyleIterationRound = {
-          id: input.roundId,
+          roundId: input.roundId,
           roundNumber: input.roundNumber,
-          createdAt: new Date().toISOString(),
           categories: input.categories,
-          tagsSnapshot: pack.tags.map((t) => ({
-            ...t,
-            ...(t.categories ? { categories: [...t.categories] } : {}),
-          })),
-          excludedContentSnapshot: [...pack.excludedContentTags],
-          samples,
-          overallScore: evalRes.overallScore,
-          dimensionScores: evalRes.dimensionScores,
-          summary: evalRes.summary,
-          suggestions: evalRes.suggestions,
-          csdAvgScore,
-          csdDelta,
-          csdStatus,
-          csdError: firstCsdError,
-          costUsd: Number(roundCost.toFixed(4)),
-        }
-
-        if (helpers.isCancelled() || itemCtx.signal.aborted) return
-        styleStore.appendIterationRound(pack.id, round, findReferencingGames)
+          generatedList,
+          settings,
+          callLabel: 'iterate-eval',
+          itemCtx,
+          isCancelled: helpers.isCancelled,
+        })
       })
     },
   })
@@ -1678,6 +1808,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
   // --------------------------------------------------------------------------
   interface StyleAutoIteratePrepared {
     stylePackId: string
+    batchId: string
     config: StyleAutoLoopConfig
     customSubjects?: Record<string, string>
     imageSize: GeminiImageSize
@@ -1735,15 +1866,22 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         }
       }
 
+      const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
       const imageSize: GeminiImageSize = input.imageSize ?? '1K'
       const plannedCount = buildPlannedIterationSamples(categories, input.customSubjects).length
-      const estimatedRoundCost = plannedCount * estimateImageUnitUsd(imageSize) + estimateTextCostUsd()
+      const estimatedRoundCost = estimateIterationRoundCostUsd({
+        sampleCount: plannedCount,
+        referenceCount: view.references.length,
+        imageSize,
+        model: settings.textModel,
+      })
       if (config.maxBudgetUsd != null && estimatedRoundCost > config.maxBudgetUsd + 1e-6) {
         throw new Error(
           `单轮预估费用约 $${estimatedRoundCost.toFixed(2)} 已超过设定的预算上限 $${config.maxBudgetUsd.toFixed(2)}，请调高预算上限或减少品类/分辨率。`
         )
       }
 
+      const batchId = `auto_batch_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
       const roundsTag = config.maxRounds == null ? '轮次不限' : `≤${config.maxRounds} 轮`
       const budgetTag = config.maxBudgetUsd == null ? '预算不限' : `≤$${config.maxBudgetUsd.toFixed(2)}`
 
@@ -1752,6 +1890,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         target: { workshop: 'style', assetId: view.id, step: 'iterate' },
         input: {
           stylePackId: view.id,
+          batchId,
           config,
           ...(input.customSubjects ? { customSubjects: input.customSubjects } : {}),
           imageSize,
@@ -1767,21 +1906,31 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         input.config.categories,
         input.customSubjects
       )
-      const startedAt = new Date().toISOString()
 
-      let roundsExecuted = 0
-      let initialScore: number | null = null
-      let finalScore: number | null = null
-      let bestScore: number | null = null
-      let finalCsdScore: number | null = null
-      let totalCostUsd = 0
-      let appliedSuggestionCount = 0
-      let skippedLockedSuggestionCount = 0
+      // Resume cumulative rounds & spend when retrying the same auto-loop batch
+      const initialPack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+      const priorBatch =
+        initialPack?.lastAutoLoop &&
+        input.batchId &&
+        initialPack.lastAutoLoop.batchId === input.batchId
+          ? initialPack.lastAutoLoop
+          : null
+
+      const startedAt = priorBatch?.startedAt ?? new Date().toISOString()
+      let roundsExecuted = priorBatch?.roundsExecuted ?? 0
+      let initialScore: number | null = priorBatch?.initialScore ?? null
+      let finalScore: number | null = priorBatch?.finalScore ?? null
+      let bestScore: number | null = priorBatch?.bestScore ?? null
+      let finalCsdScore: number | null = priorBatch?.finalCsdScore ?? null
+      let totalCostUsd = priorBatch?.totalCostUsd ?? 0
+      let appliedSuggestionCount = priorBatch?.appliedSuggestionCount ?? 0
+      let skippedLockedSuggestionCount = priorBatch?.skippedLockedSuggestionCount ?? 0
       let stopReason: StyleAutoLoopStopReason = 'target_reached'
       let stopMessage = ''
 
       const persistSummary = (reason: StyleAutoLoopStopReason, message: string) => {
         const summary: StyleAutoLoopSummary = {
+          batchId: input.batchId,
           startedAt,
           finishedAt: new Date().toISOString(),
           config: input.config,
@@ -1808,10 +1957,27 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         }
       }
 
-      const estimatedRoundCostUsd =
-        plannedSamples.length * estimateImageUnitUsd(input.imageSize) + estimateTextCostUsd()
+      const getEstimatedRoundCostUsd = (refCount: number) =>
+        estimateIterationRoundCostUsd({
+          sampleCount: plannedSamples.length,
+          referenceCount: refCount,
+          imageSize: input.imageSize,
+          model: settings.textModel,
+        })
 
       await helpers.runItem('auto_loop', async (itemCtx) => {
+        // Track cost accrued inside the currently executing round so even a mid-round failure
+        // persists its real spent USD before exit and retry never forgets partial spend.
+        let inFlightRoundCostUsd = 0
+        const trackedItemCtx = {
+          signal: itemCtx.signal,
+          getRecordedInteraction: itemCtx.getRecordedInteraction,
+          addCost: (usd: number) => {
+            inFlightRoundCostUsd += usd
+            itemCtx.addCost(usd)
+          },
+        }
+
         try {
           while (true) {
             if (helpers.isCancelled() || itemCtx.signal.aborted) {
@@ -1826,9 +1992,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               break
             }
 
+            const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+            if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+            assertStylePackEditable(pack, '继续执行全自动连跑打磨')
+
+            const packView = styleStore.getView(input.stylePackId, findReferencingGames)
+            const estimatedRoundCostUsd = getEstimatedRoundCostUsd(packView?.references.length ?? 0)
             if (
               input.config.maxBudgetUsd !== null &&
-              roundsExecuted > 0 &&
+              (roundsExecuted > 0 || totalCostUsd > 0) &&
               totalCostUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
             ) {
               stopReason = 'max_budget'
@@ -1836,230 +2008,74 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               break
             }
 
-            const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
-            if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
-            assertStylePackEditable(pack, '继续执行全自动连跑打磨')
-
+            inFlightRoundCostUsd = 0
             const roundNumber = (pack.iterations?.length ?? 0) + 1
             const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
             const stepPrefix = `自动第 ${roundsExecuted + 1} 轮（累计 #${roundNumber}）`
 
             itemCtx.setProgress(`${stepPrefix}：正在仅用标签生成 ${plannedSamples.length} 张样本…`)
 
-            const generatedList: Array<{
-              plan: PlannedIterationSample
-              imageDataUrl: string
-              pngBuffer: Buffer
-              versionId: string
-              slot: string
-              imageUrl: string
-              costUsd: number
-            }> = []
-
             const genResults = await Promise.all(
-              plannedSamples.map(async (plan) => {
-                const callLabel = `auto-r${roundNumber}-${plan.key}`
-                const prevId = itemCtx.getRecordedInteraction(callLabel)
-                const res = await svc.generateIterationSampleImage({
+              plannedSamples.map((plan) =>
+                generateAndPersistIterationSample({
                   pack,
-                  category: plan.category,
-                  subjectPrompt: plan.subjectPrompt,
-                  imageSize: input.imageSize,
-                  signal: itemCtx.signal,
-                  callLabel,
-                })
-                const resumed = isResumedInteraction(prevId, res.interactionId)
-                if (!resumed) {
-                  itemCtx.addCost(res.costUsd)
-                }
-                if (helpers.isCancelled() || itemCtx.signal.aborted) {
-                  return null
-                }
-                const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
-                const saved = styleStore.saveIterationSampleImage(pack.id, {
                   roundId,
-                  sampleKey: plan.key,
-                  category: plan.category,
-                  labelZh: plan.labelZh,
-                  subjectPrompt: plan.subjectPrompt,
-                  pngBuffer,
-                  jobId: helpers.job.id,
-                  interactionId: res.interactionId || undefined,
-                })
-                return {
                   plan,
-                  imageDataUrl: res.imageDataUrl,
-                  pngBuffer,
-                  versionId: saved.version.id,
-                  slot: saved.slot,
-                  imageUrl: saved.imageUrl,
-                  costUsd: resumed ? 0 : res.costUsd,
-                }
-              })
+                  imageSize: input.imageSize,
+                  callLabel: `auto-r${roundNumber}-${plan.key}`,
+                  jobId: helpers.job.id,
+                  itemCtx: trackedItemCtx,
+                  isCancelled: helpers.isCancelled,
+                })
+              )
             )
-            for (const item of genResults) {
-              if (item) generatedList.push(item)
-            }
+            const generatedList = genResults.filter(
+              (item): item is GeneratedIterationSample => Boolean(item)
+            )
 
             if (helpers.isCancelled() || itemCtx.signal.aborted || generatedList.length === 0) {
+              totalCostUsd += inFlightRoundCostUsd
+              inFlightRoundCostUsd = 0
               stopReason = 'cancelled'
               stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
             }
 
             itemCtx.setProgress(`${stepPrefix}：正在进行 8 维度打分与 CSD 相似度校验…`)
-            const allRefs = styleStore.readReferenceBuffers(pack.id)
-            const previousRounds = pack.iterations || []
-
-            const evalRes = await svc.evaluateIterationRound({
+            const evalOutcome = await evaluateScoreAndPersistIterationRound({
               pack,
+              roundId,
+              roundNumber,
               categories: input.config.categories,
-              references: allRefs.map((r) => ({
-                label: r.label,
-                category: r.category,
-                dataUrl: r.dataUrl,
-              })),
-              samples: generatedList.map((g) => ({
-                key: g.plan.key,
-                category: g.plan.category,
-                labelZh: g.plan.labelZh,
-                imageDataUrl: g.imageDataUrl,
-              })),
-              previousRounds,
+              generatedList,
               settings,
-              signal: itemCtx.signal,
               callLabel: `auto-r${roundNumber}-eval`,
+              itemCtx: trackedItemCtx,
+              isCancelled: helpers.isCancelled,
             })
-            itemCtx.addCost(evalRes.estimatedCostUsd)
-
-            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+            if (!evalOutcome) {
+              totalCostUsd += inFlightRoundCostUsd
+              inFlightRoundCostUsd = 0
               stopReason = 'cancelled'
               stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
             }
 
-            const lastCsdByCategory = new Map<StyleAssetCategory, number>()
-            for (const prev of previousRounds) {
-              for (const s of prev.samples) {
-                if (typeof s.csdScore === 'number') {
-                  lastCsdByCategory.set(s.category, s.csdScore)
-                }
-              }
-            }
-            const prevOverallCsd = [...previousRounds]
-              .reverse()
-              .find((r) => typeof r.csdAvgScore === 'number')?.csdAvgScore
-
-            const samples: StyleIterationSample[] = []
-            const scoredValues: number[] = []
-            let firstCsdError: string | null = null
-            let sawDisabled = false
-            let sawNoRefs = false
-
-            for (const g of generatedList) {
-              if (helpers.isCancelled() || itemCtx.signal.aborted) break
-              const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
-              const csdRes = await svc.scoreImageAgainstReferences({
-                candidateBuffer: g.pngBuffer,
-                referenceBuffers: sameCatRefs.map((r) => ({
-                  buffer: r.buffer,
-                  hintExt: r.extension,
-                })),
-                isPixel: isPixelCategorySample(
-                  pack.techSpecs.artRoute,
-                  pack.techSpecs.portraitRoute,
-                  g.plan.category
-                ),
-                signal: itemCtx.signal,
-              })
-              if (helpers.isCancelled() || itemCtx.signal.aborted) break
-              let delta: number | null = null
-              if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
-                scoredValues.push(csdRes.score)
-                const prevCat = lastCsdByCategory.get(g.plan.category)
-                if (typeof prevCat === 'number') delta = csdRes.score - prevCat
-              } else if (csdRes.status === 'failed' && csdRes.error) {
-                firstCsdError = firstCsdError ?? csdRes.error
-              } else if (csdRes.status === 'disabled') {
-                sawDisabled = true
-              } else if (csdRes.status === 'no_category_refs') {
-                sawNoRefs = true
-              }
-
-              samples.push({
-                key: g.plan.key,
-                category: g.plan.category,
-                labelZh: g.plan.labelZh,
-                subjectPrompt: g.plan.subjectPrompt,
-                versionId: g.versionId,
-                slot: g.slot,
-                imageUrl: g.imageUrl,
-                csdScore: csdRes.score,
-                csdDelta: delta,
-                csdRefCount: csdRes.refCount,
-                csdStatus: csdRes.status,
-                csdError: csdRes.error ?? null,
-              })
-            }
-
-            if (helpers.isCancelled() || itemCtx.signal.aborted) {
-              stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
-              break
-            }
-
-            const csdAvgScore =
-              scoredValues.length > 0
-                ? Math.round(scoredValues.reduce((a, b) => a + b, 0) / scoredValues.length)
-                : null
-            const csdDelta =
-              csdAvgScore !== null && typeof prevOverallCsd === 'number'
-                ? csdAvgScore - prevOverallCsd
-                : null
-            const csdStatus: StyleCsdScoreStatus =
-              scoredValues.length > 0
-                ? 'scored'
-                : firstCsdError
-                  ? 'failed'
-                  : sawDisabled
-                    ? 'disabled'
-                    : sawNoRefs
-                      ? 'no_category_refs'
-                      : 'no_category_refs'
-
-            const roundCost =
-              generatedList.reduce((sum, g) => sum + g.costUsd, 0) + evalRes.estimatedCostUsd
-            totalCostUsd += roundCost
+            const { round, csdAvgScore, csdStatus, firstCsdError } = evalOutcome
+            totalCostUsd += inFlightRoundCostUsd
+            inFlightRoundCostUsd = 0
             roundsExecuted += 1
-            if (initialScore === null) initialScore = evalRes.overallScore
-            finalScore = evalRes.overallScore
-            bestScore = bestScore === null ? evalRes.overallScore : Math.max(bestScore, evalRes.overallScore)
+            if (initialScore === null) initialScore = round.overallScore
+            finalScore = round.overallScore
+            bestScore =
+              bestScore === null ? round.overallScore : Math.max(bestScore, round.overallScore)
             finalCsdScore = csdAvgScore
 
-            const round: StyleIterationRound = {
-              id: roundId,
-              roundNumber,
-              createdAt: new Date().toISOString(),
-              categories: input.config.categories,
-              tagsSnapshot: pack.tags.map((t) => ({
-                ...t,
-                ...(t.categories ? { categories: [...t.categories] } : {}),
-              })),
-              excludedContentSnapshot: [...pack.excludedContentTags],
-              samples,
-              overallScore: evalRes.overallScore,
-              dimensionScores: evalRes.dimensionScores,
-              summary: evalRes.summary,
-              suggestions: evalRes.suggestions,
-              csdAvgScore,
-              csdDelta,
-              csdStatus,
-              csdError: firstCsdError,
-              costUsd: Number(roundCost.toFixed(4)),
-            }
-
-            // Persist EVERY completed round immediately so zero work is ever lost
-            styleStore.appendIterationRound(pack.id, round, findReferencingGames)
+            // Checkpoint cumulative rounds & budget after every completed round so retries never reset to 0
+            persistSummary(
+              'target_reached',
+              `正在连跑：已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），累计花费 $${totalCostUsd.toFixed(2)}。`
+            )
 
             // Guard against runtime CSD failure when targetCsdScore is required
             if (input.config.targetCsdScore != null && csdStatus !== 'scored') {
@@ -2071,14 +2087,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             }
 
             // Check stop criteria
-            const geminiMet = evalRes.overallScore >= input.config.targetOverallScore
+            const geminiMet = round.overallScore >= input.config.targetOverallScore
             const csdMet =
               input.config.targetCsdScore == null ||
               (typeof csdAvgScore === 'number' && csdAvgScore >= input.config.targetCsdScore)
 
             if (geminiMet && csdMet) {
               stopReason = 'target_reached'
-              stopMessage = `已达到目标分数（Gemini ${evalRes.overallScore}/${input.config.targetOverallScore}${
+              stopMessage = `已达到目标分数（Gemini ${round.overallScore}/${input.config.targetOverallScore}${
                 input.config.targetCsdScore != null ? ` · CSD ${csdAvgScore}/${input.config.targetCsdScore}` : ''
               }），共跑 ${roundsExecuted} 轮，花费 $${totalCostUsd.toFixed(2)}。`
               break
@@ -2120,9 +2136,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               break
             }
 
+            // Checkpoint again after auto-accept so suggestion counts stay accurate across retries
+            persistSummary(
+              'target_reached',
+              `已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分），已自动采纳 ${applied.appliedCount} 条建议，累计花费 $${totalCostUsd.toFixed(2)}。`
+            )
+
             // Progress marker `已完成第 N 轮` triggers live UI refresh of `styles.get` between rounds!
             itemCtx.setProgress(
-              `已完成第 ${roundsExecuted} 轮（综合 ${evalRes.overallScore} 分${
+              `已完成第 ${roundsExecuted} 轮（综合 ${round.overallScore} 分${
                 typeof csdAvgScore === 'number' ? ` / CSD ${csdAvgScore}` : ''
               }），已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`
             )
@@ -2130,6 +2152,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
           persistSummary(stopReason, stopMessage)
         } catch (err) {
+          totalCostUsd += inFlightRoundCostUsd
+          inFlightRoundCostUsd = 0
           if (isAbortError(err) || helpers.isCancelled()) {
             persistSummary(
               'cancelled',

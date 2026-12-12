@@ -52,7 +52,7 @@ import {
 } from '../../shared/types.js'
 import {
   estimateImageCostUsd,
-  estimateTextCostUsd,
+  estimateMultimodalTextCostUsd,
   getNb3ThinkingLevel,
   IMAGE_MODEL,
 } from '../config.js'
@@ -60,6 +60,7 @@ import {
   callGemini,
   extractImageFromInteraction,
   extractTextFromInteraction,
+  extractUsageFromInteraction,
   parseDataUrl,
   parseJsonObjectSafe,
   toDataUrl,
@@ -79,6 +80,67 @@ export {
 }
 
 export const MAX_STYLE_EXTRACT_REFERENCES = 10
+export const MAX_EXCLUDED_CONTENT_TAGS = 32
+
+function normalizeExcludedContentKey(term: string): string {
+  return term.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/**
+ * Merge newly extracted content anti-copy terms with prior terms.
+ * Newly extracted terms ALWAYS take priority so fresh reference subjects are never truncated by old entries;
+ * optional `removedTerms` lets incremental extraction drop redundant/synonym old terms cleanly.
+ */
+export function mergeExcludedContentTags(
+  existing: readonly string[],
+  incoming: readonly string[],
+  options?: {
+    preserveExisting?: boolean
+    removedTerms?: readonly string[]
+    maxItems?: number
+  }
+): string[] {
+  const maxItems = Math.max(1, options?.maxItems ?? MAX_EXCLUDED_CONTENT_TAGS)
+  const preserveExisting = options?.preserveExisting ?? false
+  const removedKeys = new Set(
+    (options?.removedTerms || [])
+      .map((t) => normalizeExcludedContentKey(String(t || '')))
+      .filter(Boolean)
+  )
+
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushClean = (raw: string, allowRemoved: boolean) => {
+    const cleaned = String(raw || '').replace(/\s+/g, ' ').trim()
+    if (!cleaned || cleaned.length > 48) return
+    const key = normalizeExcludedContentKey(cleaned)
+    if (!allowRemoved && removedKeys.has(key)) return
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(cleaned)
+  }
+
+  for (const term of incoming) {
+    pushClean(term, true)
+  }
+  if (preserveExisting) {
+    for (const term of existing) {
+      pushClean(term, false)
+    }
+  }
+  return out.slice(0, maxItems)
+}
+
+function parseStrictScore0To100(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 && raw <= 100 ? Math.round(raw) : null
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw.trim())
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null
+  }
+  return null
+}
 
 const VALID_DIMENSIONS = STYLE_DIMENSIONS.map((d) => d.id)
 const VALID_SCORED_DIMENSIONS: readonly StyleScoredDimensionId[] = SCORED_STYLE_DIMENSIONS.map(
@@ -124,7 +186,8 @@ function sanitizeExtractedCategories(raw: unknown): StyleAssetCategory[] | undef
 function sanitizeStyleTagFromAi(
   raw: unknown,
   source: StyleTag['source'],
-  lockedIds: ReadonlySet<string>
+  lockedIds: ReadonlySet<string>,
+  existingUnlockedIds?: ReadonlySet<string>
 ): StyleTag | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
@@ -137,12 +200,15 @@ function sanitizeStyleTagFromAi(
   if (!label || !promptEn) return null
 
   const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : ''
+  // Preserve explicit existing unlocked tag ID when AI updates a tag in-place so the old ID is replaced rather than duplicated
   const id =
-    preset && preset.dimension === dimension
-      ? preset.id
-      : rawId && /^[a-zA-Z0-9_-]{3,64}$/.test(rawId)
-        ? rawId
-        : makeCustomTagId(dimension, label)
+    rawId && existingUnlockedIds?.has(rawId)
+      ? rawId
+      : preset && preset.dimension === dimension
+        ? preset.id
+        : rawId && /^[a-zA-Z0-9_-]{3,64}$/.test(rawId)
+          ? rawId
+          : makeCustomTagId(dimension, label)
 
   if (lockedIds.has(id)) return null
 
@@ -167,17 +233,25 @@ function sanitizeStyleTagFromAi(
 
 /**
  * Merge newly extracted tags with existing tags, strictly preserving every `locked: true` tag
- * untouched and deduplicating unlocked tags by `(id)` or `(dimension, label, categories)`.
+ * untouched, honoring explicit `removedTagIds` for unlocked tags, updating matching unlocked tag IDs
+ * in place, and deduplicating by `(id)` or `(dimension, label, categories)`.
  */
 export function mergeExtractedTagsPreservingLocked(
   existingTags: readonly StyleTag[],
   extractedTags: readonly StyleTag[],
-  incremental: boolean
+  incremental: boolean,
+  removedTagIds?: readonly string[]
 ): StyleTag[] {
   const lockedTags = existingTags.filter((t) => t.locked)
   const lockedIds = new Set(lockedTags.map((t) => t.id))
   const lockedSignatures = new Set(
-    lockedTags.map((t) => `${t.dimension}::${t.label.toLowerCase()}::${(t.categories || []).slice().sort().join(',')}`)
+    lockedTags.map(
+      (t) =>
+        `${t.dimension}::${t.label.toLowerCase()}::${(t.categories || []).slice().sort().join(',')}`
+    )
+  )
+  const removedUnlockedIds = new Set(
+    (removedTagIds || []).filter((id) => typeof id === 'string' && id.trim() && !lockedIds.has(id))
   )
 
   const out: StyleTag[] = lockedTags.map((t) => ({
@@ -187,10 +261,12 @@ export function mergeExtractedTagsPreservingLocked(
   const seenIds = new Set(lockedIds)
   const seenSigs = new Set(lockedSignatures)
 
-  // In incremental mode, keep existing unlocked tags whose dimension wasn't replaced unless identical
-  const candidates = incremental
-    ? [...extractedTags, ...existingTags.filter((t) => !t.locked)]
-    : [...extractedTags]
+  // In incremental mode: newly extracted/updated tags come first (replacing same-ID unlocked tags),
+  // and remaining unlocked tags are kept ONLY when not explicitly deleted via `removedTagIds`.
+  const keptExistingUnlocked = incremental
+    ? existingTags.filter((t) => !t.locked && !removedUnlockedIds.has(t.id))
+    : []
+  const candidates = [...extractedTags, ...keptExistingUnlocked]
 
   for (const tag of candidates) {
     if (seenIds.has(tag.id)) continue
@@ -237,6 +313,11 @@ const STYLE_EXTRACT_SCHEMA = {
       items: {
         type: 'object',
         properties: {
+          id: {
+            type: 'string',
+            description:
+              'When updating an existing UNLOCKED tag in incremental mode, return its exact existing id to replace it in place; leave empty for brand-new tags.',
+          },
           presetId: {
             type: 'string',
             description: 'Matching preset ID from the provided preset library when applicable, else empty string',
@@ -258,11 +339,23 @@ const STYLE_EXTRACT_SCHEMA = {
       },
       description: '10 to 24 structured visual style tags covering all 8 craft/world dimensions + avoid (rendering bans ONLY).',
     },
+    removedTagIds: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'In incremental mode, IDs of existing UNLOCKED tags that must be removed because they contradict or duplicate the updated visual craft (NEVER include locked tag IDs). Empty array on fresh extraction.',
+    },
     excludedContentTags: {
       type: 'array',
       items: { type: 'string' },
       description:
-        '6 to 16 concrete source-subject content elements seen in the reference images (hair color/style, outfits, weapons, species, specific character colors, emblems) that MUST be banned from bleeding into new assets. Concise Chinese tags.',
+        '6 to 16 concrete source-subject content elements seen in the newly attached reference images (hair color/style, outfits, weapons, species, specific character colors, emblems) that MUST be banned from bleeding into new assets. Concise Chinese tags, deduplicated without near-synonyms.',
+    },
+    removedExcludedContentTags: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'Optional prior blacklist entries to drop because they are redundant near-synonyms of cleaner entries (e.g. dropping duplicate wording of the same solid background color).',
     },
   },
   required: [
@@ -274,6 +367,7 @@ const STYLE_EXTRACT_SCHEMA = {
     'tileUnitPx',
     'referenceCategories',
     'tags',
+    'removedTagIds',
     'excludedContentTags',
   ],
 }
@@ -334,14 +428,32 @@ export async function extractStyleFromReferences(params: {
   }
 
   const lockedTags = existingTags.filter((t) => t.locked)
+  const unlockedTags = existingTags.filter((t) => !t.locked)
+  const isIncrementalMode = incremental || lockedTags.length > 0
+
   const lockedBlock =
     lockedTags.length > 0
-      ? `\nLOCKED EXISTING TAGS (IMMUTABLE — DO NOT CONTRADICT OR REDEFINE THESE; focus on unlocked dimensions and category-specific tags for the newly attached images):\n${lockedTags
+      ? `\nLOCKED EXISTING TAGS (IMMUTABLE — DO NOT CONTRADICT, MODIFY, OR DELETE THESE; NEVER include their IDs in \`removedTagIds\`):\n${lockedTags
           .map(
             (t) =>
-              `- [${t.dimension}] ${t.label} (${t.promptEn})${t.categories?.length ? ` [categories=${t.categories.join(',')}]` : ' [global]'}`
+              `- id="${t.id}" [${t.dimension}] ${t.label} (${t.promptEn})${t.categories?.length ? ` [categories=${t.categories.join(',')}]` : ' [global]'}`
           )
           .join('\n')}`
+      : ''
+
+  const unlockedBlock =
+    unlockedTags.length > 0 && isIncrementalMode
+      ? `\nEXISTING UNLOCKED TAGS (YOU CAN UPDATE IN PLACE BY RETURNING THE SAME \`id\`, OR DELETE BY PUTTING \`id\` INTO \`removedTagIds\` — NEVER leave contradictory or duplicate tags in the same dimension/category!):\n${unlockedTags
+          .map(
+            (t) =>
+              `- id="${t.id}" [${t.dimension}] ${t.label} (${t.promptEn}) [strength=${t.strength}]${t.categories?.length ? ` [categories=${t.categories.join(',')}]` : ' [global]'}`
+          )
+          .join('\n')}`
+      : ''
+
+  const existingBlacklistBlock =
+    existingExcludedContentTags.length > 0
+      ? `\nEXISTING CONTENT ANTI-COPY BLACKLIST (avoid near-synonym duplicates; put redundant old duplicates in \`removedExcludedContentTags\` and ALWAYS emit fresh concrete subject bans from the newly attached images in \`excludedContentTags\`):\n${JSON.stringify(existingExcludedContentTags)}`
       : ''
 
   const prompt = `You are a Principal Game Art Director extracting a reusable, tag-based commercial 2D/HD-2D Game Art Style Pack from ${capped.length} reference image(s).
@@ -357,8 +469,8 @@ CRITICAL RULES — STRICT SEPARATION OF RESPONSIBILITIES:
 5. Classify EVERY reference image (0..${capped.length - 1}) in \`referenceCategories\`. If a reference already has a user-labeled category, return that exact category.
 6. Set \`portraitRoute: "hd_illustration"\` ONLY if the game is pixel art (\`artRoute: "pixel"\`) while character portraits are high-res non-pixel illustrations; otherwise \`"match_game"\`.
 ${preferredArtRoute ? `7. Preferred production route: ${preferredArtRoute === 'pixel' ? 'PIXEL ART' : 'HD 2D NON-PIXEL ART'}.` : ''}
-${incremental ? '8. INCREMENTAL EXTRACTION MODE: Preserve existing locked visual craft and supplement/refine unlocked tags and new category-specific tags.' : ''}
-${note?.trim() ? `User Note: """${note.trim()}"""` : ''}${lockedBlock}
+${isIncrementalMode ? '8. INCREMENTAL EXTRACTION MODE: Preserve all locked tags verbatim. Inspect EXISTING UNLOCKED TAGS carefully: if the newly attached reference images contradict, refine, or supersede any unlocked tag (e.g. changing thick outlines to lineless, or duplicating head-to-body proportion), either update that tag in place using its exact `id` OR put its `id` in `removedTagIds`. Unrelated still-valid unlocked tags may be kept unchanged.' : ''}
+${note?.trim() ? `User Note: """${note.trim()}"""` : ''}${lockedBlock}${unlockedBlock}${existingBlacklistBlock}
 
 CURATED PRESET LIBRARY (prefer matching \`presetId\` when accurate):
 ${buildCompactPresetCatalogForPrompt()}`
@@ -416,31 +528,45 @@ ${buildCompactPresetCatalogForPrompt()}`
   }
 
   const lockedIds = new Set(lockedTags.map((t) => t.id))
+  const unlockedIds = new Set(unlockedTags.map((t) => t.id))
   const rawTags = Array.isArray(parsed.tags) ? parsed.tags : []
   const cleanedExtracted: StyleTag[] = []
   for (const item of rawTags) {
-    const t = sanitizeStyleTagFromAi(item, 'extracted', lockedIds)
+    const t = sanitizeStyleTagFromAi(item, 'extracted', lockedIds, unlockedIds)
     if (t) cleanedExtracted.push(t)
   }
+
+  const removedTagIds = Array.isArray(parsed.removedTagIds)
+    ? Array.from(
+        new Set(
+          parsed.removedTagIds
+            .map((id) => String(id || '').trim())
+            .filter((id) => id.length > 0 && unlockedIds.has(id) && !lockedIds.has(id))
+        )
+      )
+    : []
 
   const mergedTags = mergeExtractedTagsPreservingLocked(
     existingTags,
     cleanedExtracted,
-    incremental || lockedTags.length > 0
+    isIncrementalMode,
+    removedTagIds
   )
 
   const parsedExcluded = Array.isArray(parsed.excludedContentTags)
-    ? parsed.excludedContentTags
-        .map((t) => String(t).trim())
-        .filter((t) => t.length > 0 && t.length <= 48)
+    ? parsed.excludedContentTags.map((t) => String(t))
     : []
-  const excludedContentTags = Array.from(
-    new Set(
-      incremental || existingExcludedContentTags.length > 0
-        ? [...existingExcludedContentTags, ...parsedExcluded]
-        : parsedExcluded
-    )
-  ).slice(0, 24)
+  const removedExcluded = Array.isArray(parsed.removedExcludedContentTags)
+    ? parsed.removedExcludedContentTags.map((t) => String(t))
+    : []
+  const excludedContentTags = mergeExcludedContentTags(
+    existingExcludedContentTags,
+    parsedExcluded,
+    {
+      preserveExisting: isIncrementalMode || existingExcludedContentTags.length > 0,
+      removedTerms: removedExcluded,
+    }
+  )
 
   const parsedRefCats = Array.isArray(parsed.referenceCategories) ? parsed.referenceCategories : []
   const catByIndex = new Map<number, StyleAssetCategory>()
@@ -471,9 +597,16 @@ ${buildCompactPresetCatalogForPrompt()}`
     suggestedName: String(parsed.suggestedName || '定制游戏画风包').trim().slice(0, 32),
     techSpecs,
     tags: mergedTags,
+    ...(removedTagIds.length > 0 ? { removedTagIds } : {}),
     excludedContentTags,
     referenceCategories,
-    estimatedCostUsd: estimateTextCostUsd(Math.max(2, Math.ceil(capped.length / 2))),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: capped.length,
+      promptChars: prompt.length,
+      expectedOutputTokens: 1600,
+      model: settings.textModel,
+    }),
   }
 }
 
@@ -563,19 +696,19 @@ Return the updated tags list (you may omit or include locked tags; locked tags w
 
   const mergedTags = mergeExtractedTagsPreservingLocked(pack.tags, cleanedUnlocked, false)
   const excludedContentTags = Array.isArray(parsed.excludedContentTags)
-    ? Array.from(
-        new Set(
-          parsed.excludedContentTags
-            .map((s) => String(s).trim())
-            .filter((s) => s.length > 0 && s.length <= 48)
-        )
-      ).slice(0, 24)
+    ? mergeExcludedContentTags([], parsed.excludedContentTags.map((s) => String(s)))
     : [...pack.excludedContentTags]
 
   return {
     tags: mergedTags,
     excludedContentTags,
-    estimatedCostUsd: estimateTextCostUsd(),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: 0,
+      promptChars: prompt.length,
+      expectedOutputTokens: 1200,
+      model: settings.textModel,
+    }),
   }
 }
 
@@ -854,31 +987,41 @@ EVALUATION INSTRUCTIONS:
   for (const item of rawDimScores) {
     if (!item || typeof item !== 'object') continue
     const obj = item as Record<string, unknown>
-    const dim = pickValid<StyleScoredDimensionId>(obj.dimension, VALID_SCORED_DIMENSIONS, 'medium')
-    const numScore = Number(obj.score)
+    if (
+      typeof obj.dimension !== 'string' ||
+      !(VALID_SCORED_DIMENSIONS as readonly string[]).includes(obj.dimension)
+    ) {
+      continue
+    }
+    const dim = obj.dimension as StyleScoredDimensionId
+    const parsedScore = parseStrictScore0To100(obj.score)
+    if (parsedScore === null) {
+      throw new Error(
+        `AI 还原评估维度「${dim}」分数无效（${String(obj.score)}），已拒绝填充默认假分，请重试本轮评估。`
+      )
+    }
     scoreMap.set(dim, {
       dimension: dim,
-      score: Math.max(0, Math.min(100, Math.round(Number.isFinite(numScore) ? numScore : 70))),
+      score: parsedScore,
       gap: String(obj.gap || '').trim() || '表现基本符合参考画风。',
     })
   }
+  const missingDims = VALID_SCORED_DIMENSIONS.filter((dim) => !scoreMap.has(dim))
+  if (missingDims.length > 0) {
+    throw new Error(
+      `AI 还原评估结果不完整，缺少 ${missingDims.length} 个维度打分（${missingDims.join('、')}），已拒绝补全默认假分，请重试本轮评估。`
+    )
+  }
   const dimensionScores: StyleIterationDimensionScore[] = VALID_SCORED_DIMENSIONS.map(
-    (dim) =>
-      scoreMap.get(dim) ?? {
-        dimension: dim,
-        score: 75,
-        gap: '本轮未检测到明显偏差。',
-      }
+    (dim) => scoreMap.get(dim)!
   )
 
-  const avgDimScore = Math.round(
-    dimensionScores.reduce((sum, d) => sum + d.score, 0) / Math.max(1, dimensionScores.length)
-  )
-  const rawOverall = Number(parsed.overallScore)
-  const overallScore = Math.max(
-    0,
-    Math.min(100, Math.round(Number.isFinite(rawOverall) ? rawOverall : avgDimScore))
-  )
+  const overallScore = parseStrictScore0To100(parsed.overallScore)
+  if (overallScore === null) {
+    throw new Error(
+      `AI 还原评估返回的综合分数无效（${String(parsed.overallScore)}），已拒绝填充默认假分，请重试本轮评估。`
+    )
+  }
 
   const rawSuggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions : []
   const suggestions: StyleTagSuggestion[] = []
@@ -931,7 +1074,13 @@ EVALUATION INSTRUCTIONS:
     dimensionScores,
     summary: String(parsed.summary || '已完成本轮 8 维度还原度评估与标签修改建议。').trim(),
     suggestions,
-    estimatedCostUsd: estimateTextCostUsd(Math.max(2, Math.ceil((prioritizedRefs.length + samples.length) / 3))),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: prioritizedRefs.length + samples.length,
+      promptChars: prompt.length,
+      expectedOutputTokens: 1600,
+      model: settings.textModel,
+    }),
   }
 }
 
@@ -1151,16 +1300,11 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
     extractTextFromInteraction(interaction),
     '风格试样视觉审计'
   ) as Partial<StyleBenchmarkQA>
-  const rawConsistency = Number(parsed.styleConsistencyScore)
-  const styleConsistencyScore = Math.max(
-    0,
-    Math.min(100, Math.round(Number.isFinite(rawConsistency) ? rawConsistency : 80))
-  )
-  const rawAntiBleed = Number(parsed.antiBleedScore)
-  const antiBleedScore = Math.max(
-    0,
-    Math.min(100, Math.round(Number.isFinite(rawAntiBleed) ? rawAntiBleed : 85))
-  )
+  const styleConsistencyScore = parseStrictScore0To100(parsed.styleConsistencyScore)
+  const antiBleedScore = parseStrictScore0To100(parsed.antiBleedScore)
+  if (styleConsistencyScore === null || antiBleedScore === null) {
+    throw new Error('风格试样视觉审计返回分数无效，已拒绝填充默认假分，请重试审计。')
+  }
   return {
     audit: {
       styleConsistencyScore,
@@ -1177,7 +1321,13 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
         ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
         : [],
     },
-    estimatedCostUsd: estimateTextCostUsd(),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: Math.max(0, input.length - 1),
+      promptChars: prompt.length,
+      expectedOutputTokens: 900,
+      model: settings.textModel,
+    }),
   }
 }
 
@@ -1326,13 +1476,131 @@ ${buildCompactPresetCatalogForPrompt()}`
 
   return {
     proposals,
-    estimatedCostUsd: estimateTextCostUsd(2),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: 0,
+      promptChars: aiPrompt.length,
+      expectedOutputTokens: 2000,
+      model: settings.textModel,
+    }),
   }
 }
 
 // ============================================================================
 // Phase 2: Controlled Micro-Variant Exploration (1-2 Unlocked Dimensions)
 // ============================================================================
+
+export type StyleTagMutationOutcome =
+  | 'applied'
+  | 'skipped_duplicate'
+  | 'skipped_locked'
+  | 'skipped_invalid'
+
+export function buildStyleTagDedupKey(
+  dimension: StyleDimensionId,
+  label: string,
+  categories?: readonly StyleAssetCategory[]
+): string {
+  const catSig = categories && categories.length > 0 ? [...categories].sort().join(',') : ''
+  return `${dimension}::${label.trim().toLowerCase()}::${catSig}`
+}
+
+/**
+ * Single source of truth for applying one tag mutation (`add` / `update` / `remove`) onto a
+ * mutable tag array while strictly enforcing `locked: true` protection and deduplication.
+ * Shared across manual suggestion accept, auto-iterate auto-accept, and micro-variant merging.
+ */
+export function applySingleTagChangePreservingLocked(
+  tags: StyleTag[],
+  change: StyleExploreTagChange,
+  options?: {
+    onLocked?: 'skip' | 'throw'
+    onDuplicateAdd?: 'skip' | 'update_unlocked'
+  }
+): StyleTagMutationOutcome {
+  const onLocked = options?.onLocked ?? 'skip'
+  const onDuplicateAdd = options?.onDuplicateAdd ?? 'skip'
+
+  if (change.action === 'add' && change.proposedTag) {
+    const label = change.proposedTag.label.trim()
+    const promptEn = change.proposedTag.promptEn.trim()
+    if (!label || !promptEn) return 'skipped_invalid'
+    const proposedCats =
+      change.proposedTag.categories && change.proposedTag.categories.length > 0
+        ? [...change.proposedTag.categories]
+        : undefined
+    const addKey = buildStyleTagDedupKey(change.dimension, label, proposedCats)
+    const dupIdx = tags.findIndex(
+      (t) => buildStyleTagDedupKey(t.dimension, t.label, t.categories) === addKey
+    )
+    if (dupIdx >= 0) {
+      if (onDuplicateAdd === 'update_unlocked') {
+        if (tags[dupIdx].locked) return 'skipped_locked'
+        tags[dupIdx] = {
+          ...tags[dupIdx],
+          promptEn,
+          strength: change.proposedTag.strength,
+          source: 'iteration',
+        }
+        return 'applied'
+      }
+      return 'skipped_duplicate'
+    }
+    tags.push({
+      id: `tag_${change.dimension}_${crypto.randomBytes(4).toString('hex')}`,
+      dimension: change.dimension,
+      label,
+      promptEn,
+      strength: change.proposedTag.strength,
+      locked: false,
+      source: 'iteration',
+      ...(proposedCats ? { categories: proposedCats } : {}),
+    })
+    return 'applied'
+  }
+
+  if (change.action === 'update' && change.targetTagId && change.proposedTag) {
+    const targetIdx = tags.findIndex((t) => t.id === change.targetTagId)
+    if (targetIdx < 0) return 'skipped_invalid'
+    if (tags[targetIdx].locked) {
+      if (onLocked === 'throw') {
+        throw new Error(`标签「${tags[targetIdx].label}」已锁定，无法自动修改。`)
+      }
+      return 'skipped_locked'
+    }
+    const label = change.proposedTag.label.trim()
+    const promptEn = change.proposedTag.promptEn.trim()
+    if (!label || !promptEn) return 'skipped_invalid'
+    tags[targetIdx] = {
+      ...tags[targetIdx],
+      dimension: change.dimension,
+      label,
+      promptEn,
+      strength: change.proposedTag.strength,
+      source: 'iteration',
+      categories:
+        change.proposedTag.categories && change.proposedTag.categories.length > 0
+          ? [...change.proposedTag.categories]
+          : undefined,
+    }
+    return 'applied'
+  }
+
+  if (change.action === 'remove' && change.targetTagId) {
+    const targetIdx = tags.findIndex((t) => t.id === change.targetTagId)
+    if (targetIdx < 0) return 'skipped_invalid'
+    if (tags[targetIdx].locked) {
+      if (onLocked === 'throw') {
+        throw new Error(`标签「${tags[targetIdx].label}」已锁定，无法自动删除。`)
+      }
+      return 'skipped_locked'
+    }
+    tags.splice(targetIdx, 1)
+    return 'applied'
+  }
+
+  return 'skipped_invalid'
+}
 
 /**
  * Pure deterministic helper applying a micro-variant's `tagChanges` onto an existing tag list
@@ -1348,63 +1616,10 @@ export function applyExploreTagChangesPreservingLocked(
   }))
 
   for (const ch of tagChanges) {
-    if (ch.action === 'add' && ch.proposedTag) {
-      const label = ch.proposedTag.label.trim()
-      const promptEn = ch.proposedTag.promptEn.trim()
-      if (!label || !promptEn) continue
-      const dupIdx = next.findIndex(
-        (t) =>
-          t.dimension === ch.dimension &&
-          t.label.toLowerCase() === label.toLowerCase() &&
-          (t.categories || []).slice().sort().join(',') ===
-            (ch.proposedTag?.categories || []).slice().sort().join(',')
-      )
-      if (dupIdx >= 0) {
-        if (!next[dupIdx].locked) {
-          next[dupIdx] = {
-            ...next[dupIdx],
-            promptEn,
-            strength: ch.proposedTag.strength,
-            source: 'iteration',
-          }
-        }
-        continue
-      }
-      next.push({
-        id: makeCustomTagId(ch.dimension, `${label}_${crypto.randomBytes(2).toString('hex')}`),
-        dimension: ch.dimension,
-        label,
-        promptEn,
-        strength: ch.proposedTag.strength,
-        locked: false,
-        source: 'iteration',
-        ...(ch.proposedTag.categories && ch.proposedTag.categories.length > 0
-          ? { categories: [...ch.proposedTag.categories] }
-          : {}),
-      })
-    } else if (ch.action === 'update' && ch.targetTagId && ch.proposedTag) {
-      const idx = next.findIndex((t) => t.id === ch.targetTagId)
-      if (idx < 0 || next[idx].locked) continue
-      const label = ch.proposedTag.label.trim()
-      const promptEn = ch.proposedTag.promptEn.trim()
-      if (!label || !promptEn) continue
-      next[idx] = {
-        ...next[idx],
-        dimension: ch.dimension,
-        label,
-        promptEn,
-        strength: ch.proposedTag.strength,
-        source: 'iteration',
-        categories:
-          ch.proposedTag.categories && ch.proposedTag.categories.length > 0
-            ? [...ch.proposedTag.categories]
-            : undefined,
-      }
-    } else if (ch.action === 'remove' && ch.targetTagId) {
-      const idx = next.findIndex((t) => t.id === ch.targetTagId)
-      if (idx < 0 || next[idx].locked) continue
-      next.splice(idx, 1)
-    }
+    applySingleTagChangePreservingLocked(next, ch, {
+      onLocked: 'skip',
+      onDuplicateAdd: 'update_unlocked',
+    })
   }
 
   return next
@@ -1616,7 +1831,13 @@ RULES:
 
   return {
     variants,
-    estimatedCostUsd: estimateTextCostUsd(),
+    estimatedCostUsd: estimateMultimodalTextCostUsd({
+      usage: extractUsageFromInteraction(interaction),
+      imageCount: 0,
+      promptChars: aiPrompt.length,
+      expectedOutputTokens: 1400,
+      model: settings.textModel,
+    }),
   }
 }
 

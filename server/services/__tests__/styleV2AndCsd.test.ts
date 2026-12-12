@@ -18,11 +18,14 @@ import {
   buildStyleGrammarPromptBlock,
   selectStyleTagsForCategory,
 } from '../promptBlocks.js'
-import { mergeExtractedTagsPreservingLocked } from '../styleDirector.js'
 import {
-  configureCsdPathsForTest,
+  mergeExcludedContentTags,
+  mergeExtractedTagsPreservingLocked,
+} from '../styleDirector.js'
+import {
   cosineSimilarity,
   cosineToScore100,
+  createCsdSimilarityService,
   CSD_INPUT_SIZE,
   float16BitsToFloat32,
   float32ToFloat16Bits,
@@ -56,8 +59,7 @@ function makeSolidPng(
   return PNG.sync.write(png)
 }
 
-afterEach(async () => {
-  await configureCsdPathsForTest()
+afterEach(() => {
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true })
   }
@@ -204,6 +206,90 @@ describe('Style Lab v2 tag prompt compilation, overrides, and incremental merge'
     expect(keptLocked).toEqual(existing[0])
     expect(merged.some((t) => t.id === 'ai_med_dup')).toBe(false)
     expect(merged.some((t) => t.label === '青灰低饱和场景色')).toBe(true)
+  })
+
+  it('incremental merge updates unlocked tags by ID, honors removedTagIds, and never drops locked tags', () => {
+    const existing: StyleTag[] = [
+      {
+        id: 'lock_med',
+        dimension: 'medium',
+        label: '厚涂手绘',
+        promptEn: 'painterly hand-painted illustration',
+        strength: 'dominant',
+        locked: true,
+        source: 'user',
+      },
+      {
+        id: 'unlock_thick_line',
+        dimension: 'linework',
+        label: '粗深色外描边',
+        promptEn: 'thick dark ink outlines',
+        strength: 'dominant',
+        locked: false,
+        source: 'extracted',
+      },
+      {
+        id: 'unlock_prop',
+        dimension: 'proportion',
+        label: '4头身比例',
+        promptEn: '4-head-tall proportions',
+        strength: 'notable',
+        locked: false,
+        source: 'extracted',
+      },
+    ]
+
+    const incoming: StyleTag[] = [
+      {
+        id: 'tag_line_lineless',
+        dimension: 'linework',
+        label: '无描边纯色块',
+        promptEn: 'lineless flat color shapes',
+        strength: 'dominant',
+        locked: false,
+        source: 'extracted',
+      },
+      {
+        id: 'unlock_prop',
+        dimension: 'proportion',
+        label: '5头身修长比例',
+        promptEn: '5-head-tall sleek proportions',
+        strength: 'dominant',
+        locked: false,
+        source: 'extracted',
+      },
+    ]
+
+    const merged = mergeExtractedTagsPreservingLocked(existing, incoming, true, [
+      'unlock_thick_line',
+      'lock_med', // attempting to delete a locked tag must be ignored
+    ])
+
+    expect(merged.find((t) => t.id === 'lock_med')?.label).toBe('厚涂手绘')
+    expect(merged.some((t) => t.id === 'unlock_thick_line')).toBe(false)
+    expect(merged.some((t) => t.label === '无描边纯色块')).toBe(true)
+    const propTags = merged.filter((t) => t.dimension === 'proportion')
+    expect(propTags).toHaveLength(1)
+    expect(propTags[0].label).toBe('5头身修长比例')
+  })
+
+  it('mergeExcludedContentTags prioritizes new terms over old ones and drops removed synonyms', () => {
+    const existing = [
+      '品红纯色背景',
+      '洋红色纯色背景',
+      ...Array.from({ length: 22 }, (_, i) => `旧主体词_${i + 1}`),
+    ]
+    const incoming = ['银色双马尾', '机械义臂', '翡翠披风', '冰晶法杖']
+    const merged = mergeExcludedContentTags(existing, incoming, {
+      preserveExisting: true,
+      removedTerms: ['洋红色纯色背景'],
+      maxItems: 24,
+    })
+
+    expect(merged).toHaveLength(24)
+    expect(merged.slice(0, 4)).toEqual(incoming)
+    expect(merged).not.toContain('洋红色纯色背景')
+    expect(merged).toContain('品红纯色背景')
   })
 })
 
@@ -382,13 +468,56 @@ describe('CSD styleSimilarity preprocessing, float16 conversion, and status/erro
     expect(failedRes.score).toBeNull()
     expect(failedRes.error).toContain('csd_clip_model.onnx')
 
-    // 4. Isolated non-existent model path reports state 'not_downloaded'
+    // 4. Isolated non-existent model path via factory injection reports state 'not_downloaded'
     const tmp = makeTmpDir()
-    await configureCsdPathsForTest({
+    const isolated = createCsdSimilarityService({
       modelPath: path.join(tmp, 'missing.onnx'),
       embeddingCachePath: path.join(tmp, 'cache.json'),
     })
-    expect(getCsdModelStatus().state).toBe('not_downloaded')
+    expect(isolated.getModelStatus().state).toBe('not_downloaded')
+    await isolated.dispose()
+  })
+
+  it('aborts stalled CSD model downloads cleanly after streamIdleTimeoutMs and marks state failed', async () => {
+    const tmp = makeTmpDir()
+    const modelPath = path.join(tmp, 'stalled.onnx')
+    let abortedByTimeout = false
+
+    const stalledFetch: typeof fetch = async (_input, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3, 4]))
+          init?.signal?.addEventListener('abort', () => {
+            abortedByTimeout = true
+            try {
+              controller.error(new Error('stream aborted'))
+            } catch {
+              // Ignore already closed stream
+            }
+          })
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-length': '1024' },
+      })
+    }
+
+    const svc = createCsdSimilarityService({
+      modelPath,
+      embeddingCachePath: path.join(tmp, 'cache.json'),
+      modelUrl: 'https://example.test/csd.onnx',
+      minValidModelBytes: 10,
+      streamIdleTimeoutMs: 120,
+      fetchImpl: stalledFetch,
+    })
+
+    await expect(svc.ensureModelDownloaded()).rejects.toThrow(/超时/)
+    expect(abortedByTimeout).toBe(true)
+    expect(svc.getModelStatus().state).toBe('failed')
+    expect(fs.existsSync(modelPath)).toBe(false)
+    expect(fs.readdirSync(tmp).filter((f) => f.endsWith('.part'))).toHaveLength(0)
+    await svc.dispose()
   })
 
   it('computes real ONNX CSD similarity when local model is present (cos(A,A) = 100)', async () => {
@@ -396,13 +525,13 @@ describe('CSD styleSimilarity preprocessing, float16 conversion, and status/erro
     if (status.state !== 'ready') return
 
     const tmp = makeTmpDir()
-    await configureCsdPathsForTest({
+    const isolated = createCsdSimilarityService({
       modelPath: status.modelPath,
       embeddingCachePath: path.join(tmp, 'csd-embeddings-test.json'),
     })
 
     const imgA = makeSolidPng(64, 64, [45, 130, 190, 255])
-    const res = await scoreImageAgainstReferences({
+    const res = await isolated.scoreImageAgainstReferences({
       candidateBuffer: imgA,
       referenceBuffers: [{ buffer: imgA, hintExt: '.png' }],
       isPixel: false,
@@ -411,5 +540,6 @@ describe('CSD styleSimilarity preprocessing, float16 conversion, and status/erro
     expect(res.status).toBe('scored')
     expect(res.score).toBe(100)
     expect(res.refCount).toBe(1)
+    await isolated.dispose()
   }, 30_000)
 })

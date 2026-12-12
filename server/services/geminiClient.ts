@@ -254,6 +254,23 @@ export function extractTextFromInteraction(interaction: unknown): string {
   return chunks.join('\n').trim()
 }
 
+export function extractUsageFromInteraction(interaction: unknown): {
+  total_input_tokens?: number
+  total_output_tokens?: number
+  total_thought_tokens?: number
+  total_cached_tokens?: number
+} | null {
+  const anyInt = interaction as Record<string, unknown> | null | undefined
+  const raw = anyInt?.usage
+  if (!raw || typeof raw !== 'object') return null
+  return raw as {
+    total_input_tokens?: number
+    total_output_tokens?: number
+    total_thought_tokens?: number
+    total_cached_tokens?: number
+  }
+}
+
 /**
  * Safely extract the last generated image from an Interaction response.
  */

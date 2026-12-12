@@ -62,6 +62,8 @@ import {
 } from '../../shared/types.js'
 import {
   applyExploreTagChangesPreservingLocked,
+  applySingleTagChangePreservingLocked,
+  buildStyleTagDedupKey,
   mergeExtractedTagsPreservingLocked,
 } from '../services/styleDirector.js'
 import type {
@@ -118,15 +120,6 @@ export function assertStylePackEditable(
   }
 }
 
-function buildTagDedupKey(
-  dimension: StyleTag['dimension'],
-  label: string,
-  categories?: StyleAssetCategory[]
-): string {
-  const cats = categories && categories.length > 0 ? [...categories].sort().join(',') : '*'
-  return `${dimension}::${label.trim().toLowerCase()}::${cats}`
-}
-
 function revertExploreVariantTagsPreservingLocked(
   currentTags: StyleTag[],
   tagsBeforeLike: StyleTag[],
@@ -139,7 +132,9 @@ function revertExploreVariantTagsPreservingLocked(
 
   for (const ch of tagChanges) {
     if (ch.action === 'add' && ch.proposedTag?.label) {
-      addedKeys.add(buildTagDedupKey(ch.dimension, ch.proposedTag.label, ch.proposedTag.categories))
+      addedKeys.add(
+        buildStyleTagDedupKey(ch.dimension, ch.proposedTag.label, ch.proposedTag.categories)
+      )
     } else if (ch.action === 'update' && ch.targetTagId) {
       updatedIds.add(ch.targetTagId)
     } else if (ch.action === 'remove' && ch.targetTagId) {
@@ -153,7 +148,7 @@ function revertExploreVariantTagsPreservingLocked(
       out.push({ ...tag, ...(tag.categories ? { categories: [...tag.categories] } : {}) })
       continue
     }
-    const key = buildTagDedupKey(tag.dimension, tag.label, tag.categories)
+    const key = buildStyleTagDedupKey(tag.dimension, tag.label, tag.categories)
     if (addedKeys.has(key) && !beforeById.has(tag.id)) {
       continue
     }
@@ -1916,58 +1911,10 @@ export function createStylePackStore(
     }))
 
     if (params.decision === 'accepted') {
-      if (sug.action === 'add' && sug.proposedTag) {
-        const cleanLabel = sug.proposedTag.label.trim()
-        const cleanPrompt = sug.proposedTag.promptEn.trim()
-        const proposedCats =
-          sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-            ? [...sug.proposedTag.categories]
-            : undefined
-        const addKey = buildTagDedupKey(sug.dimension, cleanLabel, proposedCats)
-        const alreadyPresent = nextTags.some(
-          (t) => buildTagDedupKey(t.dimension, t.label, t.categories) === addKey
-        )
-        if (!alreadyPresent && cleanLabel && cleanPrompt) {
-          const newId = `tag_${sug.dimension}_${crypto.randomBytes(4).toString('hex')}`
-          nextTags.push({
-            id: newId,
-            dimension: sug.dimension,
-            label: cleanLabel,
-            promptEn: cleanPrompt,
-            strength: sug.proposedTag.strength,
-            locked: false,
-            source: 'iteration',
-            ...(proposedCats ? { categories: proposedCats } : {}),
-          })
-        }
-      } else if (sug.action === 'update' && sug.targetTagId && sug.proposedTag) {
-        const targetIdx = nextTags.findIndex((t) => t.id === sug.targetTagId)
-        if (targetIdx >= 0) {
-          if (nextTags[targetIdx].locked) {
-            throw new Error(`标签「${nextTags[targetIdx].label}」已锁定，无法自动修改。`)
-          }
-          nextTags[targetIdx] = {
-            ...nextTags[targetIdx],
-            dimension: sug.dimension,
-            label: sug.proposedTag.label.trim(),
-            promptEn: sug.proposedTag.promptEn.trim(),
-            strength: sug.proposedTag.strength,
-            source: 'iteration',
-            categories:
-              sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-                ? [...sug.proposedTag.categories]
-                : undefined,
-          }
-        }
-      } else if (sug.action === 'remove' && sug.targetTagId) {
-        const target = nextTags.find((t) => t.id === sug.targetTagId)
-        if (target?.locked) {
-          throw new Error(`标签「${target.label}」已锁定，无法自动删除。`)
-        }
-        const filtered = nextTags.filter((t) => t.id !== sug.targetTagId)
-        nextTags.length = 0
-        nextTags.push(...filtered)
-      }
+      applySingleTagChangePreservingLocked(nextTags, sug, {
+        onLocked: 'throw',
+        onDuplicateAdd: 'skip',
+      })
     }
 
     suggestions[sugIdx] = { ...sug, status: params.decision }
@@ -2020,82 +1967,38 @@ export function createStylePackStore(
 
     let appliedCount = 0
     let skippedLockedCount = 0
+    let statusChanged = false
     const nextSuggestions = rounds[roundIdx].suggestions.map((sug) => {
       if (sug.status !== 'pending') return sug
 
-      if (sug.action === 'add' && sug.proposedTag) {
-        const label = sug.proposedTag.label.trim()
-        const promptEn = sug.proposedTag.promptEn.trim()
-        if (!label || !promptEn) return sug
-        const proposedCats =
-          sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-            ? [...sug.proposedTag.categories]
-            : undefined
-        const addKey = buildTagDedupKey(sug.dimension, label, proposedCats)
-        if (
-          nextTags.some((t) => buildTagDedupKey(t.dimension, t.label, t.categories) === addKey)
-        ) {
-          return { ...sug, status: 'rejected' as const }
-        }
-        const newId = `tag_${sug.dimension}_${crypto.randomBytes(4).toString('hex')}`
-        nextTags.push({
-          id: newId,
-          dimension: sug.dimension,
-          label,
-          promptEn,
-          strength: sug.proposedTag.strength,
-          locked: false,
-          source: 'iteration',
-          ...(proposedCats ? { categories: proposedCats } : {}),
-        })
+      const outcome = applySingleTagChangePreservingLocked(nextTags, sug, {
+        onLocked: 'skip',
+        onDuplicateAdd: 'skip',
+      })
+      if (outcome === 'applied') {
         appliedCount++
+        statusChanged = true
         return { ...sug, status: 'accepted' as const }
       }
-
-      if (sug.action === 'update' && sug.targetTagId && sug.proposedTag) {
-        const targetIdx = nextTags.findIndex((t) => t.id === sug.targetTagId)
-        if (targetIdx < 0) return sug
-        if (nextTags[targetIdx].locked) {
-          skippedLockedCount++
-          return sug
-        }
-        nextTags[targetIdx] = {
-          ...nextTags[targetIdx],
-          dimension: sug.dimension,
-          label: sug.proposedTag.label.trim(),
-          promptEn: sug.proposedTag.promptEn.trim(),
-          strength: sug.proposedTag.strength,
-          source: 'iteration',
-          categories:
-            sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-              ? [...sug.proposedTag.categories]
-              : undefined,
-        }
-        appliedCount++
-        return { ...sug, status: 'accepted' as const }
+      if (outcome === 'skipped_duplicate') {
+        statusChanged = true
+        return { ...sug, status: 'rejected' as const }
       }
-
-      if (sug.action === 'remove' && sug.targetTagId) {
-        const targetIdx = nextTags.findIndex((t) => t.id === sug.targetTagId)
-        if (targetIdx < 0) return sug
-        if (nextTags[targetIdx].locked) {
-          skippedLockedCount++
-          return sug
-        }
-        nextTags.splice(targetIdx, 1)
-        appliedCount++
-        return { ...sug, status: 'accepted' as const }
+      if (outcome === 'skipped_locked') {
+        skippedLockedCount++
       }
-
       return sug
     })
 
     rounds[roundIdx] = { ...rounds[roundIdx], suggestions: nextSuggestions }
 
-    if (appliedCount > 0) {
+    if (appliedCount > 0 || statusChanged) {
       updateStylePack(
         safeId,
-        { iterations: rounds, tags: nextTags },
+        {
+          iterations: rounds,
+          ...(appliedCount > 0 ? { tags: nextTags } : {}),
+        },
         { referencedGames: referencedGamesLookup?.(safeId) },
         referencedGamesLookup
       )

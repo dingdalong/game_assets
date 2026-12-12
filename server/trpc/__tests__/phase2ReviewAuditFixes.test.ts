@@ -721,4 +721,210 @@ describe('Phase 1 & 2 Independent Review Audit Fixes (P0 + P1 + Router Coverage)
     })
     expect(afterDel.portraits).toHaveLength(0)
   })
+
+  it('Follow-up Review #2, #5 & Small-2: computes subject-matched CSD deltas, persists duplicate rejections, and keeps autoIterate rounds/budget across retries', async () => {
+    const root = makeTmp()
+    const stylesDir = path.join(root, 'styles')
+    const gamesDir = path.join(root, 'games')
+    const styleStore = createStylePackStore(stylesDir, { seedStarters: false })
+    const engine = createJobEngine({ gamesRootDir: gamesDir, stylesRootDir: stylesDir })
+    const pack = styleStore.createStylePack({ name: '复查专项验证风格', tags: SAMPLE_TAGS })
+
+    // Add both character and scene refs so CSD runs for both categories
+    styleStore.addReferenceImage(pack.id, {
+      buffer: makePngBuffer(10, 20, 30),
+      mimeType: 'image/png',
+      label: '角色参考',
+      category: 'character',
+    })
+    styleStore.addReferenceImage(pack.id, {
+      buffer: makePngBuffer(40, 80, 60),
+      mimeType: 'image/png',
+      label: '场景参考',
+      category: 'scene',
+    })
+
+    // Deterministic CSD score per sample call order:
+    // Round 1 (character): char_1=66, char_2=55 (avg=61)
+    // Round 2 (character): char_1=64 (delta MUST be -2 vs 66, NOT +9 vs 55!), char_2=60 (delta=+5 vs 55), avg=62 (delta=+1)
+    // Round 3 (scene):     scene_1=80, scene_2=82 (avg=81, delta MUST be null because category/subject set changed!)
+    const csdSequence = [66, 55, 64, 60, 80, 82]
+    let csdIdx = 0
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore,
+      services: {
+        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async (params) => ({
+          interactionId: `int_${params.callLabel}_${Date.now()}_${Math.random()}`,
+          imageDataUrl: makePngDataUrl(60, 90, 120),
+          costUsd: 0.034,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => ({
+          overallScore: 76,
+          dimensionScores: [
+            { dimension: 'medium', score: 76, gap: 'ok' },
+            { dimension: 'linework', score: 76, gap: 'ok' },
+            { dimension: 'lighting', score: 76, gap: 'ok' },
+            { dimension: 'color', score: 76, gap: 'ok' },
+            { dimension: 'proportion', score: 76, gap: 'ok' },
+            { dimension: 'texture', score: 76, gap: 'ok' },
+            { dimension: 'world', score: 76, gap: 'ok' },
+            { dimension: 'mood', score: 76, gap: 'ok' },
+          ],
+          summary: '评估完成',
+          suggestions: [
+            {
+              id: `sug_dup_${Date.now()}`,
+              action: 'add',
+              dimension: 'medium',
+              reason: '重复已有标签测试',
+              proposedTag: {
+                label: SAMPLE_TAGS[0].label,
+                promptEn: SAMPLE_TAGS[0].promptEn,
+                strength: 'dominant',
+              },
+              status: 'pending',
+            },
+          ],
+          estimatedCostUsd: 0.02,
+        })),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: csdSequence[csdIdx++] ?? 70,
+          refCount: 1,
+          status: 'scored' as const,
+          error: null,
+        })),
+      },
+    })
+
+    // Run 3 single-round iterations to verify subject-matched CSD deltas & cross-category guard
+    const j1 = await engine.start(kinds.iterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      categories: ['character'],
+    })
+    expect((await engine.waitForJob(STYLES_SCOPE, j1.id)).state).toBe('succeeded')
+
+    const j2 = await engine.start(kinds.iterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      categories: ['character'],
+    })
+    expect((await engine.waitForJob(STYLES_SCOPE, j2.id)).state).toBe('succeeded')
+
+    const j3 = await engine.start(kinds.iterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      categories: ['scene'],
+    })
+    expect((await engine.waitForJob(STYLES_SCOPE, j3.id)).state).toBe('succeeded')
+
+    const afterIter = styleStore.getView(pack.id)!
+    expect(afterIter.iterations).toHaveLength(3)
+    const r1 = afterIter.iterations![0]
+    const r2 = afterIter.iterations![1]
+    const r3 = afterIter.iterations![2]
+
+    expect(r1.samples[0].csdScore).toBe(66)
+    expect(r1.samples[1].csdScore).toBe(55)
+    expect(r1.csdDelta).toBeNull()
+
+    // Core Issue #2 assertion: Subject A (64) compares against Subject A (66) -> -2, NOT Subject B (55) -> +9!
+    expect(r2.samples[0].csdScore).toBe(64)
+    expect(r2.samples[0].csdDelta).toBe(-2)
+    expect(r2.samples[1].csdScore).toBe(60)
+    expect(r2.samples[1].csdDelta).toBe(5)
+    expect(r2.csdDelta).toBe(1) // avg 62 - avg 61
+
+    // Different category/subject set must NOT subtract from character Round 2
+    expect(r3.samples[0].csdDelta).toBeNull()
+    expect(r3.samples[1].csdDelta).toBeNull()
+    expect(r3.csdDelta).toBeNull()
+
+    // Small Issue #2: autoAcceptUnlockedSuggestions persists 'rejected' even when appliedCount === 0
+    const dupRes = styleStore.autoAcceptUnlockedSuggestions(pack.id, r1.id)
+    expect(dupRes.appliedCount).toBe(0)
+    const persistedR1 = styleStore.getView(pack.id)!.iterations!.find((r) => r.id === r1.id)!
+    expect(persistedR1.suggestions[0].status).toBe('rejected')
+
+    // Issue #5: autoIterate retry accumulates roundsExecuted & totalCostUsd across retry (never resets to 0)
+    const retryPack = styleStore.createStylePack({ name: '自动连跑重试累计测试', tags: SAMPLE_TAGS })
+    let autoEvalCalls = 0
+    const retryKinds = registerStyleJobKinds(engine, {
+      styleStore,
+      services: {
+        generateIterationSampleImage: vi.fn<typeof generateIterationSampleImage>(async (params) => ({
+          interactionId: `int_retry_${params.callLabel}`,
+          imageDataUrl: makePngDataUrl(80, 110, 140),
+          costUsd: 0.034,
+        })),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          autoEvalCalls += 1
+          if (autoEvalCalls === 2) {
+            throw new Error('simulated transient eval timeout on Round 2')
+          }
+          return {
+            overallScore: 72 + autoEvalCalls * 3,
+            dimensionScores: [
+              { dimension: 'medium', score: 75, gap: 'ok' },
+              { dimension: 'linework', score: 75, gap: 'ok' },
+              { dimension: 'lighting', score: 75, gap: 'ok' },
+              { dimension: 'color', score: 75, gap: 'ok' },
+              { dimension: 'proportion', score: 75, gap: 'ok' },
+              { dimension: 'texture', score: 75, gap: 'ok' },
+              { dimension: 'world', score: 75, gap: 'ok' },
+              { dimension: 'mood', score: 75, gap: 'ok' },
+            ],
+            summary: '自动连跑单轮',
+            suggestions: [
+              {
+                id: `sug_auto_${autoEvalCalls}`,
+                action: 'add',
+                dimension: 'mood',
+                reason: '补充氛围',
+                proposedTag: {
+                  label: `氛围层次_${autoEvalCalls}`,
+                  promptEn: `atmospheric depth layer ${autoEvalCalls}`,
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.02,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: null,
+          refCount: 0,
+          status: 'no_category_refs' as const,
+          error: null,
+        })),
+      },
+    })
+
+    const autoJob1 = await engine.start(retryKinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: retryPack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        maxRounds: 2,
+        maxBudgetUsd: 0.5,
+      },
+    })
+    const termFail = await engine.waitForJob(STYLES_SCOPE, autoJob1.id)
+    expect(termFail.state).toBe('failed')
+
+    const midSummary = styleStore.getView(retryPack.id)!.lastAutoLoop!
+    expect(midSummary.batchId).toBeTruthy()
+    expect(midSummary.roundsExecuted).toBe(1)
+    expect(midSummary.totalCostUsd).toBeGreaterThanOrEqual(0.088)
+
+    // Retry MUST continue from roundsExecuted=1 and stop at total 2 rounds (max_rounds), never running 3!
+    const autoRetry = await engine.retry(STYLES_SCOPE, autoJob1.id)
+    const termRetry = await engine.waitForJob(STYLES_SCOPE, autoRetry.id)
+    expect(termRetry.state).toBe('succeeded')
+
+    const finalView = styleStore.getView(retryPack.id)!
+    expect(finalView.iterations).toHaveLength(2)
+    expect(finalView.lastAutoLoop?.roundsExecuted).toBe(2)
+    expect(finalView.lastAutoLoop?.stopReason).toBe('max_rounds')
+    expect(finalView.lastAutoLoop?.totalCostUsd).toBeGreaterThan(midSummary.totalCostUsd)
+  })
 })

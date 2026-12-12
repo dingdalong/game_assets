@@ -41,6 +41,7 @@ const CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073] as const
 const CLIP_STD = [0.26862954, 0.26130258, 0.27577711] as const
 const NEUTRAL_GRAY = 128
 const MIN_VALID_MODEL_BYTES = 100 * 1024 * 1024 // 100MB sanity floor for 582MB ONNX file
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 30_000
 const MAX_CACHED_EMBEDDINGS = 512
 
 const DEFAULT_MODEL_DIR = path.join(process.cwd(), '.cache', 'models')
@@ -58,36 +59,32 @@ interface DownloadState {
   updatedAt: string
 }
 
-let modelPathOverride: string | null = null
-let embeddingCachePathOverride: string | null = null
-let activeSession: OrtInferenceSession | null = null
-let sessionLoadingPromise: Promise<OrtInferenceSession> | null = null
-let activeDownloadPromise: Promise<string> | null = null
-let diskCacheLoaded = false
-const embeddingCache = new Map<string, number[]>()
-
-let downloadState: DownloadState = {
-  state: 'not_downloaded',
-  downloadedBytes: 0,
-  totalBytes: 0,
-  error: null,
-  updatedAt: new Date().toISOString(),
+export interface CsdSimilarityServiceOptions {
+  modelPath?: string
+  embeddingCachePath?: string
+  modelUrl?: string
+  minValidModelBytes?: number
+  /** Abort downloading if no new response bytes arrive within this window (default 30s) */
+  streamIdleTimeoutMs?: number
+  fetchImpl?: typeof fetch
 }
 
-function getModelPath(): string {
-  return modelPathOverride ?? DEFAULT_MODEL_PATH
+export interface CsdScoreResult {
+  score: number | null
+  refCount: number
+  status: StyleCsdScoreStatus
+  error?: string | null
 }
 
-function getEmbeddingCachePath(): string {
-  return embeddingCachePathOverride ?? DEFAULT_EMBEDDING_CACHE_PATH
-}
-
-function hasValidModelFile(filePath: string): { ok: boolean; sizeBytes: number } {
+function hasValidModelFile(
+  filePath: string,
+  minValidBytes: number
+): { ok: boolean; sizeBytes: number } {
   try {
     if (!fs.existsSync(filePath)) return { ok: false, sizeBytes: 0 }
     const stat = fs.statSync(filePath)
     if (!stat.isFile()) return { ok: false, sizeBytes: 0 }
-    return { ok: stat.size >= MIN_VALID_MODEL_BYTES, sizeBytes: stat.size }
+    return { ok: stat.size >= minValidBytes, sizeBytes: stat.size }
   } catch {
     return { ok: false, sizeBytes: 0 }
   }
@@ -97,55 +94,6 @@ export function isCsdScoringEnabled(): boolean {
   return getStudioConfig().csdScoringEnabled !== false
 }
 
-export function getCsdModelStatus(): CsdModelStatus {
-  const enabled = isCsdScoringEnabled()
-  const modelPath = getModelPath()
-  const check = hasValidModelFile(modelPath)
-
-  if (activeDownloadPromise && downloadState.state === 'downloading') {
-    return {
-      enabled,
-      state: 'downloading',
-      modelPath,
-      downloadedBytes: downloadState.downloadedBytes,
-      totalBytes: downloadState.totalBytes || undefined,
-      error: null,
-      updatedAt: downloadState.updatedAt,
-    }
-  }
-
-  if (check.ok) {
-    return {
-      enabled,
-      state: downloadState.state === 'failed' ? 'failed' : 'ready',
-      modelPath,
-      fileSizeBytes: check.sizeBytes,
-      error: downloadState.state === 'failed' ? downloadState.error : null,
-      updatedAt: downloadState.updatedAt,
-    }
-  }
-
-  return {
-    enabled,
-    state: downloadState.state === 'failed' ? 'failed' : 'not_downloaded',
-    modelPath,
-    error: downloadState.state === 'failed' ? downloadState.error : null,
-    updatedAt: downloadState.updatedAt,
-  }
-}
-
-function setDownloadState(patch: Partial<DownloadState>): void {
-  downloadState = {
-    ...downloadState,
-    ...patch,
-    updatedAt: new Date().toISOString(),
-  }
-}
-
-/**
- * Download `csd_clip_model.onnx` into `.cache/models/` via existing network proxy settings
- * using a `.part` temp file + atomic rename so interrupted downloads never corrupt the cache.
- */
 function createAbortError(message = 'The operation was aborted'): Error {
   const err = new Error(message)
   err.name = 'AbortError'
@@ -175,115 +123,6 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
       }
     )
   })
-}
-
-export async function ensureCsdModelDownloaded(options?: {
-  signal?: AbortSignal
-  forceRedownload?: boolean
-}): Promise<string> {
-  if (options?.signal?.aborted) {
-    throw createAbortError()
-  }
-  const modelPath = getModelPath()
-  if (!options?.forceRedownload && hasValidModelFile(modelPath).ok) {
-    if (downloadState.state !== 'ready') {
-      setDownloadState({ state: 'ready', error: null })
-    }
-    return modelPath
-  }
-
-  if (activeDownloadPromise) {
-    return awaitWithSignal(activeDownloadPromise, options?.signal)
-  }
-
-  const task = (async () => {
-    const dir = path.dirname(modelPath)
-    fs.mkdirSync(dir, { recursive: true })
-    const partPath = `${modelPath}.${process.pid}.${Date.now()}.part`
-    setDownloadState({
-      state: 'downloading',
-      downloadedBytes: 0,
-      totalBytes: 0,
-      error: null,
-    })
-
-    try {
-      const proxyStatus = getNetworkProxyStatus()
-      console.log(
-        `[CSD] Downloading style model to ${modelPath} (egress: ${proxyStatus.label})`
-      )
-      const fetchFn = createProxyAwareFetch({
-        proxyUrl: proxyStatus.effectiveProxyUrl,
-        connectTimeoutMs: 15_000,
-      })
-      // Shared singleton download is intentionally decoupled from any single caller's AbortSignal
-      const res = await fetchFn(CSD_MODEL_URL)
-      if (!res.ok || !res.body) {
-        throw new Error(`下载 CSD 模型失败：HTTP ${res.status} ${res.statusText || ''}`.trim())
-      }
-
-      const totalBytes = Number(res.headers.get('content-length') || '0') || 0
-      setDownloadState({ totalBytes })
-
-      let downloadedBytes = 0
-      const nodeStream = Readable.fromWeb(res.body as import('node:stream/web').ReadableStream)
-      nodeStream.on('data', (chunk: Buffer) => {
-        downloadedBytes += chunk.length
-        setDownloadState({ downloadedBytes, totalBytes })
-      })
-
-      await pipeline(nodeStream, fs.createWriteStream(partPath))
-
-      const finalStat = fs.statSync(partPath)
-      if (finalStat.size < MIN_VALID_MODEL_BYTES) {
-        throw new Error(
-          `下载的 CSD 模型体积异常（仅 ${(finalStat.size / (1024 * 1024)).toFixed(1)} MB），请重试。`
-        )
-      }
-      if (totalBytes > 0 && finalStat.size !== totalBytes) {
-        throw new Error(
-          `下载的 CSD 模型不完整（已收到 ${finalStat.size} / 预期 ${totalBytes} 字节），已丢弃残缺文件，请重试。`
-        )
-      }
-
-      fs.renameSync(partPath, modelPath)
-      setDownloadState({
-        state: 'ready',
-        downloadedBytes: finalStat.size,
-        totalBytes: finalStat.size,
-        error: null,
-      })
-      console.log(
-        `[CSD] Model ready (${(finalStat.size / (1024 * 1024)).toFixed(1)} MB)`
-      )
-      return modelPath
-    } catch (err) {
-      try {
-        if (fs.existsSync(partPath)) fs.unlinkSync(partPath)
-      } catch {
-        // Ignore cleanup failure
-      }
-      const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
-      console.error(`[CSD] Model download failed: ${message}`)
-      setDownloadState({ state: 'failed', error: message })
-      throw new Error(message)
-    } finally {
-      activeDownloadPromise = null
-    }
-  })()
-
-  activeDownloadPromise = task
-  return awaitWithSignal(task, options?.signal)
-}
-
-export function triggerCsdModelDownload(): CsdModelStatus {
-  const forceRedownload = downloadState.state === 'failed'
-  if ((forceRedownload || !hasValidModelFile(getModelPath()).ok) && !activeDownloadPromise) {
-    void ensureCsdModelDownloaded({ forceRedownload }).catch(() => {
-      // Error state is already recorded in `downloadState`
-    })
-  }
-  return getCsdModelStatus()
 }
 
 // ============================================================================
@@ -499,83 +338,6 @@ export async function decodeImageBufferToRgba(
 // Persistent Embedding Cache + Lazy ONNX Inference
 // ============================================================================
 
-function loadEmbeddingDiskCache(): void {
-  if (diskCacheLoaded) return
-  diskCacheLoaded = true
-  try {
-    const cachePath = getEmbeddingCachePath()
-    if (!fs.existsSync(cachePath)) return
-    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as Record<string, number[]>
-    if (!raw || typeof raw !== 'object') return
-    for (const [k, v] of Object.entries(raw)) {
-      if (Array.isArray(v) && v.length === CSD_STYLE_DIM) {
-        embeddingCache.set(k, v)
-      }
-    }
-  } catch (err) {
-    console.warn(
-      '[CSD] Failed to load embedding cache:',
-      redactSensitiveText(err instanceof Error ? err.message : String(err))
-    )
-  }
-}
-
-function saveEmbeddingDiskCache(): void {
-  try {
-    while (embeddingCache.size > MAX_CACHED_EMBEDDINGS) {
-      const oldest = embeddingCache.keys().next().value
-      if (oldest === undefined) break
-      embeddingCache.delete(oldest)
-    }
-    const obj: Record<string, number[]> = {}
-    for (const [k, v] of embeddingCache.entries()) {
-      obj[k] = v
-    }
-    atomicWriteJson(getEmbeddingCachePath(), obj)
-  } catch (err) {
-    console.warn(
-      '[CSD] Failed to save embedding cache:',
-      redactSensitiveText(err instanceof Error ? err.message : String(err))
-    )
-  }
-}
-
-async function getOrCreateSession(signal?: AbortSignal): Promise<{
-  ort: OrtModule
-  session: OrtInferenceSession
-}> {
-  if (signal?.aborted) {
-    throw createAbortError()
-  }
-  const ort = (await import('onnxruntime-node')) as OrtModule
-  if (activeSession) {
-    return { ort, session: activeSession }
-  }
-  if (!sessionLoadingPromise) {
-    sessionLoadingPromise = (async () => {
-      try {
-        const modelPath = await ensureCsdModelDownloaded()
-        const t0 = Date.now()
-        const session = await ort.InferenceSession.create(modelPath, {
-          executionProviders: ['cpu'],
-        })
-        activeSession = session
-        setDownloadState({ state: 'ready', error: null })
-        console.log(`[CSD] ONNX session ready in ${Date.now() - t0}ms (cpu)`)
-        return session
-      } catch (err) {
-        const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
-        setDownloadState({ state: 'failed', error: message })
-        throw new Error(message)
-      } finally {
-        sessionLoadingPromise = null
-      }
-    })()
-  }
-  const session = await awaitWithSignal(sessionLoadingPromise, signal)
-  return { ort, session }
-}
-
 /**
  * Build an `ort.Tensor` for float16 models backed by a `Uint16Array` view so
  * `onnxruntime-node`'s N-API v6 native binding reads all bytes cleanly on Node v26
@@ -616,58 +378,450 @@ function normalizeEmbeddingVector(raw: ArrayLike<number>): number[] {
 }
 
 /**
- * Compute (or retrieve from SHA-256 cache) the 768-dim L2-normalized CSD style embedding
- * for a raw image buffer.
+ * Create an isolated CSD ONNX similarity service instance with explicit paths and dependencies.
+ * Production code uses the module's default instance; callers needing custom storage paths or
+ * injected transports instantiate their own via this factory.
  */
-export async function computeCsdStyleEmbedding(
+export function createCsdSimilarityService(options?: CsdSimilarityServiceOptions) {
+  const modelPath = options?.modelPath ?? DEFAULT_MODEL_PATH
+  const embeddingCachePath = options?.embeddingCachePath ?? DEFAULT_EMBEDDING_CACHE_PATH
+  const modelUrl = options?.modelUrl ?? CSD_MODEL_URL
+  const minValidModelBytes = options?.minValidModelBytes ?? MIN_VALID_MODEL_BYTES
+  const streamIdleTimeoutMs = Math.max(
+    100,
+    options?.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+  )
+
+  let activeSession: OrtInferenceSession | null = null
+  let sessionLoadingPromise: Promise<OrtInferenceSession> | null = null
+  let activeDownloadPromise: Promise<string> | null = null
+  let diskCacheLoaded = false
+  const embeddingCache = new Map<string, number[]>()
+
+  let downloadState: DownloadState = {
+    state: 'not_downloaded',
+    downloadedBytes: 0,
+    totalBytes: 0,
+    error: null,
+    updatedAt: new Date().toISOString(),
+  }
+
+  function setDownloadState(patch: Partial<DownloadState>): void {
+    downloadState = {
+      ...downloadState,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    }
+  }
+
+  function getModelStatus(): CsdModelStatus {
+    const enabled = isCsdScoringEnabled()
+    const check = hasValidModelFile(modelPath, minValidModelBytes)
+
+    if (activeDownloadPromise && downloadState.state === 'downloading') {
+      return {
+        enabled,
+        state: 'downloading',
+        modelPath,
+        downloadedBytes: downloadState.downloadedBytes,
+        totalBytes: downloadState.totalBytes || undefined,
+        error: null,
+        updatedAt: downloadState.updatedAt,
+      }
+    }
+
+    if (check.ok) {
+      return {
+        enabled,
+        state: downloadState.state === 'failed' ? 'failed' : 'ready',
+        modelPath,
+        fileSizeBytes: check.sizeBytes,
+        error: downloadState.state === 'failed' ? downloadState.error : null,
+        updatedAt: downloadState.updatedAt,
+      }
+    }
+
+    return {
+      enabled,
+      state: downloadState.state === 'failed' ? 'failed' : 'not_downloaded',
+      modelPath,
+      error: downloadState.state === 'failed' ? downloadState.error : null,
+      updatedAt: downloadState.updatedAt,
+    }
+  }
+
+  async function ensureModelDownloaded(opts?: {
+    signal?: AbortSignal
+    forceRedownload?: boolean
+  }): Promise<string> {
+    if (opts?.signal?.aborted) {
+      throw createAbortError()
+    }
+    if (!opts?.forceRedownload && hasValidModelFile(modelPath, minValidModelBytes).ok) {
+      if (downloadState.state !== 'ready') {
+        setDownloadState({ state: 'ready', error: null })
+      }
+      return modelPath
+    }
+
+    if (activeDownloadPromise) {
+      return awaitWithSignal(activeDownloadPromise, opts?.signal)
+    }
+
+    const task = (async () => {
+      const dir = path.dirname(modelPath)
+      fs.mkdirSync(dir, { recursive: true })
+      const partPath = `${modelPath}.${process.pid}.${Date.now()}.part`
+      setDownloadState({
+        state: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: 0,
+        error: null,
+      })
+
+      const downloadAbort = new AbortController()
+      let idleTimer: ReturnType<typeof setTimeout> | null = null
+      let stalledError: Error | null = null
+      let nodeStream: Readable | null = null
+
+      const clearIdleTimer = () => {
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer)
+          idleTimer = null
+        }
+      }
+      const armIdleTimer = () => {
+        clearIdleTimer()
+        idleTimer = setTimeout(() => {
+          const secs = Math.max(1, Math.round(streamIdleTimeoutMs / 1000))
+          stalledError = new Error(
+            `下载 CSD 模型数据流中断超时（超过 ${secs}s 未收到新数据），已自动终止，请检查网络或代理后重试。`
+          )
+          downloadAbort.abort(stalledError)
+          if (nodeStream && !nodeStream.destroyed) {
+            nodeStream.destroy(stalledError)
+          }
+        }, streamIdleTimeoutMs)
+      }
+
+      try {
+        const proxyStatus = getNetworkProxyStatus()
+        console.log(
+          `[CSD] Downloading style model to ${modelPath} (egress: ${proxyStatus.label})`
+        )
+        const fetchFn =
+          options?.fetchImpl ??
+          createProxyAwareFetch({
+            proxyUrl: proxyStatus.effectiveProxyUrl,
+            connectTimeoutMs: 15_000,
+          })
+        // Shared singleton download is decoupled from individual callers' AbortSignals,
+        // but guarded by an internal rolling inactivity timeout so stalled streams fail cleanly.
+        armIdleTimer()
+        const res = await fetchFn(modelUrl, { signal: downloadAbort.signal })
+        if (!res.ok || !res.body) {
+          throw new Error(`下载 CSD 模型失败：HTTP ${res.status} ${res.statusText || ''}`.trim())
+        }
+
+        const totalBytes = Number(res.headers.get('content-length') || '0') || 0
+        setDownloadState({ totalBytes })
+
+        let downloadedBytes = 0
+        nodeStream = Readable.fromWeb(res.body as import('node:stream/web').ReadableStream)
+        armIdleTimer()
+        nodeStream.on('data', (chunk: Buffer) => {
+          armIdleTimer()
+          downloadedBytes += chunk.length
+          setDownloadState({ downloadedBytes, totalBytes })
+        })
+
+        await pipeline(nodeStream, fs.createWriteStream(partPath))
+        clearIdleTimer()
+
+        const finalStat = fs.statSync(partPath)
+        if (finalStat.size < minValidModelBytes) {
+          throw new Error(
+            `下载的 CSD 模型体积异常（仅 ${(finalStat.size / (1024 * 1024)).toFixed(1)} MB），请重试。`
+          )
+        }
+        if (totalBytes > 0 && finalStat.size !== totalBytes) {
+          throw new Error(
+            `下载的 CSD 模型不完整（已收到 ${finalStat.size} / 预期 ${totalBytes} 字节），已丢弃残缺文件，请重试。`
+          )
+        }
+
+        fs.renameSync(partPath, modelPath)
+        setDownloadState({
+          state: 'ready',
+          downloadedBytes: finalStat.size,
+          totalBytes: finalStat.size,
+          error: null,
+        })
+        console.log(`[CSD] Model ready (${(finalStat.size / (1024 * 1024)).toFixed(1)} MB)`)
+        return modelPath
+      } catch (err) {
+        clearIdleTimer()
+        try {
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath)
+        } catch {
+          // Ignore cleanup failure
+        }
+        const effectiveErr = stalledError ?? err
+        const message = redactSensitiveText(
+          effectiveErr instanceof Error ? effectiveErr.message : String(effectiveErr)
+        )
+        console.error(`[CSD] Model download failed: ${message}`)
+        setDownloadState({ state: 'failed', error: message })
+        throw new Error(message)
+      } finally {
+        clearIdleTimer()
+        activeDownloadPromise = null
+      }
+    })()
+
+    activeDownloadPromise = task
+    return awaitWithSignal(task, opts?.signal)
+  }
+
+  function triggerModelDownload(): CsdModelStatus {
+    const forceRedownload = downloadState.state === 'failed'
+    if (
+      (forceRedownload || !hasValidModelFile(modelPath, minValidModelBytes).ok) &&
+      !activeDownloadPromise
+    ) {
+      void ensureModelDownloaded({ forceRedownload }).catch(() => {
+        // Error state is already recorded in `downloadState`
+      })
+    }
+    return getModelStatus()
+  }
+
+  function loadEmbeddingDiskCache(): void {
+    if (diskCacheLoaded) return
+    diskCacheLoaded = true
+    try {
+      if (!fs.existsSync(embeddingCachePath)) return
+      const raw = JSON.parse(fs.readFileSync(embeddingCachePath, 'utf8')) as Record<string, number[]>
+      if (!raw || typeof raw !== 'object') return
+      for (const [k, v] of Object.entries(raw)) {
+        if (Array.isArray(v) && v.length === CSD_STYLE_DIM) {
+          embeddingCache.set(k, v)
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[CSD] Failed to load embedding cache:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
+    }
+  }
+
+  function saveEmbeddingDiskCache(): void {
+    try {
+      while (embeddingCache.size > MAX_CACHED_EMBEDDINGS) {
+        const oldest = embeddingCache.keys().next().value
+        if (oldest === undefined) break
+        embeddingCache.delete(oldest)
+      }
+      const obj: Record<string, number[]> = {}
+      for (const [k, v] of embeddingCache.entries()) {
+        obj[k] = v
+      }
+      atomicWriteJson(embeddingCachePath, obj)
+    } catch (err) {
+      console.warn(
+        '[CSD] Failed to save embedding cache:',
+        redactSensitiveText(err instanceof Error ? err.message : String(err))
+      )
+    }
+  }
+
+  async function getOrCreateSession(signal?: AbortSignal): Promise<{
+    ort: OrtModule
+    session: OrtInferenceSession
+  }> {
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    const ort = (await import('onnxruntime-node')) as OrtModule
+    if (activeSession) {
+      return { ort, session: activeSession }
+    }
+    if (!sessionLoadingPromise) {
+      sessionLoadingPromise = (async () => {
+        try {
+          const resolvedPath = await ensureModelDownloaded()
+          const t0 = Date.now()
+          const session = await ort.InferenceSession.create(resolvedPath, {
+            executionProviders: ['cpu'],
+          })
+          activeSession = session
+          setDownloadState({ state: 'ready', error: null })
+          console.log(`[CSD] ONNX session ready in ${Date.now() - t0}ms (cpu)`)
+          return session
+        } catch (err) {
+          const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
+          setDownloadState({ state: 'failed', error: message })
+          throw new Error(message)
+        } finally {
+          sessionLoadingPromise = null
+        }
+      })()
+    }
+    const session = await awaitWithSignal(sessionLoadingPromise, signal)
+    return { ort, session }
+  }
+
+  async function computeStyleEmbedding(
+    imageBuffer: Buffer,
+    opts?: { isPixel?: boolean; hintExt?: string; signal?: AbortSignal }
+  ): Promise<number[]> {
+    loadEmbeddingDiskCache()
+    const isPixel = Boolean(opts?.isPixel)
+    const cacheKey = `${crypto.createHash('sha256').update(imageBuffer).digest('hex').slice(0, 24)}:${isPixel ? 'px' : 'hd'}`
+    const cached = embeddingCache.get(cacheKey)
+    if (cached) {
+      return cached
+    }
+
+    const decoded = await decodeImageBufferToRgba(imageBuffer, opts?.hintExt)
+    const chw = preprocessRgbaForCsd(decoded.rgba, decoded.width, decoded.height, { isPixel })
+    const { ort, session } = await getOrCreateSession(opts?.signal)
+    const inputName = session.inputNames[0] || 'input'
+    const outputName = session.outputNames.includes('style_output')
+      ? 'style_output'
+      : session.outputNames[session.outputNames.length - 1]
+    const inputTensor = buildFloat16InputTensor(ort, chw)
+    const outputs = await session.run({ [inputName]: inputTensor }, [outputName])
+    const outTensor = outputs[outputName]
+    if (!outTensor || !outTensor.data) {
+      throw new Error(`CSD 模型未返回有效的风格向量输出（${outputName}）。`)
+    }
+    const vec = normalizeEmbeddingVector(outTensor.data as ArrayLike<number>)
+    if (vec.length !== CSD_STYLE_DIM) {
+      throw new Error(`CSD 风格向量维度异常：期望 ${CSD_STYLE_DIM}，实际 ${vec.length}。`)
+    }
+
+    embeddingCache.set(cacheKey, vec)
+    saveEmbeddingDiskCache()
+    return vec
+  }
+
+  async function scoreAgainstReferences(params: {
+    candidateBuffer: Buffer
+    referenceBuffers: readonly { buffer: Buffer; hintExt?: string }[]
+    isPixel?: boolean
+    enabled?: boolean
+    signal?: AbortSignal
+    computeEmbedding?: typeof computeStyleEmbedding
+  }): Promise<CsdScoreResult> {
+    const enabled = params.enabled ?? isCsdScoringEnabled()
+    if (!enabled) {
+      return {
+        score: null,
+        refCount: params.referenceBuffers.length,
+        status: 'disabled',
+        error: null,
+      }
+    }
+    if (params.referenceBuffers.length === 0) {
+      return { score: null, refCount: 0, status: 'no_category_refs', error: null }
+    }
+
+    const embed = params.computeEmbedding ?? computeStyleEmbedding
+    try {
+      const candidateVec = await embed(params.candidateBuffer, {
+        isPixel: params.isPixel,
+        hintExt: '.png',
+        signal: params.signal,
+      })
+      const refVecs: number[][] = []
+      for (const ref of params.referenceBuffers) {
+        refVecs.push(
+          await embed(ref.buffer, {
+            isPixel: params.isPixel,
+            hintExt: ref.hintExt,
+            signal: params.signal,
+          })
+        )
+      }
+
+      let simSum = 0
+      for (const rv of refVecs) {
+        simSum += cosineSimilarity(candidateVec, rv)
+      }
+      const meanCos = simSum / refVecs.length
+      return {
+        score: cosineToScore100(meanCos),
+        refCount: refVecs.length,
+        status: 'scored',
+        error: null,
+      }
+    } catch (err) {
+      if (isAbortError(err) || params.signal?.aborted) {
+        throw err
+      }
+      const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
+      console.error(`[CSD] Similarity scoring failed: ${message}`)
+      return {
+        score: null,
+        refCount: params.referenceBuffers.length,
+        status: 'failed',
+        error: message,
+      }
+    }
+  }
+
+  async function dispose(): Promise<void> {
+    if (activeSession) {
+      try {
+        await activeSession.release()
+      } catch {
+        // Ignore release errors
+      }
+      activeSession = null
+    }
+    sessionLoadingPromise = null
+    activeDownloadPromise = null
+    diskCacheLoaded = false
+    embeddingCache.clear()
+  }
+
+  return {
+    getModelStatus,
+    ensureModelDownloaded,
+    triggerModelDownload,
+    computeStyleEmbedding,
+    scoreImageAgainstReferences: scoreAgainstReferences,
+    dispose,
+  }
+}
+
+const defaultCsdService = createCsdSimilarityService()
+
+export function getCsdModelStatus(): CsdModelStatus {
+  return defaultCsdService.getModelStatus()
+}
+
+export function ensureCsdModelDownloaded(options?: {
+  signal?: AbortSignal
+  forceRedownload?: boolean
+}): Promise<string> {
+  return defaultCsdService.ensureModelDownloaded(options)
+}
+
+export function triggerCsdModelDownload(): CsdModelStatus {
+  return defaultCsdService.triggerModelDownload()
+}
+
+export function computeCsdStyleEmbedding(
   imageBuffer: Buffer,
   options?: { isPixel?: boolean; hintExt?: string; signal?: AbortSignal }
 ): Promise<number[]> {
-  loadEmbeddingDiskCache()
-  const isPixel = Boolean(options?.isPixel)
-  const cacheKey = `${crypto.createHash('sha256').update(imageBuffer).digest('hex').slice(0, 24)}:${isPixel ? 'px' : 'hd'}`
-  const cached = embeddingCache.get(cacheKey)
-  if (cached) {
-    return cached
-  }
-
-  const decoded = await decodeImageBufferToRgba(imageBuffer, options?.hintExt)
-  const chw = preprocessRgbaForCsd(decoded.rgba, decoded.width, decoded.height, { isPixel })
-  const { ort, session } = await getOrCreateSession(options?.signal)
-  const inputName = session.inputNames[0] || 'input'
-  const outputName = session.outputNames.includes('style_output')
-    ? 'style_output'
-    : session.outputNames[session.outputNames.length - 1]
-  const inputTensor = buildFloat16InputTensor(ort, chw)
-  const outputs = await session.run({ [inputName]: inputTensor }, [outputName])
-  const outTensor = outputs[outputName]
-  if (!outTensor || !outTensor.data) {
-    throw new Error(`CSD 模型未返回有效的风格向量输出（${outputName}）。`)
-  }
-  const vec = normalizeEmbeddingVector(outTensor.data as ArrayLike<number>)
-  if (vec.length !== CSD_STYLE_DIM) {
-    throw new Error(`CSD 风格向量维度异常：期望 ${CSD_STYLE_DIM}，实际 ${vec.length}。`)
-  }
-
-  embeddingCache.set(cacheKey, vec)
-  saveEmbeddingDiskCache()
-  return vec
+  return defaultCsdService.computeStyleEmbedding(imageBuffer, options)
 }
 
-export interface CsdScoreResult {
-  score: number | null
-  refCount: number
-  status: StyleCsdScoreStatus
-  error?: string | null
-}
-
-/**
- * Score one generated image against same-category reference image buffers using CSD.
- * - Returns `disabled` (without touching the ONNX model) when user turned CSD off in Settings.
- * - Returns `no_category_refs` when `referenceBuffers` is empty.
- * - Returns `failed` with explicit `error` message when enabled but download/inference fails.
- */
-export async function scoreImageAgainstReferences(params: {
+export function scoreImageAgainstReferences(params: {
   candidateBuffer: Buffer
   referenceBuffers: readonly { buffer: Buffer; hintExt?: string }[]
   isPixel?: boolean
@@ -675,83 +829,5 @@ export async function scoreImageAgainstReferences(params: {
   signal?: AbortSignal
   computeEmbedding?: typeof computeCsdStyleEmbedding
 }): Promise<CsdScoreResult> {
-  const enabled = params.enabled ?? isCsdScoringEnabled()
-  if (!enabled) {
-    return { score: null, refCount: params.referenceBuffers.length, status: 'disabled', error: null }
-  }
-  if (params.referenceBuffers.length === 0) {
-    return { score: null, refCount: 0, status: 'no_category_refs', error: null }
-  }
-
-  const embed = params.computeEmbedding ?? computeCsdStyleEmbedding
-  try {
-    const candidateVec = await embed(params.candidateBuffer, {
-      isPixel: params.isPixel,
-      hintExt: '.png',
-      signal: params.signal,
-    })
-    const refVecs: number[][] = []
-    for (const ref of params.referenceBuffers) {
-      refVecs.push(
-        await embed(ref.buffer, {
-          isPixel: params.isPixel,
-          hintExt: ref.hintExt,
-          signal: params.signal,
-        })
-      )
-    }
-
-    // Average normalized reference style centroid & individual similarities -> average cosine
-    let simSum = 0
-    for (const rv of refVecs) {
-      simSum += cosineSimilarity(candidateVec, rv)
-    }
-    const meanCos = simSum / refVecs.length
-    return {
-      score: cosineToScore100(meanCos),
-      refCount: refVecs.length,
-      status: 'scored',
-      error: null,
-    }
-  } catch (err) {
-    if (isAbortError(err) || params.signal?.aborted) {
-      throw err
-    }
-    const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
-    console.error(`[CSD] Similarity scoring failed: ${message}`)
-    return {
-      score: null,
-      refCount: params.referenceBuffers.length,
-      status: 'failed',
-      error: message,
-    }
-  }
-}
-
-/** Test-only helper to isolate model/cache paths and clear lazy runtime state. */
-export async function configureCsdPathsForTest(opts?: {
-  modelPath?: string | null
-  embeddingCachePath?: string | null
-}): Promise<void> {
-  if (activeSession) {
-    try {
-      await activeSession.release()
-    } catch {
-      // Ignore release errors
-    }
-    activeSession = null
-  }
-  sessionLoadingPromise = null
-  activeDownloadPromise = null
-  diskCacheLoaded = false
-  embeddingCache.clear()
-  modelPathOverride = opts?.modelPath ?? null
-  embeddingCachePathOverride = opts?.embeddingCachePath ?? null
-  downloadState = {
-    state: 'not_downloaded',
-    downloadedBytes: 0,
-    totalBytes: 0,
-    error: null,
-    updatedAt: new Date().toISOString(),
-  }
+  return defaultCsdService.scoreImageAgainstReferences(params)
 }

@@ -1228,6 +1228,8 @@ export type StyleAutoLoopStopReason =
   | 'error'
 
 export interface StyleAutoLoopSummary {
+  /** Stable batch identifier preserved across job retries so rounds & budget keep accumulating instead of resetting to 0 */
+  batchId?: string
   startedAt: string
   finishedAt: string
   config: StyleAutoLoopConfig
@@ -1989,6 +1991,8 @@ export interface StyleExtractResult {
   suggestedName: string
   techSpecs: StyleTechSpecs
   tags: StyleTag[]
+  /** Unlocked tag IDs explicitly marked for removal during incremental extraction */
+  removedTagIds?: string[]
   excludedContentTags: string[]
   referenceCategories: Array<{ refIndex: number; category: StyleAssetCategory }>
   estimatedCostUsd: number
