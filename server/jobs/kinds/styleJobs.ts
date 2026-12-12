@@ -2391,15 +2391,9 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       // is added back so `maxBudgetUsd` can never be bypassed, while already-accounted IDs are
       // never double-counted.
       const accountedPriorIds = new Set<string>(priorBatch?.accountedInteractionIds ?? [])
-      const hasExplicitAccountedList = Array.isArray(priorBatch?.accountedInteractionIds)
-      const canRecoverLegacyPrior =
-        !priorBatch ||
-        hasExplicitAccountedList ||
-        priorBatch.stopReason === 'interrupted' ||
-        priorBatch.totalCostUsd === 0
       const recoveredCrashedRoundIds = new Set<string>()
       const existingAutoItem = helpers.getItem('auto_loop')
-      if (canRecoverLegacyPrior && existingAutoItem?.interactions) {
+      if (existingAutoItem?.interactions) {
         for (const recordedId of Object.values(existingAutoItem.interactions)) {
           if (
             recordedId &&
@@ -2412,11 +2406,9 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       }
       const getCurrentTotalCostUsd = () => {
         const unaccountedIds: string[] = []
-        if (canRecoverLegacyPrior) {
-          for (const id of recoveredCrashedRoundIds) {
-            if (!accountedPriorIds.has(id)) {
-              unaccountedIds.push(id)
-            }
+        for (const id of recoveredCrashedRoundIds) {
+          if (!accountedPriorIds.has(id)) {
+            unaccountedIds.push(id)
           }
         }
         const resumedCrashCost =

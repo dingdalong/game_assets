@@ -799,8 +799,10 @@ export async function generateUiAsset(params: {
         label: `ui:svg:${params.category}`,
         callLabel: params.callLabel ?? 'ui-svg-layering',
         signal: params.signal,
-        timeoutMs: 360_000,
-        maxWaitMs: 360_000,
+        // svg_layering typically takes 3–5 min (up to ~$1/call); give 15 min headroom
+        // before poll timeout cancels the remote interaction so peak-hour slowness never wastes a paid run.
+        timeoutMs: 900_000,
+        maxWaitMs: 900_000,
         maxRetries: 0,
       }
     )

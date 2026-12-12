@@ -52,6 +52,7 @@ export {
 
 const REMOTE_CANCEL_TIMEOUT_MS = 10_000
 const REMOTE_PROBE_TIMEOUT_MS = 5_000
+const REMOTE_PENDING_CANCEL_PROBE_DELAY_MS = 1_500
 /** Internal symbol exposing an unbound `interactions.get` that never merges the job's AbortSignal. */
 const RAW_PROBE_GET = Symbol('pixelforge.rawProbeGet')
 
@@ -1013,10 +1014,49 @@ async function cancelRemoteInteraction(
     const res = await ai.interactions.cancel(interactionId, null, { signal: cancelSignal })
     const status = getInteractionStatus(res) || 'cancelled'
     if (isPendingStatus(status)) {
-      // Remote interaction has NOT reached a terminal state yet; never write a partial
-      // record that could misrepresent final spend or mask full completion usage later.
+      // If Google's cancel response already carries verified usage while stopping, record it
+      // immediately as a floor (BillingStore upgrades it in-place if fuller terminal usage
+      // arrives later). If no usage was returned yet, wait briefly and probe once.
+      let floorRecorded = 0
+      if (billingMeta) {
+        floorRecorded = recordInteractionBilling({
+          interaction: res,
+          createParams: billingMeta.createParams,
+          lane: billingMeta.lane,
+          label,
+          statusOverride: 'cancelled',
+          storeOverride: billingMeta.storeOverride,
+        })
+      }
+      if (floorRecorded <= 0 && billingMeta && typeof ai.interactions.get === 'function') {
+        await new Promise((r) => setTimeout(r, REMOTE_PENDING_CANCEL_PROBE_DELAY_MS))
+        try {
+          const probed = await probeInteractionUnbound(ai, interactionId, REMOTE_PROBE_TIMEOUT_MS)
+          const probedStatus = getInteractionStatus(probed)
+          if (probedStatus === 'completed' || isTerminalFailureStatus(probedStatus)) {
+            recordInteractionBilling({
+              interaction: probed,
+              createParams: billingMeta.createParams,
+              lane: billingMeta.lane,
+              label,
+              storeOverride: billingMeta.storeOverride,
+            })
+          } else {
+            recordInteractionBilling({
+              interaction: probed,
+              createParams: billingMeta.createParams,
+              lane: billingMeta.lane,
+              label,
+              statusOverride: 'cancelled',
+              storeOverride: billingMeta.storeOverride,
+            })
+          }
+        } catch {
+          // Ignore follow-up probe failure
+        }
+      }
       console.log(
-        `[GeminiAsync] Remote cancel requested for ${interactionId}${label ? ` (${label})` : ''}, still ${status}; deferring billing until terminal`
+        `[GeminiAsync] Remote cancel requested for ${interactionId}${label ? ` (${label})` : ''} (status=${status}${floorRecorded > 0 ? `, floor=$${floorRecorded.toFixed(4)}` : ''})`
       )
       return
     }
@@ -1181,7 +1221,7 @@ export async function runBackgroundInteraction(
   const label = options?.label ?? options?.callLabel
   const effectiveCallLabel = options?.callLabel ?? options?.label
   const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
-  const maxWaitMs = Math.max(50, options?.maxWaitMs ?? 600_000)
+  const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
   const submitRetries = Math.max(0, Math.floor(options?.maxRetries ?? 0))
   const billingMeta = {
@@ -1387,6 +1427,7 @@ export async function runBackgroundInteraction(
               // Final best-effort probe before abandoning: if Google already settled, capture
               // real usage (and return result if completed); if still pending, cancel remotely
               // so abandoning polling never leaves an unbilled background charge.
+              let pollTerminalError: Error | null = null
               try {
                 const probed = await probeInteractionUnbound(
                   ai,
@@ -1412,20 +1453,16 @@ export async function runBackgroundInteraction(
                     label,
                     storeOverride: options?.billingStore,
                   })
-                  throw new Error(formatInteractionTerminalError(probed, label))
-                }
-                if (isPendingStatus(probedStatus)) {
+                  pollTerminalError = new Error(formatInteractionTerminalError(probed, label))
+                } else if (isPendingStatus(probedStatus)) {
                   await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
                 }
-              } catch (probeErr) {
-                if (
-                  probeErr instanceof Error &&
-                  probeErr.message.includes('Gemini 后台任务终止')
-                ) {
-                  throw probeErr
-                }
+              } catch {
                 // Best-effort cancel even if probe failed transiently
                 await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+              }
+              if (pollTerminalError) {
+                throw pollTerminalError
               }
               throw pollErr
             }

@@ -1152,12 +1152,13 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     }
   })
 
-  it('defers billing when cancel() returns in_progress and settles timeout/poll-error exits via probe-or-cancel (Option A)', async () => {
+  it('records floor usage (or probes after delay) when cancel() returns in_progress, and settles timeout/poll-error exits via probe-or-cancel (Option A)', async () => {
     const scheduler = createGeminiScheduler()
     const billing = createBillingStore({ ledgerPath: null })
     const jobCosts: number[] = []
 
-    // 1. cancel() returning status='in_progress' MUST NOT block later full completed bill
+    // 1a. cancel() returning status='in_progress' WITH verified usage records floor immediately ($0.0015),
+    // and later full completion upgrades the ledger in-place ($0.0351) while charging only delta ($0.0336)!
     const ac1 = new AbortController()
     const inProgressCancelClient: BackgroundInteractionClient = {
       interactions: {
@@ -1176,7 +1177,7 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     await expect(
       runWithJobContext(
         {
-          jobId: 'job_defer_billing',
+          jobId: 'job_floor_billing',
           scope: { kind: 'styles' },
           signal: ac1.signal,
           recordCost: (usd) => jobCosts.push(usd),
@@ -1184,15 +1185,21 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
         () =>
           runBackgroundInteraction(
             inProgressCancelClient,
-            { model: 'gemini-nano-banana-3', input: 'defer-partial' },
-            { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'defer-cancel' }
+            { model: 'gemini-nano-banana-3', input: 'floor-partial' },
+            { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'floor-cancel' }
           )
       )
     ).rejects.toSatisfy(isAbortError)
-    expect(billing.hasInteraction('int_cancel_still_running')).toBe(false)
-    expect(jobCosts).toHaveLength(0)
+    // Floor billed immediately so spend is never lost if the user never retries!
+    expect(billing.hasInteraction('int_cancel_still_running')).toBe(true)
+    expect(billing.getEntryByInteractionId('int_cancel_still_running')?.costUsd).toBeCloseTo(
+      0.0015,
+      6
+    )
+    expect(jobCosts).toHaveLength(1)
+    expect(jobCosts[0]).toBeCloseTo(0.0015, 6)
 
-    // Subsequent resume gets the full completed interaction -> records full $0.0351 cleanly!
+    // Subsequent resume gets the full completed interaction -> upgrades to $0.0351 & records ONLY delta ($0.0336)
     const fullResumeClient: BackgroundInteractionClient = {
       interactions: {
         create: async () => {
@@ -1213,7 +1220,7 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     const ac2 = new AbortController()
     await runWithJobContext(
       {
-        jobId: 'job_defer_billing_resume',
+        jobId: 'job_floor_billing_resume',
         scope: { kind: 'styles' },
         signal: ac2.signal,
         getRecordedInteraction: () => 'int_cancel_still_running',
@@ -1222,47 +1229,108 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
       () =>
         runBackgroundInteraction(
           fullResumeClient,
-          { model: 'gemini-nano-banana-3', input: 'defer-partial' },
-          { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'defer-cancel' }
+          { model: 'gemini-nano-banana-3', input: 'floor-partial' },
+          { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'floor-cancel' }
         )
     )
-    expect(billing.hasInteraction('int_cancel_still_running')).toBe(true)
-    // 1k * $1.50/M ($0.0015) + 1120 * $30/M ($0.0336) = $0.0351
-    expect(jobCosts[0]).toBeCloseTo(0.0351, 4)
     expect(billing.getEntryByInteractionId('int_cancel_still_running')?.status).toBe('completed')
+    expect(billing.getEntryByInteractionId('int_cancel_still_running')?.costUsd).toBeCloseTo(
+      0.0351,
+      4
+    )
+    expect(jobCosts).toHaveLength(2)
+    expect(jobCosts[1]).toBeCloseTo(0.0336, 4)
 
-    // 2. Option A on poll timeout: still in_progress -> cancels remotely & bills cancel usage
-    const timeoutCancelSpy = vi.fn(async (id: string) => ({
-      id,
-      status: 'cancelled',
-      usage: { total_input_tokens: 1000, total_thought_tokens: 1000, total_output_tokens: 0 },
-    }))
-    const timeoutClient: BackgroundInteractionClient = {
-      interactions: {
-        create: async () => ({ id: 'int_timeout_cancel', status: 'in_progress' }),
-        get: async (id) => ({ id, status: 'in_progress' }),
-        cancel: timeoutCancelSpy,
-      },
-    }
-    await expect(
-      runBackgroundInteraction(
+    // 1b. cancel() returning status='in_progress' WITHOUT usage waits briefly then probes once (via fake timers)
+    vi.useFakeTimers()
+    try {
+      const acNoUsage = new AbortController()
+      const followUpGetSpy = vi.fn(async (id: string) => ({
+        id,
+        status: 'completed',
+        usage: {
+          total_input_tokens: 2000,
+          total_output_tokens: 1120,
+          output_tokens_by_modality: [{ modality: 'image', tokens: 1120 }],
+        },
+      }))
+      const noUsageCancelClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => {
+            queueMicrotask(() => acNoUsage.abort('cancel without usage'))
+            return { id: 'int_cancel_no_usage_probe', status: 'in_progress' }
+          },
+          get: followUpGetSpy,
+          cancel: async (id) => ({ id, status: 'in_progress' }),
+        },
+      }
+      const noUsagePromise = runWithJobContext(
+        {
+          jobId: 'job_cancel_followup_probe',
+          scope: { kind: 'styles' },
+          signal: acNoUsage.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            noUsageCancelClient,
+            { model: 'gemini-nano-banana-3', input: 'followup-probe' },
+            { pollIntervalMs: 5_000, scheduler, billingStore: billing, callLabel: 'followup' }
+          )
+      )
+      const noUsageHandled = noUsagePromise.catch((err) => err)
+      await vi.advanceTimersByTimeAsync(2_000)
+      const noUsageErr = await noUsageHandled
+      expect(isAbortError(noUsageErr)).toBe(true)
+      expect(followUpGetSpy).toHaveBeenCalledWith(
+        'int_cancel_no_usage_probe',
+        null,
+        expect.anything()
+      )
+      expect(billing.getEntryByInteractionId('int_cancel_no_usage_probe')?.costUsd).toBeCloseTo(
+        0.0366,
+        4
+      )
+
+      // 2. Option A on poll timeout (with restored maxWaitMs >= 1000ms floor driven by fake timers):
+      // still in_progress -> cancels remotely & bills cancel usage
+      const timeoutCancelSpy = vi.fn(async (id: string) => ({
+        id,
+        status: 'cancelled',
+        usage: { total_input_tokens: 1000, total_thought_tokens: 1000, total_output_tokens: 0 },
+      }))
+      const timeoutClient: BackgroundInteractionClient = {
+        interactions: {
+          create: async () => ({ id: 'int_timeout_cancel', status: 'in_progress' }),
+          get: async (id) => ({ id, status: 'in_progress' }),
+          cancel: timeoutCancelSpy,
+        },
+      }
+      const timeoutPromise = runBackgroundInteraction(
         timeoutClient,
         { model: 'gemini-nano-banana-3', input: 'slow-timeout' },
         {
-          pollIntervalMs: 30,
-          maxWaitMs: 70,
+          pollIntervalMs: 500,
+          maxWaitMs: 1_000,
           scheduler,
           billingStore: billing,
           callLabel: 'timeout-a',
         }
       )
-    ).rejects.toThrow(/已尝试取消远端任务以防继续扣费/)
-    expect(timeoutCancelSpy).toHaveBeenCalledWith('int_timeout_cancel', null, expect.anything())
-    expect(billing.hasInteraction('int_timeout_cancel')).toBe(true)
-    // 1k * $1.50/M ($0.0015) + 1k * $7.50/M ($0.0075) = $0.009
-    expect(billing.getEntryByInteractionId('int_timeout_cancel')?.costUsd).toBeCloseTo(0.009, 4)
+      const timeoutHandled = timeoutPromise.catch((err) => err)
+      await vi.advanceTimersByTimeAsync(2_000)
+      const timeoutErr = await timeoutHandled
+      expect(timeoutErr).toBeInstanceOf(Error)
+      expect((timeoutErr as Error).message).toMatch(/已尝试取消远端任务以防继续扣费/)
+      expect(timeoutCancelSpy).toHaveBeenCalledWith('int_timeout_cancel', null, expect.anything())
+      expect(billing.hasInteraction('int_timeout_cancel')).toBe(true)
+      // 1k * $1.50/M ($0.0015) + 1k * $7.50/M ($0.0075) = $0.009
+      expect(billing.getEntryByInteractionId('int_timeout_cancel')?.costUsd).toBeCloseTo(0.009, 4)
+    } finally {
+      vi.useRealTimers()
+    }
 
-    // 3. Option A on maxPollErrors: final probe succeeds as completed -> returns result & bills accurately
+    // 3a. Option A on maxPollErrors: final probe succeeds as completed -> returns result & bills accurately
     let errPolls = 0
     const maxErrClient: BackgroundInteractionClient = {
       interactions: {
@@ -1297,5 +1365,41 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     )) as { output_text: string }
     expect(recoveredOut.output_text).toBe('RECOVERED_ON_FINAL_PROBE')
     expect(billing.hasInteraction('int_max_err_probe')).toBe(true)
+
+    // 3b. Option A on maxPollErrors: final probe discovers terminal failure -> records usage and rethrows terminal error cleanly (no string matching)
+    let failProbePolls = 0
+    const failProbeCancelSpy = vi.fn()
+    const maxErrFailedClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_max_err_failed', status: 'in_progress' }),
+        get: async (id) => {
+          failProbePolls++
+          if (failProbePolls <= 2) throw new Error('ECONNRESET glitch')
+          return {
+            id,
+            status: 'failed',
+            errors: [{ code: 'SAFETY', message: 'blocked on final probe' }],
+            usage: { total_input_tokens: 2000, total_thought_tokens: 1000, total_output_tokens: 0 },
+          }
+        },
+        cancel: failProbeCancelSpy,
+      },
+    }
+    await expect(
+      runBackgroundInteraction(
+        maxErrFailedClient,
+        { model: 'gemini-nano-banana-3', input: 'flaky-then-failed' },
+        {
+          pollIntervalMs: 20,
+          maxPollErrors: 2,
+          scheduler,
+          billingStore: billing,
+          callLabel: 'max-err-fail-probe',
+        }
+      )
+    ).rejects.toThrow(/\[SAFETY\] blocked on final probe/)
+    expect(failProbeCancelSpy).not.toHaveBeenCalled()
+    expect(billing.getEntryByInteractionId('int_max_err_failed')?.status).toBe('failed')
+    expect(billing.getEntryByInteractionId('int_max_err_failed')?.costUsd).toBeCloseTo(0.0105, 4)
   })
 })
