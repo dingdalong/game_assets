@@ -65,6 +65,7 @@ export interface StartStepProps {
   references: readonly StyleReferenceItem[]
   characterOptions: readonly ExtractCharacterOption[]
   demoMode: boolean
+  isStyleLocked?: boolean
   isJobRunning: boolean
   isTagMutatingJobRunning: boolean
   uploadingRef: boolean
@@ -72,6 +73,7 @@ export interface StartStepProps {
   brainstormJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onNameChange: (name: string) => void
+  onUnlockPack?: () => void | Promise<void>
   onAddTag: (tag: StyleTag) => void
   onUpdateTag: (tagId: string, patch: Partial<Omit<StyleTag, 'id'>>) => void
   onRemoveTag: (tagId: string) => void
@@ -114,6 +116,7 @@ export function StartStep({
   references,
   characterOptions,
   demoMode,
+  isStyleLocked = false,
   isJobRunning,
   isTagMutatingJobRunning,
   uploadingRef,
@@ -121,6 +124,7 @@ export function StartStep({
   brainstormJob,
   activeJobs,
   onNameChange,
+  onUnlockPack,
   onAddTag,
   onUpdateTag,
   onRemoveTag,
@@ -250,6 +254,30 @@ export function StartStep({
         }}
       />
 
+      {/* Locked StylePack Read-Only Guard Banner */}
+      {isStyleLocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-100">
+          <div className="flex min-w-0 items-center gap-2">
+            <Lock className="size-4 shrink-0 text-amber-300" aria-hidden="true" />
+            <span>
+              该风格包已锁定为正式基准，标签修改、参考图增删与反推/发散均已锁定防误改；如需调整请先解锁。
+            </span>
+          </div>
+          {onUnlockPack && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={isJobRunning}
+              onClick={() => void onUnlockPack()}
+              className="shrink-0 border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+            >
+              解锁继续微调
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Top Pack Name & Quick Next-Step Actions */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#111622] px-4 py-3">
         <div className="flex min-w-[220px] flex-1 flex-wrap items-center gap-2.5">
@@ -260,10 +288,11 @@ export function StartStep({
             <input
               id="style-pack-name"
               type="text"
+              disabled={isStyleLocked}
               value={pack.name}
               onChange={(e) => onNameChange(e.target.value)}
               placeholder="输入本游戏风格包名称，如：东方水墨仙侠 v1"
-              className="w-full max-w-md rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-sm font-semibold text-white outline-none transition-colors focus-visible:border-amber-400"
+              className="w-full max-w-md rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-sm font-semibold text-white outline-none transition-colors focus-visible:border-amber-400 disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
           {pack.sourceSummary && (
@@ -464,8 +493,14 @@ export function StartStep({
                   job={brainstormJob}
                   requestedLocks={[`style:${pack.id}`]}
                   activeJobs={activeJobs}
-                  disabled={!brainstormPrompt.trim()}
-                  disabledReason={!brainstormPrompt.trim() ? '请先输入一句话游戏描述' : undefined}
+                  disabled={isStyleLocked || !brainstormPrompt.trim()}
+                  disabledReason={
+                    isStyleLocked
+                      ? '该风格包已锁定，请先点击「解锁继续微调」'
+                      : !brainstormPrompt.trim()
+                        ? '请先输入一句话游戏描述'
+                        : undefined
+                  }
                   onClick={handleSubmitBrainstorm}
                   onCancel={brainstormJob ? () => onCancelJob(brainstormJob.id) : undefined}
                   variant="primary"
@@ -577,7 +612,7 @@ export function StartStep({
                             <Button
                               type="button"
                               size="xs"
-                              disabled={isJobRunning || applyingProposalId === prop.id}
+                              disabled={isStyleLocked || isJobRunning || applyingProposalId === prop.id}
                               aria-label={`采用方向 ${idx + 1}：${prop.title}`}
                               onClick={() => void handleApplyProposal(prop.id)}
                               className="min-w-[116px] flex-1 bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300"
@@ -652,7 +687,7 @@ export function StartStep({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={uploadingRef || isJobRunning}
+                disabled={isStyleLocked || uploadingRef || isJobRunning}
                 onClick={() => fileInputRef.current?.click()}
                 className="mt-1 border-slate-700 bg-[#111622] text-slate-200 hover:border-amber-400/50"
               >
@@ -683,7 +718,8 @@ export function StartStep({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
+              <div className="@container">
+                <div className="grid grid-cols-2 gap-2.5 @md:grid-cols-3 @2xl:grid-cols-4 @4xl:grid-cols-5">
                 {references.map((ref) => (
                   <div
                     key={ref.id}
@@ -698,7 +734,7 @@ export function StartStep({
                       />
                       <button
                         type="button"
-                        disabled={isJobRunning}
+                        disabled={isStyleLocked || isJobRunning}
                         aria-label={`移除参考图 ${ref.label || ref.id}`}
                         onClick={() => void onRemoveReference(ref.id)}
                         className="absolute top-1.5 right-1.5 cursor-pointer rounded bg-slate-950/85 p-1 text-slate-300 opacity-85 transition-opacity hover:text-rose-300 focus-visible:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-35"
@@ -719,7 +755,7 @@ export function StartStep({
                       </label>
                       <select
                         id={`ref-cat-${ref.id}`}
-                        disabled={isJobRunning}
+                        disabled={isStyleLocked || isJobRunning}
                         value={ref.category}
                         onChange={(e) =>
                           void onUpdateReferenceCategory(
@@ -739,6 +775,7 @@ export function StartStep({
                     </div>
                   </div>
                 ))}
+                </div>
               </div>
             </div>
           )}
@@ -809,8 +846,14 @@ export function StartStep({
               job={extractJob}
               requestedLocks={[`style:${pack.id}`]}
               activeJobs={activeJobs}
-              disabled={!canExtract}
-              disabledReason={!canExtract ? '请先上传至少 1 张参考图' : undefined}
+              disabled={isStyleLocked || !canExtract}
+              disabledReason={
+                isStyleLocked
+                  ? '该风格包已锁定，请先点击「解锁继续微调」'
+                  : !canExtract
+                    ? '请先上传至少 1 张参考图'
+                    : undefined
+              }
               onClick={handleSubmitExtract}
               onCancel={extractJob ? () => onCancelJob(extractJob.id) : undefined}
               variant="primary"
@@ -836,7 +879,7 @@ export function StartStep({
       <section className="rounded-xl border border-slate-800/90 bg-[#111622] p-4">
         <TagBoard
           pack={pack}
-          lockedForJob={isTagMutatingJobRunning}
+          lockedForJob={isTagMutatingJobRunning || isStyleLocked}
           onAddTag={onAddTag}
           onUpdateTag={onUpdateTag}
           onRemoveTag={onRemoveTag}

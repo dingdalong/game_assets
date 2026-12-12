@@ -659,9 +659,10 @@ export function TagBoard({
                       <button
                         key={preset.id}
                         type="button"
-                        disabled={alreadyAdded}
+                        disabled={alreadyAdded || lockedForJob}
                         title={preset.promptEn}
                         onClick={() => {
+                          if (lockedForJob) return
                           const created = createCustomStyleTag({
                             dimension: preset.dimension,
                             label: preset.label,
@@ -674,7 +675,7 @@ export function TagBoard({
                         }}
                         className={cn(
                           'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors',
-                          alreadyAdded
+                          alreadyAdded || lockedForJob
                             ? 'cursor-not-allowed border-slate-800 bg-slate-900/60 text-slate-500 line-through'
                             : 'cursor-pointer border-slate-700/80 bg-[#0D111A] text-slate-200 hover:border-amber-400/60 hover:bg-amber-500/10 hover:text-amber-100'
                         )}

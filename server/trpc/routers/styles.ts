@@ -28,8 +28,10 @@ import {
 } from '../../jobs/kinds/styleJobs.js'
 import {
   idSchema,
+  styleAssetCategorySchema,
   styleReferenceCategorySchema,
   styleTagSchema,
+  styleTechSpecsPatchSchema,
   uploadIdSchema,
   versionIdSchema,
 } from '../../schemas/common.js'
@@ -61,10 +63,6 @@ function assertSafeStylePackId(rawId: string, label = '风格包 ID'): string {
 const styleIdInputSchema = idSchema('风格包 ID', 128)
 const refIdInputSchema = idSchema('参考图 ID')
 
-const styleTechSpecsSchema = z.custom<StyleTechSpecs>(
-  (v) => isPlainObject(v),
-  'techSpecs 必须是合法的对象配置'
-)
 const styleCapabilitiesPatchSchema = z.custom<Partial<StyleCapabilities>>(
   (v) => isPlainObject(v),
   'capabilities 必须是合法的能力配置对象'
@@ -77,10 +75,16 @@ const styleAuditSchema = z.custom<StyleBenchmarkQA>(
   (v) => isPlainObject(v),
   'lastAudit 必须是合法的审计报告对象'
 )
-const categoryRuleOverridesSchema = z.custom<Partial<Record<StyleAssetCategory, string>>>(
-  (v) => isPlainObject(v),
-  'categoryRuleOverrides 必须是合法的对象配置'
-)
+const categoryRuleOverridesSchema = z
+  .object({
+    portrait: z.string().max(600),
+    character: z.string().max(600),
+    scene: z.string().max(600),
+    prop: z.string().max(600),
+    icon: z.string().max(600),
+    ui: z.string().max(600),
+  })
+  .partial()
 
 export interface DeleteStylePackResult {
   ok: true
@@ -157,8 +161,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         z.object({
           id: z.string().trim().min(1).max(64).optional(),
           name: z.string().trim().min(1, '请输入风格包名称。').max(120),
-          status: z.enum(['draft', 'locked']).optional(),
-          techSpecs: styleTechSpecsSchema.optional(),
+          techSpecs: styleTechSpecsPatchSchema.optional(),
           tags: z.array(styleTagSchema).max(64).optional(),
           excludedContentTags: z.array(z.string().trim().max(64)).max(48).optional(),
           categoryRuleOverrides: categoryRuleOverridesSchema.optional(),
@@ -171,6 +174,8 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
           input.id !== undefined ? assertSafeStylePackId(input.id) : undefined
         const created = styleStore.createStylePack({
           ...input,
+          status: 'draft',
+          techSpecs: input.techSpecs as Partial<StyleTechSpecs> | undefined,
           id: safeCustomId,
           tags: input.tags as StyleTag[] | undefined,
         })
@@ -183,8 +188,7 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
         z.object({
           id: styleIdInputSchema,
           name: z.string().trim().min(1, '风格包名称不能为空。').max(120).optional(),
-          status: z.enum(['draft', 'locked']).optional(),
-          techSpecs: styleTechSpecsSchema.optional(),
+          techSpecs: styleTechSpecsPatchSchema.optional(),
           tags: z.array(styleTagSchema).max(64).optional(),
           excludedContentTags: z.array(z.string().trim().max(64)).max(48).optional(),
           categoryRuleOverrides: categoryRuleOverridesSchema.optional(),
@@ -250,8 +254,38 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .input(z.object({ id: styleIdInputSchema }))
       .mutation(({ input }): DeleteStylePackResult => {
         const safeId = assertSafeStylePackId(input.id)
+        // Check reference/child deletion guards first before cancelling active jobs
+        const existingView = loadViewOrThrow(safeId)
+        const refGames = findReferencingGames(safeId)
+        if (refGames.length > 0) {
+          const names = refGames.map((g) => `「${g.name}」`).join('、')
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: `风格包「${existingView.name}」正被游戏项目 ${names} 引用，无法删除。`,
+          })
+        }
+        if ((existingView.childStylePacks?.length ?? 0) > 0) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: `风格包「${existingView.name}」正被子风格继承，请先删除子风格或使其脱离继承。`,
+          })
+        }
+        // Cancel any in-flight jobs targeting this style pack so they stop burning Gemini quota
+        for (const job of engine.list(STYLES_SCOPE, { includeHidden: true })) {
+          if (job.state !== 'running') continue
+          const targetsPack =
+            job.target?.assetId === safeId ||
+            job.locks.some((l) => l === `style:${safeId}` || l.startsWith(`style:${safeId}/`))
+          if (targetsPack) {
+            try {
+              engine.cancel(STYLES_SCOPE, job.id)
+            } catch {
+              // Best-effort cancellation before deletion
+            }
+          }
+        }
         const ok = styleStore.deleteStylePack(safeId, {
-          referencedGames: findReferencingGames(safeId),
+          referencedGames: refGames,
         })
         if (!ok) {
           throw new TRPCError({

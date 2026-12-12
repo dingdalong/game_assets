@@ -163,7 +163,10 @@ export interface CharacterEditorState {
   saveStatus: 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
   lastSavedAt: string | null
 
-  hydrateFromSnapshot: (snapshot: CharacterDraftSnapshot, opts?: { force?: boolean }) => void
+  hydrateFromSnapshot: (
+    snapshot: CharacterDraftSnapshot,
+    opts?: { force?: boolean; preferredAction?: ActionType | null }
+  ) => void
   markCommitted: (nextCommitted?: Partial<CharacterDraftSnapshot>) => void
   setName: (name: string) => void
   patchConfig: (patch: Partial<CharacterConfig>) => void
@@ -262,11 +265,15 @@ export const useCharacterEditorStore = create<CharacterEditorState>()((set) => (
       }
       const nextPinned =
         snapshot.pinnedActions.length > 0 ? snapshot.pinnedActions : ['walk', 'idle', 'attack']
-      const nextActiveAction = sameChar
-        ? nextPinned.includes(state.activeAction)
-          ? state.activeAction
-          : nextPinned[0]
-        : 'walk'
+      const preferred = opts?.preferredAction
+      const nextActiveAction =
+        preferred && (nextPinned.includes(preferred) || preferred.trim().length > 0)
+          ? preferred
+          : sameChar
+            ? nextPinned.includes(state.activeAction)
+              ? state.activeAction
+              : nextPinned[0]
+            : 'walk'
       return {
         characterId: snapshot.characterId,
         committed: snapshot,

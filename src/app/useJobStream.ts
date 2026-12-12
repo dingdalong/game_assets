@@ -167,6 +167,15 @@ export function handleJobStreamEvent({
     return
   }
 
+  // Live per-round UI refresh while `style.autoIterate` runs multiple rounds inside `auto_loop`
+  if (event.type === 'job.progress' && event.message.includes('已完成第')) {
+    const owner = nextState?.jobs.find((j) => j.id === event.jobId)
+    if (owner && owner.kind === 'style.autoIterate') {
+      invalidateQueriesForJob(queryClient, scope, owner, false)
+    }
+    return
+  }
+
   if (event.type !== 'job.finished') return
 
   const job = event.job

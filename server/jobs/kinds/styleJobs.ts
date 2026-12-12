@@ -1,9 +1,13 @@
 /**
- * Background job kind definitions for Style Lab AI operations (persisted under `styles/_jobs/`):
- * - `style.extract`   (lock `style:<id>` or `style:__extract_new__`) — 1–10 refs, auto category guess, incremental locked-tag preservation
- * - `style.refine`    (lock `style:<id>`) — natural-language tag refinement preserving locked tags
- * - `style.iterate`   (lock `style:<id>/iterate`) — tag-only restoration loop (1 category -> 2 fixed subjects; multi-category -> 1/category) + Gemini 8-dim review + CSD same-category scoring
- * - `style.benchmark` (lock `style:<id>/benchmarks` or `style:<id>/benchmarks/<slot>`) — 7-slot benchmark suite + dual-route Vision audit + CSD per-slot scoring
+ * Background job kind definitions for all 8 Style Lab AI operations (persisted under `styles/_jobs/`):
+ * - `style.extract`     (lock `style:<id>` or `style:__extract_new__`) — 1–10 refs, auto category guess, incremental locked-tag preservation
+ * - `style.refine`      (lock `style:<id>`) — natural-language tag refinement preserving locked tags
+ * - `style.iterate`     (lock `style:<id>/iterate`) — tag-only restoration loop (1 category -> 2 fixed subjects; multi-category -> 1/category) + Gemini 8-dim review + CSD same-category scoring
+ * - `style.benchmark`   (lock `style:<id>/benchmarks` or `style:<id>/benchmarks/<slot>`) — 7-slot benchmark suite + dual-route Vision audit + CSD per-slot scoring
+ * - `style.brainstorm`  (lock `style:<id>`) — no-ref 1-sentence start generating 4 distinct style directions + rendered previews
+ * - `style.explore`     (lock `style:<id>/iterate`) — controlled 1–2 unlocked dimension micro-variants on fixed subject (👍/👎 taste tuning)
+ * - `style.autoIterate` (lock `style:<id>`) — full-auto restoration loop with configurable score/CSD targets, round cap, and USD budget cap (including unlimited)
+ * - `style.pitch`       (lock `style:<id>/pitch/<slot>`) — 16:9 gameplay mockup & promotional key visual pitch sheets
  */
 
 import crypto from 'node:crypto'
@@ -17,8 +21,9 @@ import {
   STYLE_BENCHMARK_META_BY_SLOT,
   STYLE_CATEGORY_BY_ID,
 } from '../../../shared/styleTagPresets.js'
-import type {
-  GeminiImageSize,
+import {
+  estimateImageUnitUsd,
+  type GeminiImageSize,
   ModelSettings,
   StyleArtRoute,
   StyleAssetCategory,
@@ -38,7 +43,7 @@ import type {
   StylePortraitRoute,
   StyleReferenceCategory,
 } from '../../../shared/types.js'
-import { resolveModelSettings } from '../../config.js'
+import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
 import {
   benchmarkSlotSchema,
   idSchema,
@@ -60,12 +65,14 @@ import {
   generateSingleBenchmarkImage,
   generateStylePitchImage,
   MAX_STYLE_EXTRACT_REFERENCES,
+  mergeExtractedTagsPreservingLocked,
   proposeExploreVariants,
   refineStyleTagsWithInstruction,
 } from '../../services/styleDirector.js'
-import { scoreImageAgainstReferences } from '../../services/styleSimilarity.js'
+import { isCsdScoringEnabled, scoreImageAgainstReferences } from '../../services/styleSimilarity.js'
 import {
   decodeDataUrl as dataUrlToBuffer,
+  hasUnsafeRawId,
   sanitizeId,
   type UploadStorageOptions,
 } from '../../storage/fsUtils.js'
@@ -75,11 +82,13 @@ import {
   loadGameProject,
 } from '../../storage/gameProjectStore.js'
 import {
+  assertStylePackEditable,
   defaultStyleStore,
   isStyleBenchmarkSlot,
   STYLE_BENCHMARK_LABELS_ZH,
   STYLE_BENCHMARK_SLOTS,
   STYLE_PITCH_LABELS_ZH,
+  styleIterationSlot,
   type StylePackStore,
 } from '../../storage/stylePackStore.js'
 import { isAbortError } from '../jobContext.js'
@@ -103,6 +112,7 @@ export interface StyleJobServices {
   auditStyleBenchmarks: typeof auditStyleBenchmarks
   generateStylePitchImage: typeof generateStylePitchImage
   scoreImageAgainstReferences: typeof scoreImageAgainstReferences
+  isCsdScoringEnabled: typeof isCsdScoringEnabled
 }
 
 export interface StylePitchCharacterRef {
@@ -136,6 +146,7 @@ const DEFAULT_STYLE_JOB_SERVICES: StyleJobServices = {
   auditStyleBenchmarks,
   generateStylePitchImage,
   scoreImageAgainstReferences,
+  isCsdScoringEnabled,
 }
 
 function defaultReadCharacterMasterDataUrl(gameId: string, characterId: string): string | null {
@@ -241,7 +252,10 @@ export const styleExtractInputSchema = z.object({
   stylePackId: stylePackIdSchema.optional(),
   name: z.string().trim().max(120).optional(),
   uploadIds: z.array(uploadIdSchema).max(MAX_STYLE_EXTRACT_REFERENCES).optional(),
-  uploadCategories: z.record(z.string(), styleReferenceCategorySchema).optional(),
+  uploadCategories: z
+    .record(z.string().max(128), styleReferenceCategorySchema)
+    .refine((r) => Object.keys(r).length <= MAX_STYLE_EXTRACT_REFERENCES, '参考图品类映射数量超限。')
+    .optional(),
   referenceIds: z.array(z.string().trim().min(1).max(64)).max(MAX_STYLE_EXTRACT_REFERENCES).optional(),
   sourceGameId: z.string().trim().min(1).max(64).optional(),
   sourceCharacterId: z.string().trim().min(1).max(64).optional(),
@@ -260,7 +274,10 @@ export const styleRefineInputSchema = z.object({
 export const styleIterateInputSchema = z.object({
   stylePackId: stylePackIdSchema,
   categories: z.array(styleAssetCategorySchema).min(1, '请至少选择一个打磨品类。').max(6),
-  customSubjects: z.record(z.string(), z.string().max(1000)).optional(),
+  customSubjects: z
+    .record(z.string().max(64), z.string().max(1000))
+    .refine((r) => Object.keys(r).length <= 12, '自定义测试题数量超限。')
+    .optional(),
   imageSize: z.enum(['1K', '2K', '4K']).optional(),
   models: modelSettingsOverrideSchema,
 })
@@ -269,7 +286,10 @@ export const styleBenchmarkInputSchema = z.object({
   stylePackId: stylePackIdSchema,
   mode: z.enum(['character_pair', 'full_7_panel']).optional(),
   slots: z.array(benchmarkSlotSchema).min(1).max(7).optional(),
-  customPrompts: z.record(z.string(), z.string().max(1000)).optional(),
+  customPrompts: z
+    .record(z.string().max(64), z.string().max(1000))
+    .refine((r) => Object.keys(r).length <= 7, '自定义试样提示词数量超限。')
+    .optional(),
   reuseExistingNeutral: z.boolean().optional(),
   skipAudit: z.boolean().optional(),
   imageSize: z.enum(['1K', '2K', '4K']).optional(),
@@ -299,7 +319,10 @@ export const styleExploreInputSchema = z.object({
 export const styleAutoIterateInputSchema = z.object({
   stylePackId: stylePackIdSchema,
   config: styleAutoLoopConfigSchema,
-  customSubjects: z.record(z.string(), z.string().max(1000)).optional(),
+  customSubjects: z
+    .record(z.string().max(64), z.string().max(1000))
+    .refine((r) => Object.keys(r).length <= 12, '自定义测试题数量超限。')
+    .optional(),
   imageSize: z.enum(['1K', '2K', '4K']).optional(),
   models: modelSettingsOverrideSchema,
 })
@@ -390,13 +413,27 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         if (!view) {
           throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
         }
+        assertStylePackEditable(view, '反推风格标签')
         assertStepReady(STYLE_STEPS, view.progress, 'start')
         existingName = view.name
         existingId = view.id
       }
 
-      const uploadIds = (input.uploadIds || []).slice(0, MAX_STYLE_EXTRACT_REFERENCES)
-      const referenceIds = (input.referenceIds || []).slice(0, MAX_STYLE_EXTRACT_REFERENCES)
+      if (input.sourceGameId && hasUnsafeRawId(input.sourceGameId)) {
+        throw new Error('非法来源游戏项目 ID。')
+      }
+      if (input.sourceCharacterId && hasUnsafeRawId(input.sourceCharacterId)) {
+        throw new Error('非法来源角色 ID。')
+      }
+
+      const uploadIds = Array.from(new Set(input.uploadIds || [])).slice(
+        0,
+        MAX_STYLE_EXTRACT_REFERENCES
+      )
+      const referenceIds = Array.from(new Set(input.referenceIds || [])).slice(
+        0,
+        MAX_STYLE_EXTRACT_REFERENCES
+      )
       const hasCharRef = Boolean(input.sourceGameId && input.sourceCharacterId)
 
       if (uploadIds.length === 0 && referenceIds.length === 0 && !hasCharRef) {
@@ -550,6 +587,14 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
         let targetPackId: string
         if (existingView) {
+          // Re-read fresh pack state right before saving so tags locked by the user mid-flight are never lost
+          const latestPack =
+            styleStore.loadStylePack(existingView.id, findReferencingGames) ?? existingView
+          const safeTags = mergeExtractedTagsPreservingLocked(
+            latestPack.tags,
+            extracted.tags,
+            isIncremental
+          )
           const safeTechSpecs = existingView.isChassisLocked
             ? {
                 ...extracted.techSpecs,
@@ -564,7 +609,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             {
               ...(input.name?.trim() ? { name: input.name.trim() } : {}),
               techSpecs: safeTechSpecs,
-              tags: extracted.tags,
+              tags: safeTags,
               excludedContentTags: extracted.excludedContentTags,
               lastAudit: null,
               sourceSummary: isIncremental
@@ -652,6 +697,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!view) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
+      assertStylePackEditable(view, 'AI 微调风格标签')
       assertStepReady(STYLE_STEPS, view.progress, 'start')
 
       return {
@@ -681,10 +727,19 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         itemCtx.addCost(refined.estimatedCostUsd)
         if (helpers.isCancelled()) return
 
+        // Re-read latest tags from disk so any tag locked while Gemini was running stays protected
+        const latestPack = styleStore.loadStylePack(pack.id, findReferencingGames) ?? pack
+        const lockedNow = latestPack.tags.filter((t) => t.locked)
+        const lockedIdsNow = new Set(lockedNow.map((t) => t.id))
+        const safeRefinedTags = [
+          ...lockedNow.map((t) => ({ ...t, ...(t.categories ? { categories: [...t.categories] } : {}) })),
+          ...refined.tags.filter((t) => !lockedIdsNow.has(t.id)),
+        ]
+
         styleStore.updateStylePack(
           pack.id,
           {
-            tags: refined.tags,
+            tags: safeRefinedTags,
             excludedContentTags: refined.excludedContentTags,
             lastAudit: null,
           },
@@ -719,6 +774,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!view) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
+      assertStylePackEditable(view, '运行还原打磨')
       assertStepReady(STYLE_STEPS, view.progress, 'iterate')
 
       const categories = Array.from(new Set(input.categories))
@@ -818,6 +874,29 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       )
 
       if (helpers.isCancelled()) return
+
+      // Recover any Wave 1 samples already persisted in a prior attempt before partial retry
+      const vStore = styleStore.getVersionStore(pack.id)
+      for (const plan of input.plannedSamples) {
+        if (generatedByKey.has(plan.key)) continue
+        const slot = styleIterationSlot(input.roundId, plan.key)
+        const existingEntry = vStore?.active(slot)
+        const rel = existingEntry?.files.image
+        if (!existingEntry || !rel) continue
+        const resolved = styleStore.resolveAssetFile(pack.id, existingEntry.id, rel)
+        if (!resolved || !fs.existsSync(resolved.absPath)) continue
+        const pngBuffer = fs.readFileSync(resolved.absPath)
+        generatedByKey.set(plan.key, {
+          plan,
+          imageDataUrl: toDataUrl(pngBuffer.toString('base64'), resolved.mimeType || 'image/png'),
+          pngBuffer,
+          versionId: existingEntry.id,
+          slot,
+          imageUrl: `/api/assets/style/${encodeURIComponent(pack.id)}/v/${encodeURIComponent(existingEntry.id)}/${rel}?scope=styles`,
+          costUsd: 0,
+        })
+      }
+
       const generatedList = input.plannedSamples
         .map((p) => generatedByKey.get(p.key))
         .filter((x): x is NonNullable<typeof x> => Boolean(x))
@@ -874,6 +953,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         let sawNoRefs = false
 
         for (const g of generatedList) {
+          if (helpers.isCancelled() || itemCtx.signal.aborted) return
           const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
           const csdRes = await svc.scoreImageAgainstReferences({
             candidateBuffer: g.pngBuffer,
@@ -888,6 +968,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             ),
             signal: itemCtx.signal,
           })
+          if (helpers.isCancelled() || itemCtx.signal.aborted) return
 
           let delta: number | null = null
           if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
@@ -964,6 +1045,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           costUsd: Number(roundCost.toFixed(4)),
         }
 
+        if (helpers.isCancelled() || itemCtx.signal.aborted) return
         styleStore.appendIterationRound(pack.id, round, findReferencingGames)
       })
     },
@@ -998,6 +1080,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!view) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
+      assertStylePackEditable(view, '生成或重绘风格试样')
       assertStepReady(STYLE_STEPS, view.progress, 'benchmark')
 
       let resolvedSlots: StyleBenchmarkSlot[]
@@ -1083,6 +1166,10 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                   .slice(0, 3)
                   .map((r) => r.dataUrl)
 
+          const isHdPortraitDualRoute =
+            slot === 'portrait' &&
+            pack.techSpecs.artRoute === 'pixel' &&
+            pack.techSpecs.portraitRoute === 'hd_illustration'
           const prevInteractionId = itemCtx.getRecordedInteraction('benchmark-image')
           const res = await svc.generateSingleBenchmarkImage({
             pack,
@@ -1090,7 +1177,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             subjectPrompt: prompt,
             imageSize: input.imageSize,
             categoryRefDataUrls: sameCatRefs,
-            styleAnchorDataUrl: opts.allowNeutralAnchor ? neutralAnchorUrl : null,
+            styleAnchorDataUrl:
+              opts.allowNeutralAnchor && !isHdPortraitDualRoute ? neutralAnchorUrl : null,
             signal: itemCtx.signal,
             callLabel: 'benchmark-image',
           })
@@ -1264,6 +1352,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!view) {
         throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       }
+      assertStylePackEditable(view, '无图发散风格方向')
       assertStepReady(STYLE_STEPS, view.progress, 'start')
 
       const artRoute: StyleArtRoute = view.isChassisLocked
@@ -1301,23 +1390,35 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
 
-      let proposals: StyleDirectionProposal[] = []
-      await helpers.runItem('propose', async (itemCtx) => {
-        itemCtx.setProgress('正在从一句话描述构思 4 个视觉差异明显的风格方向…')
-        const res = await svc.brainstormStyleDirections({
-          prompt: input.prompt,
-          artRoute: input.artRoute,
-          portraitRoute: input.portraitRoute,
-          previewCategory: input.previewCategory,
-          settings,
-          signal: itemCtx.signal,
-          callLabel: 'style-brainstorm',
+      let proposals: StyleDirectionProposal[] = Array.isArray(pack.brainstormProposals)
+        ? pack.brainstormProposals.map((p) => ({ ...p }))
+        : []
+      if (helpers.getItem('propose')) {
+        proposals = []
+        await helpers.runItem('propose', async (itemCtx) => {
+          itemCtx.setProgress('正在从一句话描述构思 4 个视觉差异明显的风格方向…')
+          const res = await svc.brainstormStyleDirections({
+            prompt: input.prompt,
+            artRoute: input.artRoute,
+            portraitRoute: input.portraitRoute,
+            previewCategory: input.previewCategory,
+            settings,
+            signal: itemCtx.signal,
+            callLabel: 'style-brainstorm',
+          })
+          itemCtx.addCost(res.estimatedCostUsd)
+          proposals = res.proposals
+          // Persist proposals immediately so partial-failure retries can resume image rendering cleanly
+          if (!helpers.isCancelled() && proposals.length > 0) {
+            styleStore.saveBrainstormProposals(pack.id, proposals, findReferencingGames)
+          }
         })
-        itemCtx.addCost(res.estimatedCostUsd)
-        proposals = res.proposals
-      })
+      }
 
-      if (helpers.isCancelled() || proposals.length === 0) return
+      if (helpers.isCancelled()) return
+      if (proposals.length === 0) {
+        throw new Error('缺少已构思的候选风格方向，请重新执行无图发散。')
+      }
 
       const rendered: StyleDirectionProposal[] = proposals.map((p) => ({ ...p }))
       await Promise.all(
@@ -1346,6 +1447,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               },
               tags: prop.tags,
             }
+            const callLabel = `brainstorm-${idx}`
+            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const res = await svc.generateIterationSampleImage({
               pack: syntheticPack,
               category: prop.previewCategory,
@@ -1353,9 +1456,11 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               imageSize: input.imageSize,
               taskKind: 'style_explore',
               signal: itemCtx.signal,
-              callLabel: `brainstorm-${idx}`,
+              callLabel,
             })
-            itemCtx.addCost(res.costUsd)
+            if (!isResumedInteraction(prevId, res.interactionId)) {
+              itemCtx.addCost(res.costUsd)
+            }
             if (helpers.isCancelled()) return
 
             const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
@@ -1408,6 +1513,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       requireStylesScope(scope)
       const view = styleStore.getView(input.stylePackId, findReferencingGames)
       if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      assertStylePackEditable(view, '运行微变体探索')
       assertStepReady(STYLE_STEPS, view.progress, 'iterate')
 
       const count = Math.max(2, Math.min(4, input.count ?? 4))
@@ -1446,27 +1552,53 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
 
-      let proposed: StyleExploreVariant[] = []
-      let roundCost = 0
+      const existingRound = (pack.exploreRounds || []).find((r) => r.id === input.roundId)
+      let proposed: StyleExploreVariant[] = existingRound
+        ? existingRound.variants.map((v) => ({ ...v }))
+        : []
+      let roundCost = existingRound?.costUsd ?? 0
 
-      await helpers.runItem('propose', async (itemCtx) => {
-        itemCtx.setProgress('正在规划仅改动 1~2 项未锁定维度的微变体…')
-        const res = await svc.proposeExploreVariants({
-          pack,
-          category: input.category,
-          count: input.count,
-          instruction: input.instruction,
-          previousRounds: pack.exploreRounds || [],
-          settings,
-          signal: itemCtx.signal,
-          callLabel: 'style-explore-propose',
+      if (helpers.getItem('propose')) {
+        proposed = []
+        roundCost = 0
+        await helpers.runItem('propose', async (itemCtx) => {
+          itemCtx.setProgress('正在规划仅改动 1~2 项未锁定维度的微变体…')
+          const res = await svc.proposeExploreVariants({
+            pack,
+            category: input.category,
+            count: input.count,
+            instruction: input.instruction,
+            previousRounds: pack.exploreRounds || [],
+            settings,
+            signal: itemCtx.signal,
+            callLabel: 'style-explore-propose',
+          })
+          itemCtx.addCost(res.estimatedCostUsd)
+          roundCost += res.estimatedCostUsd
+          proposed = res.variants
+          // Persist proposed variants immediately so partial-failure retries recover cleanly
+          if (!helpers.isCancelled() && proposed.length > 0) {
+            styleStore.appendExploreRound(
+              pack.id,
+              {
+                id: input.roundId,
+                roundNumber: input.roundNumber,
+                createdAt: existingRound?.createdAt ?? new Date().toISOString(),
+                category: input.category,
+                subjectPrompt: input.subjectPrompt,
+                variants: proposed,
+                costUsd: Number(roundCost.toFixed(4)),
+              },
+              findReferencingGames
+            )
+          }
         })
-        itemCtx.addCost(res.estimatedCostUsd)
-        roundCost += res.estimatedCostUsd
-        proposed = res.variants
-      })
+      }
 
-      if (helpers.isCancelled() || proposed.length === 0) return
+      if (helpers.isCancelled()) return
+      if (proposed.length === 0) {
+        throw new Error('缺少已规划的微变体方案，请重新发起微变体探索。')
+      }
 
       const rendered: StyleExploreVariant[] = proposed.map((v) => ({ ...v }))
       await Promise.all(
@@ -1488,6 +1620,8 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               pack.tags,
               variant.tagChanges
             )
+            const callLabel = `explore-${idx}`
+            const prevId = itemCtx.getRecordedInteraction(callLabel)
             const res = await svc.generateIterationSampleImage({
               pack: { ...pack, tags: variantTags },
               category: input.category,
@@ -1495,10 +1629,12 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               imageSize: input.imageSize,
               taskKind: 'style_explore',
               signal: itemCtx.signal,
-              callLabel: `explore-${idx}`,
+              callLabel,
             })
-            itemCtx.addCost(res.costUsd)
-            roundCost += res.costUsd
+            if (!isResumedInteraction(prevId, res.interactionId)) {
+              itemCtx.addCost(res.costUsd)
+              roundCost += res.costUsd
+            }
             if (helpers.isCancelled()) return
 
             const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
@@ -1526,7 +1662,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         const round: StyleExploreRound = {
           id: input.roundId,
           roundNumber: input.roundNumber,
-          createdAt: new Date().toISOString(),
+          createdAt: existingRound?.createdAt ?? new Date().toISOString(),
           category: input.category,
           subjectPrompt: input.subjectPrompt,
           variants: rendered,
@@ -1560,6 +1696,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       requireStylesScope(scope)
       const view = styleStore.getView(input.stylePackId, findReferencingGames)
       if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      assertStylePackEditable(view, '启动全自动连跑打磨')
       assertStepReady(STYLE_STEPS, view.progress, 'iterate')
 
       const categories = Array.from(new Set(input.config.categories))
@@ -1581,9 +1718,34 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             : Number(Math.max(0.05, input.config.maxBudgetUsd).toFixed(2)),
       }
 
+      // Guard against unmeetable CSD stop criteria that would cause an infinite paid loop
+      if (config.targetCsdScore != null) {
+        if (!svc.isCsdScoringEnabled()) {
+          throw new Error(
+            '无法开启「同时要求 CSD 达标」：本地 CSD 评分已在设置中关闭，请先开启或取消勾选 CSD 目标。'
+          )
+        }
+        const hasScorableRef = view.references.some(
+          (r) => r.category !== 'auto' && categories.includes(r.category)
+        )
+        if (!hasScorableRef) {
+          throw new Error(
+            '无法开启「同时要求 CSD 达标」：当前选定品类下暂无同品类参考图，请先上传并标注参考图品类，或取消勾选 CSD 目标。'
+          )
+        }
+      }
+
+      const imageSize: GeminiImageSize = input.imageSize ?? '1K'
+      const plannedCount = buildPlannedIterationSamples(categories, input.customSubjects).length
+      const estimatedRoundCost = plannedCount * estimateImageUnitUsd(imageSize) + estimateTextCostUsd()
+      if (config.maxBudgetUsd != null && estimatedRoundCost > config.maxBudgetUsd + 1e-6) {
+        throw new Error(
+          `单轮预估费用约 $${estimatedRoundCost.toFixed(2)} 已超过设定的预算上限 $${config.maxBudgetUsd.toFixed(2)}，请调高预算上限或减少品类/分辨率。`
+        )
+      }
+
       const roundsTag = config.maxRounds == null ? '轮次不限' : `≤${config.maxRounds} 轮`
       const budgetTag = config.maxBudgetUsd == null ? '预算不限' : `≤$${config.maxBudgetUsd.toFixed(2)}`
-      const imageSize: GeminiImageSize = input.imageSize ?? '1K'
 
       return {
         title: `全自动打磨（目标 ≥${config.targetOverallScore} 分 · ${roundsTag} · ${budgetTag}）：${view.name}`,
@@ -1646,6 +1808,9 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         }
       }
 
+      const estimatedRoundCostUsd =
+        plannedSamples.length * estimateImageUnitUsd(input.imageSize) + estimateTextCostUsd()
+
       await helpers.runItem('auto_loop', async (itemCtx) => {
         try {
           while (true) {
@@ -1664,15 +1829,16 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             if (
               input.config.maxBudgetUsd !== null &&
               roundsExecuted > 0 &&
-              totalCostUsd >= input.config.maxBudgetUsd
+              totalCostUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
             ) {
               stopReason = 'max_budget'
-              stopMessage = `已达预算上限（$${totalCostUsd.toFixed(2)} / $${input.config.maxBudgetUsd.toFixed(2)}），共完成 ${roundsExecuted} 轮，最新 ${finalScore ?? '-'} 分。`
+              stopMessage = `下一轮预估将超过预算上限（已花 $${totalCostUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
               break
             }
 
             const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
             if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+            assertStylePackEditable(pack, '继续执行全自动连跑打磨')
 
             const roundNumber = (pack.iterations?.length ?? 0) + 1
             const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
@@ -1692,15 +1858,23 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
             const genResults = await Promise.all(
               plannedSamples.map(async (plan) => {
+                const callLabel = `auto-r${roundNumber}-${plan.key}`
+                const prevId = itemCtx.getRecordedInteraction(callLabel)
                 const res = await svc.generateIterationSampleImage({
                   pack,
                   category: plan.category,
                   subjectPrompt: plan.subjectPrompt,
                   imageSize: input.imageSize,
                   signal: itemCtx.signal,
-                  callLabel: `auto-r${roundNumber}-${plan.key}`,
+                  callLabel,
                 })
-                itemCtx.addCost(res.costUsd)
+                const resumed = isResumedInteraction(prevId, res.interactionId)
+                if (!resumed) {
+                  itemCtx.addCost(res.costUsd)
+                }
+                if (helpers.isCancelled() || itemCtx.signal.aborted) {
+                  return null
+                }
                 const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
                 const saved = styleStore.saveIterationSampleImage(pack.id, {
                   roundId,
@@ -1719,15 +1893,17 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                   versionId: saved.version.id,
                   slot: saved.slot,
                   imageUrl: saved.imageUrl,
-                  costUsd: res.costUsd,
+                  costUsd: resumed ? 0 : res.costUsd,
                 }
               })
             )
-            generatedList.push(...genResults)
+            for (const item of genResults) {
+              if (item) generatedList.push(item)
+            }
 
-            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+            if (helpers.isCancelled() || itemCtx.signal.aborted || generatedList.length === 0) {
               stopReason = 'cancelled'
-              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮。`
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
             }
 
@@ -1756,6 +1932,12 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             })
             itemCtx.addCost(evalRes.estimatedCostUsd)
 
+            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+              stopReason = 'cancelled'
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+              break
+            }
+
             const lastCsdByCategory = new Map<StyleAssetCategory, number>()
             for (const prev of previousRounds) {
               for (const s of prev.samples) {
@@ -1775,6 +1957,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             let sawNoRefs = false
 
             for (const g of generatedList) {
+              if (helpers.isCancelled() || itemCtx.signal.aborted) break
               const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
               const csdRes = await svc.scoreImageAgainstReferences({
                 candidateBuffer: g.pngBuffer,
@@ -1789,6 +1972,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                 ),
                 signal: itemCtx.signal,
               })
+              if (helpers.isCancelled() || itemCtx.signal.aborted) break
               let delta: number | null = null
               if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
                 scoredValues.push(csdRes.score)
@@ -1816,6 +2000,12 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
                 csdStatus: csdRes.status,
                 csdError: csdRes.error ?? null,
               })
+            }
+
+            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+              stopReason = 'cancelled'
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+              break
             }
 
             const csdAvgScore =
@@ -1871,6 +2061,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             // Persist EVERY completed round immediately so zero work is ever lost
             styleStore.appendIterationRound(pack.id, round, findReferencingGames)
 
+            // Guard against runtime CSD failure when targetCsdScore is required
+            if (input.config.targetCsdScore != null && csdStatus !== 'scored') {
+              stopReason = 'error'
+              stopMessage = `第 ${roundsExecuted} 轮无法计算 CSD 相似度（${
+                firstCsdError || (csdStatus === 'disabled' ? 'CSD 已关闭' : '缺少同品类参考图')
+              }），为避免无止境空跑已自动停止。`
+              break
+            }
+
             // Check stop criteria
             const geminiMet = evalRes.overallScore >= input.config.targetOverallScore
             const csdMet =
@@ -1891,9 +2090,18 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               break
             }
 
-            if (input.config.maxBudgetUsd !== null && totalCostUsd >= input.config.maxBudgetUsd) {
+            if (
+              input.config.maxBudgetUsd !== null &&
+              totalCostUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+            ) {
               stopReason = 'max_budget'
-              stopMessage = `已达预算上限（$${totalCostUsd.toFixed(2)} / $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
+              stopMessage = `下一轮将超过预算上限（已花 $${totalCostUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
+              break
+            }
+
+            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+              stopReason = 'cancelled'
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
               break
             }
 
@@ -1912,10 +2120,11 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               break
             }
 
+            // Progress marker `已完成第 N 轮` triggers live UI refresh of `styles.get` between rounds!
             itemCtx.setProgress(
-              `${stepPrefix}得分 ${evalRes.overallScore}${
+              `已完成第 ${roundsExecuted} 轮（综合 ${evalRes.overallScore} 分${
                 typeof csdAvgScore === 'number' ? ` / CSD ${csdAvgScore}` : ''
-              }，已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`
+              }），已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`
             )
           }
 
@@ -1962,7 +2171,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
       assertStepReady(STYLE_STEPS, view.progress, 'pitch')
 
+      if (input.gameId && hasUnsafeRawId(input.gameId)) {
+        throw new Error('非法游戏项目 ID。')
+      }
       const characterIds = Array.from(new Set(input.characterIds || [])).slice(0, 4)
+      for (const cid of characterIds) {
+        if (hasUnsafeRawId(cid)) {
+          throw new Error(`非法角色 ID "${cid}"。`)
+        }
+      }
       const imageSize: GeminiImageSize = input.imageSize ?? input.models?.imageSize ?? '2K'
       const slotLabel = STYLE_PITCH_LABELS_ZH[input.slot]
 

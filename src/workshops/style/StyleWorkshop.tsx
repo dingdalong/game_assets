@@ -187,18 +187,37 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     assetId: routeStyleId,
   })
   const jobsState = useMemo(() => {
-    const benchmarkJob = rawJobs.findActive('style.benchmark')
+    const activeBenchmarkJobs = rawJobs.assetActiveJobs.filter(
+      (j) => j.kind === 'style.benchmark'
+    )
+    const benchmarkJob = activeBenchmarkJobs[0] ?? null
     const latestBenchmark =
       benchmarkJob ?? rawJobs.assetJobs.find((j) => j.kind === 'style.benchmark') ?? null
     const slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>> = {}
-    if (latestBenchmark) {
+    // 1) Seed failed status from latest finished benchmark if no active job owns that slot
+    if (latestBenchmark && latestBenchmark.state !== 'running') {
       for (const item of latestBenchmark.items) {
         if (!(item.key in BENCHMARK_SLOT_BY_ID)) continue
-        if (latestBenchmark.state === 'running' || item.state === 'failed') {
+        if (item.state === 'failed') {
           slotJobStates[item.key as StyleBenchmarkSlot] = {
             state: item.state,
             error: item.error,
             progressMessage: item.progressMessage,
+            jobId: latestBenchmark.id,
+          }
+        }
+      }
+    }
+    // 2) Overlay ALL concurrently running benchmark jobs so parallel single-slot runs track & cancel independently
+    for (const activeJob of activeBenchmarkJobs) {
+      for (const item of activeJob.items) {
+        if (!(item.key in BENCHMARK_SLOT_BY_ID)) continue
+        if (activeJob.state === 'running' || item.state === 'failed') {
+          slotJobStates[item.key as StyleBenchmarkSlot] = {
+            state: item.state,
+            error: item.error,
+            progressMessage: item.progressMessage,
+            jobId: activeJob.id,
           }
         }
       }
@@ -711,8 +730,8 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   )
 
   const handleRefineStyle = useCallback(
-    async (instruction: string) => {
-      if (!activePack) return
+    async (instruction: string): Promise<boolean> => {
+      if (!activePack) return false
       await flushDraftNow({ silent: true })
       try {
         await trpcClient.styles.refine.mutate({
@@ -720,8 +739,10 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           instruction,
         })
         toast.info('已提交 AI 标签微调任务（自动保留锁定标签）')
+        return true
       } catch (err) {
         toast.error('启动风格微调失败', { description: formatErrorMessage(err) })
+        return false
       }
     },
     [activePack, flushDraftNow]
@@ -1148,9 +1169,9 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         <EmptyState
           variant="demo-key-guide"
           title="配置 Gemini API Key 后解锁风格实验室 AI 能力"
-          description="当前处于免 Key 演示模式，仅角色工坊支持完整离线精灵演示；配置本地 API Key 后即可在风格实验室进行参考图反推、分品类打磨、7 槽样板生成与防抄体检，也可前往 /styles 本地编辑风格标签。"
+          description="当前处于免 Key 演示模式，仅人物工坊与动作工坊支持完整离线精灵演示；配置本地 API Key 后即可在风格实验室进行参考图反推、无图发散、分品类打磨、7 槽样板与立项样张，也可前往 /styles 本地编辑风格标签。"
           onAction={openSettings}
-          secondaryActionLabel="返回角色工坊演示"
+          secondaryActionLabel="返回人物工坊演示"
           onSecondaryAction={() => navigate('/demo/character/master')}
         />
       </main>
@@ -1200,7 +1221,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         <EmptyState
           icon={<Palette className="size-6 text-amber-300" aria-hidden="true" />}
           title="风格实验室还没有风格包"
-          description="创建第一套全局画风基准：按 ① 起点 → ② 打磨 → ③ 试样 → ④ 锁定 四步沉淀开放标签与全品类样板图。"
+          description="创建第一套全局画风基准：按 ① 起点 → ② 打磨 → ③ 试样 → ④ 锁定 → ⑤ 立项样张 五步沉淀开放标签、全品类样板图与立项展示素材。"
           actionLabel="新建第一个风格包"
           onAction={() => void handleCreateStylePack()}
         />
@@ -1247,6 +1268,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
   // ---------------- Shell Slots ----------------
 
+  const isStyleLocked = activePack.status === 'locked'
   const totalOverrideCount = countPackOverrides(activePack.overrides)
   const capOverrideCount = Object.keys(activePack.overrides?.capabilities ?? {}).length
   const totalVersionsCount = serverView?.versions.length ?? 0
@@ -1409,6 +1431,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       }}
       paramsContent={
         <StyleParamsTab
+          key={activePack.id}
           pack={activePack}
           currentStep={currentStep}
           references={references}
@@ -1421,14 +1444,19 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           extractJob={jobsState.extractJob}
           iterateJob={jobsState.iterateJob}
           benchmarkJob={jobsState.benchmarkJob}
+          hasRunningPackJob={hasRunningPackJob}
           activeJobs={jobsState.activeJobs}
-          onPatchTechSpecs={(patch) =>
+          onPatchTechSpecs={(patch) => {
+            if (isStyleLocked) return
             updateDraftLocal((prev) => applyTechSpecsPatch(prev, patch))
-          }
+          }}
           onRevertOverrideSection={
-            activePack.parentStylePackId ? handleRevertOverrideSection : undefined
+            activePack.parentStylePackId && !isStyleLocked
+              ? handleRevertOverrideSection
+              : undefined
           }
           onSavePack={handleSaveManual}
+          onUnlockPack={handleToggleLock}
           onDerivePack={handleDerivePack}
           onClonePack={handleClonePack}
           onDetachPack={handleDetachPack}
@@ -1442,20 +1470,22 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       postContent={
         <StyleCapabilitiesTab
           pack={activePack}
-          disabled={mutatingAction}
-          onPatchCapabilities={(patch) =>
+          disabled={mutatingAction || isStyleLocked}
+          onPatchCapabilities={(patch) => {
+            if (isStyleLocked) return
             updateDraftLocal((prev) => applyCapabilitiesPatch(prev, patch))
-          }
-          onResetRouteDefault={() =>
+          }}
+          onResetRouteDefault={() => {
+            if (isStyleLocked) return
             updateDraftLocal((prev) =>
               applyCapabilitiesPatch(
                 prev,
                 getEditableRouteDefaultCapabilities(prev.techSpecs.artRoute)
               )
             )
-          }
+          }}
           onRevertOverride={
-            activePack.parentStylePackId
+            activePack.parentStylePackId && !isStyleLocked
               ? () => handleRevertOverrideSection('capabilities')
               : undefined
           }
@@ -1565,18 +1595,24 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     >
       {currentStep === 'start' && (
         <StartStep
+          key={activePack.id}
           pack={activePack}
           references={references}
           characterOptions={extractCharOptions}
           demoMode={aiDisabled}
+          isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
           brainstormJob={jobsState.brainstormJob}
           activeJobs={jobsState.activeJobs}
-          onNameChange={(name) => updateDraftLocal((prev) => ({ ...prev, name }))}
+          onNameChange={(name) => {
+            if (isStyleLocked) return
+            updateDraftLocal((prev) => ({ ...prev, name }))
+          }}
           {...tagHandlers}
+          onUnlockPack={handleToggleLock}
           onRevertOverrideSection={handleRevertOverrideSection}
           onSelectStylePack={(sid) => void handleSelectStylePack(sid)}
           onUploadReferenceFiles={handleUploadReferenceFiles}
@@ -1593,9 +1629,11 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
       {currentStep === 'iterate' && (
         <IterateStep
+          key={activePack.id}
           pack={activePack}
           references={references}
           demoMode={aiDisabled}
+          isStyleLocked={isStyleLocked}
           isJobRunning={mutatingAction || hasRunningPackJob}
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
           iterateJob={jobsState.iterateJob}
@@ -1609,6 +1647,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           onVoteExploreVariant={handleVoteExploreVariant}
           onDecideSuggestion={handleDecideSuggestion}
           {...tagHandlers}
+          onUnlockPack={handleToggleLock}
           onRevertOverrideSection={handleRevertOverrideSection}
           onCancelJob={jobsState.cancelJob}
           onOpenSettings={openSettings}
@@ -1618,18 +1657,22 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
       {currentStep === 'benchmark' && (
         <BenchmarkStep
+          key={activePack.id}
           pack={activePack}
           versionsBySlot={versionsBySlot}
           activeVersionIdBySlot={serverView?.activeVersions ?? {}}
           slotJobStates={jobsState.slotJobStates}
           demoMode={aiDisabled}
+          isStyleLocked={isStyleLocked}
           csdEnabled={csdEnabled}
           benchmarkJob={jobsState.benchmarkJob}
           refineJob={jobsState.refineJob}
           activeJobs={jobsState.activeJobs}
           onRunBenchmark={handleRunBenchmark}
           onRefineStyle={handleRefineStyle}
+          onUnlockPack={handleToggleLock}
           onAddBlacklistTag={(tag) => {
+            if (isStyleLocked) return
             updateDraftLocal((prev) => applyBlacklistTagAdd(prev, tag))
             toast.success(`已将「${tag}」加入内容防抄黑名单`)
           }}
@@ -1643,6 +1686,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
       {currentStep === 'lock' && (
         <LockStep
+          key={activePack.id}
           pack={activePack}
           characters={lineupCharacters}
           isJobRunning={mutatingAction || hasRunningPackJob}
@@ -1658,6 +1702,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
 
       {currentStep === 'pitch' && (
         <PitchStep
+          key={activePack.id}
           pack={activePack}
           allStylePacks={stylesListQuery.data ?? []}
           characters={lineupCharacters}

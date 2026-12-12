@@ -185,7 +185,10 @@ export function useAssetJobs({
     [workshopJobs]
   )
 
-  const keyExtractor = extractAssetKey ?? ((job: JobRecord) => extractJobAssetKey(job, workshop))
+  const keyExtractor = useCallback(
+    (job: JobRecord) => (extractAssetKey ? extractAssetKey(job) : extractJobAssetKey(job, workshop)),
+    [extractAssetKey, workshop]
+  )
 
   const runningJobsByAssetId = useMemo(() => {
     const out: Record<string, RunningJobBadge> = {}

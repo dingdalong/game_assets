@@ -303,8 +303,9 @@ export function CharacterWorkshop({
         if (compositeParam) {
           toast.success(`已从体模融合图创建角色「${created.name}」`)
         }
+        const targetStep = compositeParam ? 'master' : 'design'
         navigate(
-          `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(created.id)}/master`,
+          `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(created.id)}/${targetStep}`,
           { replace: true }
         )
       } catch (err) {
@@ -351,10 +352,23 @@ export function CharacterWorkshop({
   const setActiveFrameIndex = useCharacterEditorStore((s) => s.setActiveFrameIndex)
   const setRefineSelection = useCharacterEditorStore((s) => s.setRefineSelection)
 
+  const pendingMotionActionRef = useRef<{ charId: string; actionType: ActionType } | null>(null)
+
   // Hydrate editorStore whenever activeView loads or changes
   useEffect(() => {
     if (!activeView) return
     const baseSnapshot = viewToDraftSnapshot(activeView)
+    const pending = pendingMotionActionRef.current
+    const matchedPreferredAction =
+      pending &&
+      (pending.charId === baseSnapshot.characterId ||
+        (isDemo && `demo:${pending.charId}` === baseSnapshot.characterId))
+        ? pending.actionType
+        : null
+    if (matchedPreferredAction) {
+      pendingMotionActionRef.current = null
+    }
+
     if (isDemo) {
       const demoEdits = demoEditsByPreset[demoPresetId]
       const merged: CharacterDraftSnapshot = {
@@ -368,10 +382,16 @@ export function CharacterWorkshop({
         actionOffsets: demoEdits?.actionOffsets ?? baseSnapshot.actionOffsets,
       }
       const switched = storeCharId !== merged.characterId
-      hydrateFromSnapshot(merged, { force: switched })
+      hydrateFromSnapshot(merged, {
+        force: switched,
+        preferredAction: matchedPreferredAction,
+      })
     } else {
       const switched = storeCharId !== baseSnapshot.characterId
-      hydrateFromSnapshot(baseSnapshot, { force: switched })
+      hydrateFromSnapshot(baseSnapshot, {
+        force: switched,
+        preferredAction: matchedPreferredAction,
+      })
     }
   }, [activeView, isDemo, demoPresetId, demoEditsByPreset, storeCharId, hydrateFromSnapshot])
 
@@ -836,6 +856,7 @@ export function CharacterWorkshop({
 
   const handleSelectMotionAction = useCallback(
     (charId: string, actionType: ActionType) => {
+      pendingMotionActionRef.current = { charId, actionType }
       setActiveAction(actionType)
       if (isDemo) {
         selectDemoPreset(charId)
@@ -2093,7 +2114,7 @@ export function CharacterWorkshop({
             className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:text-white"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            返回④精修校准
+            返回③精修校准
           </button>
         </div>
       </div>
@@ -2245,7 +2266,7 @@ export function CharacterWorkshop({
                 ? undefined
                 : {
                     disabled: true,
-                    disabledReason: '请先在第 ① 步生成正面定妆图后再导出',
+                    disabledReason: '请先在人物工坊第 ③ 步生成正面定妆图后再导出',
                   },
           }}
           footer={inspectorFooter}
@@ -2271,6 +2292,7 @@ export function CharacterWorkshop({
         <>
           {currentStep === 'design' && (
             <DesignStep
+              key={activeCharacterId || 'design'}
               characterId={activeCharacterId}
               characterName={draftName}
               onCharacterNameChange={setDraftName}
@@ -2293,6 +2315,7 @@ export function CharacterWorkshop({
 
           {currentStep === 'portrait' && (
             <PortraitStep
+              key={activeCharacterId || 'portrait'}
               characterId={activeCharacterId}
               characterName={draftName || activeView?.name || '新角色'}
               characterPrompt={draftConfig.prompt}
@@ -2312,6 +2335,7 @@ export function CharacterWorkshop({
 
           {currentStep === 'master' && (
             <MasterStep
+              key={activeCharacterId || 'master'}
               characterId={activeCharacterId}
               characterName={draftName || activeView?.name || '新角色'}
               rawMasterUrl={activeView?.master?.imageUrl ?? null}

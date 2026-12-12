@@ -66,6 +66,7 @@ export interface IterateStepProps {
   pack: StylePack
   references: readonly StyleReferenceItem[]
   demoMode: boolean
+  isStyleLocked?: boolean
   isJobRunning: boolean
   isTagMutatingJobRunning: boolean
   iterateJob: JobRecord | null
@@ -73,6 +74,7 @@ export interface IterateStepProps {
   autoIterateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   csdEnabled: boolean
+  onUnlockPack?: () => void | Promise<void>
   onRunIterate: (params: {
     categories: StyleAssetCategory[]
     customSubjects?: Record<string, string>
@@ -172,6 +174,7 @@ export function IterateStep({
   pack,
   references,
   demoMode,
+  isStyleLocked = false,
   isJobRunning,
   isTagMutatingJobRunning,
   iterateJob,
@@ -179,6 +182,7 @@ export function IterateStep({
   autoIterateJob,
   activeJobs,
   csdEnabled,
+  onUnlockPack,
   onRunIterate,
   onRunAutoIterate,
   onRunExplore,
@@ -276,6 +280,11 @@ export function IterateStep({
     return map
   }, [references])
 
+  const canRequireCsd = useMemo(
+    () => csdEnabled && selectedCategories.some((cat) => (refCountByCategory.get(cat) ?? 0) > 0),
+    [csdEnabled, selectedCategories, refCountByCategory]
+  )
+
   const activeRound: StyleIterationRound | null = useMemo(() => {
     if (rounds.length === 0) return null
     return rounds.find((r) => r.id === selectedRoundId) ?? rounds[rounds.length - 1]
@@ -365,7 +374,7 @@ export function IterateStep({
           categories: selectedCategories,
           targetOverallScore: Math.max(50, Math.min(99, Math.round(autoTargetScore || 85))),
           targetCsdScore:
-            csdEnabled && autoUseCsdTarget
+            canRequireCsd && autoUseCsdTarget
               ? Math.max(40, Math.min(99, Math.round(autoTargetCsd || 75)))
               : null,
           maxRounds: autoMaxRounds,
@@ -422,6 +431,29 @@ export function IterateStep({
 
   return (
     <div className="space-y-4 p-4">
+      {isStyleLocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-100">
+          <div className="flex min-w-0 items-center gap-2">
+            <Lock className="size-4 shrink-0 text-amber-300" aria-hidden="true" />
+            <span>
+              该风格包已锁定为正式基准，已禁止直接跑打磨、采纳建议或修改标签以防误改；如需继续打磨请先解锁。
+            </span>
+          </div>
+          {onUnlockPack && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={isJobRunning}
+              onClick={() => void onUnlockPack()}
+              className="shrink-0 border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+            >
+              解锁继续微调
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Sub-mode Tab Bar: Restoration Loop vs Micro-Variant Taste Explore */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#111622] px-4 py-2.5">
         <div
@@ -500,8 +532,14 @@ export function IterateStep({
                 job={exploreJob}
                 requestedLocks={[iterateLockPath]}
                 activeJobs={activeJobs}
-                disabled={pack.tags.length === 0}
-                disabledReason={pack.tags.length === 0 ? '请先在第 1 步设置基础风格标签' : undefined}
+                disabled={isStyleLocked || pack.tags.length === 0}
+                disabledReason={
+                  isStyleLocked
+                    ? '该风格包已锁定，请先点击「解锁继续微调」'
+                    : pack.tags.length === 0
+                      ? '请先在第 1 步设置基础风格标签'
+                      : undefined
+                }
                 onClick={handleRunExplore}
                 onCancel={exploreJob ? () => onCancelJob(exploreJob.id) : undefined}
                 variant="primary"
@@ -612,7 +650,7 @@ export function IterateStep({
                     const isPixelVar = isPixelCategoryRender(pack, activeExploreRound.category)
                     const isLiked = variant.vote === 'liked'
                     const isDisliked = variant.vote === 'disliked'
-                    const busy = votingVariantId === variant.id || isJobRunning
+                    const busy = isStyleLocked || votingVariantId === variant.id || isJobRunning
                     return (
                       <article
                         key={variant.id}
@@ -814,9 +852,13 @@ export function IterateStep({
                   job={iterateJob}
                   requestedLocks={[iterateLockPath]}
                   activeJobs={activeJobs}
-                  disabled={selectedCategories.length === 0 || pack.tags.length === 0}
+                  disabled={isStyleLocked || selectedCategories.length === 0 || pack.tags.length === 0}
                   disabledReason={
-                    pack.tags.length === 0 ? '请先在第 1 步添加或反推风格标签' : undefined
+                    isStyleLocked
+                      ? '该风格包已锁定，请先点击「解锁继续微调」'
+                      : pack.tags.length === 0
+                        ? '请先在第 1 步添加或反推风格标签'
+                        : undefined
                   }
                   onClick={handleRunRound}
                   onCancel={iterateJob ? () => onCancelJob(iterateJob.id) : undefined}
@@ -1020,14 +1062,14 @@ export function IterateStep({
                     <input
                       id="auto-csd-toggle"
                       type="checkbox"
-                      disabled={!csdEnabled}
-                      checked={csdEnabled && autoUseCsdTarget}
+                      disabled={!canRequireCsd}
+                      checked={canRequireCsd && autoUseCsdTarget}
                       onChange={(e) => setAutoUseCsdTarget(e.target.checked)}
                       className="accent-violet-400"
                     />
                     <span>同时要求 CSD 达标</span>
                   </label>
-                  {csdEnabled && autoUseCsdTarget && (
+                  {canRequireCsd && autoUseCsdTarget && (
                     <span className="font-mono text-xs font-semibold text-violet-300 tabular-nums">
                       ≥ {autoTargetCsd}
                     </span>
@@ -1042,7 +1084,7 @@ export function IterateStep({
                     type="number"
                     min={40}
                     max={99}
-                    disabled={!csdEnabled || !autoUseCsdTarget}
+                    disabled={!canRequireCsd || !autoUseCsdTarget}
                     value={autoTargetCsd}
                     onChange={(e) => setAutoTargetCsd(Number(e.target.value) || 75)}
                     className="w-16 rounded border border-slate-700 bg-[#111622] px-2 py-1 font-mono text-xs text-white outline-none focus-visible:border-violet-400 disabled:opacity-40"
@@ -1050,22 +1092,45 @@ export function IterateStep({
                   <span className="text-[10px] text-slate-400">
                     {!csdEnabled
                       ? '设置中已关闭 CSD'
-                      : autoUseCsdTarget
-                        ? '须两项同时达标才停'
-                        : '仅作参考，按 Gemini 停'}
+                      : !canRequireCsd
+                        ? '选定品类暂无同品类参考图，无法设为停止条件'
+                        : autoUseCsdTarget
+                          ? '须两项同时达标才停'
+                          : '仅作参考，按 Gemini 停'}
                   </span>
                 </div>
               </div>
 
-              {/* Max Rounds (with Unlimited null option) */}
+              {/* Max Rounds (with Unlimited null option + custom numeric input) */}
               <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-medium text-slate-200">最大轮次上限</span>
+                  <label htmlFor="auto-max-rounds" className="text-[11px] font-medium text-slate-200">
+                    最大轮次上限
+                  </label>
                   <span className="font-mono text-[11px] text-amber-200">
                     {autoMaxRounds == null ? '无上限' : `≤ ${autoMaxRounds} 轮`}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <input
+                    id="auto-max-rounds"
+                    type="number"
+                    min={1}
+                    max={100}
+                    placeholder="∞"
+                    value={autoMaxRounds ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim()
+                      if (!raw) {
+                        setAutoMaxRounds(null)
+                      } else {
+                        const n = Math.max(1, Math.min(100, Math.round(Number(raw) || 1)))
+                        setAutoMaxRounds(n)
+                      }
+                    }}
+                    aria-label="自定义最大轮次（留空为无上限）"
+                    className="w-14 rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 font-mono text-[11px] text-white outline-none focus-visible:border-amber-400"
+                  />
                   {([2, 3, 5, 10, null] as const).map((r) => (
                     <button
                       key={String(r)}
@@ -1092,15 +1157,37 @@ export function IterateStep({
                 </div>
               </div>
 
-              {/* Max Budget USD (with Unlimited null option) */}
+              {/* Max Budget USD (with Unlimited null option + custom numeric input) */}
               <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-medium text-slate-200">预算上限 (USD)</span>
+                  <label htmlFor="auto-max-budget" className="text-[11px] font-medium text-slate-200">
+                    预算上限 (USD)
+                  </label>
                   <span className="font-mono text-[11px] text-amber-200">
                     {autoMaxBudget == null ? '无上限' : `≤ $${autoMaxBudget.toFixed(2)}`}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <input
+                    id="auto-max-budget"
+                    type="number"
+                    min={0.05}
+                    max={100}
+                    step={0.1}
+                    placeholder="∞"
+                    value={autoMaxBudget ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim()
+                      if (!raw) {
+                        setAutoMaxBudget(null)
+                      } else {
+                        const n = Math.max(0.05, Math.min(100, Number(raw) || 0.5))
+                        setAutoMaxBudget(Number(n.toFixed(2)))
+                      }
+                    }}
+                    aria-label="自定义预算上限美元（留空为无上限）"
+                    className="w-16 rounded border border-slate-700 bg-[#111622] px-1.5 py-0.5 font-mono text-[11px] text-white outline-none focus-visible:border-amber-400"
+                  />
                   {([0.3, 0.5, 1.0, 2.0, null] as const).map((b) => (
                     <button
                       key={String(b)}
@@ -1638,7 +1725,7 @@ export function IterateStep({
             <TagBoard
               pack={pack}
               compact
-              lockedForJob={isTagMutatingJobRunning}
+              lockedForJob={isTagMutatingJobRunning || isStyleLocked}
               onAddTag={onAddTag}
               onUpdateTag={onUpdateTag}
               onRemoveTag={onRemoveTag}

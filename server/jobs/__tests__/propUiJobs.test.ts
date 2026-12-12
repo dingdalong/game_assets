@@ -318,6 +318,7 @@ function buildTestEnvironment(options: {
   const basePackSummary = packs.find((p) => p.artRoute === artRoute) ?? packs[0]!
   let stylePack: StylePack = styleStore.loadStylePack(basePackSummary.id)!
   if (options.allowUiSvgLayering !== undefined) {
+    styleStore.updateStylePack(stylePack.id, { status: 'draft' })
     stylePack = styleStore.updateStylePack(stylePack.id, {
       capabilities: {
         ...(stylePack.capabilities || {}),

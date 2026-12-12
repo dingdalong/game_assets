@@ -171,9 +171,28 @@ export function selectStyleTagsForCategory(
  * Enforces "lock HOW to draw, free WHAT is drawn" + separate rendering-avoid vs content-anti-copy firewall.
  * Automatically disables Pixel Fidelity Lock for `portrait` when `techSpecs.portraitRoute === 'hd_illustration'`.
  */
+const PIXEL_CRAFT_TAG_RE =
+  /\bpixel(?:ated|[- ]?art|[- ]?grid|[- ]?cluster|[- ]?sprite|[- ]?dither|[- ]?outline)?\b|\b1px\b|\bdither(?:ed|ing)?\b|\b8-?bit\b|\b16-?bit\b/i
+
+function isGlobalPixelCraftTag(tag: StyleTag): boolean {
+  if (tag.categories && tag.categories.includes('portrait')) return false
+  return (
+    tag.id.toLowerCase().includes('pixel') ||
+    tag.label.includes('像素') ||
+    tag.label.includes('点阵') ||
+    PIXEL_CRAFT_TAG_RE.test(tag.promptEn)
+  )
+}
+
+export interface StyleGrammarPromptOptions {
+  /** Skip injecting `STYLE_CATEGORY_BY_ID[category].defaultRuleEn` (e.g. for 16:9 widescreen pitch sheets). */
+  omitDefaultCategoryRule?: boolean
+}
+
 export function buildStyleGrammarPromptBlock(
   pack: Pick<StylePack, 'techSpecs' | 'tags' | 'excludedContentTags' | 'categoryRuleOverrides'>,
-  category: StyleAssetCategory
+  category: StyleAssetCategory,
+  options?: StyleGrammarPromptOptions
 ): string {
   const { techSpecs } = pack
   const isPixelGame = techSpecs.artRoute === 'pixel'
@@ -181,7 +200,13 @@ export function buildStyleGrammarPromptBlock(
     category === 'portrait' && isPixelGame && techSpecs.portraitRoute === 'hd_illustration'
   const applyPixelLock = isPixelGame && !isHdPortraitOverride
   const perspText = getPerspectivePromptText(techSpecs.perspective)
-  const { globalTags, categoryTags } = selectStyleTagsForCategory(pack.tags || [], category)
+  const selected = selectStyleTagsForCategory(pack.tags || [], category)
+  // On pixel-game + HD-portrait dual route, exclude global pixel-craft tags (medium/line/texture pixel rules)
+  // so they never contradict the High-Res Portrait Dual-Route Lock (`NOT pixelated`).
+  const globalTags = isHdPortraitOverride
+    ? selected.globalTags.filter((t) => !isGlobalPixelCraftTag(t))
+    : selected.globalTags
+  const categoryTags = selected.categoryTags
 
   const lines: string[] = [
     'LOCKED GAME-WIDE ART DIRECTION (TAG-BASED STYLE GRAMMAR — APPLY VISUAL CRAFT ONLY):',
@@ -221,10 +246,12 @@ export function buildStyleGrammarPromptBlock(
     lines.push(`- Camera Perspective: ${perspText}`)
   }
 
-  // Category supplementary rule (user override or default)
-  const categoryRule =
-    pack.categoryRuleOverrides?.[category]?.trim() || STYLE_CATEGORY_BY_ID[category].defaultRuleEn
-  lines.push(`- ${categoryRule}`)
+  // Category supplementary rule (user override or default, skippable for composite pitch shots)
+  const customRule = pack.categoryRuleOverrides?.[category]?.trim()
+  const categoryRule = customRule || (options?.omitDefaultCategoryRule ? '' : STYLE_CATEGORY_BY_ID[category].defaultRuleEn)
+  if (categoryRule) {
+    lines.push(`- ${categoryRule}`)
+  }
 
   // Fidelity lock (respects pixel-game + HD-portrait dual route!)
   if (applyPixelLock) {

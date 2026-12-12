@@ -200,7 +200,10 @@ export function adaptActionQaAudit(report: QAFrameReport): UnifiedAuditReport {
   }
 }
 
-export function adaptStyleBenchmarkAudit(report: StyleBenchmarkQA): UnifiedAuditReport {
+export function adaptStyleBenchmarkAudit(
+  report: StyleBenchmarkQA,
+  opts?: { includeCsdError?: boolean }
+): UnifiedAuditReport {
   const score = Math.round((report.styleConsistencyScore + report.antiBleedScore) / 2)
   const issues: AuditIssueItem[] = report.leakedElements.map((el, idx) => ({
     id: `bleed-${idx}`,
@@ -236,7 +239,7 @@ export function adaptStyleBenchmarkAudit(report: StyleBenchmarkQA): UnifiedAudit
     })
   }
 
-  if (report.csdError) {
+  if (report.csdError && opts?.includeCsdError !== false) {
     issues.push({
       id: 'csd-error',
       severity: 'warn',

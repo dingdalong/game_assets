@@ -181,6 +181,42 @@ export const bundleAuditInputSchema = z.object({
   models: modelSettingsOverrideSchema,
 })
 
+export function buildUpscaleLockPath(ref: AssetRef & { slot?: string }, subKind?: string): string {
+  const slot = ref.slot?.trim() || ''
+  if (ref.kind === 'modular') {
+    const prefix = subKind ? `modular:${subKind}:${ref.id}` : `modular:${ref.id}`
+    return slot ? `${prefix}/${slot}` : prefix
+  }
+  if (ref.kind === 'scene') {
+    if (slot.startsWith('object:')) {
+      return `scene:${ref.id}/objects/${slot.slice('object:'.length)}`
+    }
+    if (slot.startsWith('layer:')) {
+      return `scene:${ref.id}/layers/${slot.slice('layer:'.length)}`
+    }
+    return slot ? `scene:${ref.id}/${slot}` : `scene:${ref.id}`
+  }
+  if (ref.kind === 'prop') {
+    if (slot.startsWith('variant:')) {
+      return `prop:${ref.id}/variants/${slot.slice('variant:'.length)}`
+    }
+    return slot ? `prop:${ref.id}/${slot}` : `prop:${ref.id}`
+  }
+  if (ref.kind === 'character') {
+    if (slot.startsWith('anchor:')) {
+      return `character:${ref.id}/anchors/${slot.slice('anchor:'.length)}`
+    }
+    if (slot.startsWith('portrait:')) {
+      return `character:${ref.id}/portrait/${slot.slice('portrait:'.length)}`
+    }
+    if (slot.startsWith('variant:')) {
+      return `character:${ref.id}/variants/${slot.slice('variant:'.length)}`
+    }
+    return slot ? `character:${ref.id}/${slot}` : `character:${ref.id}`
+  }
+  return slot ? `${ref.kind}:${ref.id}/${slot}` : `${ref.kind}:${ref.id}`
+}
+
 export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
   const resolveGame =
     deps.resolveGameContext ??
@@ -191,38 +227,6 @@ export function createBundleJobKinds(deps: BundleJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 1. bundle.upscale (lock aligned with workshop hierarchy)
   // --------------------------------------------------------------------------
-  function buildUpscaleLockPath(ref: AssetRef & { slot?: string }, subKind?: string): string {
-    const slot = ref.slot?.trim() || ''
-    if (ref.kind === 'modular') {
-      const prefix = subKind ? `modular:${subKind}:${ref.id}` : `modular:${ref.id}`
-      return slot ? `${prefix}/${slot}` : prefix
-    }
-    if (ref.kind === 'scene') {
-      if (slot.startsWith('object:')) {
-        return `scene:${ref.id}/objects/${slot.slice('object:'.length)}`
-      }
-      if (slot.startsWith('layer:')) {
-        return `scene:${ref.id}/layers/${slot.slice('layer:'.length)}`
-      }
-      return slot ? `scene:${ref.id}/${slot}` : `scene:${ref.id}`
-    }
-    if (ref.kind === 'prop') {
-      if (slot.startsWith('variant:')) {
-        return `prop:${ref.id}/variants/${slot.slice('variant:'.length)}`
-      }
-      return slot ? `prop:${ref.id}/${slot}` : `prop:${ref.id}`
-    }
-    if (ref.kind === 'character') {
-      if (slot.startsWith('anchor:')) {
-        return `character:${ref.id}/anchors/${slot.slice('anchor:'.length)}`
-      }
-      if (slot.startsWith('variant:')) {
-        return `character:${ref.id}/variants/${slot.slice('variant:'.length)}`
-      }
-      return slot ? `character:${ref.id}/${slot}` : `character:${ref.id}`
-    }
-    return slot ? `${ref.kind}:${ref.id}/${slot}` : `${ref.kind}:${ref.id}`
-  }
 
   type UpscalePrepared = {
     ref: AssetRef & { slot: string }

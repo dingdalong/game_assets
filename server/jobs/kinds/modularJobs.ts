@@ -70,6 +70,7 @@ import {
   type ModularStore,
 } from '../../storage/modularStore.js'
 import { lockCharacterConfigToStylePack } from '../../trpc/gameContext.js'
+import { readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { isAbortError } from '../jobContext.js'
 import { defineJobKind, jobEngine, type JobEngine } from '../jobEngine.js'
 import {
@@ -87,6 +88,7 @@ export interface ResolvedModularJobGameContext {
   stylePack: StylePack
   capabilities: StyleCapabilities
   styleContext: StylePackGenerationContext
+  propAnchorDataUrl?: string | null
   modularStore: ModularStore
   characterStore: CharacterStore
 }
@@ -124,12 +126,15 @@ const DEFAULT_SERVICES: ModularJobServices = {
 
 function defaultResolveGameContext(gameId: string): ResolvedModularJobGameContext {
   const base = resolveBaseGameJobContext(gameId)
+  const propAnchorDataUrl =
+    readStyleAnchorDataUrl(base.stylePack.id, 'prop_item') ?? base.styleContext.anchorDataUrl ?? null
   return {
     gameId: base.gameId,
     game: base.game,
     stylePack: base.stylePack,
     capabilities: base.capabilities,
     styleContext: base.styleContext,
+    propAnchorDataUrl,
     modularStore: base.stores.modular,
     characterStore: base.stores.characters,
   }
@@ -360,7 +365,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           hairStyle: input.hairStyle,
           referenceImageDataUrl,
           stylePack: ctx.stylePack,
-          styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+          styleAnchorDataUrl: ctx.propAnchorDataUrl ?? ctx.styleContext.anchorDataUrl,
           fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
           fallbackPerspective: ctx.stylePack.techSpecs.perspective,
           imageSize: size,
@@ -508,7 +513,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           paletteNote: input.paletteNote,
           referenceImageDataUrl,
           stylePack: ctx.stylePack,
-          styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+          styleAnchorDataUrl: ctx.propAnchorDataUrl ?? ctx.styleContext.anchorDataUrl,
           fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
           fallbackPerspective: ctx.stylePack.techSpecs.perspective,
           imageSize: size,
@@ -982,7 +987,7 @@ export function createModularJobKinds(deps: ModularJobsDeps = {}) {
           faceHairNote: input.faceHairNote,
           dressingNote: input.dressingNote,
           stylePack: ctx.stylePack,
-          styleAnchorDataUrl: ctx.styleContext.anchorDataUrl,
+          styleAnchorDataUrl: ctx.propAnchorDataUrl ?? ctx.styleContext.anchorDataUrl,
           fallbackStyle: stylePackToLegacyCharacterStyle(ctx.stylePack),
           fallbackPerspective: ctx.stylePack.techSpecs.perspective,
           settings,

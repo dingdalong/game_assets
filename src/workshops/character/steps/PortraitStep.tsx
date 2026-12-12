@@ -221,7 +221,10 @@ export function PortraitStep({
             <select
               id="portrait-kind"
               value={kind}
-              onChange={(e) => setKind(e.target.value as CharacterPortraitKind)}
+              onChange={(e) => {
+                setKind(e.target.value as CharacterPortraitKind)
+                setSelectedPresetId('')
+              }}
               className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-pink-400"
             >
               <option value="full_body">全身立绘 (3:4 竖版)</option>
@@ -238,7 +241,10 @@ export function PortraitStep({
               id="portrait-label"
               type="text"
               value={label}
-              onChange={(e) => setLabel(e.target.value)}
+              onChange={(e) => {
+                setLabel(e.target.value)
+                if (selectedPresetId.startsWith('expr_')) setSelectedPresetId('')
+              }}
               placeholder="如：全身立绘 / 微笑差分"
               className="w-full rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-pink-400"
             />
@@ -276,7 +282,10 @@ export function PortraitStep({
               id="portrait-prompt"
               rows={2}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                setPrompt(e.target.value)
+                if (selectedPresetId.startsWith('expr_')) setSelectedPresetId('')
+              }}
               placeholder="描述立绘构图、姿态或表情神态…"
               className="w-full resize-none rounded-md border border-slate-800 bg-[#0D111A] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-pink-400"
             />
@@ -306,7 +315,8 @@ export function PortraitStep({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="@container">
+            <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @2xl:grid-cols-3">
             {portraits.map((p) => (
               <article
                 key={p.id}
@@ -379,6 +389,7 @@ export function PortraitStep({
                 </div>
               </article>
             ))}
+            </div>
           </div>
         )}
       </section>

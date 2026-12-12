@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Clapperboard,
   Loader2,
+  Lock,
   Search,
   User,
 } from 'lucide-react'
@@ -177,6 +178,7 @@ export function MotionCharacterTree({
 
                   <button
                     type="button"
+                    aria-current={selected ? 'true' : undefined}
                     onClick={() => onSelectCharacter(item.id)}
                     className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                   >
@@ -232,21 +234,36 @@ export function MotionCharacterTree({
                 {/* Level 2: Nested Action List */}
                 {expanded && (
                   <div className="space-y-0.5 border-t border-slate-800/70 bg-[#0A0E17]/75 px-2 py-1.5">
+                    {!item.progress.hasAnchors && (
+                      <div className="flex items-center gap-1 px-2 pb-1 text-[10px] text-slate-500">
+                        <Lock className="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>需先完成「8 向锚点」解锁动作生成</span>
+                      </div>
+                    )}
                     {actionKeys.map((act) => {
                       const count = item.actionCounts[act] ?? 0
+                      const actionsLocked = !item.progress.hasAnchors
                       const isActiveActionRow =
-                        selected && currentStep === 'actions' && activeAction === act
+                        !actionsLocked && selected && currentStep === 'actions' && activeAction === act
                       return (
                         <button
                           key={act}
                           type="button"
+                          disabled={actionsLocked}
+                          title={
+                            actionsLocked
+                              ? '请先完成至少 1 个方向的 8 向锚点再进入动作生成'
+                              : undefined
+                          }
                           aria-current={isActiveActionRow ? 'page' : undefined}
                           onClick={() => onSelectCharacterAction(item.id, act)}
                           className={cn(
-                            'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[11px] transition-colors',
-                            isActiveActionRow
-                              ? 'bg-indigo-500/25 font-semibold text-indigo-100'
-                              : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                            'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-[11px] transition-colors',
+                            actionsLocked
+                              ? 'cursor-not-allowed text-slate-600 opacity-65'
+                              : isActiveActionRow
+                                ? 'cursor-pointer bg-indigo-500/25 font-semibold text-indigo-100'
+                                : 'cursor-pointer text-slate-300 hover:bg-slate-800/80 hover:text-white'
                           )}
                         >
                           <span className="flex min-w-0 items-center gap-1.5 truncate">

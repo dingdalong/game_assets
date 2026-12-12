@@ -32,6 +32,8 @@ import {
   resolveWorldMetrics,
   type AssetChromaSource,
   type AssetLineageEntry,
+  type PerspectiveMode,
+  type StyleArtRoute,
   type StyleAssetCategory,
   type StyleAutoLoopSummary,
   type StyleBenchmarkQA,
@@ -40,6 +42,7 @@ import {
   type StyleCapabilities,
   type StyleDirectionProposal,
   type StyleExploreRound,
+  type StyleExploreVariant,
   type StyleExploreVote,
   type StyleIterationRound,
   type StylePack,
@@ -49,6 +52,7 @@ import {
   type StylePackSummary,
   type StylePitchSample,
   type StylePitchSlot,
+  type StylePortraitRoute,
   type StyleReferenceCategory,
   type StyleTag,
   type StyleTagOverrides,
@@ -80,6 +84,102 @@ import {
 export { STYLE_BENCHMARK_SLOTS }
 
 const DEFAULT_STYLES_DIR = path.join(process.cwd(), 'styles')
+const VALID_PERSPECTIVES = new Set<PerspectiveMode>([
+  'rpg_classic',
+  'topdown_34',
+  'isometric',
+])
+
+function sanitizePerspective(
+  raw: unknown,
+  fallback: PerspectiveMode = DEFAULT_STYLE_TECH_SPECS.perspective
+): PerspectiveMode {
+  return typeof raw === 'string' && VALID_PERSPECTIVES.has(raw as PerspectiveMode)
+    ? (raw as PerspectiveMode)
+    : fallback
+}
+
+function sanitizePortraitRoute(
+  raw: unknown,
+  fallback: StylePortraitRoute = 'match_game'
+): StylePortraitRoute {
+  if (raw === 'hd_illustration' || raw === 'match_game') return raw
+  return fallback
+}
+
+export function assertStylePackEditable(
+  pack: Pick<StylePack, 'name' | 'status'>,
+  actionLabel = '直接修改'
+): void {
+  if (pack.status === 'locked') {
+    throw new Error(
+      `风格包「${pack.name}」已锁定为正式基准，无法${actionLabel}；请先在「锁定」步骤点击「解锁继续微调」。`
+    )
+  }
+}
+
+function buildTagDedupKey(
+  dimension: StyleTag['dimension'],
+  label: string,
+  categories?: StyleAssetCategory[]
+): string {
+  const cats = categories && categories.length > 0 ? [...categories].sort().join(',') : '*'
+  return `${dimension}::${label.trim().toLowerCase()}::${cats}`
+}
+
+function revertExploreVariantTagsPreservingLocked(
+  currentTags: StyleTag[],
+  tagsBeforeLike: StyleTag[],
+  tagChanges: StyleExploreVariant['tagChanges']
+): StyleTag[] {
+  const beforeById = new Map(tagsBeforeLike.map((t) => [t.id, t]))
+  const addedKeys = new Set<string>()
+  const updatedIds = new Set<string>()
+  const removedIds = new Set<string>()
+
+  for (const ch of tagChanges) {
+    if (ch.action === 'add' && ch.proposedTag?.label) {
+      addedKeys.add(buildTagDedupKey(ch.dimension, ch.proposedTag.label, ch.proposedTag.categories))
+    } else if (ch.action === 'update' && ch.targetTagId) {
+      updatedIds.add(ch.targetTagId)
+    } else if (ch.action === 'remove' && ch.targetTagId) {
+      removedIds.add(ch.targetTagId)
+    }
+  }
+
+  const out: StyleTag[] = []
+  for (const tag of currentTags) {
+    if (tag.locked) {
+      out.push({ ...tag, ...(tag.categories ? { categories: [...tag.categories] } : {}) })
+      continue
+    }
+    const key = buildTagDedupKey(tag.dimension, tag.label, tag.categories)
+    if (addedKeys.has(key) && !beforeById.has(tag.id)) {
+      continue
+    }
+    if (updatedIds.has(tag.id)) {
+      const prev = beforeById.get(tag.id)
+      if (prev) {
+        out.push({ ...prev, ...(prev.categories ? { categories: [...prev.categories] } : {}) })
+        continue
+      }
+    }
+    out.push({ ...tag, ...(tag.categories ? { categories: [...tag.categories] } : {}) })
+  }
+
+  const presentIds = new Set(out.map((t) => t.id))
+  for (const remId of removedIds) {
+    if (presentIds.has(remId)) continue
+    const prev = beforeById.get(remId)
+    if (prev) {
+      out.push({ ...prev, ...(prev.categories ? { categories: [...prev.categories] } : {}) })
+      presentIds.add(prev.id)
+    }
+  }
+
+  return out
+}
+
 const MAX_INHERITANCE_DEPTH = 6
 
 export const STYLE_BENCHMARK_LABELS_ZH: Record<StyleBenchmarkSlot, string> = Object.fromEntries(
@@ -567,10 +667,14 @@ export function createStylePackStore(
           prompt: String(extra.prompt ?? rawPitch?.prompt ?? ''),
           characterIds: Array.isArray(extra.characterIds)
             ? extra.characterIds.map(String)
-            : rawPitch?.characterIds,
+            : extra.characterIds === null
+              ? []
+              : rawPitch?.characterIds,
           gameId:
-            typeof extra.gameId === 'string'
-              ? extra.gameId
+            'gameId' in extra
+              ? typeof extra.gameId === 'string'
+                ? extra.gameId
+                : null
               : rawPitch?.gameId ?? null,
           versionId: active.id,
           file: `v/${active.id}/${rel}`,
@@ -674,14 +778,22 @@ export function createStylePackStore(
       const techSpecs: StyleTechSpecs = {
         ...DEFAULT_STYLE_TECH_SPECS,
         artRoute: rawArtRoute,
-        portraitRoute:
-          parsed.techSpecs?.portraitRoute === 'hd_illustration' ? 'hd_illustration' : 'match_game',
+        portraitRoute: sanitizePortraitRoute(parsed.techSpecs?.portraitRoute, 'match_game'),
+        perspective: sanitizePerspective(
+          parsed.techSpecs?.perspective,
+          DEFAULT_STYLE_TECH_SPECS.perspective
+        ),
         sourceRenderMode: isPixel ? 'native_pixel' : 'hd_2d_art',
         defaultSpriteSize: isPixel ? 96 : 256,
         tileUnitPx: isPixel ? 32 : 64,
         ...(parsed.techSpecs || {}),
       }
       techSpecs.artRoute = rawArtRoute
+      techSpecs.portraitRoute = sanitizePortraitRoute(techSpecs.portraitRoute, 'match_game')
+      techSpecs.perspective = sanitizePerspective(
+        techSpecs.perspective,
+        DEFAULT_STYLE_TECH_SPECS.perspective
+      )
       techSpecs.sourceRenderMode = isPixel ? 'native_pixel' : 'hd_2d_art'
       techSpecs.worldMetrics = resolveWorldMetrics({ techSpecs }, isPixel)
 
@@ -1081,13 +1193,22 @@ export function createStylePackStore(
     const techSpecs: StyleTechSpecs = {
       ...DEFAULT_STYLE_TECH_SPECS,
       artRoute,
-      portraitRoute: params.techSpecs?.portraitRoute ?? 'match_game',
+      portraitRoute: sanitizePortraitRoute(params.techSpecs?.portraitRoute, 'match_game'),
+      perspective: sanitizePerspective(
+        params.techSpecs?.perspective,
+        DEFAULT_STYLE_TECH_SPECS.perspective
+      ),
       sourceRenderMode: isPixel ? 'native_pixel' : 'hd_2d_art',
       defaultSpriteSize: isPixel ? 96 : 256,
       tileUnitPx: isPixel ? 32 : 64,
       ...(params.techSpecs || {}),
     }
     techSpecs.artRoute = artRoute
+    techSpecs.portraitRoute = sanitizePortraitRoute(techSpecs.portraitRoute, 'match_game')
+    techSpecs.perspective = sanitizePerspective(
+      techSpecs.perspective,
+      DEFAULT_STYLE_TECH_SPECS.perspective
+    )
     techSpecs.sourceRenderMode = isPixel ? 'native_pixel' : 'hd_2d_art'
     techSpecs.worldMetrics = resolveWorldMetrics({ techSpecs }, isPixel)
 
@@ -1162,7 +1283,7 @@ export function createStylePackStore(
       version: 2,
       id: safeId,
       name: childName,
-      status: 'locked',
+      status: 'draft',
       createdAt: now,
       updatedAt: now,
       parentStylePackId: resolvedParent.id,
@@ -1422,6 +1543,26 @@ export function createStylePackStore(
     const isDerived = Boolean(raw.parentStylePackId)
     const isChassisLocked = isDerived || directChildren.length > 0 || referencedGames.length > 0
 
+    const isPureUnlock =
+      patch.status === 'draft' &&
+      patch.name === undefined &&
+      patch.techSpecs === undefined &&
+      patch.tags === undefined &&
+      patch.excludedContentTags === undefined &&
+      patch.categoryRuleOverrides === undefined &&
+      patch.capabilities === undefined &&
+      patch.overrides === undefined &&
+      patch.lastAudit === undefined &&
+      patch.sourceSummary === undefined &&
+      patch.iterations === undefined &&
+      patch.exploreRounds === undefined &&
+      patch.brainstormProposals === undefined &&
+      patch.lastAutoLoop === undefined
+
+    if (raw.status === 'locked' && !isPureUnlock) {
+      assertStylePackEditable(raw, '修改风格标签、参数或配置')
+    }
+
     if (isChassisLocked) {
       if (
         patch.techSpecs?.artRoute &&
@@ -1543,11 +1684,26 @@ export function createStylePackStore(
 
     // Root StylePack update
     if (patch.techSpecs !== undefined) {
-      const nextArtRoute = patch.techSpecs.artRoute === 'pixel' ? 'pixel' : 'hd_2d'
+      const nextArtRoute: StyleArtRoute =
+        patch.techSpecs.artRoute !== undefined
+          ? patch.techSpecs.artRoute === 'pixel'
+            ? 'pixel'
+            : 'hd_2d'
+          : raw.techSpecs.artRoute
+      const nextPortraitRoute = sanitizePortraitRoute(
+        patch.techSpecs.portraitRoute,
+        raw.techSpecs.portraitRoute ?? 'match_game'
+      )
+      const nextPerspective = sanitizePerspective(
+        patch.techSpecs.perspective,
+        raw.techSpecs.perspective
+      )
       raw.techSpecs = {
         ...raw.techSpecs,
         ...patch.techSpecs,
         artRoute: nextArtRoute,
+        portraitRoute: nextPortraitRoute,
+        perspective: nextPerspective,
         sourceRenderMode: nextArtRoute === 'pixel' ? 'native_pixel' : 'hd_2d_art',
       }
     }
@@ -1731,6 +1887,7 @@ export function createStylePackStore(
     const { safeId, dir } = getPackDir(id)
     const raw = allMap.get(safeId)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '采纳或拒绝打磨建议')
 
     const rounds = Array.isArray(raw.iterations) ? raw.iterations.map((r) => ({ ...r })) : []
     const roundIdx = rounds.findIndex((r) => r.id === params.roundId)
@@ -1760,19 +1917,29 @@ export function createStylePackStore(
 
     if (params.decision === 'accepted') {
       if (sug.action === 'add' && sug.proposedTag) {
-        const newId = `tag_${sug.dimension}_${crypto.randomBytes(4).toString('hex')}`
-        nextTags.push({
-          id: newId,
-          dimension: sug.dimension,
-          label: sug.proposedTag.label.trim(),
-          promptEn: sug.proposedTag.promptEn.trim(),
-          strength: sug.proposedTag.strength,
-          locked: false,
-          source: 'iteration',
-          ...(sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-            ? { categories: [...sug.proposedTag.categories] }
-            : {}),
-        })
+        const cleanLabel = sug.proposedTag.label.trim()
+        const cleanPrompt = sug.proposedTag.promptEn.trim()
+        const proposedCats =
+          sug.proposedTag.categories && sug.proposedTag.categories.length > 0
+            ? [...sug.proposedTag.categories]
+            : undefined
+        const addKey = buildTagDedupKey(sug.dimension, cleanLabel, proposedCats)
+        const alreadyPresent = nextTags.some(
+          (t) => buildTagDedupKey(t.dimension, t.label, t.categories) === addKey
+        )
+        if (!alreadyPresent && cleanLabel && cleanPrompt) {
+          const newId = `tag_${sug.dimension}_${crypto.randomBytes(4).toString('hex')}`
+          nextTags.push({
+            id: newId,
+            dimension: sug.dimension,
+            label: cleanLabel,
+            promptEn: cleanPrompt,
+            strength: sug.proposedTag.strength,
+            locked: false,
+            source: 'iteration',
+            ...(proposedCats ? { categories: proposedCats } : {}),
+          })
+        }
       } else if (sug.action === 'update' && sug.targetTagId && sug.proposedTag) {
         const targetIdx = nextTags.findIndex((t) => t.id === sug.targetTagId)
         if (targetIdx >= 0) {
@@ -1835,6 +2002,7 @@ export function createStylePackStore(
     const { safeId } = getPackDir(id)
     const raw = allMap.get(safeId)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '自动采纳打磨建议')
 
     const rounds = Array.isArray(raw.iterations) ? raw.iterations.map((r) => ({ ...r })) : []
     const roundIdx = rounds.findIndex((r) => r.id === roundId)
@@ -1859,6 +2027,16 @@ export function createStylePackStore(
         const label = sug.proposedTag.label.trim()
         const promptEn = sug.proposedTag.promptEn.trim()
         if (!label || !promptEn) return sug
+        const proposedCats =
+          sug.proposedTag.categories && sug.proposedTag.categories.length > 0
+            ? [...sug.proposedTag.categories]
+            : undefined
+        const addKey = buildTagDedupKey(sug.dimension, label, proposedCats)
+        if (
+          nextTags.some((t) => buildTagDedupKey(t.dimension, t.label, t.categories) === addKey)
+        ) {
+          return { ...sug, status: 'rejected' as const }
+        }
         const newId = `tag_${sug.dimension}_${crypto.randomBytes(4).toString('hex')}`
         nextTags.push({
           id: newId,
@@ -1868,9 +2046,7 @@ export function createStylePackStore(
           strength: sug.proposedTag.strength,
           locked: false,
           source: 'iteration',
-          ...(sug.proposedTag.categories && sug.proposedTag.categories.length > 0
-            ? { categories: [...sug.proposedTag.categories] }
-            : {}),
+          ...(proposedCats ? { categories: proposedCats } : {}),
         })
         appliedCount++
         return { ...sug, status: 'accepted' as const }
@@ -1980,6 +2156,22 @@ export function createStylePackStore(
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
 
+    // Clean up replaced brainstorm preview slots so re-running brainstorm never leaks disk PNGs
+    const nextProposalSlots = new Set(
+      proposals.map((p) => p.slot || styleBrainstormSlot(p.id))
+    )
+    const vStore = getVersionStoreForDir(dir)
+    for (const prev of raw.brainstormProposals || []) {
+      const oldSlot = prev.slot || styleBrainstormSlot(prev.id)
+      if (!nextProposalSlots.has(oldSlot)) {
+        try {
+          vStore.removeSlot(oldSlot)
+        } catch {
+          // Best-effort cleanup of replaced preview slot
+        }
+      }
+    }
+
     raw.brainstormProposals = proposals
     writeRawPackToDir(dir, raw)
     const view = getView(safeId, referencedGamesLookup)
@@ -1997,6 +2189,7 @@ export function createStylePackStore(
     const { safeId } = getPackDir(id)
     const raw = allMap.get(safeId)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '采用无图发散方向')
 
     const proposal = (raw.brainstormProposals || []).find((p) => p.id === proposalId)
     if (!proposal) throw new Error(`未找到发散方向 "${proposalId}"。`)
@@ -2059,9 +2252,17 @@ export function createStylePackStore(
     )
     const mergedTags = mergeExtractedTagsPreservingLocked(resolvedParent.tags, proposal.tags, false)
     const tagOverrides = computeStyleTagOverrides(resolvedParent.tags, mergedTags)
+    const parentPortraitRoute = resolvedParent.techSpecs.portraitRoute ?? 'match_game'
+    const portraitRouteDiff =
+      proposal.portraitRoute && proposal.portraitRoute !== parentPortraitRoute
+        ? { portraitRoute: proposal.portraitRoute }
+        : undefined
     const derived = deriveStylePack(safeId, {
       name: params.name?.trim() || `${resolvedParent.name} · ${proposal.title}`,
-      overrides: tagOverrides ? { tags: tagOverrides } : {},
+      overrides: {
+        ...(tagOverrides ? { tags: tagOverrides } : {}),
+        ...(portraitRouteDiff ? { techSpecs: portraitRouteDiff } : {}),
+      },
     })
 
     const view = getView(derived.id, referencedGamesLookup)
@@ -2147,6 +2348,7 @@ export function createStylePackStore(
     const { safeId } = getPackDir(id)
     const raw = allMap.get(safeId)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '投票或合并微变体标签')
 
     const rounds = Array.isArray(raw.exploreRounds) ? raw.exploreRounds.map((r) => ({ ...r })) : []
     const roundIdx = rounds.findIndex((r) => r.id === params.roundId)
@@ -2158,18 +2360,42 @@ export function createStylePackStore(
 
     const target = variants[varIdx]
     const wasLiked = target.vote === 'liked'
-    variants[varIdx] = { ...target, vote: params.vote }
-    rounds[roundIdx] = { ...rounds[roundIdx], variants }
 
     let nextTags: StyleTag[] | undefined
+    let nextTagsBeforeLike = target.tagsBeforeLike
     if (params.vote === 'liked' && !wasLiked) {
       const resolved = resolveEffectiveStylePack(
         stripInternalFields(raw),
         allMap,
         MAX_INHERITANCE_DEPTH
       )
+      nextTagsBeforeLike = resolved.tags.map((t) => ({
+        ...t,
+        ...(t.categories ? { categories: [...t.categories] } : {}),
+      }))
       nextTags = applyExploreTagChangesPreservingLocked(resolved.tags, target.tagChanges)
+    } else if (wasLiked && params.vote !== 'liked') {
+      const resolved = resolveEffectiveStylePack(
+        stripInternalFields(raw),
+        allMap,
+        MAX_INHERITANCE_DEPTH
+      )
+      if (target.tagsBeforeLike && target.tagsBeforeLike.length > 0) {
+        nextTags = revertExploreVariantTagsPreservingLocked(
+          resolved.tags,
+          target.tagsBeforeLike,
+          target.tagChanges
+        )
+      }
+      nextTagsBeforeLike = undefined
     }
+
+    variants[varIdx] = {
+      ...target,
+      vote: params.vote,
+      ...(nextTagsBeforeLike ? { tagsBeforeLike: nextTagsBeforeLike } : { tagsBeforeLike: undefined }),
+    }
+    rounds[roundIdx] = { ...rounds[roundIdx], variants }
 
     updateStylePack(
       safeId,
@@ -2222,8 +2448,8 @@ export function createStylePackStore(
           pitchSlot: params.slot,
           labelZh,
           prompt,
-          ...(params.characterIds ? { characterIds: params.characterIds } : {}),
-          ...(params.gameId ? { gameId: params.gameId } : {}),
+          characterIds: params.characterIds ? [...params.characterIds] : [],
+          gameId: params.gameId ?? null,
         },
       },
       jobId: params.jobId,
@@ -2236,8 +2462,8 @@ export function createStylePackStore(
         slot: params.slot,
         labelZh,
         prompt,
-        ...(params.characterIds ? { characterIds: params.characterIds } : {}),
-        ...(params.gameId ? { gameId: params.gameId } : {}),
+        characterIds: params.characterIds ? [...params.characterIds] : [],
+        gameId: params.gameId ?? null,
         versionId: version.id,
         file: `v/${version.id}/${version.files.image}`,
         updatedAt: version.createdAt,
@@ -2259,6 +2485,7 @@ export function createStylePackStore(
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '上传参考图')
 
     const vStore = getVersionStoreForDir(dir)
     const refId = params.refId
@@ -2314,6 +2541,7 @@ export function createStylePackStore(
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '修改参考图品类')
     const safeRefId = sanitizeId(refId, 'ref', 48)
     const refs = listReferencesForDir(safeId, dir, raw.referenceCategories)
     if (!refs.some((r) => r.refId === safeRefId)) {
@@ -2358,6 +2586,7 @@ export function createStylePackStore(
     const { safeId, dir } = getPackDir(id)
     const raw = readRawPackFromDir(dir)
     if (!raw) throw new Error(`风格包 "${id}" 不存在。`)
+    assertStylePackEditable(raw, '删除参考图')
 
     const safeRefId = sanitizeId(refId, 'ref', 48)
     const slot = styleReferenceSlot(safeRefId)
@@ -2458,6 +2687,11 @@ export function createStylePackStore(
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): StylePackView =>
     mutatePackVersion(id, referencedGamesLookup, (dir, raw, vStore) => {
+      const targetEntry = vStore.get(versionId)
+      const targetParsed = targetEntry ? parseStyleVersionSlot(targetEntry.slot) : null
+      if (raw.status === 'locked' && targetParsed?.kind !== 'pitch') {
+        assertStylePackEditable(raw, '切换样板或参考图版本')
+      }
       const entry = vStore.activate(versionId)
       const parsed = parseStyleVersionSlot(entry.slot)
       if (parsed?.kind === 'benchmark') {
@@ -2485,11 +2719,13 @@ export function createStylePackStore(
             prompt: String(extra.prompt ?? raw.pitchAssets?.[parsed.pitchSlot]?.prompt ?? ''),
             characterIds: Array.isArray(extra.characterIds)
               ? extra.characterIds.map(String)
-              : raw.pitchAssets?.[parsed.pitchSlot]?.characterIds,
+              : [],
             gameId:
-              typeof extra.gameId === 'string'
-                ? extra.gameId
-                : raw.pitchAssets?.[parsed.pitchSlot]?.gameId ?? null,
+              'gameId' in extra
+                ? typeof extra.gameId === 'string'
+                  ? extra.gameId
+                  : null
+                : null,
             versionId: entry.id,
             file: `v/${entry.id}/${rel}`,
             updatedAt: entry.createdAt,
@@ -2514,7 +2750,12 @@ export function createStylePackStore(
     versionId: string,
     referencedGamesLookup?: (stylePackId: string) => StylePackRefInfo[]
   ): StylePackView =>
-    mutatePackVersion(id, referencedGamesLookup, (_dir, _raw, vStore) => {
+    mutatePackVersion(id, referencedGamesLookup, (_dir, raw, vStore) => {
+      const targetEntry = vStore.get(versionId)
+      const targetParsed = targetEntry ? parseStyleVersionSlot(targetEntry.slot) : null
+      if (raw.status === 'locked' && targetParsed?.kind !== 'pitch') {
+        assertStylePackEditable(raw, '删除样板或参考图版本')
+      }
       vStore.remove(versionId)
     })
 
@@ -2606,7 +2847,10 @@ export function createStyleAssetRegistryEntry(
     label: '风格包',
     scopeKind: 'styles',
     primarySlot: styleBenchmarkSlot('neutral_char'),
-    exportSlots: STYLE_BENCHMARK_SLOTS.map(styleBenchmarkSlot),
+    exportSlots: [
+      ...STYLE_BENCHMARK_SLOTS.map(styleBenchmarkSlot),
+      ...STYLE_PITCH_SLOTS.map(stylePitchSlot),
+    ],
     store: {
       list(ctx): AssetListSummary[] {
         const store = getStyleStoreForAssetContext(ctx)

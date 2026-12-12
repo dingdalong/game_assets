@@ -379,6 +379,23 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
     delete: gameProcedure
       .input(z.object({ id: characterIdSchema }))
       .mutation(({ ctx, input }): { ok: boolean; deletedId: string } => {
+        // Cancel any active character/motion jobs targeting this character before removing files
+        const gameScope: JobScope = { kind: 'game', gameId: ctx.game.id }
+        for (const job of engine.list(gameScope, { includeHidden: true })) {
+          if (job.state !== 'running') continue
+          const targetsChar =
+            job.target?.assetId === input.id ||
+            job.locks.some(
+              (l) => l === `character:${input.id}` || l.startsWith(`character:${input.id}/`)
+            )
+          if (targetsChar) {
+            try {
+              engine.cancel(gameScope, job.id)
+            } catch {
+              // Best-effort cancellation before deletion
+            }
+          }
+        }
         const ok = ctx.stores.characters.deleteCharacter(input.id)
         if (ok && ctx.game.lastOpenedCharacterId === input.id) {
           updateGameProject(ctx.game.id, { lastOpenedCharacterId: null })

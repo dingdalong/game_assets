@@ -58,17 +58,19 @@ export interface StyleParamsTabProps {
   extractJob: JobRecord | null
   iterateJob: JobRecord | null
   benchmarkJob: JobRecord | null
+  hasRunningPackJob?: boolean
   activeJobs: readonly JobRecord[]
   onPatchTechSpecs: (patch: Partial<StyleTechSpecs>) => void
   onRevertOverrideSection?: (section: OverrideRevertSection) => Promise<void>
   onSavePack: () => Promise<void>
+  onUnlockPack?: () => void | Promise<void>
   onDerivePack: () => Promise<void>
   onClonePack: () => Promise<void>
   onDetachPack: () => Promise<void>
   onDeletePack: () => Promise<void>
   onUploadReferenceFile: (file: File) => Promise<void>
   onRemoveReference: (refId: string) => Promise<void>
-  onRefineStyle: (instruction: string) => Promise<void>
+  onRefineStyle: (instruction: string) => Promise<boolean>
   onCancelJob: (jobId: string) => Promise<void>
 }
 
@@ -85,10 +87,12 @@ export function StyleParamsTab({
   extractJob,
   iterateJob,
   benchmarkJob,
+  hasRunningPackJob: hasRunningPackJobProp,
   activeJobs,
   onPatchTechSpecs,
   onRevertOverrideSection,
   onSavePack,
+  onUnlockPack,
   onDerivePack,
   onClonePack,
   onDetachPack,
@@ -104,12 +108,15 @@ export function StyleParamsTab({
   const [metricsExpanded, setMetricsExpanded] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
+  const isStyleLocked = pack.status === 'locked'
   const isDerived = Boolean(pack.parentStylePackId)
   const isChassisLocked = isStyleChassisLocked(pack)
   const isReferenced = isStyleReferenced(pack)
   const referencedGames = pack.referencedGames ?? []
   const childStylePacks = pack.childStylePacks ?? []
-  const hasRunningPackJob = Boolean(refineJob || extractJob || iterateJob || benchmarkJob)
+  const hasRunningPackJob = Boolean(
+    hasRunningPackJobProp || refineJob || extractJob || iterateJob || benchmarkJob
+  )
   const styleLockPath = `style:${pack.id}`
   const isPixel = pack.techSpecs.artRoute === 'pixel'
 
@@ -141,11 +148,11 @@ export function StyleParamsTab({
 
   const handleSubmitRefine = async () => {
     const trimmed = refineInput.trim()
-    if (!trimmed || demoMode) return
+    if (!trimmed || demoMode || isStyleLocked) return
     setSubmittingRefine(true)
     try {
-      await onRefineStyle(trimmed)
-      setRefineInput('')
+      const ok = await onRefineStyle(trimmed)
+      if (ok) setRefineInput('')
     } finally {
       setSubmittingRefine(false)
     }
@@ -165,8 +172,30 @@ export function StyleParamsTab({
         }}
       />
 
+      {isStyleLocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Lock className="size-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+            <span>已锁定防误改：需先解锁才能改标签/参数/参考图</span>
+          </div>
+          {onUnlockPack && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={mutatingAction || hasRunningPackJob}
+              onClick={() => void onUnlockPack()}
+              className="shrink-0 border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+            >
+              解锁微调
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Technical Settings (Art Route, Portrait Route, Perspective, Sprite/Tile Sizes) */}
       <section className="space-y-3 rounded-lg border border-slate-800/90 bg-[#0D111A] p-3">
+        <fieldset disabled={isStyleLocked} className="space-y-3 disabled:opacity-65">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
             <Sliders className="size-3.5 text-cyan-300" aria-hidden="true" />
@@ -383,6 +412,7 @@ export function StyleParamsTab({
             </div>
           )}
         </div>
+        </fieldset>
       </section>
 
       {/* Quick Save & Style Lineage Actions */}
@@ -398,7 +428,7 @@ export function StyleParamsTab({
           type="button"
           size="xs"
           variant={hasUnsavedChanges ? 'default' : 'outline'}
-          disabled={saving || mutatingAction}
+          disabled={saving || mutatingAction || isStyleLocked}
           onClick={() => void onSavePack()}
           className={
             hasUnsavedChanges
@@ -530,11 +560,12 @@ export function StyleParamsTab({
         </p>
         <textarea
           rows={3}
+          disabled={isStyleLocked}
           value={refineInput}
           onChange={(e) => setRefineInput(e.target.value)}
           placeholder="例：外轮廓墨线再细 30%，暗部改用青灰冷阴影，降低高饱和荧光感"
           aria-label="风格标签精修指令"
-          className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 outline-none focus-visible:border-amber-400"
+          className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 outline-none focus-visible:border-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
         />
         <GenerateButton
           label="AI 微调风格标签"
@@ -545,8 +576,14 @@ export function StyleParamsTab({
           job={refineJob}
           requestedLocks={[styleLockPath]}
           activeJobs={activeJobs}
-          disabled={!refineInput.trim()}
-          disabledReason={!refineInput.trim() ? '请先输入微调指令' : undefined}
+          disabled={isStyleLocked || !refineInput.trim()}
+          disabledReason={
+            isStyleLocked
+              ? '该风格包已锁定，请先解锁再微调'
+              : !refineInput.trim()
+                ? '请先输入微调指令'
+                : undefined
+          }
           onClick={handleSubmitRefine}
           onCancel={refineJob ? () => onCancelJob(refineJob.id) : undefined}
           variant="secondary"
@@ -566,7 +603,10 @@ export function StyleParamsTab({
             variant="outline"
             size="xs"
             disabled={
-              uploadingReference || mutatingAction || references.length >= MAX_STYLE_REFERENCES
+              isStyleLocked ||
+              uploadingReference ||
+              mutatingAction ||
+              references.length >= MAX_STYLE_REFERENCES
             }
             onClick={() => fileRef.current?.click()}
             className="border-slate-700 bg-[#111622] text-[11px] text-slate-200 hover:border-amber-400/50 hover:text-amber-200"
@@ -599,7 +639,7 @@ export function StyleParamsTab({
                 />
                 <button
                   type="button"
-                  disabled={mutatingAction}
+                  disabled={mutatingAction || isStyleLocked}
                   onClick={() => void onRemoveReference(ref.id)}
                   aria-label={`删除参考图 ${ref.label || ref.id}`}
                   className="absolute top-1 right-1 cursor-pointer rounded bg-slate-950/85 p-0.5 text-slate-300 opacity-0 transition-opacity hover:text-rose-300 focus-visible:opacity-100 group-hover:opacity-100"
@@ -633,6 +673,11 @@ export function StyleParamsTab({
         {currentStep === 'lock' && (
           <p>
             提示：确认多角色排队合影无串味与比例漂移后，点击锁定正式基准，即可一键基于此风格新建游戏项目。
+          </p>
+        )}
+        {currentStep === 'pitch' && (
+          <p>
+            提示：立项样张可在锁定后随时使用：本地剪影盲测与 Markdown 风格规范完全 $0，16:9 游戏效果图与主视觉 KV 自动复刻本风格锚点与已选角色。
           </p>
         )}
       </section>

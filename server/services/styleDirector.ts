@@ -855,9 +855,10 @@ EVALUATION INSTRUCTIONS:
     if (!item || typeof item !== 'object') continue
     const obj = item as Record<string, unknown>
     const dim = pickValid<StyleScoredDimensionId>(obj.dimension, VALID_SCORED_DIMENSIONS, 'medium')
+    const numScore = Number(obj.score)
     scoreMap.set(dim, {
       dimension: dim,
-      score: Math.max(0, Math.min(100, Math.round(Number(obj.score) || 70))),
+      score: Math.max(0, Math.min(100, Math.round(Number.isFinite(numScore) ? numScore : 70))),
       gap: String(obj.gap || '').trim() || '表现基本符合参考画风。',
     })
   }
@@ -873,9 +874,10 @@ EVALUATION INSTRUCTIONS:
   const avgDimScore = Math.round(
     dimensionScores.reduce((sum, d) => sum + d.score, 0) / Math.max(1, dimensionScores.length)
   )
+  const rawOverall = Number(parsed.overallScore)
   const overallScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.overallScore) || avgDimScore))
+    Math.min(100, Math.round(Number.isFinite(rawOverall) ? rawOverall : avgDimScore))
   )
 
   const rawSuggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions : []
@@ -1149,13 +1151,15 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
     extractTextFromInteraction(interaction),
     '风格试样视觉审计'
   ) as Partial<StyleBenchmarkQA>
+  const rawConsistency = Number(parsed.styleConsistencyScore)
   const styleConsistencyScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.styleConsistencyScore) || 80))
+    Math.min(100, Math.round(Number.isFinite(rawConsistency) ? rawConsistency : 80))
   )
+  const rawAntiBleed = Number(parsed.antiBleedScore)
   const antiBleedScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.antiBleedScore) || 85))
+    Math.min(100, Math.round(Number.isFinite(rawAntiBleed) ? rawAntiBleed : 85))
   )
   return {
     audit: {
@@ -1666,7 +1670,11 @@ export async function generateStylePitchImage(params: {
   }
 
   const primaryCategory: StyleAssetCategory = slot === 'key_visual' ? 'portrait' : 'scene'
-  const styleBlock = buildStyleGrammarPromptBlock(pack, primaryCategory)
+  // Omit category default rule (`ZERO characters/UI` on scene, `transparent RGBA` on portrait)
+  // because 16:9 pitch sheets are full-bleed opaque widescreen scenes featuring characters & (for mockup) HUD.
+  const styleBlock = buildStyleGrammarPromptBlock(pack, primaryCategory, {
+    omitDefaultCategoryRule: true,
+  })
   const charSummary =
     selectedChars.length > 0
       ? `FEATURED CHARACTERS TO INCLUDE (${selectedChars.length}): ${selectedChars.map((c) => c.name).join(', ')}.`

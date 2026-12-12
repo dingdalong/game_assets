@@ -679,6 +679,11 @@ export function createProxyAwareFetch(options?: {
       if (nextTarget.protocol !== 'http:' && nextTarget.protocol !== 'https:') {
         throw new Error(`UNSUPPORTED_REDIRECT_PROTOCOL: 不支持的重定向协议 ${nextTarget.protocol}`)
       }
+      if (currentTarget.protocol === 'https:' && nextTarget.protocol !== 'https:') {
+        throw new Error(
+          `INSECURE_REDIRECT_DOWNGRADE: 拒绝从 HTTPS 降级重定向至不安全的 ${nextTarget.protocol}`
+        )
+      }
 
       if (nextTarget.origin !== currentTarget.origin) {
         currentHeaders = stripCrossOriginHeaders(currentHeaders)

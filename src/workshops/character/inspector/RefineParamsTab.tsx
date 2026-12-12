@@ -68,7 +68,7 @@ export function RefineParamsTab({
           estimatedCostUsd={0.002}
           demoMode={demoMode}
           disabled={!hasAnchors}
-          disabledReason={!hasAnchors ? '请先完成 ② 8 向锚点生成' : undefined}
+          disabledReason={!hasAnchors ? '请先完成 ① 8 向锚点生成' : undefined}
           job={calibrateJob}
           requestedLocks={calLocks}
           activeJobs={activeJobs}

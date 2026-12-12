@@ -61,7 +61,7 @@ function DemoOtherWorkshopEmptyState() {
       <EmptyState
         variant="demo-key-guide"
         onAction={openSettings}
-        secondaryActionLabel="返回角色工坊演示"
+        secondaryActionLabel="返回人物工坊演示"
         onSecondaryAction={() => navigate('/demo/character/master')}
       />
     </main>

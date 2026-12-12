@@ -426,6 +426,7 @@ describe('modularStore versionStore, registry & immutable assetRoutes', () => {
       },
       { pngBuffer: h.transparentPng, label: 'v1' }
     )
+    h.styleStore.updateStylePack(h.stylePack.id, { status: 'draft' })
     const { reference } = h.styleStore.addReferenceImage(h.stylePack.id, {
       buffer: h.magentaPng,
       mimeType: 'image/png',

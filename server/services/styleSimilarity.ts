@@ -25,6 +25,7 @@ import ffmpegStatic from 'ffmpeg-static'
 import { PNG } from 'pngjs'
 import type { CsdModelState, CsdModelStatus, StyleCsdScoreStatus } from '../../shared/types.js'
 import { getNetworkProxyStatus, redactSensitiveText } from '../config.js'
+import { isAbortError } from '../jobs/jobContext.js'
 import { atomicWriteJson } from '../storage/fsUtils.js'
 import { getStudioConfig } from '../storage/gameProjectStore.js'
 import { createProxyAwareFetch } from './proxyFetch.js'
@@ -145,10 +146,44 @@ function setDownloadState(patch: Partial<DownloadState>): void {
  * Download `csd_clip_model.onnx` into `.cache/models/` via existing network proxy settings
  * using a `.part` temp file + atomic rename so interrupted downloads never corrupt the cache.
  */
+function createAbortError(message = 'The operation was aborted'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+/**
+ * Race a shared singleton promise against an individual caller's AbortSignal so cancelling
+ * one job unblocks that job immediately without aborting concurrent callers sharing the download/session.
+ */
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(createAbortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 export async function ensureCsdModelDownloaded(options?: {
   signal?: AbortSignal
   forceRedownload?: boolean
 }): Promise<string> {
+  if (options?.signal?.aborted) {
+    throw createAbortError()
+  }
   const modelPath = getModelPath()
   if (!options?.forceRedownload && hasValidModelFile(modelPath).ok) {
     if (downloadState.state !== 'ready') {
@@ -158,7 +193,7 @@ export async function ensureCsdModelDownloaded(options?: {
   }
 
   if (activeDownloadPromise) {
-    return activeDownloadPromise
+    return awaitWithSignal(activeDownloadPromise, options?.signal)
   }
 
   const task = (async () => {
@@ -181,7 +216,8 @@ export async function ensureCsdModelDownloaded(options?: {
         proxyUrl: proxyStatus.effectiveProxyUrl,
         connectTimeoutMs: 15_000,
       })
-      const res = await fetchFn(CSD_MODEL_URL, { signal: options?.signal })
+      // Shared singleton download is intentionally decoupled from any single caller's AbortSignal
+      const res = await fetchFn(CSD_MODEL_URL)
       if (!res.ok || !res.body) {
         throw new Error(`下载 CSD 模型失败：HTTP ${res.status} ${res.statusText || ''}`.trim())
       }
@@ -202,6 +238,11 @@ export async function ensureCsdModelDownloaded(options?: {
       if (finalStat.size < MIN_VALID_MODEL_BYTES) {
         throw new Error(
           `下载的 CSD 模型体积异常（仅 ${(finalStat.size / (1024 * 1024)).toFixed(1)} MB），请重试。`
+        )
+      }
+      if (totalBytes > 0 && finalStat.size !== totalBytes) {
+        throw new Error(
+          `下载的 CSD 模型不完整（已收到 ${finalStat.size} / 预期 ${totalBytes} 字节），已丢弃残缺文件，请重试。`
         )
       }
 
@@ -232,12 +273,13 @@ export async function ensureCsdModelDownloaded(options?: {
   })()
 
   activeDownloadPromise = task
-  return task
+  return awaitWithSignal(task, options?.signal)
 }
 
 export function triggerCsdModelDownload(): CsdModelStatus {
-  if (!hasValidModelFile(getModelPath()).ok && !activeDownloadPromise) {
-    void ensureCsdModelDownloaded().catch(() => {
+  const forceRedownload = downloadState.state === 'failed'
+  if ((forceRedownload || !hasValidModelFile(getModelPath()).ok) && !activeDownloadPromise) {
+    void ensureCsdModelDownloaded({ forceRedownload }).catch(() => {
       // Error state is already recorded in `downloadState`
     })
   }
@@ -502,6 +544,9 @@ async function getOrCreateSession(signal?: AbortSignal): Promise<{
   ort: OrtModule
   session: OrtInferenceSession
 }> {
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
   const ort = (await import('onnxruntime-node')) as OrtModule
   if (activeSession) {
     return { ort, session: activeSession }
@@ -509,7 +554,7 @@ async function getOrCreateSession(signal?: AbortSignal): Promise<{
   if (!sessionLoadingPromise) {
     sessionLoadingPromise = (async () => {
       try {
-        const modelPath = await ensureCsdModelDownloaded({ signal })
+        const modelPath = await ensureCsdModelDownloaded()
         const t0 = Date.now()
         const session = await ort.InferenceSession.create(modelPath, {
           executionProviders: ['cpu'],
@@ -527,7 +572,7 @@ async function getOrCreateSession(signal?: AbortSignal): Promise<{
       }
     })()
   }
-  const session = await sessionLoadingPromise
+  const session = await awaitWithSignal(sessionLoadingPromise, signal)
   return { ort, session }
 }
 
@@ -669,6 +714,9 @@ export async function scoreImageAgainstReferences(params: {
       error: null,
     }
   } catch (err) {
+    if (isAbortError(err) || params.signal?.aborted) {
+      throw err
+    }
     const message = redactSensitiveText(err instanceof Error ? err.message : String(err))
     console.error(`[CSD] Similarity scoring failed: ${message}`)
     return {

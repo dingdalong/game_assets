@@ -30,7 +30,29 @@ export const optionalVersionIdSchema = z.string().trim().min(1).max(128).nullabl
 
 export const direction8Schema = z.enum(['S', 'SW', 'W', 'NW', 'N', 'NE', 'E', 'SE'])
 export const chromaHexSchema = z.enum(['#FF00FF', '#00FF00', '#00FFFF'])
-export const perspectiveModeSchema = z.enum(['topdown_34', 'side_2d', 'isometric'])
+export const perspectiveModeSchema = z.enum(['rpg_classic', 'topdown_34', 'isometric'])
+export const styleArtRouteSchema = z.enum(['hd_2d', 'pixel'])
+export const stylePortraitRouteSchema = z.enum(['match_game', 'hd_illustration'])
+export const styleSourceRenderModeSchema = z.enum(['hd_2d_art', 'native_pixel', 'hd_cel'])
+
+export const styleWorldMetricsSchema = z.object({
+  tileUnitPx: z.number().finite().min(8).max(512).optional(),
+  heroHeightTiles: z.number().finite().min(0.5).max(8).optional(),
+  heroBodyFillRatio: z.number().finite().min(0.3).max(0.95).optional(),
+  sceneHeightHeroes: z.number().finite().min(2).max(24).optional(),
+  uiRefWidth: z.number().int().min(320).max(7680).optional(),
+  uiRefHeight: z.number().int().min(180).max(4320).optional(),
+})
+
+export const styleTechSpecsPatchSchema = z.object({
+  artRoute: styleArtRouteSchema.optional(),
+  portraitRoute: stylePortraitRouteSchema.optional(),
+  perspective: perspectiveModeSchema.optional(),
+  defaultSpriteSize: z.number().int().min(16).max(2048).optional(),
+  tileUnitPx: z.number().int().min(8).max(512).optional(),
+  sourceRenderMode: styleSourceRenderModeSchema.optional(),
+  worldMetrics: styleWorldMetricsSchema.optional(),
+})
 
 export const jobScopeSchema = z.discriminatedUnion('kind', [
   z.object({

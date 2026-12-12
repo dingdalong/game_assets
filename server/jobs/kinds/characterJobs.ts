@@ -165,8 +165,14 @@ const DEFAULT_SERVICES: CharacterJobServices = {
 
 function defaultResolveGameContext(gameId: string): ResolvedCharacterJobGameContext {
   const base = resolveBaseGameJobContext(gameId)
+  // On pixel-game + HD-portrait dual route, never fall back to a pixel-art `neutral_char` sprite
+  // as the portrait style anchor, or it would directly fight the HD illustration route.
+  const isHdPortraitDualRoute =
+    base.stylePack.techSpecs.artRoute === 'pixel' &&
+    base.stylePack.techSpecs.portraitRoute === 'hd_illustration'
   const portraitAnchorDataUrl =
-    readStyleAnchorDataUrl(base.stylePack.id, 'portrait') ?? base.styleContext.anchorDataUrl ?? null
+    readStyleAnchorDataUrl(base.stylePack.id, 'portrait') ??
+    (isHdPortraitDualRoute ? null : (base.styleContext.anchorDataUrl ?? null))
   return {
     gameId: base.gameId,
     game: base.game,
@@ -597,11 +603,11 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(MOTION_STEPS, view.progress, 'refine')
+      assertStepReady(CHARACTER_STEPS, view.progress, 'master')
 
       const pinnedMasterVersionId = input.baseVersionId || view.master?.versionId
-      if (!pinnedMasterVersionId) {
-        throw new Error('请先生成正面定妆图，再执行定妆微调。')
+      if (!view.progress.hasMaster || !pinnedMasterVersionId) {
+        throw new Error('请先在「人物工坊」完成正面定妆图，再执行定妆微调。')
       }
 
       return {
@@ -722,10 +728,10 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(MOTION_STEPS, view.progress, 'refine')
+      assertStepReady(CHARACTER_STEPS, view.progress, 'master')
 
       const pinnedMasterVersionId = input.masterVersionId || view.master?.versionId
-      if (!pinnedMasterVersionId) {
+      if (!view.progress.hasMaster || !pinnedMasterVersionId) {
         throw new Error('缺少正面定妆图，无法执行入口体检。')
       }
 
@@ -2074,11 +2080,11 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(MOTION_STEPS, view.progress, 'refine')
+      assertStepReady(CHARACTER_STEPS, view.progress, 'master')
 
       const pinnedMasterVersionId = input.masterVersionId || view.master?.versionId
-      if (!pinnedMasterVersionId) {
-        throw new Error('请先生成正面定妆图，再生成表情或阵营换色差分。')
+      if (!view.progress.hasMaster || !pinnedMasterVersionId) {
+        throw new Error('请先在「人物工坊」完成正面定妆图，再生成表情或阵营换色差分。')
       }
       const cleanLabel =
         input.label?.trim() || (input.kind === 'palette_swap' ? '阵营换色' : '表情差分')
@@ -2155,13 +2161,17 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   type PortraitPrepared = z.infer<typeof characterPortraitInputSchema> & {
     cleanLabel: string
     cleanPrompt: string
+    needsBible?: boolean
   }
 
   const portraitJob = defineJobKind<z.infer<typeof characterPortraitInputSchema>, PortraitPrepared>({
     kind: 'character.portrait',
     step: 'portrait',
     input: characterPortraitInputSchema,
-    locks: (input) => [`character:${input.characterId}/portrait`],
+    locks: (input) =>
+      input.needsBible
+        ? [`character:${input.characterId}/portrait`, `character:${input.characterId}/bible`]
+        : [`character:${input.characterId}/portrait`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
@@ -2187,7 +2197,12 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       return {
         title: `生成角色立绘「${cleanLabel}」：${view.name}`,
         target: { workshop: 'character', assetId: view.id, step: 'portrait' },
-        input: { ...input, cleanLabel, cleanPrompt: cleanPrompt || view.name },
+        input: {
+          ...input,
+          cleanLabel,
+          cleanPrompt: cleanPrompt || view.name,
+          needsBible: !view.bible,
+        },
         items: [{ key: 'portrait', label: cleanLabel }],
       }
     },
@@ -2201,11 +2216,12 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
         const lockedConfig = lockCharacterConfigToStylePack(record.config, ctx.stylePack)
 
-        // Resolve bidirectional identity reference:
+        // Resolve bidirectional identity reference (never self-reference the slot being regenerated,
+        // and prefer master over narrower expression crops when generating a bust):
         // 1) Explicit upload -> 'upload'
-        // 2) For bust/expression, prefer existing full_body portrait -> 'portrait'
+        // 2) For bust/expression, prefer existing full_body portrait (or bust for expression) -> 'portrait'
         // 3) Existing active Master sprite -> 'master'
-        // 4) Otherwise existing primary portrait -> 'portrait'
+        // 4) Otherwise another non-self existing portrait -> 'portrait'
         let identityRefDataUrl: string | null = null
         let identityRefRole: 'master' | 'portrait' | 'upload' | undefined
 
@@ -2214,21 +2230,42 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           identityRefDataUrl = uploaded
           identityRefRole = 'upload'
         } else {
-          const existingPortrait = ctx.characterStore.readPrimaryPortraitDataUrl(input.characterId)
+          const targetSlotId =
+            input.portraitId?.trim() ||
+            (input.kind === 'full_body' ? 'full_body' : input.kind === 'bust' ? 'bust' : null)
+          const existingView = ctx.characterStore.getView(input.characterId)
+          const otherPortraits = (existingView?.portraits || []).filter(
+            (p) => !targetSlotId || p.id !== targetSlotId
+          )
+          const fullBodyPortrait = otherPortraits.find((p) => p.kind === 'full_body')
+          const bustPortrait = otherPortraits.find((p) => p.kind === 'bust')
+          const preferredPortraitId =
+            input.kind === 'expression'
+              ? fullBodyPortrait?.id ?? bustPortrait?.id ?? null
+              : input.kind === 'bust'
+                ? fullBodyPortrait?.id ?? null
+                : null
+          const preferredPortrait = preferredPortraitId
+            ? ctx.characterStore.readPrimaryPortraitDataUrl(input.characterId, preferredPortraitId)
+            : null
+          const fallbackPortrait =
+            otherPortraits.length > 0
+              ? ctx.characterStore.readPrimaryPortraitDataUrl(input.characterId, otherPortraits[0].id)
+              : null
           const masterImg = readCharacterVersionImageDataUrl(
             ctx.characterStore,
             input.characterId,
             undefined,
             masterSlot()
           )
-          if ((input.kind === 'bust' || input.kind === 'expression') && existingPortrait) {
-            identityRefDataUrl = existingPortrait.dataUrl
+          if (preferredPortrait) {
+            identityRefDataUrl = preferredPortrait.dataUrl
             identityRefRole = 'portrait'
           } else if (masterImg) {
             identityRefDataUrl = masterImg.dataUrl
             identityRefRole = 'master'
-          } else if (existingPortrait) {
-            identityRefDataUrl = existingPortrait.dataUrl
+          } else if (fallbackPortrait) {
+            identityRefDataUrl = fallbackPortrait.dataUrl
             identityRefRole = 'portrait'
           }
         }

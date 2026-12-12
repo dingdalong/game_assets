@@ -63,12 +63,10 @@ export function LockStep({
   const [extraCompareIds, setExtraCompareIds] = useState<string[]>([])
 
   useEffect(() => {
-    if (hasSceneTile && lineupBg === 'darkgrid') {
-      setLineupBg('style_tile')
-    } else if (!hasSceneTile && lineupBg === 'style_tile') {
-      setLineupBg('darkgrid')
+    if (!hasSceneTile) {
+      setLineupBg((prev) => (prev === 'style_tile' ? 'darkgrid' : prev))
     }
-  }, [hasSceneTile, lineupBg])
+  }, [hasSceneTile])
 
   const referencedGames = pack.referencedGames ?? []
   const childStylePacks = pack.childStylePacks ?? []

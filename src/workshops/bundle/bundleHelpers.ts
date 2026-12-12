@@ -167,6 +167,9 @@ export function buildBundleUpscaleLockPath(
     if (slot.startsWith('anchor:')) {
       return `character:${ref.id}/anchors/${slot.slice('anchor:'.length)}`
     }
+    if (slot.startsWith('portrait:')) {
+      return `character:${ref.id}/portrait/${slot.slice('portrait:'.length)}`
+    }
     if (slot.startsWith('variant:')) {
       return `character:${ref.id}/variants/${slot.slice('variant:'.length)}`
     }
@@ -305,12 +308,16 @@ export function buildBundleAssetDeepLink(
   }
   const aid = encodeURIComponent(assetId)
   if (workshop === 'character') {
-    const step = slot?.startsWith('anchor:')
-      ? 'anchors'
-      : slot?.startsWith('action:')
-        ? 'actions'
-        : 'master'
-    return `/g/${gid}/character/${aid}/${step}`
+    if (slot?.startsWith('anchor:')) {
+      return `/g/${gid}/motion/${aid}/anchors`
+    }
+    if (slot?.startsWith('action:')) {
+      return `/g/${gid}/motion/${aid}/actions`
+    }
+    if (slot?.startsWith('portrait:')) {
+      return `/g/${gid}/character/${aid}/portrait`
+    }
+    return `/g/${gid}/character/${aid}/master`
   }
   if (workshop === 'modular') {
     return `/g/${gid}/modular/${aid}`

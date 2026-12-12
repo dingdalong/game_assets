@@ -238,7 +238,19 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
     expect(freshA.capabilities?.allowUiSvgLayering).toBe(true)
     expect(freshA.childStylePacks?.map((c) => c.id)).toEqual([styleB.id])
 
-    // Update non-overridden tag on A -> automatically propagates to B, while B's override stays intact!
+    // Locked parent A rejects direct tag/config mutations until explicitly unlocked
+    expect(() =>
+      styleStore.updateStylePack(styleA.id, {
+        tags: freshA.tags.map((t) =>
+          t.id === 'tag_light'
+            ? { ...t, label: '右上 45° 主光', promptEn: 'top-right 45-degree key light' }
+            : t
+        ),
+      })
+    ).toThrow(/已锁定/)
+
+    // Unlock A -> update non-overridden tag on A -> automatically propagates to B, while B's override stays intact!
+    styleStore.updateStylePack(styleA.id, { status: 'draft' })
     styleStore.updateStylePack(styleA.id, {
       tags: freshA.tags.map((t) =>
         t.id === 'tag_light'
@@ -483,9 +495,17 @@ describe('GameProject physical isolation, immutable style lock & starter styles'
       gameStore.updateGameProject(game1.id, { stylePackId: pxStyle.id })
     ).toThrow(/已锁定/)
 
-    // StylePack referenced by game1 cannot change chassis or be deleted
+    // StylePack referenced by game1 rejects edits while locked, and even when unlocked cannot change chassis or be deleted
     const refGames = gameStore.findGamesReferencingStylePack(hdStyle.id)
     expect(refGames.map((g) => g.id)).toEqual([game1.id])
+    expect(() =>
+      styleStore.updateStylePack(
+        hdStyle.id,
+        { name: '直接改名被拦' },
+        { referencedGames: refGames }
+      )
+    ).toThrow(/已锁定/)
+    styleStore.updateStylePack(hdStyle.id, { status: 'draft' }, { referencedGames: refGames })
     expect(() =>
       styleStore.updateStylePack(
         hdStyle.id,

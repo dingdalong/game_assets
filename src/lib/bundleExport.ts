@@ -385,29 +385,57 @@ export async function buildFullGameBundleFiles(params: {
     }
   }
 
-  // 2. Characters (Master + Full 8-Dir Anchors + All Action Strips + Godot 4 SpriteFrames `.tres` + Manifest)
+  // 2. Characters (Master + Portraits + Full 8-Dir Anchors + All Action Strips + Godot 4 SpriteFrames `.tres` + Manifest)
   let exportedCharCount = 0
   if (selection.includeCharacters && params.characters.length > 0) {
-    params.onProgress?.(`正在打包 ${params.characters.length} 个完整角色资产（含 8 向锚点与动作序列）…`)
+    params.onProgress?.(`正在打包 ${params.characters.length} 个完整角色资产（含立绘、8 向锚点与动作序列）…`)
     for (const ch of params.characters) {
       const slug = slugifySegment(ch.name || ch.id, ch.id)
       const masterUrl = ch.masterUrl || ch.previewUrl
-      if (!masterUrl) continue
-      const b64 = await fetchImageUrlToPngBase64(masterUrl, { colorGrade: bakeGrade })
-      if (!b64) continue
-      files.push({
-        relativePath: `characters/${slug}/master.png`,
-        encoding: 'base64',
-        content: b64,
-      })
+      let masterFilePath: string | null = null
+      if (masterUrl) {
+        const b64 = await fetchImageUrlToPngBase64(masterUrl, { colorGrade: bakeGrade })
+        if (b64) {
+          masterFilePath = `characters/${slug}/master.png`
+          files.push({
+            relativePath: masterFilePath,
+            encoding: 'base64',
+            content: b64,
+          })
+        }
+      }
 
-      // Hydrate full CharacterView via tRPC so anchors & actions are never omitted from full-game bundle!
+      // Hydrate full CharacterView via tRPC so portraits, anchors & actions are never omitted from full-game bundle!
       const fullView = activeGameId
         ? await trpcClient.character.get
             .query({ gameId: activeGameId, id: ch.id, recordLastOpened: false })
             .catch(() => null)
         : null
+      if (!masterFilePath && (!fullView || (fullView.portraits?.length ?? 0) === 0)) continue
+
       if (fullView) {
+        const exportedPortraits: Array<{
+          id: string
+          kind: string
+          label: string
+          relPath: string
+        }> = []
+        for (const portrait of fullView.portraits || []) {
+          const pUrl = portrait.imageUrl || portrait.previewUrl
+          if (!pUrl) continue
+          const pb64 = await fetchImageUrlToPngBase64(pUrl, { colorGrade: bakeGrade })
+          if (!pb64) continue
+          const pSlug = slugifySegment(portrait.id, 'portrait')
+          const outRel = `characters/${slug}/portraits/${pSlug}.png`
+          files.push({ relativePath: outRel, encoding: 'base64', content: pb64 })
+          exportedPortraits.push({
+            id: portrait.id,
+            kind: portrait.kind,
+            label: portrait.label,
+            relPath: outRel,
+          })
+        }
+
         const exportedAnchors: Partial<Record<Direction8, string>> = {}
 
         for (const [dir, anchor] of Object.entries(fullView.anchors || {}) as [
@@ -493,7 +521,8 @@ export async function buildFullGameBundleFiles(params: {
               heightScale: charHeightScale,
               canonicalBodyPx: computeCanonicalBodyPx(charTargetSize, charWm, charHeightScale),
               actionCanvasScales: fullView.config.actionCanvasScales ?? {},
-              masterFile: `characters/${slug}/master.png`,
+              masterFile: masterFilePath,
+              portraits: exportedPortraits,
               anchors: exportedAnchors,
               actions: exportedStrips,
               modularRecipe: fullView.config.modularRecipe ?? null,

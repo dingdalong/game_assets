@@ -430,7 +430,7 @@ export function runLocalDemoMasterAudit(buf: PixelBuffer): MasterEntryAuditRepor
     },
     issues,
     summary: clipped
-      ? '本地演示体检：主体略贴近画布边缘，可在第 ④ 步精修标尺或调整脚底留边。'
+      ? '本地演示体检：主体略贴近画布边缘，可在动作工坊第 ③ 步精修标尺或调整脚底留边。'
       : '本地演示体检通过：主体居中完整、脚底留白充足，适合直接进行 8 向锚点、精修与试玩导出。',
     auditedAt: new Date().toISOString(),
   }

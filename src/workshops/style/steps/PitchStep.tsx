@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Copy,
@@ -34,6 +34,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { downloadTextFile, triggerBlobDownload } from '@/lib/download'
 import { buildStyleArtBibleMarkdown } from '../styleHelpers'
 import type { LineupCharacterOption } from './LockStep'
 
@@ -60,6 +61,95 @@ export interface PitchStepProps {
   onToggleStarVersion: (entry: VersionPanelEntry, starred: boolean) => Promise<void>
   onDeleteVersion: (entry: VersionPanelEntry) => Promise<void>
   onCancelJob: (jobId: string) => Promise<void>
+}
+
+/**
+ * If a loaded character image has an opaque background (e.g., raw green/magenta chroma screen),
+ * flood-fill strip connected border pixels matching the corner backdrop color to alpha = 0 so
+ * Silhouette Blind Test renders crisp character contours instead of a solid rectangle.
+ */
+function stripOpaqueBackdropToTransparent(ctx: CanvasRenderingContext2D, w: number, h: number): boolean {
+  const imgData = ctx.getImageData(0, 0, w, h)
+  const d = imgData.data
+  const corners = [
+    0,
+    (w - 1) * 4,
+    (h - 1) * w * 4,
+    ((h - 1) * w + (w - 1)) * 4,
+  ]
+  let opaqueCorners = 0
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  for (const idx of corners) {
+    if (d[idx + 3] > 240) {
+      opaqueCorners += 1
+      sumR += d[idx]
+      sumG += d[idx + 1]
+      sumB += d[idx + 2]
+    }
+  }
+  if (opaqueCorners < 3) return false
+
+  const bgR = sumR / opaqueCorners
+  const bgG = sumG / opaqueCorners
+  const bgB = sumB / opaqueCorners
+  const tolSq = 46 * 46
+  const visited = new Uint8Array(w * h)
+  const queue = new Int32Array(w * h)
+  let head = 0
+  let tail = 0
+
+  const tryPush = (x: number, y: number) => {
+    const pos = y * w + x
+    if (visited[pos]) return
+    const off = pos * 4
+    if (d[off + 3] <= 12) {
+      visited[pos] = 1
+      return
+    }
+    const dr = d[off] - bgR
+    const dg = d[off + 1] - bgG
+    const db = d[off + 2] - bgB
+    if (dr * dr + dg * dg + db * db <= tolSq) {
+      visited[pos] = 1
+      queue[tail++] = pos
+    }
+  }
+
+  for (let x = 0; x < w; x++) {
+    tryPush(x, 0)
+    tryPush(x, h - 1)
+  }
+  for (let y = 1; y < h - 1; y++) {
+    tryPush(0, y)
+    tryPush(w - 1, y)
+  }
+
+  while (head < tail) {
+    const pos = queue[head++]
+    const off = pos * 4
+    d[off + 3] = 0
+    const x = pos % w
+    const y = (pos - x) / w
+    if (x > 0) tryPush(x - 1, y)
+    if (x + 1 < w) tryPush(x + 1, y)
+    if (y > 0) tryPush(x, y - 1)
+    if (y + 1 < h) tryPush(x, y + 1)
+  }
+
+  ctx.putImageData(imgData, 0, 0)
+  return true
+}
+
+function loadCorsImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error(`加载图片失败：${url}`))
+    img.src = url
+  })
 }
 
 export function PitchStep({
@@ -98,12 +188,26 @@ export function PitchStep({
   const [selectedCharKeys, setSelectedCharKeys] = useState<string[]>(() =>
     availablePitchChars.slice(0, 3).map((c) => `${c.gameId}:${c.id}`)
   )
+  const hasUserTouchedCharsRef = useRef(false)
+  const [cutoutUrlMap, setCutoutUrlMap] = useState<Record<string, string>>({})
   const [mockupPrompt, setMockupPrompt] = useState('')
   const [kvPrompt, setKvPrompt] = useState('')
   const [submittingSlot, setSubmittingSlot] = useState<StylePitchSlot | null>(null)
   const [lightboxImage, setLightboxImage] = useState<{ title: string; url: string } | null>(null)
   const [specPreviewOpen, setSpecPreviewOpen] = useState(false)
   const [copiedSpec, setCopiedSpec] = useState(false)
+
+  // Auto-populate up to 3 characters from the primary game once async character queries resolve
+  useEffect(() => {
+    if (hasUserTouchedCharsRef.current) return
+    if (availablePitchChars.length === 0) return
+    const firstGameId = availablePitchChars[0].gameId
+    const defaults = availablePitchChars
+      .filter((c) => c.gameId === firstGameId)
+      .slice(0, 3)
+      .map((c) => `${c.gameId}:${c.id}`)
+    setSelectedCharKeys(defaults)
+  }, [availablePitchChars])
 
   const isPixel = pack.techSpecs.artRoute === 'pixel'
   const artBibleMarkdown = useMemo(() => buildStyleArtBibleMarkdown(pack), [pack])
@@ -158,12 +262,56 @@ export function PitchStep({
     return [...primary, ...others.slice(0, Math.max(0, 4 - primary.length))]
   }, [allStylePacks, pack.id, pack.parentStylePackId, pack.childStylePacks])
 
+  // Pre-cutout opaque chroma backdrops when Silhouette Blind Test is toggled on
+  useEffect(() => {
+    if (!silhouetteMode || lineupMembers.length === 0) return
+    let cancelled = false
+    const pending = lineupMembers.filter((m) => !cutoutUrlMap[m.imageUrl])
+    if (pending.length === 0) return
+
+    void (async () => {
+      const updates: Record<string, string> = {}
+      for (const m of pending) {
+        try {
+          const img = await loadCorsImage(m.imageUrl)
+          const c = document.createElement('canvas')
+          const maxDim = 256
+          const ratio = Math.min(1, maxDim / Math.max(img.width, img.height, 1))
+          c.width = Math.max(1, Math.round(img.width * ratio))
+          c.height = Math.max(1, Math.round(img.height * ratio))
+          const ctx = c.getContext('2d')
+          if (!ctx) continue
+          ctx.imageSmoothingEnabled = !isPixel
+          ctx.drawImage(img, 0, 0, c.width, c.height)
+          const stripped = stripOpaqueBackdropToTransparent(ctx, c.width, c.height)
+          updates[m.imageUrl] = stripped ? c.toDataURL('image/png') : m.imageUrl
+        } catch {
+          // Keep original URL on decode failure
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setCutoutUrlMap((prev) => ({ ...prev, ...updates }))
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [silhouetteMode, lineupMembers, cutoutUrlMap, isPixel])
+
   const toggleCharKey = (key: string) => {
+    hasUserTouchedCharsRef.current = true
     setSelectedCharKeys((prev) => {
       if (prev.includes(key)) return prev.filter((k) => k !== key)
       if (prev.length >= 4) {
         toast.info('立项样张最多同时带入 4 名角色，请先取消勾选 1 名再选。')
         return prev
+      }
+      const nextGameId = key.split(':')[0]
+      const currentGameId = prev[0]?.split(':')[0]
+      if (currentGameId && nextGameId !== currentGameId) {
+        toast.info('单张立项样张只支持来自同一游戏项目的角色，已自动切换为该项目角色。')
+        return [key]
       }
       return [...prev, key]
     })
@@ -196,16 +344,20 @@ export function PitchStep({
     if (lineupMembers.length === 0) return
     setExportingLineup(true)
     try {
+      const exportScale = 2
       const cellW = 240
       const cellH = 280
       const pad = 32
+      const boxH = cellH - 36
+      const floorY = pad + boxH
       const width = Math.max(640, lineupMembers.length * cellW + pad * 2)
-      const height = cellH + pad * 2 + 36
+      const height = floorY + pad + 36
       const canvas = document.createElement('canvas')
-      canvas.width = width
-      canvas.height = height
+      canvas.width = width * exportScale
+      canvas.height = height * exportScale
       const ctx = canvas.getContext('2d')
       if (!ctx) throw new Error('浏览器 Canvas 上下文不可用')
+      ctx.scale(exportScale, exportScale)
 
       ctx.fillStyle = silhouetteMode
         ? silhouetteLightBg
@@ -215,8 +367,8 @@ export function PitchStep({
       ctx.fillRect(0, 0, width, height)
 
       if (showBaseline) {
-        const floorY = height - pad - 34
-        ctx.strokeStyle = silhouetteMode && silhouetteLightBg ? 'rgba(15,23,42,0.28)' : 'rgba(56,189,248,0.4)'
+        ctx.strokeStyle =
+          silhouetteMode && silhouetteLightBg ? 'rgba(15,23,42,0.28)' : 'rgba(56,189,248,0.4)'
         ctx.lineWidth = 2
         ctx.beginPath()
         ctx.moveTo(pad, floorY)
@@ -224,63 +376,62 @@ export function PitchStep({
         ctx.stroke()
       }
 
-      const loadImg = (url: string) =>
-        new Promise<HTMLImageElement>((resolve, reject) => {
-          const img = new Image()
-          img.crossOrigin = 'anonymous'
-          img.onload = () => resolve(img)
-          img.onerror = () => reject(new Error(`加载图片失败：${url}`))
-          img.src = url
-        })
-
+      let loadedCount = 0
       for (let i = 0; i < lineupMembers.length; i++) {
         const m = lineupMembers[i]
         try {
-          const img = await loadImg(m.imageUrl)
+          const img = await loadCorsImage(m.imageUrl)
           const boxX = pad + i * cellW + 16
-          const boxY = pad
           const boxW = cellW - 32
-          const boxH = cellH - 36
           const scale = Math.min(boxW / img.width, boxH / img.height)
           const drawW = img.width * scale
           const drawH = img.height * scale
           const drawX = boxX + (boxW - drawW) / 2
-          const drawY = boxY + (boxH - drawH)
+          const drawY = floorY - drawH
+
+          const tmp = document.createElement('canvas')
+          tmp.width = Math.max(1, Math.round(drawW * exportScale))
+          tmp.height = Math.max(1, Math.round(drawH * exportScale))
+          const tctx = tmp.getContext('2d')!
+          tctx.imageSmoothingEnabled = !isPixel
+          tctx.drawImage(img, 0, 0, tmp.width, tmp.height)
+          stripOpaqueBackdropToTransparent(tctx, tmp.width, tmp.height)
 
           if (silhouetteMode) {
-            const tmp = document.createElement('canvas')
-            tmp.width = Math.max(1, Math.round(drawW))
-            tmp.height = Math.max(1, Math.round(drawH))
-            const tctx = tmp.getContext('2d')!
-            tctx.imageSmoothingEnabled = !isPixel
-            tctx.drawImage(img, 0, 0, tmp.width, tmp.height)
             tctx.globalCompositeOperation = 'source-in'
             tctx.fillStyle = silhouetteLightBg ? '#111827' : '#F8FAFC'
             tctx.fillRect(0, 0, tmp.width, tmp.height)
-            ctx.drawImage(tmp, drawX, drawY)
-          } else {
-            ctx.imageSmoothingEnabled = !isPixel
-            ctx.drawImage(img, drawX, drawY, drawW, drawH)
           }
+          ctx.imageSmoothingEnabled = !isPixel
+          ctx.drawImage(tmp, drawX, drawY, drawW, drawH)
 
           ctx.fillStyle = silhouetteMode && silhouetteLightBg ? '#1E293B' : '#CBD5E1'
           ctx.font = '600 13px system-ui, sans-serif'
           ctx.textAlign = 'center'
-          ctx.fillText(m.name, boxX + boxW / 2, height - pad - 10)
+          ctx.fillText(m.name, boxX + boxW / 2, floorY + 24, boxW)
+          loadedCount += 1
         } catch {
-          // Skip unloadable item
+          // Skip unloadable item; handled below if all fail
         }
+      }
+
+      if (loadedCount === 0) {
+        throw new Error('所有角色图片加载失败，无法导出排排站 PNG，请刷新页面后重试。')
       }
 
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
       if (!blob) throw new Error('导出 PNG 失败')
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${pack.id}_${silhouetteMode ? 'silhouette_lineup' : 'character_lineup'}.png`
-      a.click()
-      URL.revokeObjectURL(url)
-      toast.success(silhouetteMode ? '已导出剪影盲测排排站 PNG' : '已导出角色排排站 PNG')
+      triggerBlobDownload(
+        blob,
+        `${pack.id}_${silhouetteMode ? 'silhouette_lineup' : 'character_lineup'}.png`
+      )
+      toast.success(
+        loadedCount < lineupMembers.length
+          ? `已导出排排站 PNG（${loadedCount}/${lineupMembers.length} 张成功加载）`
+          : silhouetteMode
+            ? '已导出剪影盲测排排站 PNG'
+            : '已导出角色排排站 PNG'
+      )
     } catch (err) {
       toast.error('导出排排站失败', {
         description: err instanceof Error ? err.message : String(err),
@@ -302,13 +453,11 @@ export function PitchStep({
   }
 
   const handleDownloadMarkdown = () => {
-    const blob = new Blob([artBibleMarkdown], { type: 'text/markdown;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${pack.id}_art_direction_spec.md`
-    a.click()
-    URL.revokeObjectURL(url)
+    downloadTextFile(
+      artBibleMarkdown,
+      `${pack.id}_art_direction_spec.md`,
+      'text/markdown;charset=utf-8'
+    )
     toast.success('已下载美术风格规范 .md 文档')
   }
 
@@ -434,7 +583,7 @@ export function PitchStep({
               <div key={m.id} className="relative z-10 flex shrink-0 flex-col items-center gap-1.5">
                 <div className="flex h-36 w-28 items-end justify-center">
                   <img
-                    src={m.imageUrl}
+                    src={silhouetteMode ? cutoutUrlMap[m.imageUrl] || m.imageUrl : m.imageUrl}
                     alt={m.name}
                     className={cn(
                       'max-h-full max-w-full object-contain transition-[filter] duration-200',
@@ -525,7 +674,8 @@ export function PitchStep({
         )}
 
         {/* Dual 16:9 Cards */}
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <div className="@container">
+          <div className="grid grid-cols-1 gap-4 @2xl:grid-cols-2">
           {(
             [
               {
@@ -675,6 +825,7 @@ export function PitchStep({
               </div>
             )
           })}
+          </div>
         </div>
       </section>
 
@@ -703,7 +854,8 @@ export function PitchStep({
           </Button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="@container">
+          <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @3xl:grid-cols-4">
           {comparisonPacks.map((s) => {
             const isCurrent = s.id === pack.id
             const isChild = s.parentStylePackId === pack.id
@@ -770,6 +922,7 @@ export function PitchStep({
               </div>
             )
           })}
+          </div>
         </div>
       </section>
 

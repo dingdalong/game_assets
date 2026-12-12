@@ -246,7 +246,7 @@ export function AnchorsStep({
                       <button
                         type="button"
                         onClick={() => onGoToRefineAnchor(slot)}
-                        title={`去 ④ 精修调整 ${slot} 方向标尺 ($0)`}
+                        title={`去 ③ 精修调整 ${slot} 方向标尺 ($0)`}
                         className={`inline-flex cursor-pointer items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
                           cal
                             ? cal.source === 'manual'

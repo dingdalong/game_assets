@@ -93,6 +93,9 @@ describe('bundleHelpers', () => {
         'character:hero_1/master'
       )
       expect(
+        buildBundleUpscaleLockPath({ kind: 'character', id: 'hero_1', slot: 'portrait:full_body' })
+      ).toBe('character:hero_1/portrait/full_body')
+      expect(
         buildBundleUpscaleLockPath({ kind: 'modular', id: 'body_1', slot: 'image' }, 'body')
       ).toBe('modular:body:body_1/image')
       expect(
@@ -108,8 +111,14 @@ describe('bundleHelpers', () => {
       expect(buildBundleAssetDeepLink('g1', 'character', 'hero_1', 'master')).toBe(
         '/g/g1/character/hero_1/master'
       )
+      expect(buildBundleAssetDeepLink('g1', 'character', 'hero_1', 'portrait:full_body')).toBe(
+        '/g/g1/character/hero_1/portrait'
+      )
       expect(buildBundleAssetDeepLink('g1', 'character', 'hero_1', 'anchor:E')).toBe(
-        '/g/g1/character/hero_1/anchors'
+        '/g/g1/motion/hero_1/anchors'
+      )
+      expect(buildBundleAssetDeepLink('g1', 'character', 'hero_1', 'action:walk:S')).toBe(
+        '/g/g1/motion/hero_1/actions'
       )
       expect(buildBundleAssetDeepLink('g1', 'modular', 'body_1')).toBe('/g/g1/modular/body_1')
       expect(buildBundleAssetDeepLink('g1', 'scene', 'sc_1', 'layer:bg')).toBe(

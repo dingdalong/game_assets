@@ -1193,6 +1193,8 @@ export interface StyleExploreVariant {
   slot?: string
   imageUrl?: string
   vote: StyleExploreVote
+  /** Snapshot of effective tags immediately before this variant was liked, enabling clean un-vote rollback. */
+  tagsBeforeLike?: StyleTag[]
 }
 
 export interface StyleExploreRound {

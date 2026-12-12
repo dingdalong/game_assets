@@ -10,7 +10,11 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImmutableAssetUrl, type CharacterSingleSlot } from '../../shared/character.js'
+import {
+  buildImmutableAssetUrl,
+  portraitSlot,
+  type CharacterSingleSlot,
+} from '../../shared/character.js'
 import type { JobScope } from '../../shared/jobs.js'
 import type { WorkshopKind } from '../../shared/pipelines.js'
 import {
@@ -991,7 +995,7 @@ registerAssetKind(
     subdir: 'characters',
     dirErrorMessage: '非法角色目录路径。',
     primarySlot: 'master',
-    exportSlots: ['master', 'anchors', 'actions'],
+    exportSlots: ['master', 'portraits', 'anchors', 'actions'],
     createStore: (dir, gameId) => createCharacterStore(dir, { gameId }),
     list: (store) =>
       store.list().map((s) => ({
@@ -1012,6 +1016,10 @@ registerAssetKind(
         store.deleteVariant(id, slot.slice('variant:'.length))
         return true
       }
+      if (slot?.startsWith('portrait:')) {
+        store.deletePortrait(id, slot.slice('portrait:'.length))
+        return true
+      }
       return store.deleteCharacter(id)
     },
     resolveVersionFile: (store, id, versionId, relPath) =>
@@ -1020,24 +1028,52 @@ registerAssetKind(
       const out: RawManifestSlotEntry[] = []
       for (const summary of store.list()) {
         const view = store.getView(summary.id)
-        const resolved = view?.master ? store.resolveActiveFile(summary.id, 'master') : null
-        if (!view || !view.master || !resolved || !fs.existsSync(resolved.absPath)) continue
-        const versionCount = store.getVersionStore(summary.id)?.list('master').length ?? 0
-        out.push({
-          ref: { kind: 'character', id: summary.id, slot: 'master' },
-          subKind: 'master',
-          name: summary.name,
-          categoryLabel: '角色定妆原图',
-          imageUrl: view.master.imageUrl || summary.masterUrl || summary.previewUrl || '',
-          activeVersionId: view.master.versionId,
-          chromaSource: view.master.chromaSource,
-          absPath: resolved.absPath,
-          versionCount,
-          canRestorePrevious: versionCount >= 2,
-          lineage: view.lineage || [],
-          href: workshopHref(safeGameId, 'character', summary.id, 'master'),
-          updatedAt: summary.updatedAt,
-        })
+        if (!view) continue
+        const vStore = store.getVersionStore(summary.id)
+
+        // 1) Active Master sprite
+        const resolvedMaster = view.master ? store.resolveActiveFile(summary.id, 'master') : null
+        if (view.master && resolvedMaster && fs.existsSync(resolvedMaster.absPath)) {
+          const versionCount = vStore?.list('master').length ?? 0
+          out.push({
+            ref: { kind: 'character', id: summary.id, slot: 'master' },
+            subKind: 'master',
+            name: summary.name,
+            categoryLabel: '角色定妆原图',
+            imageUrl: view.master.imageUrl || summary.masterUrl || summary.previewUrl || '',
+            activeVersionId: view.master.versionId,
+            chromaSource: view.master.chromaSource,
+            absPath: resolvedMaster.absPath,
+            versionCount,
+            canRestorePrevious: versionCount >= 2,
+            lineage: view.lineage || [],
+            href: workshopHref(safeGameId, 'character', summary.id, 'master'),
+            updatedAt: summary.updatedAt,
+          })
+        }
+
+        // 2) Active Character Portraits (`portrait:<id>`)
+        for (const portrait of view.portraits || []) {
+          const pSlot = portraitSlot(portrait.id)
+          const resolvedPortrait = store.resolveActiveFile(summary.id, pSlot)
+          if (!resolvedPortrait || !fs.existsSync(resolvedPortrait.absPath)) continue
+          const versionCount = vStore?.list(pSlot).length ?? 0
+          out.push({
+            ref: { kind: 'character', id: summary.id, slot: pSlot },
+            subKind: 'portrait',
+            name: `${summary.name} · ${portrait.label}`,
+            categoryLabel: '角色立绘',
+            imageUrl: portrait.imageUrl || portrait.previewUrl || '',
+            activeVersionId: portrait.versionId,
+            chromaSource: portrait.chromaSource || 'transparent',
+            absPath: resolvedPortrait.absPath,
+            versionCount,
+            canRestorePrevious: versionCount >= 2,
+            lineage: view.lineage || [],
+            href: workshopHref(safeGameId, 'character', summary.id, 'portrait'),
+            updatedAt: portrait.createdAt || summary.updatedAt,
+          })
+        }
       }
       return out
     },
@@ -1047,14 +1083,14 @@ registerAssetKind(
         const view = store.getView(summary.id)
         if (!view) continue
         const resolved = store.resolveActiveFile(summary.id, 'master')
-        if (
-          (!view.master || !resolved || !fs.existsSync(resolved.absPath)) &&
-          Object.keys(view.anchors || {}).length === 0
-        ) {
+        const hasMasterFile = Boolean(view.master && resolved && fs.existsSync(resolved.absPath))
+        const hasAnyAnchor = Object.keys(view.anchors || {}).length > 0
+        const hasAnyPortrait = (view.portraits?.length ?? 0) > 0
+        if (!hasMasterFile && !hasAnyAnchor && !hasAnyPortrait) {
           orphans.push({
             id: summary.id,
             name: summary.name,
-            reason: '缺少正面定妆图且无任何 8 向锚点',
+            reason: '缺少正面定妆图、角色立绘且无任何 8 向锚点',
             updatedAt: summary.updatedAt,
           })
         }
@@ -1064,6 +1100,16 @@ registerAssetKind(
     describeActiveImage: (store, safeGameId, id, slot, entry) => {
       const view = store.getView(id)
       if (!view) return null
+      if (slot.startsWith('portrait:')) {
+        const pid = slot.slice('portrait:'.length)
+        const portrait = (view.portraits || []).find((p) => p.id === pid)
+        return {
+          name: portrait ? `${view.name} · ${portrait.label}` : view.name,
+          categoryLabel: '角色立绘',
+          chromaSource: entry.meta.chromaSource ?? portrait?.chromaSource ?? 'transparent',
+          href: workshopHref(safeGameId, 'character', view.id, 'portrait'),
+        }
+      }
       return {
         name: view.name,
         categoryLabel: slot === 'master' ? '角色定妆原图' : `角色 (${slot})`,
@@ -1096,6 +1142,28 @@ registerAssetKind(
       }
       const vStore = store.getVersionStore(id)
       if (!vStore) throw new Error(`角色 "${id}" 不存在。`)
+      if (slot.startsWith('portrait:')) {
+        const pid = slot.slice('portrait:'.length)
+        const prevEntry = vStore.active(slot as CharacterSingleSlot)
+        const view = store.getView(id)
+        const prevPortrait = (view?.portraits || []).find((p) => p.id === pid)
+        const added = vStore.add({
+          slot: slot as CharacterSingleSlot,
+          label: meta.label,
+          files: { image: { filename: 'image.png', data: pngBuffer } },
+          meta: {
+            portraitId: prevEntry?.meta.portraitId ?? prevPortrait?.id ?? pid,
+            portraitKind: prevEntry?.meta.portraitKind ?? prevPortrait?.kind ?? 'bust',
+            portraitLabel: prevEntry?.meta.portraitLabel ?? prevPortrait?.label ?? meta.label,
+            portraitPrompt: prevEntry?.meta.portraitPrompt ?? prevPortrait?.prompt ?? '',
+            ...(meta.chromaSource ? { chromaSource: meta.chromaSource } : {}),
+            ...(meta.interactionId ? { interactionId: meta.interactionId } : {}),
+          },
+          jobId: meta.jobId,
+          fallbackChroma: meta.fallbackChroma ?? 'transparent',
+        })
+        return buildUpscaleResult(safeGameId, 'character', id, slot, added)
+      }
       const added = vStore.add({
         slot: slot as CharacterSingleSlot,
         label: meta.label,

@@ -7,6 +7,7 @@ import {
   Expand,
   FlaskConical,
   Loader2,
+  Lock,
   RefreshCw,
   Settings,
   Wand2,
@@ -48,6 +49,7 @@ export interface BenchmarkSlotJobStatus {
   state: JobItemState
   error?: string
   progressMessage?: string
+  jobId?: string
 }
 
 export interface BenchmarkStepProps {
@@ -56,6 +58,7 @@ export interface BenchmarkStepProps {
   activeVersionIdBySlot: Readonly<Record<string, string | undefined>>
   slotJobStates: Partial<Record<StyleBenchmarkSlot, BenchmarkSlotJobStatus>>
   demoMode: boolean
+  isStyleLocked?: boolean
   csdEnabled: boolean
   benchmarkJob: JobRecord | null
   refineJob: JobRecord | null
@@ -66,7 +69,8 @@ export interface BenchmarkStepProps {
     customPrompts?: Partial<Record<StyleBenchmarkSlot, string>>
     reuseExistingNeutral?: boolean
   }) => Promise<void>
-  onRefineStyle: (instruction: string) => Promise<void>
+  onRefineStyle: (instruction: string) => Promise<boolean>
+  onUnlockPack?: () => void | Promise<void>
   onAddBlacklistTag: (tag: string) => void
   onActivateVersion: (entry: VersionPanelEntry) => Promise<void>
   onToggleStarVersion: (entry: VersionPanelEntry, nextStarred: boolean) => Promise<void>
@@ -88,12 +92,14 @@ export function BenchmarkStep({
   activeVersionIdBySlot,
   slotJobStates,
   demoMode,
+  isStyleLocked = false,
   csdEnabled,
   benchmarkJob,
   refineJob,
   activeJobs,
   onRunBenchmark,
   onRefineStyle,
+  onUnlockPack,
   onAddBlacklistTag,
   onActivateVersion,
   onToggleStarVersion,
@@ -136,24 +142,17 @@ export function BenchmarkStep({
 
   const auditReport = useMemo<UnifiedAuditReport | null>(() => {
     if (!pack.lastAudit) return null
-    const base = adaptStyleBenchmarkAudit(pack.lastAudit)
+    // Suppress duplicate CSD error inside AuditBanner since BenchmarkStep renders a dedicated CSD alert bar when enabled
+    const base = adaptStyleBenchmarkAudit(pack.lastAudit, { includeCsdError: false })
     return {
       ...base,
-      issues: base.issues.map((iss) =>
-        iss.id === 'csd-error'
-          ? {
-              ...iss,
-              fixLabel: '检查模型设置',
-              onFix: onOpenSettings,
-            }
-          : {
-              ...iss,
-              fixLabel: '拉黑防抄',
-              onFix: () => onAddBlacklistTag(iss.message),
-            }
-      ),
+      issues: base.issues.map((iss) => ({
+        ...iss,
+        fixLabel: isStyleLocked ? undefined : '拉黑防抄',
+        onFix: isStyleLocked ? undefined : () => onAddBlacklistTag(iss.message),
+      })),
     }
-  }, [pack.lastAudit, onAddBlacklistTag, onOpenSettings])
+  }, [pack.lastAudit, isStyleLocked, onAddBlacklistTag])
 
   const modeSlots: readonly StyleBenchmarkSlot[] =
     benchmarkMode === 'character_pair'
@@ -190,11 +189,11 @@ export function BenchmarkStep({
 
   const handleSubmitRefine = async () => {
     const trimmed = refineInput.trim()
-    if (!trimmed || demoMode) return
+    if (!trimmed || demoMode || isStyleLocked) return
     setSubmittingRefine(true)
     try {
-      await onRefineStyle(trimmed)
-      setRefineInput('')
+      const ok = await onRefineStyle(trimmed)
+      if (ok) setRefineInput('')
     } finally {
       setSubmittingRefine(false)
     }
@@ -207,6 +206,29 @@ export function BenchmarkStep({
 
   return (
     <div className="space-y-4 p-4">
+      {isStyleLocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-100">
+          <div className="flex min-w-0 items-center gap-2">
+            <Lock className="size-4 shrink-0 text-amber-300" aria-hidden="true" />
+            <span>
+              该风格包已锁定为正式基准，无法重跑样板或切换样板版本以防下游画风漂移；如需调整请先解锁。
+            </span>
+          </div>
+          {onUnlockPack && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={Boolean(benchmarkJob)}
+              onClick={() => void onUnlockPack()}
+              className="shrink-0 border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+            >
+              解锁继续微调
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Top Benchmark Mode & Trigger Bar */}
       <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -267,6 +289,8 @@ export function BenchmarkStep({
               estimatedCostUsd={estimatedBatchCostUsd}
               demoMode={demoMode}
               submitting={submittingBatch}
+              disabled={isStyleLocked}
+              disabledReason={isStyleLocked ? '该风格包已锁定，请先点击「解锁继续微调」' : undefined}
               job={benchmarkJob}
               requestedLocks={[styleBenchmarksLock]}
               activeJobs={activeJobs}
@@ -380,7 +404,8 @@ export function BenchmarkStep({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        <div className="@container">
+          <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @3xl:grid-cols-3">
           {STYLE_BENCHMARK_SLOTS.map((meta) => {
             const sample = pack.benchmarks[meta.slot]
             const isInherited = Boolean(pack.inheritedBenchmarkSlots?.includes(meta.slot))
@@ -580,7 +605,7 @@ export function BenchmarkStep({
                       triggerLabel="版本"
                       panelTitle={`${meta.labelZh} · 切换即生效`}
                       compact
-                      disabled={Boolean(benchmarkJob)}
+                      disabled={isStyleLocked || Boolean(benchmarkJob)}
                       onActivate={onActivateVersion}
                       onToggleStar={onToggleStarVersion}
                       onDelete={onDeleteVersion}
@@ -599,10 +624,16 @@ export function BenchmarkStep({
                     submitting={submittingSlot === meta.slot}
                     running={isSlotRunning}
                     progressText="生成中…"
+                    disabled={isStyleLocked}
+                    disabledReason={isStyleLocked ? '该风格包已锁定，请先解锁' : undefined}
                     requestedLocks={[slotLockPath]}
                     activeJobs={activeJobs}
                     onClick={() => handleRunSingleSlot(meta.slot)}
-                    onCancel={benchmarkJob ? () => onCancelJob(benchmarkJob.id) : undefined}
+                    onCancel={
+                      itemJob?.jobId ?? benchmarkJob?.id
+                        ? () => onCancelJob((itemJob?.jobId ?? benchmarkJob?.id)!)
+                        : undefined
+                    }
                     variant="outline"
                     size="xs"
                   />
@@ -610,12 +641,14 @@ export function BenchmarkStep({
               </div>
             )
           })}
+          </div>
         </div>
 
         {/* Quick Natural-Language Style Refinement Bar */}
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
           <input
             type="text"
+            disabled={isStyleLocked}
             value={refineInput}
             onChange={(e) => setRefineInput(e.target.value)}
             onKeyDown={(e) => {
@@ -623,7 +656,8 @@ export function BenchmarkStep({
                 e.key === 'Enter' &&
                 !e.nativeEvent.isComposing &&
                 refineInput.trim() &&
-                !demoMode
+                !demoMode &&
+                !isStyleLocked
               ) {
                 e.preventDefault()
                 void handleSubmitRefine()
@@ -631,7 +665,7 @@ export function BenchmarkStep({
             }}
             placeholder="觉得描边太粗、太亮或偏写实？输入一句话让 AI 微调未锁定风格标签（改完再单槽重跑）"
             aria-label="试样后快捷微调风格标签"
-            className="min-w-[240px] flex-1 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-amber-400"
+            className="min-w-[240px] flex-1 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
           />
           <GenerateButton
             label="AI 微调标签"
@@ -642,8 +676,14 @@ export function BenchmarkStep({
             job={refineJob}
             requestedLocks={[`style:${pack.id}`]}
             activeJobs={activeJobs}
-            disabled={!refineInput.trim()}
-            disabledReason={!refineInput.trim() ? '请先输入微调指令' : undefined}
+            disabled={isStyleLocked || !refineInput.trim()}
+            disabledReason={
+              isStyleLocked
+                ? '该风格包已锁定，请先点击「解锁继续微调」'
+                : !refineInput.trim()
+                  ? '请先输入微调指令'
+                  : undefined
+            }
             onClick={handleSubmitRefine}
             onCancel={refineJob ? () => onCancelJob(refineJob.id) : undefined}
             variant="secondary"
