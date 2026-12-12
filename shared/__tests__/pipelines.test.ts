@@ -6,6 +6,7 @@ import {
   getFirstAccessibleStep,
   isValidStepId,
   MODULAR_STEPS,
+  MOTION_STEPS,
   nextStep,
   PROP_STEPS,
   resolveSteps,
@@ -51,23 +52,22 @@ describe('shared/pipelines core resolution and gating helpers', () => {
     expect(bothDone[2].lockedReason).toBeUndefined()
   })
 
-  it('enforces transitive prerequisite locks even if a downstream flag is already true', () => {
-    // Corrupted/partial data: hasAnchors=true while hasMaster=false must keep anchors & actions locked
-    const states = resolveSteps(CHARACTER_STEPS, {
+  it('enforces transitive & external prerequisite locks even if a downstream flag is already true', () => {
+    // Corrupted/partial data: hasAnchors=true while hasMaster=false must keep all MOTION_STEPS locked
+    const states = resolveSteps(MOTION_STEPS, {
       hasMaster: false,
       hasAnchors: true,
       hasActions: true,
     })
 
     expect(states.map((s) => [s.id, s.state])).toEqual([
-      ['master', 'ready'],
       ['anchors', 'locked'],
       ['actions', 'locked'],
       ['refine', 'locked'],
       ['playtest', 'locked'],
     ])
-    expect(states[1].lockedReason).toBe('请先完成「定妆」')
-    expect(states[2].lockedReason).toBe('请先完成「8 向锚点」')
+    expect(states[0].lockedReason).toBe('请先在「人物工坊」完成「定妆」')
+    expect(states[1].lockedReason).toBe('请先在「人物工坊」完成「定妆」')
   })
 
   it('handles unknown or cyclic prerequisites defensively without infinite recursion', () => {
@@ -102,10 +102,15 @@ describe('shared/pipelines core resolution and gating helpers', () => {
     const master = assertStepReady(CHARACTER_STEPS, empty, 'master')
     expect(master).toEqual({ id: 'master', label: '定妆', state: 'ready' })
 
-    // Locked step throws structured StepNotReadyError
-    expect(() => assertStepReady(CHARACTER_STEPS, empty, 'actions')).toThrow(StepNotReadyError)
+    // Locked step in MOTION_STEPS (without anchors after master) throws structured StepNotReadyError
+    const afterMaster: CharacterProgress = {
+      hasMaster: true,
+      hasAnchors: false,
+      hasActions: false,
+    }
+    expect(() => assertStepReady(MOTION_STEPS, afterMaster, 'actions')).toThrow(StepNotReadyError)
     try {
-      assertStepReady(CHARACTER_STEPS, empty, 'actions')
+      assertStepReady(MOTION_STEPS, afterMaster, 'actions')
     } catch (err) {
       expect(err).toBeInstanceOf(StepNotReadyError)
       const e = err as StepNotReadyError
@@ -141,13 +146,14 @@ describe('shared/pipelines core resolution and gating helpers', () => {
       hasAnchors: false,
       hasActions: false,
     })
-    expect(getFirstAccessibleStep(blank)?.id).toBe('master')
+    expect(getFirstAccessibleStep(blank)?.id).toBe('design')
 
-    const allLocked = resolveSteps(
-      [{ id: 'a', label: 'A', requires: ['b' as 'a'], isDone: () => false }],
-      {}
-    )
-    expect(getFirstAccessibleStep(allLocked)).toBeNull()
+    const allLockedMotion = resolveSteps(MOTION_STEPS, {
+      hasMaster: false,
+      hasAnchors: false,
+      hasActions: false,
+    })
+    expect(getFirstAccessibleStep(allLockedMotion)).toBeNull()
 
     // Returns first non-locked step even when earlier steps are locked
     expect(
@@ -160,24 +166,44 @@ describe('shared/pipelines core resolution and gating helpers', () => {
   })
 
   it('isValidStepId validates route step parameters strictly', () => {
+    expect(isValidStepId(CHARACTER_STEPS, 'design')).toBe(true)
+    expect(isValidStepId(CHARACTER_STEPS, 'portrait')).toBe(true)
     expect(isValidStepId(CHARACTER_STEPS, 'master')).toBe(true)
-    expect(isValidStepId(CHARACTER_STEPS, 'refine')).toBe(true)
-    expect(isValidStepId(CHARACTER_STEPS, 'turnaround')).toBe(false)
+    expect(isValidStepId(CHARACTER_STEPS, 'refine')).toBe(false)
+    expect(isValidStepId(MOTION_STEPS, 'anchors')).toBe(true)
+    expect(isValidStepId(MOTION_STEPS, 'refine')).toBe(true)
+    expect(isValidStepId(MOTION_STEPS, 'master')).toBe(false)
     expect(isValidStepId(STYLE_STEPS, 'benchmark')).toBe(true)
+    expect(isValidStepId(STYLE_STEPS, 'pitch')).toBe(true)
     expect(isValidStepId(STYLE_STEPS, 'master')).toBe(false)
   })
 })
 
-describe('shared/pipelines Character Workshop 5-step rules & nextStep', () => {
-  it('unlocks refine immediately after master (optional) while keeping actions & playtest locked until anchors', () => {
-    const afterMaster = resolveSteps(CHARACTER_STEPS, {
+describe('shared/pipelines Character & Motion split rules & nextStep', () => {
+  it('CHARACTER_STEPS: design -> portrait (optional) -> master are all unlocked from start', () => {
+    const fresh = resolveSteps(CHARACTER_STEPS, {
+      hasBible: false,
+      hasPortrait: false,
+      hasMaster: false,
+      hasAnchors: false,
+      hasActions: false,
+    })
+    expect(fresh.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
+      ['design', 'ready', false],
+      ['portrait', 'ready', true],
+      ['master', 'ready', false],
+    ])
+    expect(nextStep(fresh, 'design')?.id).toBe('master')
+  })
+
+  it('MOTION_STEPS: unlocks refine & anchors after master while keeping actions & playtest locked until anchors', () => {
+    const afterMaster = resolveSteps(MOTION_STEPS, {
       hasMaster: true,
       hasAnchors: false,
       hasActions: false,
     })
 
     expect(afterMaster).toEqual([
-      { id: 'master', label: '定妆', state: 'done' },
       { id: 'anchors', label: '8 向锚点', state: 'ready' },
       { id: 'actions', label: '动作生成', state: 'locked', lockedReason: '请先完成「8 向锚点」' },
       { id: 'refine', label: '精修校准', state: 'ready', optional: true },
@@ -187,83 +213,78 @@ describe('shared/pipelines Character Workshop 5-step rules & nextStep', () => {
     // refine passes server gate as soon as master exists
     expect(
       assertStepReady(
-        CHARACTER_STEPS,
+        MOTION_STEPS,
         { hasMaster: true, hasAnchors: false, hasActions: false },
         'refine'
       ).state
     ).toBe('ready')
 
-    // nextStep from master -> anchors; from anchors (still not done) -> null (does not auto-jump to optional refine)
     expect(nextStep(afterMaster)?.id).toBe('anchors')
-    expect(nextStep(afterMaster, 'master')?.id).toBe('anchors')
     expect(nextStep(afterMaster, 'anchors')).toBeNull()
     expect(nextStep(afterMaster, 'refine')).toBeNull()
   })
 
-  it('unlocks playtest immediately after anchors (static 8-dir fallback without actions) and skips optional refine in nextStep', () => {
-    const afterAnchors = resolveSteps(CHARACTER_STEPS, {
+  it('MOTION_STEPS: unlocks playtest immediately after anchors and skips optional refine in nextStep', () => {
+    const afterAnchors = resolveSteps(MOTION_STEPS, {
       hasMaster: true,
       hasAnchors: true,
       hasActions: false,
     })
 
     expect(afterAnchors.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
-      ['master', 'done', false],
       ['anchors', 'done', false],
       ['actions', 'ready', false],
       ['refine', 'ready', true],
       ['playtest', 'ready', false],
     ])
 
-    // playtest is accessible without actions
     expect(
       assertStepReady(
-        CHARACTER_STEPS,
+        MOTION_STEPS,
         { hasMaster: true, hasAnchors: true, hasActions: false },
         'playtest'
       ).state
     ).toBe('ready')
 
-    // nextStep skips optional refine and advances directly to playtest
     expect(nextStep(afterAnchors)?.id).toBe('actions')
-    expect(nextStep(afterAnchors, 'master')?.id).toBe('actions')
     expect(nextStep(afterAnchors, 'anchors')?.id).toBe('actions')
     expect(nextStep(afterAnchors, 'actions')?.id).toBe('playtest')
     expect(nextStep(afterAnchors, 'refine')?.id).toBe('playtest')
     expect(nextStep(afterAnchors, 'playtest')).toBeNull()
   })
 
-  it('steps sequentially through already-done non-optional steps and returns null at the end or unknown currentId', () => {
-    const allDone = resolveSteps(CHARACTER_STEPS, {
+  it('MOTION_STEPS: steps sequentially through already-done non-optional steps and returns null at the end', () => {
+    const allDone = resolveSteps(MOTION_STEPS, {
       hasMaster: true,
       hasAnchors: true,
       hasActions: true,
-      hasRefined: false, // optional left undone
+      hasRefined: false,
       hasExported: true,
     })
 
     expect(nextStep(allDone)).toBeNull()
-    expect(nextStep(allDone, 'master')?.id).toBe('anchors')
     expect(nextStep(allDone, 'anchors')?.id).toBe('actions')
     expect(nextStep(allDone, 'actions')?.id).toBe('playtest')
     expect(nextStep(allDone, 'refine')?.id).toBe('playtest')
     expect(nextStep(allDone, 'playtest')).toBeNull()
-    expect(nextStep(allDone, 'unknown' as 'master')).toBeNull()
+    expect(nextStep(allDone, 'unknown' as 'anchors')).toBeNull()
   })
 })
 
-describe('shared/pipelines all 7 workshop definitions', () => {
-  it('registers all 7 workshops in WORKSHOP_PIPELINES', () => {
+describe('shared/pipelines all 8 workshop definitions', () => {
+  it('registers all 8 workshops in WORKSHOP_PIPELINES', () => {
     expect(Object.keys(WORKSHOP_PIPELINES).sort()).toEqual([
       'bundle',
       'character',
       'modular',
+      'motion',
       'prop',
       'scene',
       'style',
       'ui',
     ])
     expect(WORKSHOP_PIPELINES.character).toBe(CHARACTER_STEPS)
+    expect(WORKSHOP_PIPELINES.motion).toBe(MOTION_STEPS)
     expect(WORKSHOP_PIPELINES.style).toBe(STYLE_STEPS)
     expect(WORKSHOP_PIPELINES.modular).toBe(MODULAR_STEPS)
     expect(WORKSHOP_PIPELINES.scene).toBe(SCENE_STEPS)
@@ -272,36 +293,40 @@ describe('shared/pipelines all 7 workshop definitions', () => {
     expect(WORKSHOP_PIPELINES.bundle).toBe(BUNDLE_STEPS)
   })
 
-  it('STYLE_STEPS: start -> iterate (optional, req start) -> benchmark (req start) -> lock (req benchmark)', () => {
+  it('STYLE_STEPS: start -> iterate (optional) -> benchmark -> lock -> pitch (optional, req benchmark)', () => {
     const s0 = resolveSteps(STYLE_STEPS, {
       hasStart: false,
       hasIterated: false,
       hasBenchmark: false,
       isLocked: false,
+      hasPitch: false,
     })
     expect(s0.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
       ['start', 'ready', false],
       ['iterate', 'locked', true],
       ['benchmark', 'locked', false],
       ['lock', 'locked', false],
+      ['pitch', 'locked', true],
     ])
     expect(s0[1].lockedReason).toBe('请先完成「起点」')
     expect(s0[2].lockedReason).toBe('请先完成「起点」')
     expect(s0[3].lockedReason).toBe('请先完成「试样」')
+    expect(s0[4].lockedReason).toBe('请先完成「试样」')
 
     const s1 = resolveSteps(STYLE_STEPS, {
       hasStart: true,
       hasIterated: false,
       hasBenchmark: false,
       isLocked: false,
+      hasPitch: false,
     })
     expect(s1.map((s) => [s.id, s.state, Boolean(s.optional)])).toEqual([
       ['start', 'done', false],
       ['iterate', 'ready', true],
       ['benchmark', 'ready', false],
       ['lock', 'locked', false],
+      ['pitch', 'locked', true],
     ])
-    // Optional iterate can be skipped directly to benchmark
     expect(nextStep(s1, 'start')?.id).toBe('benchmark')
 
     const s2 = resolveSteps(STYLE_STEPS, {
@@ -309,12 +334,14 @@ describe('shared/pipelines all 7 workshop definitions', () => {
       hasIterated: true,
       hasBenchmark: true,
       isLocked: true,
+      hasPitch: true,
     })
     expect(s2.map((s) => [s.id, s.state])).toEqual([
       ['start', 'done'],
       ['iterate', 'done'],
       ['benchmark', 'done'],
       ['lock', 'done'],
+      ['pitch', 'done'],
     ])
   })
 

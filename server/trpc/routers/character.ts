@@ -34,6 +34,7 @@ import {
   characterEditMasterInputSchema,
   characterJobKinds,
   characterMasterInputSchema,
+  characterPortraitInputSchema,
   characterQaInputSchema,
   characterVariantInputSchema,
   type CharacterJobKinds,
@@ -158,6 +159,7 @@ const singleSlotSchema = z.string().refine((s): s is CharacterSingleSlot => {
   return Boolean(
     parsed &&
       (parsed.kind === 'master' ||
+        parsed.kind === 'portrait' ||
         parsed.kind === 'anchor' ||
         parsed.kind === 'action_dir' ||
         parsed.kind === 'variant')
@@ -655,6 +657,12 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
         alignViewToGameStyle(ctx.stores.characters.deleteVariant(input.id, input.variantId), ctx)
       ),
 
+    deletePortrait: gameProcedure
+      .input(z.object({ id: characterIdSchema, portraitId: z.string().trim().min(1).max(64) }))
+      .mutation(({ ctx, input }): CharacterView =>
+        alignViewToGameStyle(ctx.stores.characters.deletePortrait(input.id, input.portraitId), ctx)
+      ),
+
     forkVariant: gameProcedure
       .input(
         z.object({
@@ -683,6 +691,7 @@ export function createCharacterRouter(deps: CharacterRouterDeps = {}) {
     }),
 
     generateBible: createGameJobProcedure(engine, kinds.bible, characterBibleInputSchema),
+    generatePortrait: createGameJobProcedure(engine, kinds.portrait, characterPortraitInputSchema),
     generateMaster: createGameJobProcedure(engine, kinds.master, characterMasterInputSchema),
     editMaster: createGameJobProcedure(engine, kinds.editMaster, characterEditMasterInputSchema),
     auditMaster: createGameJobProcedure(engine, kinds.auditMaster, characterAuditMasterInputSchema),

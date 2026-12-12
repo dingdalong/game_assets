@@ -1,4 +1,5 @@
 import {
+  buildStyleArtBibleMarkdown,
   STYLE_BENCHMARK_META_BY_SLOT,
   STYLE_BENCHMARK_SLOT_METAS,
   STYLE_BENCHMARK_SLOTS as SHARED_STYLE_BENCHMARK_SLOTS,
@@ -24,6 +25,8 @@ import {
   type StyleTechSpecs,
   type WorldMetricsSpec,
 } from '@shared/types'
+
+export { buildStyleArtBibleMarkdown }
 
 export type OverrideRevertSection =
   | 'tags'
@@ -161,10 +164,22 @@ export function formatStyleVersionSlotLabel(slot: string): string {
     const catMatch = (Object.keys(STYLE_CATEGORY_BY_ID) as StyleAssetCategory[]).find((c) =>
       key.includes(`_${c}_`)
     )
-    const roundMatch = key.match(/^r(\d+)_/)
+    const roundMatch = key.match(/^(?:auto_)?r(\d+)_/)
     const roundText = roundMatch ? `第 ${roundMatch[1]} 轮` : '打磨'
     const catText = catMatch ? ` · ${STYLE_CATEGORY_BY_ID[catMatch].shortLabel}` : ''
     return `打磨样本 · ${roundText}${catText}`
+  }
+  if (slot.startsWith('brainstorm:')) {
+    return '无图发散 · 方向预览'
+  }
+  if (slot.startsWith('explore:')) {
+    return '微变体探索 · 候选图'
+  }
+  if (slot === 'pitch:mockup_16_9') {
+    return '立项样张 · 16:9 游戏效果图'
+  }
+  if (slot === 'pitch:key_visual') {
+    return '立项样张 · 16:9 主视觉 KV'
   }
   return slot
 }

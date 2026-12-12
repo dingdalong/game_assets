@@ -200,6 +200,7 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       hasStart: true,
       hasIterated: false,
       hasBenchmark: true,
+      hasPitch: false,
       isLocked: true,
     })
 
@@ -312,10 +313,12 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       hasStart: false,
       hasIterated: false,
       hasBenchmark: false,
+      hasPitch: false,
       isLocked: false,
     })
     expect(resolveSteps(STYLE_STEPS, summarizeStyleProgress(emptyCreated)).map((s) => s.state)).toEqual([
       'ready',
+      'locked',
       'locked',
       'locked',
       'locked',
@@ -338,12 +341,14 @@ describe('StylePack inheritance, diff overrides, detach, clone & layered lock', 
       hasStart: true,
       hasIterated: false,
       hasBenchmark: false,
+      hasPitch: false,
       isLocked: false,
     })
     expect(resolveSteps(STYLE_STEPS, summarizeStyleProgress(created)).map((s) => s.state)).toEqual([
       'done',
       'ready',
       'ready',
+      'locked',
       'locked',
     ])
 

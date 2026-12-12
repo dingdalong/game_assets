@@ -12,6 +12,9 @@ const BundleWorkshop = lazy(() =>
 const CharacterWorkshop = lazy(() =>
   import('@/workshops/character/CharacterWorkshop').then((m) => ({ default: m.CharacterWorkshop }))
 )
+const MotionWorkshop = lazy(() =>
+  import('@/workshops/character/MotionWorkshop').then((m) => ({ default: m.MotionWorkshop }))
+)
 const ModularWorkshop = lazy(() =>
   import('@/workshops/modular/ModularWorkshop').then((m) => ({ default: m.ModularWorkshop }))
 )
@@ -74,6 +77,7 @@ export const router = createBrowserRouter([
       { path: 'games/new', element: <NewGameRoute /> },
       { path: 'demo', element: <Navigate to="/demo/character/master" replace /> },
       { path: 'demo/character/:step?', element: withWorkshopSuspense(<CharacterWorkshop demoMode />) },
+      { path: 'demo/motion/:step?', element: withWorkshopSuspense(<MotionWorkshop demoMode />) },
       { path: 'demo/:workshop', element: <DemoOtherWorkshopEmptyState /> },
       { path: 'demo/:workshop/*', element: <DemoOtherWorkshopEmptyState /> },
       { path: 'styles', element: withWorkshopSuspense(<StyleWorkshop />) },
@@ -83,6 +87,8 @@ export const router = createBrowserRouter([
       { path: 'g/:gameId/character', element: withWorkshopSuspense(<CharacterWorkshop />) },
       { path: 'g/:gameId/character/new', element: withWorkshopSuspense(<CharacterWorkshop />) },
       { path: 'g/:gameId/character/:assetId/:step?', element: withWorkshopSuspense(<CharacterWorkshop />) },
+      { path: 'g/:gameId/motion', element: withWorkshopSuspense(<MotionWorkshop />) },
+      { path: 'g/:gameId/motion/:assetId/:step?', element: withWorkshopSuspense(<MotionWorkshop />) },
       { path: 'g/:gameId/modular', element: withWorkshopSuspense(<ModularWorkshop />) },
       { path: 'g/:gameId/modular/:segment1', element: withWorkshopSuspense(<ModularWorkshop />) },
       { path: 'g/:gameId/modular/:assetId/:step', element: withWorkshopSuspense(<ModularWorkshop />) },

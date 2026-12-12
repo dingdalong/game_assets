@@ -5,6 +5,7 @@ import {
   type ActionType,
   type CharacterBible,
   type CharacterConfig,
+  type CharacterPortraitKind,
   type ChromaKeyColor,
   type Direction8,
   type GeminiImageSize,
@@ -61,7 +62,7 @@ import {
 
 function transparentImageResponseFormat(
   imageSize: GeminiImageSize,
-  aspectRatio: '1:1' | '3:2' | '4:1' | '21:9' = '1:1'
+  aspectRatio: '1:1' | '3:4' | '3:2' | '4:1' | '21:9' = '1:1'
 ): Record<string, unknown> {
   return {
     type: 'image',
@@ -121,7 +122,8 @@ export async function generateMaster(
   config: CharacterConfig,
   bible: CharacterBible,
   settings: ModelSettings,
-  styleContext?: StylePackGenerationContext | null
+  styleContext?: StylePackGenerationContext | null,
+  options?: { identityRefRole?: 'portrait' | 'upload' }
 ): Promise<MasterResult> {
   const chromaHex = bible.recommendedChromaHex
   const activeStylePack = styleContext?.pack || null
@@ -188,7 +190,9 @@ ${buildMasterEntryRulesPromptBlock()}
     const ref = await compactReferencePngBase64(rawRef.data, rawRef.mime_type, 1024)
     input.push({ type: 'image', data: ref.data, mime_type: ref.mime_type })
     imageRoleNotes.push(
-      `Image ${input.length} is the visual character inspiration (preserve this character's identity, costume, hairstyle, and local colors while rendering strictly in the locked game art style).`
+      options?.identityRefRole === 'portrait'
+        ? `Image ${input.length} is this character's APPROVED PORTRAIT ILLUSTRATION (STRICT CHARACTER IDENTITY REFERENCE): Translate THIS EXACT PERSON into a full-body 0-degree front-facing in-game game sprite in the locked game art style (matching hairstyle, eye/hair colors, outfit design, palette, and signature weapon/accessories 100%, while adapting strictly to the game's sprite proportion & render craft).`
+        : `Image ${input.length} is the visual character inspiration (preserve this character's identity, costume, hairstyle, and local colors while rendering strictly in the locked game art style).`
     )
   }
 
@@ -224,6 +228,152 @@ ${buildMasterEntryRulesPromptBlock()}
     imageDataUrl: toDataUrl(img.data, img.mimeType),
     bible,
     chromaHex,
+    estimatedCostUsd: estimateImageCostUsd(settings.imageSize),
+  }
+}
+
+/**
+ * Generate a character illustration portrait (`full_body` / `bust` / `expression`).
+ * - Respects StylePack `portrait` category grammar (including pixel game + `hd_illustration` dual route).
+ * - Automatically accepts an existing `master` sprite or `full_body` portrait as CHARACTER IDENTITY REFERENCE
+ *   so 立绘 and 定妆 stay 100% the same character.
+ */
+export async function generateCharacterPortrait(params: {
+  prompt: string
+  bible: CharacterBible | null
+  kind: CharacterPortraitKind
+  label: string
+  palettePreference?: string
+  styleContext?: StylePackGenerationContext | null
+  portraitStyleAnchorDataUrl?: string | null
+  identityRefDataUrl?: string | null
+  identityRefRole?: 'master' | 'portrait' | 'upload'
+  settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ interactionId: string; imageDataUrl: string; estimatedCostUsd: number }> {
+  const {
+    prompt: userPrompt,
+    bible,
+    kind,
+    label,
+    palettePreference,
+    styleContext,
+    portraitStyleAnchorDataUrl,
+    identityRefDataUrl,
+    identityRefRole,
+    settings,
+    signal,
+    callLabel,
+  } = params
+  const activeStylePack = styleContext?.pack || null
+  const isHdIllustrationPortrait =
+    !activeStylePack ||
+    activeStylePack.techSpecs.artRoute === 'hd_2d' ||
+    activeStylePack.techSpecs.portraitRoute === 'hd_illustration'
+  const effectiveRenderMode: SourceRenderMode = isHdIllustrationPortrait
+    ? 'hd_2d_art'
+    : activeStylePack.techSpecs.sourceRenderMode
+
+  const styleBlock = activeStylePack
+    ? buildStyleGrammarPromptBlock(activeStylePack, 'portrait')
+    : `PORTRAIT STYLE:\n- High-resolution commercial 2D game character illustration with crisp expressive eyes, clean linework, and cohesive lighting.`
+
+  const framingBrief =
+    kind === 'full_body'
+      ? `COMPOSITION & FRAMING (FULL-BODY PORTRAIT):
+- Full-body vertical character illustration (3:4 portrait aspect) standing in a poised, expressive three-quarter hero stance showcasing silhouette, outfit layers, accessories, weapon, and boots from head to toe with ~8% breathing margin around all edges.`
+      : kind === 'bust'
+        ? `COMPOSITION & FRAMING (WAIST-UP DIALOGUE BUST PORTRAIT):
+- Clean waist-up / chest-up dialogue portrait centered in a 1:1 canvas focusing on expressive eyes, hairstyle framing, collar/shoulder outfit details, and signature accessories, with generous upper headroom and clean lower waist fade/cutoff.`
+        : `COMPOSITION & FRAMING (DIALOGUE EXPRESSION PORTRAIT — "${label}"):
+- Clean waist-up / chest-up expression portrait centered in a 1:1 canvas vividly conveying the requested facial expression ("${label}") while keeping identical character identity, hair framing, collar/shoulder outfit, lighting, and camera scale.`
+
+  const input: Array<Record<string, unknown>> = []
+  const roleNotes: string[] = []
+
+  const styleRefUrl = portraitStyleAnchorDataUrl || styleContext?.anchorDataUrl || null
+  if (activeStylePack && styleRefUrl) {
+    const rawStyle = parseDataUrl(styleRefUrl)
+    const compact = await compactReferencePngBase64(rawStyle.data, rawStyle.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(buildStyleOnlyReferenceInstruction(input.length, activeStylePack, 'portrait'))
+  }
+
+  if (identityRefDataUrl) {
+    const rawId = parseDataUrl(identityRefDataUrl)
+    const compact = await compactReferencePngBase64(rawId.data, rawId.mime_type, 1024)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    if (identityRefRole === 'master') {
+      roleNotes.push(
+        `Image ${input.length} is this character's APPROVED IN-GAME MASTER SPRITE (STRICT CHARACTER IDENTITY REFERENCE): Draw THIS EXACT SAME CHARACTER upgraded into a refined game portrait illustration — strictly preserving face, eye color, hairstyle/hair color, outfit structure, colors, accessories, and weapon! Do NOT copy the stiff 0-degree game-sprite pose; give them a natural expressive portrait pose${isHdIllustrationPortrait ? ' in crisp high-resolution 2D illustration craft (NO pixel blocks)' : ''}.`
+      )
+    } else if (identityRefRole === 'portrait') {
+      roleNotes.push(
+        `Image ${input.length} is this character's APPROVED FULL-BODY PORTRAIT (STRICT CHARACTER IDENTITY REFERENCE): Keep 100% identical face, eyes, hairstyle, hair color, outfit collar/shoulders, palette, and rendering style while rendering ONLY the requested ${kind === 'expression' ? `facial expression ("${label}")` : 'waist-up bust framing'}.`
+      )
+    } else {
+      roleNotes.push(
+        `Image ${input.length} is the user's visual character reference (preserve this character's face, hairstyle, outfit, and colors faithfully).`
+      )
+    }
+  }
+
+  const charDetailsBlock = bible
+    ? `CHARACTER DESIGN BIBLE (LOCKED IDENTITY):
+- Name: ${bible.name}
+- Concept: ${bible.englishPrompt}
+- Outfit Details: ${bible.outfitDetails}
+- Accessories / Weapons: ${bible.accessoriesAndWeapons}
+- Color Palette: ${bible.colorPalette.join(', ')}${
+        palettePreference?.trim() ? `\n- Signature Palette Note: ${palettePreference.trim()}` : ''
+      }`
+    : `CHARACTER CONCEPT:\n- ${userPrompt.trim()}${
+        palettePreference?.trim() ? `\n- Signature Palette Note: ${palettePreference.trim()}` : ''
+      }`
+
+  const avoidExtra = activeStylePack ? summarizeStylePackAvoidEn(activeStylePack, 'portrait') : ''
+  const fullPrompt = `${roleNotes.length > 0 ? `REFERENCE IMAGE ROLES:\n${roleNotes.join('\n')}\n\n` : ''}Create ONE commercial-quality game character portrait illustration (${label}).
+
+${charDetailsBlock}
+
+PORTRAIT BRIEF / EXPRESSION DIRECTION:
+- ${userPrompt.trim()}
+
+${framingBrief}
+
+${styleBlock}
+
+${buildTransparentBackgroundRules(effectiveRenderMode)}
+- ORIGINALITY LOCK: Strictly original character design, ZERO text, ZERO dialogue boxes, ZERO frames, ZERO watermarks.
+- Avoid: ${bible?.negativeConstraints || 'ground shadow, borders, text, speech bubbles'}${avoidExtra ? `, ${avoidExtra}` : ''}, cropped top of head, multiple characters.`
+
+  input.push({ type: 'text', text: fullPrompt })
+
+  const aspectRatio: '1:1' | '3:4' = kind === 'full_body' ? '3:4' : '1:1'
+  const interaction = await callGemini(
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(input),
+      generation_config: { thinking_level: getNb3ThinkingLevel('character_portrait') },
+      response_format: transparentImageResponseFormat(settings.imageSize, aspectRatio),
+    },
+    {
+      label: `character:portrait:${kind}`,
+      callLabel: callLabel ?? `portrait-${kind}`,
+      background: true,
+      signal,
+    }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`生成角色立绘（${label}）失败：模型未返回图像。`)
+  }
+
+  return {
+    interactionId: (interaction as { id?: string }).id || '',
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
     estimatedCostUsd: estimateImageCostUsd(settings.imageSize),
   }
 }

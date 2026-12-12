@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { CHARACTER_STEPS, resolveSteps } from '@shared/pipelines'
+import { CHARACTER_STEPS, MOTION_STEPS, resolveSteps } from '@shared/pipelines'
 import { DIRECTIONS_8 } from '@shared/types'
 import { summarizeCharacterProgress } from '@shared/character'
 import { createPixelBuffer } from '@shared/pixelCore'
@@ -41,16 +41,24 @@ describe('demoSource — pure-browser isomorphic CharacterView', () => {
       expect(progress.hasAnchors).toBe(true)
       expect(progress.hasActions).toBe(true)
 
-      const resolved = resolveSteps(CHARACTER_STEPS, view.progress)
-      expect(resolved).toHaveLength(5)
-      for (const step of resolved) {
+      const charResolved = resolveSteps(CHARACTER_STEPS, view.progress)
+      expect(charResolved).toHaveLength(3)
+      for (const step of charResolved) {
         expect(step.state).not.toBe('locked')
       }
-      expect(resolved.find((s) => s.id === 'master')?.state).toBe('done')
-      expect(resolved.find((s) => s.id === 'anchors')?.state).toBe('done')
-      expect(resolved.find((s) => s.id === 'actions')?.state).toBe('done')
-      expect(resolved.find((s) => s.id === 'refine')?.state).toBe('ready')
-      expect(resolved.find((s) => s.id === 'playtest')?.state).toBe('ready')
+      expect(charResolved.find((s) => s.id === 'design')?.state).toBe('done')
+      expect(charResolved.find((s) => s.id === 'portrait')?.state).toBe('ready')
+      expect(charResolved.find((s) => s.id === 'master')?.state).toBe('done')
+
+      const motionResolved = resolveSteps(MOTION_STEPS, view.progress)
+      expect(motionResolved).toHaveLength(4)
+      for (const step of motionResolved) {
+        expect(step.state).not.toBe('locked')
+      }
+      expect(motionResolved.find((s) => s.id === 'anchors')?.state).toBe('done')
+      expect(motionResolved.find((s) => s.id === 'actions')?.state).toBe('done')
+      expect(motionResolved.find((s) => s.id === 'refine')?.state).toBe('ready')
+      expect(motionResolved.find((s) => s.id === 'playtest')?.state).toBe('ready')
     }
   })
 
@@ -91,7 +99,7 @@ describe('demoSource — pure-browser isomorphic CharacterView', () => {
     expect(bundle.view.actions.walk?.S?.overrideUrls[0]).toBeTruthy()
     expect(bundle.view.actionOffsets.walk?.S?.[0]).toEqual({ dx: 2, dy: -1 })
 
-    const resolved = resolveSteps(CHARACTER_STEPS, bundle.view.progress)
+    const resolved = resolveSteps(MOTION_STEPS, bundle.view.progress)
     expect(resolved.find((s) => s.id === 'refine')?.state).toBe('done')
   })
 

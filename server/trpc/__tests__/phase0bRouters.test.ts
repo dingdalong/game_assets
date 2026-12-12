@@ -378,6 +378,7 @@ describe('Phase 0B/2 tRPC games & styles routers', () => {
       hasStart: true,
       hasIterated: false,
       hasBenchmark: false,
+      hasPitch: false,
       isLocked: true,
     })
 

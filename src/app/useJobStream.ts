@@ -63,6 +63,7 @@ function resolveJobWorkshop(job: JobRecord): GameWorkshopKey | 'style' | 'bundle
   const targetWs = job.target?.workshop
   if (targetWs === 'style' || job.kind.startsWith('style.')) return 'style'
   if (targetWs === 'bundle' || job.kind.startsWith('bundle.')) return 'bundle'
+  if (targetWs === 'motion') return 'character'
   for (const ws of GAME_WORKSHOPS) {
     if (targetWs === ws || job.kind.startsWith(`${ws}.`)) return ws
   }

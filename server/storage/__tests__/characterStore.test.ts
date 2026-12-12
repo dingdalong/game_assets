@@ -168,6 +168,8 @@ describe('characterStore', () => {
     })
 
     expect(created.progress).toEqual({
+      hasBible: true,
+      hasPortrait: false,
       hasMaster: false,
       hasAnchors: false,
       hasActions: false,

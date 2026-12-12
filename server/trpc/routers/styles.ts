@@ -15,10 +15,14 @@ import type {
 import { jobEngine, type JobEngine } from '../../jobs/jobEngine.js'
 import {
   registerStyleJobKinds,
+  styleAutoIterateInputSchema,
   styleBenchmarkInputSchema,
+  styleBrainstormInputSchema,
+  styleExploreInputSchema,
   styleExtractInputSchema,
   styleIterateInputSchema,
   styleJobKinds,
+  stylePitchInputSchema,
   styleRefineInputSchema,
   type StyleJobKinds,
 } from '../../jobs/kinds/styleJobs.js'
@@ -425,6 +429,95 @@ export function createStylesRouter(deps: StylesRouterDeps = {}) {
       .input(styleBenchmarkInputSchema)
       .mutation(({ input }): Promise<JobStartResult> => {
         return startJob(kinds.benchmark, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
+      }),
+
+    brainstorm: publicProcedure
+      .input(styleBrainstormInputSchema)
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.brainstorm, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
+      }),
+
+    applyBrainstormProposal: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          proposalId: idSchema('方向 ID'),
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        return styleStore.applyBrainstormProposal(safeId, input.proposalId, findReferencingGames)
+      }),
+
+    deriveFromBrainstormProposal: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          proposalId: idSchema('方向 ID'),
+          name: z.string().trim().min(1).max(120).optional(),
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        const derivedView = styleStore.deriveFromBrainstormProposal(
+          safeId,
+          { proposalId: input.proposalId, name: input.name },
+          findReferencingGames
+        )
+        updateStudioConfig({ lastOpenedStylePackId: derivedView.id })
+        return derivedView
+      }),
+
+    explore: publicProcedure
+      .input(styleExploreInputSchema)
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.explore, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
+      }),
+
+    voteExploreVariant: publicProcedure
+      .input(
+        z.object({
+          id: styleIdInputSchema,
+          roundId: idSchema('探索轮次 ID'),
+          variantId: idSchema('变体 ID'),
+          vote: z.enum(['liked', 'disliked']).nullable(),
+        })
+      )
+      .mutation(({ input }): StylePackView => {
+        const safeId = assertSafeStylePackId(input.id)
+        return styleStore.voteExploreVariant(
+          safeId,
+          {
+            roundId: input.roundId,
+            variantId: input.variantId,
+            vote: input.vote,
+          },
+          findReferencingGames
+        )
+      }),
+
+    autoIterate: publicProcedure
+      .input(styleAutoIterateInputSchema)
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.autoIterate, STYLES_SCOPE, {
+          ...input,
+          stylePackId: assertSafeStylePackId(input.stylePackId),
+        })
+      }),
+
+    generatePitch: publicProcedure
+      .input(stylePitchInputSchema)
+      .mutation(({ input }): Promise<JobStartResult> => {
+        return startJob(kinds.pitch, STYLES_SCOPE, {
           ...input,
           stylePackId: assertSafeStylePackId(input.stylePackId),
         })

@@ -28,7 +28,7 @@ import {
   type CharacterView,
 } from '../../../shared/character.js'
 import type { JobScope } from '../../../shared/jobs.js'
-import { assertStepReady, CHARACTER_STEPS } from '../../../shared/pipelines.js'
+import { assertStepReady, CHARACTER_STEPS, MOTION_STEPS } from '../../../shared/pipelines.js'
 import {
   composeSpriteSheet,
   mirrorHorizontal,
@@ -58,6 +58,7 @@ import {
 import { estimateTextCostUsd, resolveModelSettings } from '../../config.js'
 import type { UploadStorageOptions } from '../../storage/fsUtils.js'
 import {
+  characterPortraitKindSchema,
   direction8Schema,
   idSchema,
   modelSettingsOverrideSchema,
@@ -81,11 +82,13 @@ import {
   generateActionStrip,
   generateCharacterExpressionVariant,
   generateCharacterPaletteSwap,
+  generateCharacterPortrait,
   generateMaster,
   generateSingleDirectionAnchor,
   planAnchorWaves,
   type StylePackGenerationContext,
 } from '../../services/spriteGenerator.js'
+import { readStyleAnchorDataUrl } from '../../storage/stylePackStore.js'
 import { normalizeHeroAttackKeyframePngBuffer } from '../../services/videoActionPipeline.js'
 import type { CharacterStore } from '../../storage/characterStore.js'
 import { decodeDataUrl as dataUrlToBuffer } from '../../storage/fsUtils.js'
@@ -115,6 +118,7 @@ export interface ResolvedCharacterJobGameContext {
   stylePack: StylePack
   capabilities: StyleCapabilities
   styleContext: StylePackGenerationContext
+  portraitAnchorDataUrl?: string | null
   characterStore: CharacterStore
 }
 
@@ -125,6 +129,7 @@ export interface CharacterJobServices {
   auditMasterEntry: typeof auditMasterEntry
   evaluateSpriteSheetQA: typeof evaluateSpriteSheetQA
   generateMaster: typeof generateMaster
+  generateCharacterPortrait: typeof generateCharacterPortrait
   editMaster: typeof editMaster
   generateSingleDirectionAnchor: typeof generateSingleDirectionAnchor
   editSingleDirectionAnchor: typeof editSingleDirectionAnchor
@@ -148,6 +153,7 @@ const DEFAULT_SERVICES: CharacterJobServices = {
   auditMasterEntry,
   evaluateSpriteSheetQA,
   generateMaster,
+  generateCharacterPortrait,
   editMaster,
   generateSingleDirectionAnchor,
   editSingleDirectionAnchor,
@@ -159,12 +165,15 @@ const DEFAULT_SERVICES: CharacterJobServices = {
 
 function defaultResolveGameContext(gameId: string): ResolvedCharacterJobGameContext {
   const base = resolveBaseGameJobContext(gameId)
+  const portraitAnchorDataUrl =
+    readStyleAnchorDataUrl(base.stylePack.id, 'portrait') ?? base.styleContext.anchorDataUrl ?? null
   return {
     gameId: base.gameId,
     game: base.game,
     stylePack: base.stylePack,
     capabilities: base.capabilities,
     styleContext: base.styleContext,
+    portraitAnchorDataUrl,
     characterStore: base.stores.characters,
   }
 }
@@ -359,6 +368,16 @@ export const characterVariantInputSchema = z.object({
   models: modelSettingsOverrideSchema,
 })
 
+export const characterPortraitInputSchema = z.object({
+  characterId: characterIdSchema,
+  portraitId: z.string().trim().min(1).max(48).optional(),
+  kind: characterPortraitKindSchema.default('full_body'),
+  label: z.string().trim().max(48).optional(),
+  prompt: z.string().trim().max(1000).optional(),
+  referenceUploadId: optionalUploadIdSchema,
+  models: modelSettingsOverrideSchema,
+})
+
 export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
   const resolveGame = deps.resolveGameContext ?? defaultResolveGameContext
   const uploadOptions = deps.uploadOptions
@@ -374,14 +393,14 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
 
   const bibleJob = defineJobKind<z.infer<typeof characterBibleInputSchema>, BiblePrepared>({
     kind: 'character.bible',
-    step: 'master',
+    step: 'design',
     input: characterBibleInputSchema,
     locks: (input) => [`character:${input.characterId}/bible`],
     prepare: (input, scope) => {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'master')
+      assertStepReady(CHARACTER_STEPS, view.progress, 'design')
 
       const masterVersionId = input.useActiveMaster ? view.master?.versionId : undefined
       if (!view.config.prompt?.trim() && !masterVersionId && !input.referenceUploadId) {
@@ -390,7 +409,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
 
       return {
         title: `生成角色设定：${view.name}`,
-        target: { workshop: 'character', assetId: view.id, step: 'master' },
+        target: { workshop: 'character', assetId: view.id, step: 'design' },
         input: { ...input, masterVersionId },
         items: [{ key: 'bible', label: '生成角色设定' }],
       }
@@ -472,8 +491,18 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
         const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
         const lockedConfig = lockCharacterConfigToStylePack(record.config, ctx.stylePack)
         const refUrl = readUploadAsDataUrl(helpers.scope, input.referenceUploadId, uploadOptions)
+        let identityRefRole: 'portrait' | 'upload' | undefined
         if (refUrl) {
           lockedConfig.referenceImageDataUrl = refUrl
+          identityRefRole = 'upload'
+        } else if (!lockedConfig.referenceImageDataUrl) {
+          // Bidirectional identity anchor: if the character already has an approved Portrait,
+          // automatically feed it into Master generation so Sprite & Portrait are the exact same person!
+          const primaryPortrait = ctx.characterStore.readPrimaryPortraitDataUrl(input.characterId)
+          if (primaryPortrait) {
+            lockedConfig.referenceImageDataUrl = primaryPortrait.dataUrl
+            identityRefRole = 'portrait'
+          }
         }
 
         let initialBible = record.bible
@@ -487,13 +516,18 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           })
         }
 
-        itemCtx.setProgress('正在生成正面定妆图…')
+        itemCtx.setProgress(
+          identityRefRole === 'portrait'
+            ? '正在参考已有立绘生成正面定妆图…'
+            : '正在生成正面定妆图…'
+        )
         const prevInteractionId = itemCtx.getRecordedInteraction('master-image')
         const master = await svc.generateMaster(
           lockedConfig,
           initialBible,
           settings,
-          ctx.styleContext
+          ctx.styleContext,
+          identityRefRole ? { identityRefRole } : undefined
         )
         if (!isResumedInteraction(prevInteractionId, master.interactionId)) {
           itemCtx.addCost(master.estimatedCostUsd)
@@ -563,7 +597,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'refine')
+      assertStepReady(MOTION_STEPS, view.progress, 'refine')
 
       const pinnedMasterVersionId = input.baseVersionId || view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -688,7 +722,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'refine')
+      assertStepReady(MOTION_STEPS, view.progress, 'refine')
 
       const pinnedMasterVersionId = input.masterVersionId || view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -757,7 +791,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'anchors')
+      assertStepReady(MOTION_STEPS, view.progress, 'anchors')
 
       const pinnedMasterVersionId = view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -781,7 +815,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
 
       return {
         title: `生成多向锚点：${view.name} (${orderedDirs.join('/')})`,
-        target: { workshop: 'character', assetId: view.id, step: 'anchors' },
+        target: { workshop: 'motion', assetId: view.id, step: 'anchors' },
         input: {
           characterId: input.characterId,
           directions: orderedDirs,
@@ -1026,7 +1060,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'anchors')
+      assertStepReady(MOTION_STEPS, view.progress, 'anchors')
 
       const pinnedMasterVersionId = view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -1049,7 +1083,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
           ? `修改 ${input.direction} 锚点：${view.name}`
           : `重生成 ${input.direction} 锚点：${view.name}`,
         target: {
-          workshop: 'character',
+          workshop: 'motion',
           assetId: view.id,
           step: 'anchors',
           direction: input.direction,
@@ -1222,7 +1256,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'actions')
+      assertStepReady(MOTION_STEPS, view.progress, 'actions')
 
       const pinnedMasterVersionId = view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -1290,7 +1324,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       return {
         title: `生成动作「${actionLabel}」：${view.name} (${orderedDirs.join('/')})`,
         target: {
-          workshop: 'character',
+          workshop: 'motion',
           assetId: view.id,
           step: 'actions',
           action: input.actionType,
@@ -1763,11 +1797,11 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'refine')
+      assertStepReady(MOTION_STEPS, view.progress, 'refine')
       if (input.scope === 'anchors') {
-        assertStepReady(CHARACTER_STEPS, view.progress, 'actions')
+        assertStepReady(MOTION_STEPS, view.progress, 'actions')
       } else if (input.scope === 'action') {
-        assertStepReady(CHARACTER_STEPS, view.progress, 'actions')
+        assertStepReady(MOTION_STEPS, view.progress, 'actions')
         if (!input.actionType) {
           throw new Error('执行动作 AI 定标时必须指定 actionType。')
         }
@@ -1787,7 +1821,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       return {
         title: `AI 定标（${scopeLabel}）：${view.name}`,
         target: {
-          workshop: 'character',
+          workshop: 'motion',
           assetId: view.id,
           step: 'refine',
           ...(input.actionType ? { action: input.actionType } : {}),
@@ -1948,7 +1982,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'refine')
+      assertStepReady(MOTION_STEPS, view.progress, 'refine')
 
       const availableActions = Object.entries(view.actions)
         .filter(([, dirMap]) => Object.keys(dirMap || {}).length > 0)
@@ -1963,7 +1997,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       return {
         title: `视觉质检（${resolveActionLabelZh(resolvedActionType)}）：${view.name}`,
         target: {
-          workshop: 'character',
+          workshop: 'motion',
           assetId: view.id,
           step: 'refine',
           action: resolvedActionType,
@@ -2040,7 +2074,7 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
       const gameId = requireGameScope(scope)
       const ctx = resolveGame(gameId)
       const view = requireCharacterView(ctx.characterStore, input.characterId)
-      assertStepReady(CHARACTER_STEPS, view.progress, 'refine')
+      assertStepReady(MOTION_STEPS, view.progress, 'refine')
 
       const pinnedMasterVersionId = input.masterVersionId || view.master?.versionId
       if (!pinnedMasterVersionId) {
@@ -2115,8 +2149,153 @@ export function createCharacterJobKinds(deps: CharacterJobsDeps = {}) {
     },
   })
 
+  // --------------------------------------------------------------------------
+  // 11. character.portrait (Full-body / Bust / Expression with Bidirectional Identity Ref)
+  // --------------------------------------------------------------------------
+  type PortraitPrepared = z.infer<typeof characterPortraitInputSchema> & {
+    cleanLabel: string
+    cleanPrompt: string
+  }
+
+  const portraitJob = defineJobKind<z.infer<typeof characterPortraitInputSchema>, PortraitPrepared>({
+    kind: 'character.portrait',
+    step: 'portrait',
+    input: characterPortraitInputSchema,
+    locks: (input) => [`character:${input.characterId}/portrait`],
+    prepare: (input, scope) => {
+      const gameId = requireGameScope(scope)
+      const ctx = resolveGame(gameId)
+      const view = requireCharacterView(ctx.characterStore, input.characterId)
+      assertStepReady(CHARACTER_STEPS, view.progress, 'portrait')
+
+      const cleanPrompt =
+        input.prompt?.trim() ||
+        view.config.prompt?.trim() ||
+        view.bible?.englishPrompt?.trim() ||
+        ''
+      if (!cleanPrompt && !view.master) {
+        throw new Error('请先填写角色描述或生成定妆图，再生成角色立绘。')
+      }
+      const cleanLabel =
+        input.label?.trim() ||
+        (input.kind === 'full_body'
+          ? '全身立绘'
+          : input.kind === 'bust'
+            ? '半身对话立绘'
+            : '表情差分立绘')
+
+      return {
+        title: `生成角色立绘「${cleanLabel}」：${view.name}`,
+        target: { workshop: 'character', assetId: view.id, step: 'portrait' },
+        input: { ...input, cleanLabel, cleanPrompt: cleanPrompt || view.name },
+        items: [{ key: 'portrait', label: cleanLabel }],
+      }
+    },
+    run: async (input, helpers) => {
+      const gameId = requireGameScope(helpers.scope)
+      const ctx = resolveGame(gameId)
+      const record = ctx.characterStore.get(input.characterId)
+      if (!record) throw new Error(`角色 "${input.characterId}" 不存在。`)
+
+      await helpers.runItem('portrait', async (itemCtx) => {
+        const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
+        const lockedConfig = lockCharacterConfigToStylePack(record.config, ctx.stylePack)
+
+        // Resolve bidirectional identity reference:
+        // 1) Explicit upload -> 'upload'
+        // 2) For bust/expression, prefer existing full_body portrait -> 'portrait'
+        // 3) Existing active Master sprite -> 'master'
+        // 4) Otherwise existing primary portrait -> 'portrait'
+        let identityRefDataUrl: string | null = null
+        let identityRefRole: 'master' | 'portrait' | 'upload' | undefined
+
+        const uploaded = readUploadAsDataUrl(helpers.scope, input.referenceUploadId, uploadOptions)
+        if (uploaded) {
+          identityRefDataUrl = uploaded
+          identityRefRole = 'upload'
+        } else {
+          const existingPortrait = ctx.characterStore.readPrimaryPortraitDataUrl(input.characterId)
+          const masterImg = readCharacterVersionImageDataUrl(
+            ctx.characterStore,
+            input.characterId,
+            undefined,
+            masterSlot()
+          )
+          if ((input.kind === 'bust' || input.kind === 'expression') && existingPortrait) {
+            identityRefDataUrl = existingPortrait.dataUrl
+            identityRefRole = 'portrait'
+          } else if (masterImg) {
+            identityRefDataUrl = masterImg.dataUrl
+            identityRefRole = 'master'
+          } else if (existingPortrait) {
+            identityRefDataUrl = existingPortrait.dataUrl
+            identityRefRole = 'portrait'
+          }
+        }
+
+        let bible = record.bible
+        if (!bible && (lockedConfig.prompt?.trim() || input.cleanPrompt)) {
+          itemCtx.setProgress('正在补全角色设定表以锁定立绘形象…')
+          const bibleCfg = {
+            ...lockedConfig,
+            prompt: lockedConfig.prompt?.trim() || input.cleanPrompt,
+            ...(identityRefDataUrl ? { referenceImageDataUrl: identityRefDataUrl } : {}),
+          }
+          bible = await svc.buildCharacterBible(bibleCfg, settings, null, ctx.stylePack)
+          itemCtx.addCost(estimateTextCostUsd())
+          if (helpers.isCancelled()) return
+          ctx.characterStore.updateBible(input.characterId, bible, {
+            chromaHex: bible.recommendedChromaHex,
+          })
+        }
+
+        itemCtx.setProgress(
+          identityRefRole === 'master'
+            ? `正在参考定妆图绘制「${input.cleanLabel}」…`
+            : identityRefRole === 'portrait'
+              ? `正在沿用已有立绘形象绘制「${input.cleanLabel}」…`
+              : `正在绘制「${input.cleanLabel}」…`
+        )
+
+        const callLabel = `portrait-${input.kind}`
+        const prevId = itemCtx.getRecordedInteraction(callLabel)
+        const generated = await svc.generateCharacterPortrait({
+          prompt: input.cleanPrompt,
+          bible,
+          kind: input.kind,
+          label: input.cleanLabel,
+          palettePreference: lockedConfig.palettePreference,
+          styleContext: ctx.styleContext,
+          portraitStyleAnchorDataUrl: ctx.portraitAnchorDataUrl,
+          identityRefDataUrl,
+          identityRefRole,
+          settings,
+          signal: itemCtx.signal,
+          callLabel,
+        })
+
+        if (!isResumedInteraction(prevId, generated.interactionId)) {
+          itemCtx.addCost(generated.estimatedCostUsd)
+        }
+        if (helpers.isCancelled()) return
+
+        const saved = ctx.characterStore.savePortraitVersion(input.characterId, {
+          portraitId: input.portraitId,
+          kind: input.kind,
+          label: input.cleanLabel,
+          prompt: input.cleanPrompt,
+          pngBuffer: dataUrlToBuffer(generated.imageDataUrl),
+          jobId: helpers.job.id,
+          interactionId: generated.interactionId || undefined,
+        })
+        itemCtx.setVersionId(saved.version.id)
+      })
+    },
+  })
+
   return {
     bible: bibleJob,
+    portrait: portraitJob,
     master: masterJob,
     editMaster: editMasterJob,
     auditMaster: auditMasterJob,
@@ -2137,6 +2316,7 @@ export function registerCharacterJobKinds(
 ): CharacterJobKinds {
   const kinds = createCharacterJobKinds(deps)
   engine.register(kinds.bible)
+  engine.register(kinds.portrait)
   engine.register(kinds.master)
   engine.register(kinds.editMaster)
   engine.register(kinds.auditMaster)

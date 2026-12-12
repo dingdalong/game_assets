@@ -43,7 +43,7 @@ export interface LockStepProps {
   onCreateGameWithStyle: () => void
   onOpenGame: (gameId: string) => void
   onSelectStylePack: (styleId: string) => void
-  onJumpToStep: (step: 'start' | 'iterate' | 'benchmark') => void
+  onJumpToStep: (step: 'start' | 'iterate' | 'benchmark' | 'pitch') => void
 }
 
 export function LockStep({
@@ -304,6 +304,18 @@ export function LockStep({
                 <span>锁定为正式风格包</span>
               </>
             )}
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={isJobRunning}
+            onClick={() => onJumpToStep('pitch')}
+            className="border-amber-500/45 bg-amber-500/10 text-xs font-semibold text-amber-200 hover:bg-amber-500/20"
+          >
+            <Layers className="size-3.5" aria-hidden="true" />
+            <span>去 ⑤ 立项样张</span>
           </Button>
 
           <Button

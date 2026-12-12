@@ -2,15 +2,20 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Expand,
   FlaskConical,
+  Infinity as InfinityIcon,
   Lock,
   Settings,
+  SlidersHorizontal,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   TrendingDown,
   TrendingUp,
   X,
@@ -26,6 +31,11 @@ import {
   estimateImageUnitUsd,
   formatUsdApprox,
   type StyleAssetCategory,
+  type StyleAutoLoopConfig,
+  type StyleAutoLoopStopReason,
+  type StyleExploreRound,
+  type StyleExploreVariant,
+  type StyleExploreVote,
   type StyleIterationRound,
   type StyleIterationSample,
   type StylePack,
@@ -59,12 +69,29 @@ export interface IterateStepProps {
   isJobRunning: boolean
   isTagMutatingJobRunning: boolean
   iterateJob: JobRecord | null
+  exploreJob: JobRecord | null
+  autoIterateJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   csdEnabled: boolean
   onRunIterate: (params: {
     categories: StyleAssetCategory[]
     customSubjects?: Record<string, string>
   }) => Promise<void>
+  onRunAutoIterate: (params: {
+    config: StyleAutoLoopConfig
+    customSubjects?: Record<string, string>
+  }) => Promise<void>
+  onRunExplore: (params: {
+    category: StyleAssetCategory
+    subjectPrompt?: string
+    instruction?: string
+    count: number
+  }) => Promise<void>
+  onVoteExploreVariant: (
+    roundId: string,
+    variantId: string,
+    vote: StyleExploreVote
+  ) => Promise<void>
   onDecideSuggestion: (
     roundId: string,
     suggestionId: string,
@@ -81,6 +108,33 @@ export interface IterateStepProps {
   onCancelJob: (jobId: string) => Promise<void>
   onOpenSettings: () => void
   onJumpToStep: (step: 'start' | 'benchmark') => void
+}
+
+const AUTO_STOP_REASON_LABELS: Record<StyleAutoLoopStopReason, { label: string; cls: string }> = {
+  target_reached: {
+    label: '已达目标分数',
+    cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200',
+  },
+  max_rounds: {
+    label: '达到轮次上限',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  max_budget: {
+    label: '达到预算上限',
+    cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  },
+  no_applicable_suggestions: {
+    label: '无更多未锁建议',
+    cls: 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200',
+  },
+  cancelled: {
+    label: '已手动停止',
+    cls: 'border-slate-600 bg-slate-800 text-slate-300',
+  },
+  error: {
+    label: '中途出错停止',
+    cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+  },
 }
 
 function pickDefaultCategory(references: readonly StyleReferenceItem[]): StyleAssetCategory {
@@ -121,9 +175,14 @@ export function IterateStep({
   isJobRunning,
   isTagMutatingJobRunning,
   iterateJob,
+  exploreJob,
+  autoIterateJob,
   activeJobs,
   csdEnabled,
   onRunIterate,
+  onRunAutoIterate,
+  onRunExplore,
+  onVoteExploreVariant,
   onDecideSuggestion,
   onAddTag,
   onUpdateTag,
@@ -137,6 +196,7 @@ export function IterateStep({
   onOpenSettings,
   onJumpToStep,
 }: IterateStepProps) {
+  const [subMode, setSubMode] = useState<'restore' | 'explore'>('restore')
   const [selectionMode, setSelectionMode] = useState<'single' | 'mixed'>('single')
   const [selectedCategories, setSelectedCategories] = useState<StyleAssetCategory[]>(() => [
     pickDefaultCategory(references),
@@ -148,10 +208,46 @@ export function IterateStep({
   const [showTagBoard, setShowTagBoard] = useState(false)
   const [lightboxSample, setLightboxSample] = useState<StyleIterationSample | null>(null)
 
+  // Full Auto-Loop state
+  const [autoPanelOpen, setAutoPanelOpen] = useState(
+    Boolean(autoIterateJob || pack.lastAutoLoop)
+  )
+  const [autoTargetScore, setAutoTargetScore] = useState<number>(85)
+  const [autoUseCsdTarget, setAutoUseCsdTarget] = useState<boolean>(false)
+  const [autoTargetCsd, setAutoTargetCsd] = useState<number>(75)
+  const [autoMaxRounds, setAutoMaxRounds] = useState<number | null>(5)
+  const [autoMaxBudget, setAutoMaxBudget] = useState<number | null>(0.5)
+  const [submittingAuto, setSubmittingAuto] = useState(false)
+
+  // Micro-Variant Explore state
+  const [exploreCategory, setExploreCategory] = useState<StyleAssetCategory>(() =>
+    pickDefaultCategory(references)
+  )
+  const [exploreSubject, setExploreSubject] = useState('')
+  const [exploreInstruction, setExploreInstruction] = useState('')
+  const [exploreCount, setExploreCount] = useState<3 | 4>(4)
+  const [submittingExplore, setSubmittingExplore] = useState(false)
+  const [votingVariantId, setVotingVariantId] = useState<string | null>(null)
+  const [lightboxVariant, setLightboxVariant] = useState<StyleExploreVariant | null>(null)
+
   const rounds = pack.iterations ?? []
+  const exploreRounds = pack.exploreRounds ?? []
   const [selectedRoundId, setSelectedRoundId] = useState<string | null>(
     rounds.length > 0 ? rounds[rounds.length - 1].id : null
   )
+  const [selectedExploreRoundId, setSelectedExploreRoundId] = useState<string | null>(
+    exploreRounds.length > 0 ? exploreRounds[exploreRounds.length - 1].id : null
+  )
+
+  useEffect(() => {
+    if (autoIterateJob) setAutoPanelOpen(true)
+  }, [autoIterateJob])
+
+  const latestExploreRoundId =
+    exploreRounds.length > 0 ? exploreRounds[exploreRounds.length - 1].id : null
+  useEffect(() => {
+    setSelectedExploreRoundId(latestExploreRoundId)
+  }, [latestExploreRoundId, pack.id])
 
   // Reset default focus category when switching packs
   useEffect(() => {
@@ -255,60 +351,480 @@ export function IterateStep({
     }
   }
 
+  const handleRunAutoLoop = async () => {
+    if (demoMode || selectedCategories.length === 0) return
+    setSubmittingAuto(true)
+    try {
+      const filteredCustom: Record<string, string> = {}
+      for (const s of plannedSubjects) {
+        const val = customSubjects[s.key]?.trim()
+        if (val) filteredCustom[s.key] = val
+      }
+      await onRunAutoIterate({
+        config: {
+          categories: selectedCategories,
+          targetOverallScore: Math.max(50, Math.min(99, Math.round(autoTargetScore || 85))),
+          targetCsdScore:
+            csdEnabled && autoUseCsdTarget
+              ? Math.max(40, Math.min(99, Math.round(autoTargetCsd || 75)))
+              : null,
+          maxRounds: autoMaxRounds,
+          maxBudgetUsd: autoMaxBudget,
+        },
+        ...(Object.keys(filteredCustom).length > 0 ? { customSubjects: filteredCustom } : {}),
+      })
+    } finally {
+      setSubmittingAuto(false)
+    }
+  }
+
+  const handleRunExplore = async () => {
+    if (demoMode) return
+    setSubmittingExplore(true)
+    try {
+      await onRunExplore({
+        category: exploreCategory,
+        subjectPrompt: exploreSubject.trim() || undefined,
+        instruction: exploreInstruction.trim() || undefined,
+        count: exploreCount,
+      })
+    } finally {
+      setSubmittingExplore(false)
+    }
+  }
+
+  const handleVoteVariant = async (
+    roundId: string,
+    variantId: string,
+    currentVote: StyleExploreVote,
+    nextVote: 'liked' | 'disliked'
+  ) => {
+    setVotingVariantId(variantId)
+    try {
+      await onVoteExploreVariant(roundId, variantId, currentVote === nextVote ? null : nextVote)
+    } finally {
+      setVotingVariantId(null)
+    }
+  }
+
+  const activeExploreRound: StyleExploreRound | null = useMemo(() => {
+    if (exploreRounds.length === 0) return null
+    return (
+      exploreRounds.find((r) => r.id === selectedExploreRoundId) ??
+      exploreRounds[exploreRounds.length - 1]
+    )
+  }, [exploreRounds, selectedExploreRoundId])
+
+  const exploreEstCostUsd = exploreCount * unit1k + 0.002
+
   const isDerived = Boolean(pack.parentStylePackId)
   const iterateLockPath = `style:${pack.id}/iterate`
 
   return (
     <div className="space-y-4 p-4">
-      {/* Top Category-Focused Control Panel */}
-      <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-[240px] flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-white">
-                第 2 步 · 分品类还原打磨（可选）
-              </h2>
-              <Badge variant="outline" className="h-5 border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-200">
-                仅用文字标签出图 · 绝不偷看参考图
-              </Badge>
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              建议先挑 1 个品类专门跑，连续 1–2 轮对比固定测试题，把标签打磨满意后点「锁住全局标签 🔒」，再换下一个品类或直接去第 3 步出 7 槽样板图。
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={() => onJumpToStep('benchmark')}
-              className="border-slate-700 bg-[#0D111A] text-slate-200 hover:border-amber-400/50 hover:text-amber-200"
-            >
-              <span>跳过 / 去 ③ 试样</span>
-              <ArrowRight className="size-3" aria-hidden="true" />
-            </Button>
-
-            <GenerateButton
-              label={rounds.length > 0 ? `再跑第 ${rounds.length + 1} 轮验证` : '跑第 1 轮还原验证'}
-              icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
-              estimatedCostUsd={estimatedRoundCostUsd}
-              demoMode={demoMode}
-              submitting={submitting}
-              job={iterateJob}
-              requestedLocks={[iterateLockPath]}
-              activeJobs={activeJobs}
-              disabled={selectedCategories.length === 0 || pack.tags.length === 0}
-              disabledReason={
-                pack.tags.length === 0 ? '请先在第 1 步添加或反推风格标签' : undefined
-              }
-              onClick={handleRunRound}
-              onCancel={iterateJob ? () => onCancelJob(iterateJob.id) : undefined}
-              variant="primary"
-              size="sm"
-            />
-          </div>
+      {/* Sub-mode Tab Bar: Restoration Loop vs Micro-Variant Taste Explore */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#111622] px-4 py-2.5">
+        <div
+          role="tablist"
+          aria-label="风格打磨与探索模式"
+          className="inline-flex items-center rounded-lg border border-slate-800 bg-[#0D111A] p-0.5 text-xs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subMode === 'restore'}
+            onClick={() => setSubMode('restore')}
+            className={cn(
+              'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
+              subMode === 'restore'
+                ? 'bg-amber-500/20 text-amber-200'
+                : 'text-slate-400 hover:text-slate-200'
+            )}
+          >
+            <FlaskConical className="size-3.5" aria-hidden="true" />
+            <span>还原打磨（对标参考图 · {rounds.length} 轮）</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subMode === 'explore'}
+            onClick={() => setSubMode('explore')}
+            className={cn(
+              'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
+              subMode === 'explore'
+                ? 'bg-cyan-500/20 text-cyan-200'
+                : 'text-slate-400 hover:text-slate-200'
+            )}
+          >
+            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+            <span>微变体探索（👍/👎 调口味 · {exploreRounds.length} 轮）</span>
+          </button>
         </div>
+
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          onClick={() => onJumpToStep('benchmark')}
+          className="border-slate-700 bg-[#0D111A] text-slate-200 hover:border-amber-400/50 hover:text-amber-200"
+        >
+          <span>跳过 / 去 ③ 试样</span>
+          <ArrowRight className="size-3" aria-hidden="true" />
+        </Button>
+      </div>
+
+      {subMode === 'explore' ? (
+        <div className="space-y-4">
+          <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-[240px] flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-white">
+                    微变体探索 · 同主图控制变量调口味
+                  </h2>
+                  <Badge variant="outline" className="h-5 border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-200">
+                    每次只改 1~2 项未锁定维度
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  没有明确参考图、或者想试试「光影更戏剧 / 线条更柔和 / 色温更偏冷」时用它：4 张候选图画同一个主体，点 👍 立刻把那 1~2 项差异合并进风格标签（已锁标签不动），点 👎 下一轮自动避开。
+                </p>
+              </div>
+
+              <GenerateButton
+                label={`生成 ${exploreCount} 组微变体`}
+                icon={<Sparkles className="size-3.5 shrink-0" aria-hidden="true" />}
+                estimatedCostUsd={exploreEstCostUsd}
+                demoMode={demoMode}
+                submitting={submittingExplore}
+                job={exploreJob}
+                requestedLocks={[iterateLockPath]}
+                activeJobs={activeJobs}
+                disabled={pack.tags.length === 0}
+                disabledReason={pack.tags.length === 0 ? '请先在第 1 步设置基础风格标签' : undefined}
+                onClick={handleRunExplore}
+                onCancel={exploreJob ? () => onCancelJob(exploreJob.id) : undefined}
+                variant="primary"
+                size="sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label htmlFor="explore-cat" className="text-[11px] font-medium text-slate-300">
+                  对照品类
+                </label>
+                <select
+                  id="explore-cat"
+                  value={exploreCategory}
+                  onChange={(e) => setExploreCategory(e.target.value as StyleAssetCategory)}
+                  className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+                >
+                  {STYLE_ASSET_CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="explore-count" className="text-[11px] font-medium text-slate-300">
+                  变体数量
+                </label>
+                <select
+                  id="explore-count"
+                  value={exploreCount}
+                  onChange={(e) => setExploreCount(Number(e.target.value) === 3 ? 3 : 4)}
+                  className="w-full cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+                >
+                  <option value={4}>4 组对照</option>
+                  <option value={3}>3 组对照</option>
+                </select>
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label htmlFor="explore-hint" className="text-[11px] font-medium text-slate-300">
+                  探索方向提示（选填）
+                </label>
+                <input
+                  id="explore-hint"
+                  type="text"
+                  value={exploreInstruction}
+                  onChange={(e) => setExploreInstruction(e.target.value)}
+                  placeholder="例：试试不同的光影对比度、轮廓线粗细或偏暖/偏冷的整体色调"
+                  className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label htmlFor="explore-subject" className="text-[11px] font-medium text-slate-300">
+                  固定测试主体（留空则使用默认固定题，保证只比画风不比构图）
+                </label>
+                <input
+                  id="explore-subject"
+                  type="text"
+                  value={exploreSubject}
+                  onChange={(e) => setExploreSubject(e.target.value)}
+                  placeholder={DEFAULT_ITERATION_SUBJECTS[exploreCategory][0].promptEn}
+                  className="w-full rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+                />
+              </div>
+            </div>
+          </section>
+
+          {exploreRounds.length === 0 ? (
+            <section className="rounded-xl border border-dashed border-slate-800 bg-[#111622]/70 px-6 py-10 text-center">
+              <SlidersHorizontal className="mx-auto size-8 text-slate-600" aria-hidden="true" />
+              <h3 className="mt-2.5 text-sm font-semibold text-slate-200">还没有微变体探索记录</h3>
+              <p className="mx-auto mt-1 max-w-lg text-xs text-slate-400">
+                点击「生成 4 组微变体」，AI 会保持其他条件完全一致，只微调 1~2 项未锁定维度，用同一张主体并排展示给你投票挑选。
+              </p>
+            </section>
+          ) : (
+            activeExploreRound && (
+              <div className="space-y-3">
+                <div role="tablist" aria-label="探索历史轮次" className="flex flex-wrap gap-2">
+                  {exploreRounds.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={r.id === activeExploreRound.id}
+                      onClick={() => setSelectedExploreRoundId(r.id)}
+                      className={cn(
+                        'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors',
+                        r.id === activeExploreRound.id
+                          ? 'border-cyan-400/70 bg-cyan-500/18 text-cyan-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-300 hover:border-slate-700'
+                      )}
+                    >
+                      <span className="font-semibold">探索 #{r.roundNumber}</span>
+                      <span className="text-[11px] text-slate-400">
+                        {STYLE_CATEGORY_BY_ID[r.category].shortLabel}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {activeExploreRound.variants.map((variant, idx) => {
+                    const isPixelVar = isPixelCategoryRender(pack, activeExploreRound.category)
+                    const isLiked = variant.vote === 'liked'
+                    const isDisliked = variant.vote === 'disliked'
+                    const busy = votingVariantId === variant.id || isJobRunning
+                    return (
+                      <article
+                        key={variant.id}
+                        className={cn(
+                          'flex flex-col overflow-hidden rounded-xl border bg-[#111622] transition-colors',
+                          isLiked
+                            ? 'border-emerald-500/60'
+                            : isDisliked
+                              ? 'border-rose-500/40 opacity-75'
+                              : 'border-slate-800'
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-3 py-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                变体 {idx + 1}
+                              </span>
+                              <h3 className="truncate text-xs font-semibold text-white">
+                                {variant.title}
+                              </h3>
+                              {variant.mutatedDimensions.map((d) => (
+                                <span
+                                  key={d}
+                                  className="rounded border border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0 text-[10px] text-cyan-200"
+                                >
+                                  改：{STYLE_DIMENSION_BY_ID[d]?.label ?? d}
+                                </span>
+                              ))}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-400">
+                              {variant.changeSummary}
+                            </p>
+                          </div>
+                          {variant.imageUrl && (
+                            <button
+                              type="button"
+                              aria-label={`放大查看变体 ${idx + 1}：${variant.title}`}
+                              onClick={() => setLightboxVariant(variant)}
+                              className="shrink-0 cursor-pointer rounded border border-slate-700 bg-[#0D111A] p-1 text-slate-300 hover:border-cyan-400/50 hover:text-white"
+                            >
+                              <Expand className="size-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="relative aspect-[4/3] overflow-hidden pixel-checker-sm">
+                          {variant.imageUrl ? (
+                            <button
+                              type="button"
+                              aria-label={`查看变体 ${variant.title} 大图`}
+                              onClick={() => setLightboxVariant(variant)}
+                              className="flex size-full cursor-zoom-in items-center justify-center p-2"
+                            >
+                              <img
+                                src={variant.imageUrl}
+                                alt={variant.title}
+                                loading="lazy"
+                                className={cn(
+                                  'max-h-full max-w-full object-contain',
+                                  isPixelVar && 'pixel-crisp'
+                                )}
+                              />
+                            </button>
+                          ) : (
+                            <div className="flex size-full items-center justify-center text-xs text-slate-500">
+                              未生成预览
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-1 flex-col justify-between gap-2.5 border-t border-slate-800/80 p-3">
+                          <div className="space-y-1 text-[11px]">
+                            {variant.tagChanges.map((ch, cIdx) => (
+                              <div key={cIdx} className="flex items-start gap-1.5 text-slate-300">
+                                <span
+                                  className={cn(
+                                    'shrink-0 rounded px-1 py-0 font-mono text-[10px]',
+                                    ch.action === 'add'
+                                      ? 'bg-emerald-500/20 text-emerald-200'
+                                      : ch.action === 'update'
+                                        ? 'bg-amber-500/20 text-amber-200'
+                                        : 'bg-rose-500/20 text-rose-200'
+                                  )}
+                                >
+                                  {ch.action === 'add' ? '+增' : ch.action === 'update' ? '~改' : '-删'}
+                                </span>
+                                <span className="text-slate-400">
+                                  [{STYLE_DIMENSION_BY_ID[ch.dimension]?.label}]
+                                </span>
+                                <span className="min-w-0 flex-1 truncate">
+                                  {ch.proposedTag?.label || ch.targetTagId}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              aria-pressed={isLiked}
+                              aria-label={`喜欢并采纳变体 ${idx + 1}：${variant.title}`}
+                              disabled={busy}
+                              onClick={() =>
+                                void handleVoteVariant(
+                                  activeExploreRound.id,
+                                  variant.id,
+                                  variant.vote,
+                                  'liked'
+                                )
+                              }
+                              className={cn(
+                                isLiked
+                                  ? 'border-emerald-400/70 bg-emerald-500/25 text-emerald-100'
+                                  : 'border-slate-700 bg-[#0D111A] text-slate-200 hover:border-emerald-400/50 hover:text-emerald-200'
+                              )}
+                            >
+                              <ThumbsUp className="size-3" aria-hidden="true" />
+                              <span>{isLiked ? '已喜欢 · 已合并' : '👍 喜欢并合并'}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              aria-pressed={isDisliked}
+                              aria-label={`标记不喜欢变体 ${idx + 1}：${variant.title}`}
+                              disabled={busy}
+                              onClick={() =>
+                                void handleVoteVariant(
+                                  activeExploreRound.id,
+                                  variant.id,
+                                  variant.vote,
+                                  'disliked'
+                                )
+                              }
+                              className={cn(
+                                isDisliked
+                                  ? 'border-rose-400/70 bg-rose-500/20 text-rose-100'
+                                  : 'border-slate-700 bg-[#0D111A] text-slate-300 hover:border-rose-400/50 hover:text-rose-200'
+                              )}
+                            >
+                              <ThumbsDown className="size-3" aria-hidden="true" />
+                              <span>{isDisliked ? '已避开' : '👎 下轮避开'}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Top Category-Focused Control Panel */}
+          <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-[240px] flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-white">
+                    第 2 步 · 分品类还原打磨（可选）
+                  </h2>
+                  <Badge variant="outline" className="h-5 border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-200">
+                    仅用文字标签出图 · 绝不偷看参考图
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  建议先挑 1 个品类专门跑，手动单轮验证或开启「全自动连跑」一直刷到目标分数达标，满意后锁住全局标签 🔒 再换下一个品类。
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  aria-expanded={autoPanelOpen}
+                  onClick={() => setAutoPanelOpen((v) => !v)}
+                  className={cn(
+                    autoPanelOpen || autoIterateJob
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
+                      : 'border-slate-700 bg-[#0D111A] text-slate-200 hover:border-emerald-400/50'
+                  )}
+                >
+                  <Bot className="size-3.5" aria-hidden="true" />
+                  <span>{autoIterateJob ? '全自动运行中…' : '全自动连跑设置'}</span>
+                </Button>
+
+                <GenerateButton
+                  label={rounds.length > 0 ? `手动跑第 ${rounds.length + 1} 轮` : '跑第 1 轮还原验证'}
+                  icon={<FlaskConical className="size-3.5 shrink-0" aria-hidden="true" />}
+                  estimatedCostUsd={estimatedRoundCostUsd}
+                  demoMode={demoMode}
+                  submitting={submitting}
+                  job={iterateJob}
+                  requestedLocks={[iterateLockPath]}
+                  activeJobs={activeJobs}
+                  disabled={selectedCategories.length === 0 || pack.tags.length === 0}
+                  disabledReason={
+                    pack.tags.length === 0 ? '请先在第 1 步添加或反推风格标签' : undefined
+                  }
+                  onClick={handleRunRound}
+                  onCancel={iterateJob ? () => onCancelJob(iterateJob.id) : undefined}
+                  variant="primary"
+                  size="sm"
+                />
+              </div>
+            </div>
 
         {/* Mode & Category Picker */}
         <fieldset className="space-y-2.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-3">
@@ -442,6 +958,247 @@ export function IterateStep({
               去第 1 步传参考图
             </button>
           </div>
+        )}
+
+        {/* Full-Auto Configurable Restoration Loop Panel */}
+        {autoPanelOpen && (
+          <fieldset className="space-y-3 rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <legend className="flex items-center gap-1.5 text-xs font-semibold text-emerald-100">
+                <Bot className="size-3.5 text-emerald-300" aria-hidden="true" />
+                <span>全自动连跑打磨（自动出图 → 评分 → 采纳未锁建议 → 循环直到达标）</span>
+              </legend>
+              <span className="text-[11px] text-emerald-200/80">
+                每轮结束立刻落盘保存 · 随时可手动停止
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {/* Target Gemini Overall Score */}
+              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label htmlFor="auto-target-score" className="text-[11px] font-medium text-slate-200">
+                    目标 Gemini 综合分
+                  </label>
+                  <span className="font-mono text-xs font-semibold text-emerald-300 tabular-nums">
+                    ≥ {autoTargetScore}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    id="auto-target-score"
+                    type="number"
+                    min={50}
+                    max={99}
+                    value={autoTargetScore}
+                    onChange={(e) => setAutoTargetScore(Number(e.target.value) || 85)}
+                    className="w-16 rounded border border-slate-700 bg-[#111622] px-2 py-1 font-mono text-xs text-white outline-none focus-visible:border-emerald-400"
+                  />
+                  {([80, 85, 90] as const).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={autoTargetScore === preset}
+                      onClick={() => setAutoTargetScore(preset)}
+                      className={cn(
+                        'cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px]',
+                        autoTargetScore === preset
+                          ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Optional Target CSD Score */}
+              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label htmlFor="auto-csd-toggle" className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                    <input
+                      id="auto-csd-toggle"
+                      type="checkbox"
+                      disabled={!csdEnabled}
+                      checked={csdEnabled && autoUseCsdTarget}
+                      onChange={(e) => setAutoUseCsdTarget(e.target.checked)}
+                      className="accent-violet-400"
+                    />
+                    <span>同时要求 CSD 达标</span>
+                  </label>
+                  {csdEnabled && autoUseCsdTarget && (
+                    <span className="font-mono text-xs font-semibold text-violet-300 tabular-nums">
+                      ≥ {autoTargetCsd}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor="auto-target-csd" className="sr-only">
+                    目标 CSD 分数
+                  </label>
+                  <input
+                    id="auto-target-csd"
+                    type="number"
+                    min={40}
+                    max={99}
+                    disabled={!csdEnabled || !autoUseCsdTarget}
+                    value={autoTargetCsd}
+                    onChange={(e) => setAutoTargetCsd(Number(e.target.value) || 75)}
+                    className="w-16 rounded border border-slate-700 bg-[#111622] px-2 py-1 font-mono text-xs text-white outline-none focus-visible:border-violet-400 disabled:opacity-40"
+                  />
+                  <span className="text-[10px] text-slate-400">
+                    {!csdEnabled
+                      ? '设置中已关闭 CSD'
+                      : autoUseCsdTarget
+                        ? '须两项同时达标才停'
+                        : '仅作参考，按 Gemini 停'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Max Rounds (with Unlimited null option) */}
+              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-medium text-slate-200">最大轮次上限</span>
+                  <span className="font-mono text-[11px] text-amber-200">
+                    {autoMaxRounds == null ? '无上限' : `≤ ${autoMaxRounds} 轮`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {([2, 3, 5, 10, null] as const).map((r) => (
+                    <button
+                      key={String(r)}
+                      type="button"
+                      aria-pressed={autoMaxRounds === r}
+                      onClick={() => setAutoMaxRounds(r)}
+                      className={cn(
+                        'inline-flex cursor-pointer items-center gap-0.5 rounded border px-2 py-0.5 text-[10px]',
+                        autoMaxRounds === r
+                          ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      {r == null ? (
+                        <>
+                          <InfinityIcon className="size-2.5" aria-hidden="true" />
+                          <span>无上限</span>
+                        </>
+                      ) : (
+                        <span>{r} 轮</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Max Budget USD (with Unlimited null option) */}
+              <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0D111A] p-2.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-medium text-slate-200">预算上限 (USD)</span>
+                  <span className="font-mono text-[11px] text-amber-200">
+                    {autoMaxBudget == null ? '无上限' : `≤ $${autoMaxBudget.toFixed(2)}`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {([0.3, 0.5, 1.0, 2.0, null] as const).map((b) => (
+                    <button
+                      key={String(b)}
+                      type="button"
+                      aria-pressed={autoMaxBudget === b}
+                      onClick={() => setAutoMaxBudget(b)}
+                      className={cn(
+                        'inline-flex cursor-pointer items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[10px]',
+                        autoMaxBudget === b
+                          ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                          : 'border-slate-800 bg-[#111622] text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      {b == null ? (
+                        <>
+                          <InfinityIcon className="size-2.5" aria-hidden="true" />
+                          <span>无上限</span>
+                        </>
+                      ) : (
+                        <span>${b.toFixed(2)}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Live running status OR Launch CTA */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div role="status" className="min-w-[220px] flex-1 text-[11px] leading-relaxed text-emerald-200/90">
+                {autoIterateJob ? (
+                  <span>
+                    {autoIterateJob.items[0]?.progressMessage || '正在执行全自动循环打磨…'}（当前累计花费{' '}
+                    <span className="font-mono font-semibold">${autoIterateJob.costUsd.toFixed(2)}</span>）
+                  </span>
+                ) : autoMaxRounds == null && autoMaxBudget == null ? (
+                  <span className="text-amber-200">
+                    当前轮次与预算均设为「无上限」：系统会持续连跑，直到分数达标、没有可自动应用的新建议，或你手动点击停止。
+                  </span>
+                ) : (
+                  <span>
+                    每轮约 {formatUsdApprox(estimatedRoundCostUsd)}，只自动采纳未锁定标签建议，所有已锁标签 🔒 绝对不动。
+                  </span>
+                )}
+              </div>
+
+              <div className="shrink-0">
+                <GenerateButton
+                  label="启动全自动连跑打磨"
+                  icon={<Bot className="size-3.5 shrink-0" aria-hidden="true" />}
+                  estimatedCostUsd={
+                    autoMaxRounds != null
+                      ? estimatedRoundCostUsd * autoMaxRounds
+                      : estimatedRoundCostUsd
+                  }
+                  demoMode={demoMode}
+                  submitting={submittingAuto}
+                  job={autoIterateJob}
+                  requestedLocks={[`style:${pack.id}`]}
+                  activeJobs={activeJobs}
+                  disabled={selectedCategories.length === 0 || pack.tags.length === 0}
+                  disabledReason={
+                    pack.tags.length === 0 ? '请先在第 1 步设置基础风格标签' : undefined
+                  }
+                  onClick={handleRunAutoLoop}
+                  onCancel={autoIterateJob ? () => onCancelJob(autoIterateJob.id) : undefined}
+                  variant="primary"
+                  size="sm"
+                />
+              </div>
+            </div>
+
+            {/* Last Auto-Loop Summary Banner */}
+            {pack.lastAutoLoop && !autoIterateJob && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0D111A] px-3 py-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cn(
+                      'rounded border px-1.5 py-0.5 text-[10px] font-semibold',
+                      AUTO_STOP_REASON_LABELS[pack.lastAutoLoop.stopReason].cls
+                    )}
+                  >
+                    上次自动连跑：{AUTO_STOP_REASON_LABELS[pack.lastAutoLoop.stopReason].label}
+                  </span>
+                  <span className="text-slate-200">{pack.lastAutoLoop.message}</span>
+                </div>
+                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                  自动采纳 {pack.lastAutoLoop.appliedSuggestionCount} 条建议
+                  {pack.lastAutoLoop.skippedLockedSuggestionCount > 0
+                    ? ` · 跳过 ${pack.lastAutoLoop.skippedLockedSuggestionCount} 条锁定项`
+                    : ''}
+                </span>
+              </div>
+            )}
+          </fieldset>
         )}
       </section>
 
@@ -849,6 +1606,8 @@ export function IterateStep({
           </div>
         )
       )}
+        </>
+      )}
 
       {/* Collapsible Quick TagBoard for Locking / Tweaking Between Rounds */}
       <section className="rounded-xl border border-slate-800/90 bg-[#111622] p-4">
@@ -929,6 +1688,32 @@ export function IterateStep({
               <span className="font-semibold text-slate-300">固定测试题：</span>
               {lightboxSample.subjectPrompt}
             </p>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Explore Variant Lightbox */}
+      <Dialog
+        open={lightboxVariant !== null}
+        onOpenChange={(open) => !open && setLightboxVariant(null)}
+      >
+        <DialogContent className="flex max-h-[90dvh] flex-col gap-3 border-slate-800 bg-[#0E131E] text-slate-100 sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="text-sm text-white">
+              {lightboxVariant?.title} · 微变体对比大图
+            </DialogTitle>
+            <DialogDescription className="text-[11px] text-slate-400">
+              {lightboxVariant?.changeSummary}
+            </DialogDescription>
+          </DialogHeader>
+          {lightboxVariant?.imageUrl && (
+            <div className="flex min-h-[300px] flex-1 items-center justify-center overflow-auto rounded-lg border border-slate-800 p-4 pixel-checker">
+              <img
+                src={lightboxVariant.imageUrl}
+                alt={lightboxVariant.title}
+                className="max-h-[64dvh] max-w-full object-contain"
+              />
+            </div>
           )}
         </DialogContent>
       </Dialog>

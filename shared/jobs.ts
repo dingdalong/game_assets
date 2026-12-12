@@ -63,6 +63,7 @@ export interface JobItem {
 
 export type JobWorkshopKind =
   | 'character'
+  | 'motion'
   | 'style'
   | 'modular'
   | 'scene'

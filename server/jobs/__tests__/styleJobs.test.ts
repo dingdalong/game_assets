@@ -270,6 +270,7 @@ describe('styleJobs & stylesRouter — v2 tags, iterate loop, 7-slot benchmarks,
       hasStart: true,
       hasIterated: false,
       hasBenchmark: true,
+      hasPitch: false,
       isLocked: true,
     })
 

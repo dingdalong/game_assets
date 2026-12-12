@@ -7,13 +7,17 @@
  * promptBlocks, stylePackStore starter packs).
  */
 
-import type {
-  StyleArtRoute,
-  StyleAssetCategory,
-  StyleBenchmarkSlot,
-  StyleDimensionId,
-  StyleTag,
-  StyleTagStrength,
+import {
+  normalizeStyleCapabilities,
+  PERSPECTIVE_LABELS_ZH,
+  resolveWorldMetrics,
+  type StyleArtRoute,
+  type StyleAssetCategory,
+  type StyleBenchmarkSlot,
+  type StyleDimensionId,
+  type StylePack,
+  type StyleTag,
+  type StyleTagStrength,
 } from './types.js'
 
 export interface StyleDimensionMeta {
@@ -1177,4 +1181,113 @@ export function createStarterPixelHd2dTags(): StyleTag[] {
     'preset_avoid_ground_shadow',
     'preset_avoid_text_watermark',
   ])
+}
+
+const STRENGTH_LABELS_ZH: Readonly<Record<StyleTagStrength, string>> = {
+  dominant: '主导',
+  notable: '明显',
+  subtle: '点缀',
+}
+
+/**
+ * Pure deterministic Markdown Art Direction Spec generator ($0 local) for pitch decks & team handoff.
+ */
+export function buildStyleArtBibleMarkdown(pack: StylePack): string {
+  const isPixel = pack.techSpecs.artRoute === 'pixel'
+  const routeZh =
+    isPixel && pack.techSpecs.portraitRoute === 'hd_illustration'
+      ? '像素游戏内资产 + 高清 2D 角色立绘（双路线）'
+      : isPixel
+        ? '像素艺术（Pixel Art）'
+        : '高清非像素 2D（HD 2D）'
+  const perspZh = PERSPECTIVE_LABELS_ZH[pack.techSpecs.perspective]
+  const wm = resolveWorldMetrics(pack, isPixel)
+  const caps = normalizeStyleCapabilities(
+    pack.techSpecs.artRoute,
+    pack.capabilities,
+    pack.techSpecs.defaultSpriteSize
+  )
+
+  const lines: string[] = [
+    `# ${pack.name} — 美术风格规范（Art Direction Spec）`,
+    '',
+    `- **状态**：${pack.status === 'locked' ? '已锁定 · 正式风格基准' : '草稿（迭代中）'}`,
+    `- **美术路线**：${routeZh}`,
+    `- **镜头视角**：${perspZh}`,
+    `- **更新时间**：${pack.updatedAt}`,
+    ...(pack.parentStylePackName ? [`- **派生继承自**：${pack.parentStylePackName}`] : []),
+    ...(pack.sourceSummary ? [`- **来源说明**：${pack.sourceSummary}`] : []),
+    '',
+    '## 一、世界尺寸与工程标尺（World Metrics）',
+    '',
+    '| 指标 | 数值 | 说明 |',
+    '| --- | --- | --- |',
+    `| 标准角色画布 | \`${pack.techSpecs.defaultSpriteSize}px\` | 默认逻辑精灵单帧尺寸 |`,
+    `| 世界地砖单位 (PPU) | \`${wm.tileUnitPx}px\` | 1 格标准世界地砖像素宽度 |`,
+    `| 标准成人身高 | \`${wm.heroHeightTiles} 格\` | 角色在世界坐标系中的净身高 |`,
+    `| 精灵画布占高比 | \`${Math.round(wm.heroBodyFillRatio * 100)}%\` | 角色头顶到脚底占帧高比例 |`,
+    `| 16:9 场景纵高容量 | \`${wm.sceneHeightHeroes} 个标准人高\` | 场景主图与角色的相对比例尺 |`,
+    `| UI 设计参考分辨率 | \`${wm.uiRefWidth}×${wm.uiRefHeight}\` | 屏幕空间 HUD 基准分辨率 |`,
+    `| 允许角色输出尺寸 | \`${caps.allowedSpriteSizes.join(' / ')}px\` | 下游角色工坊受控尺寸范围 |`,
+    '',
+    '## 二、8 维度视觉风格标签（Style Grammar）',
+    '',
+  ]
+
+  for (const dim of STYLE_DIMENSIONS) {
+    const dimTags = (pack.tags || []).filter((t) => t.dimension === dim.id)
+    if (dimTags.length === 0) continue
+    lines.push(`### ${dim.label} (\`${dim.id}\`)`)
+    lines.push('')
+    for (const t of dimTags) {
+      const scope =
+        t.categories && t.categories.length > 0
+          ? `仅 ${t.categories.map((c) => STYLE_CATEGORY_BY_ID[c].label).join('/')}`
+          : '全局通用'
+      const lockMark = t.locked ? ' 🔒' : ''
+      lines.push(
+        `- **${t.label}**${lockMark}（${STRENGTH_LABELS_ZH[t.strength]} · ${scope}）：\`${t.promptEn}\``
+      )
+    }
+    lines.push('')
+  }
+
+  lines.push('## 三、内容防抄黑名单（Excluded Source Content）')
+  lines.push('')
+  if ((pack.excludedContentTags || []).length > 0) {
+    lines.push(
+      '以下参考图里的具体主体元素严格禁止渗入新资产：' +
+        pack.excludedContentTags.map((x) => `\`${x}\``).join('、')
+    )
+  } else {
+    lines.push('- （未设置额外参考图内容屏蔽项）')
+  }
+  lines.push('')
+
+  const catRuleEntries = STYLE_ASSET_CATEGORIES.filter((c) =>
+    Boolean(pack.categoryRuleOverrides?.[c.id]?.trim())
+  )
+  let nextSectionNum = 4
+  const zhSectionNum = (n: number) =>
+    (['零', '一', '二', '三', '四', '五', '六'] as const)[n] ?? String(n)
+  if (catRuleEntries.length > 0) {
+    lines.push(`## ${zhSectionNum(nextSectionNum)}、分品类补充细则`)
+    nextSectionNum += 1
+    lines.push('')
+    for (const c of catRuleEntries) {
+      lines.push(`- **${c.label}**：${pack.categoryRuleOverrides![c.id]!.trim()}`)
+    }
+    lines.push('')
+  }
+
+  lines.push(`## ${zhSectionNum(nextSectionNum)}、下游工坊能力契约（Style Capabilities）`)
+  lines.push('')
+  lines.push(`- 后期输出模式：\`${caps.outputMode === 'pixel' ? '像素量化' : '高清柔边 2D'}\``)
+  lines.push(`- 超分模式：\`${caps.upscaleMode === 'pixel_nearest' ? '整数倍邻近像素放大' : 'AI 高清重绘超分'}\``)
+  lines.push(`- 允许场景 2.5D PBR 打光：${caps.allowSceneRelight ? '是' : '否'}`)
+  lines.push(`- 允许 UI 分层矢量 SVG：${caps.allowUiSvgLayering ? '是' : '否'}`)
+  lines.push(`- 允许整包全局 LUT 调色：${caps.allowGlobalLut ? '是' : '否'}`)
+  lines.push('')
+
+  return lines.join('\n')
 }

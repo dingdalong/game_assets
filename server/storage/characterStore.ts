@@ -20,6 +20,7 @@ import {
   isDirection8,
   masterSlot,
   parseCharacterSlot,
+  portraitSlot,
   summarizeCharacterProgress,
   variantSlot,
   type CharacterActionChoreography,
@@ -28,6 +29,7 @@ import {
   type CharacterAnchorAssetView,
   type CharacterChoreographyMap,
   type CharacterMasterAssetView,
+  type CharacterPortraitView,
   type CharacterRecord,
   type CharacterSingleSlot,
   type CharacterSlot,
@@ -49,6 +51,7 @@ import {
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
+  type CharacterPortraitKind,
   type CharacterVariantKind,
   type ChromaKeyColor,
   type Direction8,
@@ -242,6 +245,16 @@ export interface SaveVariantVersionParams {
   prompt: string
   pngBuffer: Buffer
   jobId?: string
+}
+
+export interface SavePortraitVersionParams {
+  portraitId?: string
+  kind: CharacterPortraitKind
+  label: string
+  prompt: string
+  pngBuffer: Buffer
+  jobId?: string
+  interactionId?: string
 }
 
 export interface CharacterSyncExportParams {
@@ -471,6 +484,9 @@ export function createCharacterStore(
       ...(entry.meta.variantId ? { variantId: entry.meta.variantId } : {}),
       ...(entry.meta.variantKind ? { variantKind: entry.meta.variantKind } : {}),
       ...(entry.meta.variantPrompt ? { variantPrompt: entry.meta.variantPrompt } : {}),
+      ...(entry.meta.portraitId ? { portraitId: entry.meta.portraitId } : {}),
+      ...(entry.meta.portraitKind ? { portraitKind: entry.meta.portraitKind } : {}),
+      ...(entry.meta.portraitPrompt ? { portraitPrompt: entry.meta.portraitPrompt } : {}),
     }
   }
 
@@ -500,9 +516,11 @@ export function createCharacterStore(
 
     const anchors: Partial<Record<Direction8, CharacterAnchorAssetView>> = {}
     const actions: Record<ActionType, Partial<Record<Direction8, CharacterActionDirAssetView>>> = {}
+    const portraits: CharacterPortraitView[] = []
     const variants: CharacterVariantView[] = []
     const activeVersions: CharacterActiveVersionMap = {
       ...(masterEntry ? { master: masterEntry.id } : {}),
+      portraits: {},
       ...(activeMap[anchorsBatchSlot()] ? { anchorsBatch: activeMap[anchorsBatchSlot()] } : {}),
       anchors: {},
       actionBatches: {},
@@ -564,6 +582,26 @@ export function createCharacterStore(
           overrideUrls,
           createdAt: entry.createdAt,
         }
+      } else if (parsed.kind === 'portrait') {
+        const pId = entry.meta.portraitId || parsed.portraitId
+        const pKind: CharacterPortraitKind =
+          entry.meta.portraitKind === 'full_body' || entry.meta.portraitKind === 'expression'
+            ? entry.meta.portraitKind
+            : 'bust'
+        const imgUrl = base.assetUrl(record.id, entry.id, entry.files.image || 'image.png')
+        activeVersions.portraits ??= {}
+        activeVersions.portraits[pId] = entry.id
+        portraits.push({
+          id: pId,
+          versionId: entry.id,
+          kind: pKind,
+          label: entry.meta.portraitLabel || entry.label,
+          prompt: entry.meta.portraitPrompt || '',
+          imageUrl: imgUrl,
+          previewUrl: imgUrl,
+          chromaSource: entry.meta.chromaSource || 'transparent',
+          createdAt: entry.createdAt,
+        })
       } else if (parsed.kind === 'variant') {
         variants.push({
           id: entry.meta.variantId || parsed.variantId,
@@ -578,6 +616,15 @@ export function createCharacterStore(
       }
     }
 
+    const portraitOrder: Record<CharacterPortraitKind, number> = {
+      full_body: 0,
+      bust: 1,
+      expression: 2,
+    }
+    portraits.sort(
+      (a, b) =>
+        portraitOrder[a.kind] - portraitOrder[b.kind] || b.createdAt.localeCompare(a.createdAt)
+    )
     variants.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 
     const versions: CharacterVersionInfo[] = allEntries.map((entry) =>
@@ -610,6 +657,7 @@ export function createCharacterStore(
       lastSyncedAt: record.lastSyncedAt,
       lastSyncedDir: record.lastSyncedDir,
       master,
+      portraits,
       anchors,
       actions,
       variants,
@@ -629,7 +677,10 @@ export function createCharacterStore(
     maxIdLength: 64,
     entityLabel: '角色',
     dirErrorLabel: '角色目录路径',
-    versionLimits: options.versionLimits,
+    versionLimits: {
+      portrait: 12,
+      ...(options.versionLimits || {}),
+    },
     defaultSyncSlug: 'pixel_hero',
     prepareRecordForWrite: (record) => ({ ...record, version: 3 }),
     readRecordFromDir,
@@ -660,13 +711,33 @@ export function createCharacterStore(
     const masterUrl = masterEntry
       ? base.assetUrl(record.id, masterEntry.id, masterEntry.files.image || 'image.png')
       : undefined
+    let primaryPortraitEntry: VersionEntry<VersionMeta> | undefined
+    for (const [slot, verId] of Object.entries(activeMap)) {
+      if (!slot.startsWith('portrait:')) continue
+      const entry = entryById.get(verId)
+      if (!entry) continue
+      if (
+        !primaryPortraitEntry ||
+        (entry.meta.portraitKind === 'full_body' &&
+          primaryPortraitEntry.meta.portraitKind !== 'full_body')
+      ) {
+        primaryPortraitEntry = entry
+      }
+    }
+    const portraitUrl = primaryPortraitEntry
+      ? base.assetUrl(
+          record.id,
+          primaryPortraitEntry.id,
+          primaryPortraitEntry.files.image || 'image.png'
+        )
+      : undefined
     const previewUrl = masterEntry
       ? base.assetUrl(
           record.id,
           masterEntry.id,
           masterEntry.meta.baked?.file || masterEntry.files.image || 'image.png'
         )
-      : undefined
+      : portraitUrl
 
     return {
       id: record.id,
@@ -683,6 +754,7 @@ export function createCharacterStore(
       versionCount: allEntries.length,
       previewUrl,
       masterUrl,
+      portraitUrl,
       lastSyncedAt: record.lastSyncedAt,
       lastSyncedDir: record.lastSyncedDir,
     }
@@ -1241,6 +1313,81 @@ export function createCharacterStore(
     return hydrateView(dir, base.writeRecordToDir(dir, record))
   }
 
+  const savePortraitVersion = (
+    id: string,
+    params: SavePortraitVersionParams
+  ): { view: CharacterView; version: VersionEntry<VersionMeta>; portrait: CharacterPortraitView } => {
+    const { dir, record } = base.requireRecord(id)
+    const kind: CharacterPortraitKind =
+      params.kind === 'full_body' || params.kind === 'expression' ? params.kind : 'bust'
+    const defaultId =
+      kind === 'full_body'
+        ? 'full_body'
+        : kind === 'bust'
+          ? 'bust'
+          : `expr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
+    const portraitId = sanitizeId(params.portraitId || defaultId, 'portrait', 48)
+    const label =
+      params.label.trim() ||
+      (kind === 'full_body' ? '全身立绘' : kind === 'bust' ? '半身立绘' : '表情立绘')
+    const version = base.versionStoreForDir(dir).add({
+      slot: portraitSlot(portraitId),
+      label,
+      files: { image: { filename: 'image.png', data: params.pngBuffer } },
+      meta: {
+        chromaSource: 'transparent',
+        ...(params.interactionId ? { interactionId: params.interactionId } : {}),
+        portraitId,
+        portraitKind: kind,
+        portraitLabel: label,
+        portraitPrompt: params.prompt.trim(),
+      },
+      jobId: params.jobId,
+      fallbackChroma: 'transparent',
+    })
+    const view = hydrateView(dir, base.writeRecordToDir(dir, record))
+    const portrait = view.portraits.find((p) => p.id === portraitId) || {
+      id: portraitId,
+      versionId: version.id,
+      kind,
+      label,
+      prompt: params.prompt.trim(),
+      imageUrl: base.assetUrl(record.id, version.id, 'image.png'),
+      previewUrl: base.assetUrl(record.id, version.id, 'image.png'),
+      chromaSource: version.meta.chromaSource || 'transparent',
+      createdAt: version.createdAt,
+    }
+    return { view, version, portrait }
+  }
+
+  const deletePortrait = (id: string, portraitId: string): CharacterView => {
+    const { dir, record } = base.requireRecord(id)
+    base.versionStoreForDir(dir).removeSlot(portraitSlot(sanitizeId(portraitId, 'portrait', 48)))
+    return hydrateView(dir, base.writeRecordToDir(dir, record))
+  }
+
+  const readPrimaryPortraitDataUrl = (
+    id: string,
+    preferPortraitId?: string | null
+  ): { portraitId: string; kind: CharacterPortraitKind; versionId: string; dataUrl: string } | null => {
+    const view = getView(id)
+    if (!view || view.portraits.length === 0) return null
+    const chosen =
+      (preferPortraitId ? view.portraits.find((p) => p.id === preferPortraitId) : undefined) ||
+      view.portraits.find((p) => p.kind === 'full_body') ||
+      view.portraits.find((p) => p.kind === 'bust') ||
+      view.portraits[0]
+    if (!chosen) return null
+    const buf = readActiveFileBuffer(id, portraitSlot(chosen.id))
+    if (!buf) return null
+    return {
+      portraitId: chosen.id,
+      kind: chosen.kind,
+      versionId: buf.versionId,
+      dataUrl: `data:${buf.mimeType};base64,${buf.buffer.toString('base64')}`,
+    }
+  }
+
   const forkVariant = (id: string, variantId: string, newName?: string): CharacterView => {
     const { dir, record } = base.requireRecord(id)
     const vStore = base.versionStoreForDir(dir)
@@ -1394,6 +1541,9 @@ export function createCharacterStore(
     saveVariantVersion,
     deleteVariant,
     forkVariant,
+    savePortraitVersion,
+    deletePortrait,
+    readPrimaryPortraitDataUrl,
     activateVersion,
     starVersion: base.starVersion,
     deleteVersion: base.deleteVersion,

@@ -33,10 +33,15 @@ import {
   type StyleBenchmarkQA,
   type StyleBenchmarkSlot,
   type StyleDimensionId,
+  type StyleDirectionProposal,
+  type StyleExploreRound,
+  type StyleExploreTagChange,
+  type StyleExploreVariant,
   type StyleExtractResult,
   type StyleIterationDimensionScore,
   type StyleIterationRound,
   type StylePack,
+  type StylePitchSlot,
   type StylePortraitRoute,
   type StyleReferenceCategory,
   type StyleScoredDimensionId,
@@ -604,11 +609,13 @@ export async function generateIterationSampleImage(params: {
   category: StyleAssetCategory
   subjectPrompt: string
   imageSize?: GeminiImageSize
+  taskKind?: 'style_iterate' | 'style_explore'
   signal?: AbortSignal
   callLabel?: string
 }): Promise<{ imageDataUrl: string; costUsd: number; interactionId: string }> {
   const { pack, category, subjectPrompt, signal, callLabel } = params
   const imageSize: GeminiImageSize = params.imageSize ?? '1K'
+  const taskKind = params.taskKind ?? 'style_iterate'
   const styleBlock = buildStyleGrammarPromptBlock(pack, category)
   const isCharacterSprite = category === 'character'
   const isScene = category === 'scene'
@@ -645,7 +652,7 @@ ${framingNoteForCategory(category)}`
       input: toUserInput(input),
       response_modalities: ['text', 'image'],
       generation_config: {
-        thinking_level: getNb3ThinkingLevel('style_iterate'),
+        thinking_level: getNb3ThinkingLevel(taskKind),
       },
       response_format: {
         type: 'image',
@@ -1167,5 +1174,558 @@ Respond in JSON with concise Chinese summary & actionable suggestions.`
         : [],
     },
     estimatedCostUsd: estimateTextCostUsd(),
+  }
+}
+
+// ============================================================================
+// Phase 2: No-Ref Brainstorm (1-Sentence -> 4 Style Directions)
+// ============================================================================
+
+const STYLE_BRAINSTORM_SCHEMA = {
+  type: 'object',
+  properties: {
+    proposals: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Short catchy Chinese title (4-12 chars) naming this art direction' },
+          tagline: { type: 'string', description: 'One punchy Chinese sentence summarizing the visual feel' },
+          rationale: { type: 'string', description: 'One concise Chinese sentence explaining why this direction fits the game' },
+          previewPrompt: {
+            type: 'string',
+            description: 'Concise English subject prompt tailored to the requested previewCategory to showcase this direction clearly',
+          },
+          tags: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                presetId: { type: 'string' },
+                dimension: { type: 'string', enum: VALID_DIMENSIONS },
+                label: { type: 'string' },
+                promptEn: { type: 'string' },
+                strength: { type: 'string', enum: ['dominant', 'notable', 'subtle'] },
+                categories: { type: 'array', items: { type: 'string', enum: VALID_CATEGORIES } },
+              },
+              required: ['dimension', 'label', 'promptEn', 'strength'],
+            },
+          },
+        },
+        required: ['title', 'tagline', 'rationale', 'previewPrompt', 'tags'],
+      },
+      description: 'Exactly 4 visually distinct commercial game art direction proposals.',
+    },
+  },
+  required: ['proposals'],
+}
+
+/**
+ * Brainstorm 4 genuinely distinct visual art directions from a 1-sentence game description
+ * when the user has no reference images yet.
+ */
+export async function brainstormStyleDirections(params: {
+  prompt: string
+  artRoute: StyleArtRoute
+  portraitRoute: StylePortraitRoute
+  previewCategory: StyleAssetCategory
+  settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ proposals: StyleDirectionProposal[]; estimatedCostUsd: number }> {
+  const { prompt, artRoute, portraitRoute, previewCategory, settings, signal, callLabel } = params
+  const cleanPitch = prompt.trim()
+  if (!cleanPitch) {
+    throw new Error('请先输入一句话游戏描述。')
+  }
+
+  const aiPrompt = `You are a Principal Game Art Director pitching 4 GENUINELY DISTINCT commercial 2D game art style directions for a new game when the developer has NO reference images yet.
+
+GAME DESCRIPTION:
+"""${cleanPitch}"""
+
+TECHNICAL ROUTE:
+- artRoute: ${artRoute === 'pixel' ? 'PIXEL ART (crisp integer pixel clusters, zero blur)' : 'HD 2D NON-PIXEL ART (crisp modern 2D illustration/game sprite art)'}
+- portraitRoute: ${portraitRoute === 'hd_illustration' ? 'HD 2D character portraits paired with pixel in-game sprites' : 'Unified route across portraits & in-game assets'}
+- previewCategory to showcase all 4 proposals: ${previewCategory}
+
+RULES:
+1. Propose EXACTLY 4 visually distinct directions that explore meaningfully different combinations of medium, linework, lighting, color mood, and texture (do NOT output 4 near-identical variations!).
+2. Each proposal must contain 8 to 14 structured \`tags\` covering the 8 craft dimensions (\`medium\`, \`linework\`, \`lighting\`, \`color\`, \`proportion\`, \`texture\`, \`world\`, \`mood\`) plus at least 1 \`avoid\` rendering ban.
+3. Prefer matching \`presetId\` from our curated preset library below when fitting, and invent custom Chinese \`label\` + English \`promptEn\` tags for unique craft nuances.
+4. Keep \`tags\` strictly about HOW to draw (ZERO specific character names or copyrighted franchise names!).
+5. Write a vivid, self-contained English \`previewPrompt\` matching \`previewCategory="${previewCategory}"\` so all 4 directions showcase the game's world cleanly.
+
+CURATED PRESET LIBRARY:
+${buildCompactPresetCatalogForPrompt()}`
+
+  const interaction = await callGemini(
+    {
+      model: settings.textModel,
+      input: toUserInput([{ type: 'text', text: aiPrompt }]),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: STYLE_BRAINSTORM_SCHEMA,
+      },
+      store: false,
+    },
+    {
+      lane: 'text',
+      label: 'style:brainstorm',
+      callLabel: callLabel ?? 'style-brainstorm',
+      background: false,
+      signal,
+    }
+  )
+
+  const parsed = parseJsonObjectSafe(extractTextFromInteraction(interaction), '无图风格发散')
+  const rawList = Array.isArray(parsed.proposals) ? parsed.proposals : []
+  const now = new Date().toISOString()
+  const emptyLocked = new Set<string>()
+  const proposals: StyleDirectionProposal[] = []
+
+  for (let i = 0; i < rawList.length && proposals.length < 4; i++) {
+    const item = rawList[i]
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const rawTags = Array.isArray(obj.tags) ? obj.tags : []
+    const cleanedTags: StyleTag[] = []
+    const seen = new Set<string>()
+    for (const rt of rawTags) {
+      const t = sanitizeStyleTagFromAi(rt, 'preset', emptyLocked)
+      if (!t || seen.has(t.id)) continue
+      seen.add(t.id)
+      cleanedTags.push(t)
+    }
+    if (cleanedTags.length === 0) continue
+
+    proposals.push({
+      id: `dir_${Date.now().toString(36)}_${i}_${crypto.randomBytes(2).toString('hex')}`,
+      title: String(obj.title || `方向 ${i + 1}`).trim().slice(0, 28),
+      tagline: String(obj.tagline || '风格探索备选方向').trim().slice(0, 120),
+      rationale: String(obj.rationale || '契合当前游戏题材的视觉路线。').trim().slice(0, 220),
+      artRoute,
+      portraitRoute,
+      previewCategory,
+      previewPrompt:
+        String(obj.previewPrompt || '').trim().slice(0, 400) ||
+        'heroic young adventurer holding a travel lantern in a clear neutral stance',
+      tags: cleanedTags,
+      createdAt: now,
+    })
+  }
+
+  if (proposals.length === 0) {
+    throw new Error('AI 未能生成有效的风格方向，请补充游戏题材描述后重试。')
+  }
+
+  return {
+    proposals,
+    estimatedCostUsd: estimateTextCostUsd(2),
+  }
+}
+
+// ============================================================================
+// Phase 2: Controlled Micro-Variant Exploration (1-2 Unlocked Dimensions)
+// ============================================================================
+
+/**
+ * Pure deterministic helper applying a micro-variant's `tagChanges` onto an existing tag list
+ * while strictly protecting every `locked: true` tag from modification or removal.
+ */
+export function applyExploreTagChangesPreservingLocked(
+  existingTags: readonly StyleTag[],
+  tagChanges: readonly StyleExploreTagChange[]
+): StyleTag[] {
+  const next: StyleTag[] = existingTags.map((t) => ({
+    ...t,
+    ...(t.categories && t.categories.length > 0 ? { categories: [...t.categories] } : {}),
+  }))
+
+  for (const ch of tagChanges) {
+    if (ch.action === 'add' && ch.proposedTag) {
+      const label = ch.proposedTag.label.trim()
+      const promptEn = ch.proposedTag.promptEn.trim()
+      if (!label || !promptEn) continue
+      const dupIdx = next.findIndex(
+        (t) =>
+          t.dimension === ch.dimension &&
+          t.label.toLowerCase() === label.toLowerCase() &&
+          (t.categories || []).slice().sort().join(',') ===
+            (ch.proposedTag?.categories || []).slice().sort().join(',')
+      )
+      if (dupIdx >= 0) {
+        if (!next[dupIdx].locked) {
+          next[dupIdx] = {
+            ...next[dupIdx],
+            promptEn,
+            strength: ch.proposedTag.strength,
+            source: 'iteration',
+          }
+        }
+        continue
+      }
+      next.push({
+        id: makeCustomTagId(ch.dimension, `${label}_${crypto.randomBytes(2).toString('hex')}`),
+        dimension: ch.dimension,
+        label,
+        promptEn,
+        strength: ch.proposedTag.strength,
+        locked: false,
+        source: 'iteration',
+        ...(ch.proposedTag.categories && ch.proposedTag.categories.length > 0
+          ? { categories: [...ch.proposedTag.categories] }
+          : {}),
+      })
+    } else if (ch.action === 'update' && ch.targetTagId && ch.proposedTag) {
+      const idx = next.findIndex((t) => t.id === ch.targetTagId)
+      if (idx < 0 || next[idx].locked) continue
+      const label = ch.proposedTag.label.trim()
+      const promptEn = ch.proposedTag.promptEn.trim()
+      if (!label || !promptEn) continue
+      next[idx] = {
+        ...next[idx],
+        dimension: ch.dimension,
+        label,
+        promptEn,
+        strength: ch.proposedTag.strength,
+        source: 'iteration',
+        categories:
+          ch.proposedTag.categories && ch.proposedTag.categories.length > 0
+            ? [...ch.proposedTag.categories]
+            : undefined,
+      }
+    } else if (ch.action === 'remove' && ch.targetTagId) {
+      const idx = next.findIndex((t) => t.id === ch.targetTagId)
+      if (idx < 0 || next[idx].locked) continue
+      next.splice(idx, 1)
+    }
+  }
+
+  return next
+}
+
+const STYLE_EXPLORE_VARIANTS_SCHEMA = {
+  type: 'object',
+  properties: {
+    variants: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Short Chinese title (4-12 chars) naming what changed' },
+          changeSummary: {
+            type: 'string',
+            description: 'Concise 1-sentence Chinese summary of the 1-2 dimensions adjusted',
+          },
+          mutatedDimensions: {
+            type: 'array',
+            items: { type: 'string', enum: VALID_SCORED_DIMENSIONS },
+            description: '1 or 2 scored visual dimensions mutated in this variant',
+          },
+          tagChanges: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                action: { type: 'string', enum: ['add', 'update', 'remove'] },
+                dimension: { type: 'string', enum: VALID_DIMENSIONS },
+                targetTagId: { type: 'string' },
+                proposedTag: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string' },
+                    promptEn: { type: 'string' },
+                    strength: { type: 'string', enum: ['dominant', 'notable', 'subtle'] },
+                    categories: { type: 'array', items: { type: 'string', enum: VALID_CATEGORIES } },
+                  },
+                  required: ['label', 'promptEn', 'strength'],
+                },
+              },
+              required: ['action', 'dimension'],
+            },
+          },
+        },
+        required: ['title', 'changeSummary', 'mutatedDimensions', 'tagChanges'],
+      },
+      description: '3 to 4 controlled micro-variants, each mutating ONLY 1-2 unlocked dimensions.',
+    },
+  },
+  required: ['variants'],
+}
+
+/**
+ * Propose 3-4 controlled micro-variants of an existing StylePack where each variant mutates ONLY
+ * 1-2 unlocked dimensions (protecting `locked: true` tags and avoiding prior disliked directions).
+ */
+export async function proposeExploreVariants(params: {
+  pack: StylePack
+  category: StyleAssetCategory
+  count?: number
+  instruction?: string
+  previousRounds: readonly StyleExploreRound[]
+  settings: ModelSettings
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ variants: StyleExploreVariant[]; estimatedCostUsd: number }> {
+  const { pack, category, instruction, previousRounds, settings, signal, callLabel } = params
+  const count = Math.max(2, Math.min(4, Math.round(params.count ?? 4)))
+  const lockedIds = new Set((pack.tags || []).filter((t) => t.locked).map((t) => t.id))
+  const existingIds = new Set((pack.tags || []).map((t) => t.id))
+
+  const likedNotes: string[] = []
+  const dislikedNotes: string[] = []
+  for (const r of previousRounds.slice(-4)) {
+    for (const v of r.variants) {
+      if (v.vote === 'liked') likedNotes.push(`- [LIKED] ${v.title}: ${v.changeSummary}`)
+      if (v.vote === 'disliked') dislikedNotes.push(`- [DISLIKED] ${v.title}: ${v.changeSummary}`)
+    }
+  }
+
+  const aiPrompt = `You are a Principal Game Art Director running a CONTROLLED MICRO-VARIANT EXPLORATION for Style Pack "${pack.name}" (preview category: ${category}).
+
+CURRENT STYLE TAGS (tags with locked=true are STRICTLY IMMUTABLE):
+${JSON.stringify(pack.tags, null, 2)}
+
+PRIOR USER TASTE FEEDBACK:
+Liked directions (build upon or respect these qualities):
+${likedNotes.length > 0 ? likedNotes.join('\n') : '(None yet)'}
+Disliked directions (DO NOT repeat or suggest similar shifts):
+${dislikedNotes.length > 0 ? dislikedNotes.join('\n') : '(None yet)'}
+${instruction?.trim() ? `\nUSER EXPLORATION DIRECTION HINT:\n"""${instruction.trim()}"""` : ''}
+
+RULES:
+1. Propose EXACTLY ${count} meaningfully different micro-variants.
+2. CONTROLLED EXPERIMENT RULE: Each variant MUST mutate ONLY 1 or 2 unlocked visual dimensions (e.g., Variant 1 shifts lighting temperature + rim light, Variant 2 shifts linework thickness/color, Variant 3 shifts color saturation/contrast, Variant 4 shifts texture brushwork/grain) so the user can compare apples-to-apples on the SAME fixed subject!
+3. NEVER modify or remove any tag with \`locked: true\`.
+4. Every \`tagChanges\` entry with \`action="update"\` or \`action="remove"\` MUST reference an existing unlocked \`targetTagId\` from the JSON above.
+5. Keep all tag wording strictly about HOW to draw (ZERO subject/content elements).`
+
+  const interaction = await callGemini(
+    {
+      model: settings.textModel,
+      input: toUserInput([{ type: 'text', text: aiPrompt }]),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: STYLE_EXPLORE_VARIANTS_SCHEMA,
+      },
+      store: false,
+    },
+    {
+      lane: 'text',
+      label: 'style:explore:propose',
+      callLabel: callLabel ?? 'style-explore-propose',
+      background: false,
+      signal,
+    }
+  )
+
+  const parsed = parseJsonObjectSafe(extractTextFromInteraction(interaction), '微变体探索方案')
+  const rawList = Array.isArray(parsed.variants) ? parsed.variants : []
+  const variants: StyleExploreVariant[] = []
+
+  for (let i = 0; i < rawList.length && variants.length < count; i++) {
+    const item = rawList[i]
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const rawDims = Array.isArray(obj.mutatedDimensions) ? obj.mutatedDimensions : []
+    const mutatedDimensions = Array.from(
+      new Set(
+        rawDims
+          .map((d) => String(d).trim())
+          .filter((d): d is StyleScoredDimensionId =>
+            (VALID_SCORED_DIMENSIONS as readonly string[]).includes(d)
+          )
+      )
+    ).slice(0, 2)
+
+    const rawChanges = Array.isArray(obj.tagChanges) ? obj.tagChanges : []
+    const tagChanges: StyleExploreTagChange[] = []
+    for (const rc of rawChanges) {
+      if (!rc || typeof rc !== 'object') continue
+      const ch = rc as Record<string, unknown>
+      const action = pickValid<'add' | 'update' | 'remove'>(
+        ch.action,
+        ['add', 'update', 'remove'],
+        'add'
+      )
+      const dimension = pickValid<StyleDimensionId>(ch.dimension, VALID_DIMENSIONS, 'lighting')
+      const targetTagId = typeof ch.targetTagId === 'string' ? ch.targetTagId.trim() : ''
+
+      if (action === 'update' || action === 'remove') {
+        if (!targetTagId || !existingIds.has(targetTagId) || lockedIds.has(targetTagId)) continue
+      }
+
+      let proposedTag: StyleExploreTagChange['proposedTag']
+      if (action === 'add' || action === 'update') {
+        const pt = ch.proposedTag as Record<string, unknown> | undefined
+        if (!pt || typeof pt !== 'object') continue
+        const label = String(pt.label || '').trim().slice(0, 48)
+        const promptEn = String(pt.promptEn || '').trim().slice(0, 320)
+        if (!label || !promptEn) continue
+        const strength = pickValid<StyleTagStrength>(pt.strength, VALID_STRENGTHS, 'notable')
+        const scopedCats = sanitizeExtractedCategories(pt.categories)
+        proposedTag = {
+          label,
+          promptEn,
+          strength,
+          ...(scopedCats ? { categories: scopedCats } : {}),
+        }
+      }
+
+      tagChanges.push({
+        action,
+        dimension,
+        ...(targetTagId ? { targetTagId } : {}),
+        ...(proposedTag ? { proposedTag } : {}),
+      })
+    }
+
+    if (tagChanges.length === 0) continue
+
+    const effectiveDims: StyleScoredDimensionId[] =
+      mutatedDimensions.length > 0
+        ? mutatedDimensions
+        : Array.from(
+            new Set(
+              tagChanges
+                .map((c) => c.dimension)
+                .filter((d): d is StyleScoredDimensionId => d !== 'avoid')
+            )
+          ).slice(0, 2)
+
+    variants.push({
+      id: `var_${Date.now().toString(36)}_${i}_${crypto.randomBytes(2).toString('hex')}`,
+      title: String(obj.title || `微变体 ${i + 1}`).trim().slice(0, 28),
+      changeSummary: String(obj.changeSummary || '调整 1~2 项视觉维度').trim().slice(0, 140),
+      mutatedDimensions: effectiveDims.length > 0 ? effectiveDims : ['lighting'],
+      tagChanges,
+      vote: null,
+    })
+  }
+
+  if (variants.length === 0) {
+    throw new Error('未能生成有效的微变体方案（可能全部维度都已锁定，请解锁 1~2 项后再探索）。')
+  }
+
+  return {
+    variants,
+    estimatedCostUsd: estimateTextCostUsd(),
+  }
+}
+
+// ============================================================================
+// Phase 2: Pitch Sheet Generators (16:9 Gameplay Mockup & Key Visual KV)
+// ============================================================================
+
+export async function generateStylePitchImage(params: {
+  pack: StylePack
+  slot: StylePitchSlot
+  customPrompt?: string
+  categoryAnchors: readonly { slot: StyleBenchmarkSlot; labelZh: string; dataUrl: string }[]
+  characterRefs: readonly { id: string; name: string; role: 'master' | 'portrait'; dataUrl: string }[]
+  imageSize?: GeminiImageSize
+  signal?: AbortSignal
+  callLabel?: string
+}): Promise<{ imageDataUrl: string; costUsd: number; interactionId: string }> {
+  const {
+    pack,
+    slot,
+    customPrompt,
+    categoryAnchors,
+    characterRefs,
+    signal,
+    callLabel,
+  } = params
+  const imageSize: GeminiImageSize = params.imageSize ?? '2K'
+  const input: Array<Record<string, unknown>> = []
+  const roleNotes: string[] = []
+
+  // Attach up to 3 style benchmark anchors
+  for (const anchor of categoryAnchors.slice(0, 3)) {
+    const raw = parseDataUrl(anchor.dataUrl)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    const anchorCat = STYLE_BENCHMARK_META_BY_SLOT[anchor.slot].category
+    roleNotes.push(
+      `Image ${input.length} [${anchor.labelZh}]: ${buildStyleOnlyReferenceInstruction(input.length, pack, anchorCat)}`
+    )
+  }
+
+  // Attach up to 4 selected character references as STRICT IDENTITY references
+  const selectedChars = characterRefs.slice(0, 4)
+  for (const charRef of selectedChars) {
+    const raw = parseDataUrl(charRef.dataUrl)
+    const compact = await compactReferencePngBase64(raw.data, raw.mime_type, 512)
+    input.push({ type: 'image', data: compact.data, mime_type: compact.mime_type })
+    roleNotes.push(
+      `Image ${input.length} [CHARACTER IDENTITY REFERENCE — "${charRef.name}" (${charRef.role === 'portrait' ? 'portrait illustration' : 'in-game sprite'})]: INCLUDE this exact character in the composition, strictly preserving their hairstyle, face, outfit silhouette, palette, and signature weapon/accessories.`
+    )
+  }
+
+  const primaryCategory: StyleAssetCategory = slot === 'key_visual' ? 'portrait' : 'scene'
+  const styleBlock = buildStyleGrammarPromptBlock(pack, primaryCategory)
+  const charSummary =
+    selectedChars.length > 0
+      ? `FEATURED CHARACTERS TO INCLUDE (${selectedChars.length}): ${selectedChars.map((c) => c.name).join(', ')}.`
+      : 'FEATURED CHARACTERS: 2 original heroes belonging naturally to this game world (do NOT copy banned reference content).'
+
+  const slotBrief =
+    slot === 'mockup_16_9'
+      ? `CREATE A 16:9 COMMERCIAL IN-GAME GAMEPLAY SCREENSHOT MOCKUP (VERTICAL SLICE PITCH IMAGE):
+- Show an authentic live gameplay frame strictly matching the game's ${pack.techSpecs.perspective} camera angle.
+- Place the featured character(s) naturally grounded on the playable environment terrain at realistic gameplay scale (matching the tile & world rhythm), surrounded by cohesive interactive props and layered background depth.
+- Include subtle, clean, non-intrusive stylized game HUD framing (top-left health/mana bars and bottom quick-slot icons matching the UI style anchor) — USE ICONIC SYMBOLS & BARS ONLY, ZERO unreadable gibberish text, ZERO watermarks, ZERO UI overlapping characters.
+- Ensure crisp figure-ground contrast so characters pop immediately off the ground plane.`
+      : `CREATE A 16:9 COMMERCIAL KEY VISUAL / STEAM CAPSULE PROMOTIONAL HERO ARTWORK:
+- Compose a dramatic, polished widescreen cinematic game key visual showcasing the featured character(s) in dynamic heroic poses against an evocative vista of this game world.
+- Reserve clean atmospheric breathing space near the upper-left or upper-center sky/backdrop for future game title typography.
+- ZERO baked text, ZERO logos, ZERO watermarks, ZERO UI HUD overlays.`
+
+  const fullPrompt = `${roleNotes.length > 0 ? `REFERENCE IMAGE ROLES:\n${roleNotes.join('\n')}\n\n` : ''}${slotBrief}
+
+${charSummary}
+${customPrompt?.trim() ? `\nART DIRECTOR SCENE BRIEF:\n- ${customPrompt.trim()}\n` : ''}
+${styleBlock}
+
+FRAMING: Full-bleed 16:9 opaque widescreen composition filling edge-to-edge cleanly.`
+
+  input.push({ type: 'text', text: fullPrompt })
+
+  const interaction = await callGemini(
+    {
+      model: IMAGE_MODEL,
+      input: toUserInput(input),
+      response_modalities: ['text', 'image'],
+      generation_config: {
+        thinking_level: getNb3ThinkingLevel('style_pitch'),
+      },
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        aspect_ratio: '16:9',
+        image_size: imageSize,
+        background: 'opaque',
+      },
+    },
+    {
+      lane: 'image',
+      label: `style:pitch:${slot}`,
+      callLabel: callLabel ?? `pitch-${slot}`,
+      background: true,
+      signal,
+    }
+  )
+
+  const img = extractImageFromInteraction(interaction)
+  if (!img) {
+    throw new Error(`生成立项样张（${slot === 'mockup_16_9' ? '16:9 效果图' : '主视觉 KV'}）失败：模型未返回图像。`)
+  }
+  return {
+    interactionId: (interaction as { id?: string })?.id || '',
+    imageDataUrl: toDataUrl(img.data, img.mimeType),
+    costUsd: estimateImageCostUsd(imageSize),
   }
 }

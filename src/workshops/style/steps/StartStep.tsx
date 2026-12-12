@@ -1,6 +1,9 @@
 import { useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
+  Check,
+  Compass,
+  Expand,
   GitBranch,
   ImagePlus,
   Loader2,
@@ -12,20 +15,34 @@ import {
 import {
   STYLE_ASSET_CATEGORIES,
   STYLE_CATEGORY_BY_ID,
+  STYLE_DIMENSION_BY_ID,
 } from '@shared/styleTagPresets'
-import type {
-  StyleArtRoute,
-  StyleAssetCategory,
-  StylePack,
-  StyleReferenceCategory,
-  StyleTag,
+import {
+  estimateImageUnitUsd,
+  type StyleArtRoute,
+  type StyleAssetCategory,
+  type StyleDirectionProposal,
+  type StylePack,
+  type StyleReferenceCategory,
+  type StyleTag,
 } from '@shared/types'
 import type { JobRecord } from '@shared/jobs'
 import { GenerateButton } from '@/components/GenerateButton'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 import { TagBoard } from '../components/TagBoard'
-import { countPackOverrides, type OverrideRevertSection } from '../styleHelpers'
+import {
+  countPackOverrides,
+  isPixelCategoryRender,
+  type OverrideRevertSection,
+} from '../styleHelpers'
 
 export const MAX_STYLE_REFERENCES = 10
 
@@ -52,6 +69,7 @@ export interface StartStepProps {
   isTagMutatingJobRunning: boolean
   uploadingRef: boolean
   extractJob: JobRecord | null
+  brainstormJob: JobRecord | null
   activeJobs: readonly JobRecord[]
   onNameChange: (name: string) => void
   onAddTag: (tag: StyleTag) => void
@@ -73,9 +91,23 @@ export interface StartStepProps {
     incremental?: boolean
     preferredArtRoute?: StyleArtRoute
   }) => Promise<void>
+  onBrainstormDirections: (params: {
+    prompt: string
+    previewCategory: StyleAssetCategory
+    artRoute?: StyleArtRoute
+  }) => Promise<void>
+  onApplyBrainstormProposal: (proposalId: string) => Promise<void>
+  onDeriveBrainstormProposal: (proposalId: string) => Promise<void>
   onCancelJob: (jobId: string) => Promise<void>
   onJumpToStep: (step: 'iterate' | 'benchmark') => void
 }
+
+const BRAINSTORM_SAMPLE_PROMPTS = [
+  { label: '黑暗奇幻战棋', text: '哥特风黑暗奇幻策略战棋 RPG，烛火照耀的古堡地牢与精致厚涂铠甲' },
+  { label: '治愈浮空岛种田', text: '温暖清新的吉卜力感浮空岛生活模拟种田游戏，阳光柔和、色彩明快' },
+  { label: '水墨国风武侠', text: '写意宣纸水墨与朱砂青绿点缀的横版东方武侠动作游戏，飘逸侠气' },
+  { label: '雨夜赛博像素', text: '近未来霓虹雨夜侦探推理像素 RPG，冷蓝暗调与高对比霓虹光影' },
+] as const
 
 export function StartStep({
   pack,
@@ -86,6 +118,7 @@ export function StartStep({
   isTagMutatingJobRunning,
   uploadingRef,
   extractJob,
+  brainstormJob,
   activeJobs,
   onNameChange,
   onAddTag,
@@ -101,12 +134,24 @@ export function StartStep({
   onUpdateReferenceCategory,
   onRemoveReference,
   onExtractStyle,
+  onBrainstormDirections,
+  onApplyBrainstormProposal,
+  onDeriveBrainstormProposal,
   onCancelJob,
   onJumpToStep,
 }: StartStepProps) {
+  const [startMode, setStartMode] = useState<'refs' | 'brainstorm'>(() =>
+    references.length === 0 && (pack.brainstormProposals?.length ?? 0) > 0 ? 'brainstorm' : 'refs'
+  )
   const [extractNote, setExtractNote] = useState('')
   const [selectedCharKey, setSelectedCharKey] = useState('')
   const [submittingExtract, setSubmittingExtract] = useState(false)
+  const [brainstormPrompt, setBrainstormPrompt] = useState('')
+  const [brainstormCategory, setBrainstormCategory] = useState<StyleAssetCategory>('character')
+  const [submittingBrainstorm, setSubmittingBrainstorm] = useState(false)
+  const [applyingProposalId, setApplyingProposalId] = useState<string | null>(null)
+  const [derivingProposalId, setDerivingProposalId] = useState<string | null>(null)
+  const [lightboxProposal, setLightboxProposal] = useState<StyleDirectionProposal | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -151,6 +196,42 @@ export function StartStep({
       setSubmittingExtract(false)
     }
   }
+
+  const handleSubmitBrainstorm = async () => {
+    const clean = brainstormPrompt.trim()
+    if (!clean || demoMode) return
+    setSubmittingBrainstorm(true)
+    try {
+      await onBrainstormDirections({
+        prompt: clean,
+        previewCategory: brainstormCategory,
+        artRoute: pack.techSpecs.artRoute,
+      })
+    } finally {
+      setSubmittingBrainstorm(false)
+    }
+  }
+
+  const handleApplyProposal = async (proposalId: string) => {
+    setApplyingProposalId(proposalId)
+    try {
+      await onApplyBrainstormProposal(proposalId)
+    } finally {
+      setApplyingProposalId(null)
+    }
+  }
+
+  const handleDeriveProposal = async (proposalId: string) => {
+    setDerivingProposalId(proposalId)
+    try {
+      await onDeriveBrainstormProposal(proposalId)
+    } finally {
+      setDerivingProposalId(null)
+    }
+  }
+
+  const brainstormProposals = pack.brainstormProposals ?? []
+  const brainstormEstCostUsd = 4 * estimateImageUnitUsd('1K') + 0.002
 
   return (
     <div className="space-y-4 p-4">
@@ -240,38 +321,301 @@ export function StartStep({
         </section>
       )}
 
-      {/* Step 1A: Reference Wall (1-10 Images) & AI Tag Extraction */}
+      {/* Step 1A: Mode Switcher (Upload References vs No-Ref 1-Sentence Brainstorm) */}
       <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[#111622] p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-white">
-              第 1 步 · 上传参考图并反推风格标签（最多 {MAX_STYLE_REFERENCES} 张）
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              传 1 个品类（比如只传立绘或场景）就可以先开工，跑通并锁住全局标签后，随时再补传其他品类做增量反推。
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-white">
+                第 1 步 · 确定画风起点
+              </h2>
+              <div
+                role="tablist"
+                aria-label="画风起手方式"
+                className="inline-flex items-center rounded-md border border-slate-800 bg-[#0D111A] p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={startMode === 'refs'}
+                  onClick={() => setStartMode('refs')}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded px-2.5 py-0.5 font-medium transition-colors',
+                    startMode === 'refs'
+                      ? 'bg-amber-500/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  )}
+                >
+                  <ImagePlus className="size-3" aria-hidden="true" />
+                  <span>有参考图 · 上传反推 ({references.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={startMode === 'brainstorm'}
+                  onClick={() => setStartMode('brainstorm')}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded px-2.5 py-0.5 font-medium transition-colors',
+                    startMode === 'brainstorm'
+                      ? 'bg-cyan-500/20 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  )}
+                >
+                  <Compass className="size-3" aria-hidden="true" />
+                  <span>
+                    没参考图 · 一句话起手
+                    {brainstormProposals.length > 0 ? ` (${brainstormProposals.length})` : ''}
+                  </span>
+                </button>
+              </div>
+            </div>
+            <p className="text-xs text-slate-400">
+              {startMode === 'refs'
+                ? '传 1 个品类（比如只传立绘或场景）就可以先开工，跑通并锁住全局标签后，随时再补传其他品类做增量反推。'
+                : '手头没有目标参考图？用一句话描述你的游戏题材与氛围，AI 会一次发散 4 个视觉差异明显的风格方向并渲染预览图供你挑选或派生对比。'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={uploadingRef || isJobRunning || references.length >= MAX_STYLE_REFERENCES}
-              onClick={() => fileInputRef.current?.click()}
-              className="border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-            >
-              {uploadingRef ? (
-                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <ImagePlus className="size-3.5" aria-hidden="true" />
-              )}
-              <span>
-                上传参考图 ({references.length}/{MAX_STYLE_REFERENCES})
-              </span>
-            </Button>
-          </div>
+          {startMode === 'refs' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={uploadingRef || isJobRunning || references.length >= MAX_STYLE_REFERENCES}
+                onClick={() => fileInputRef.current?.click()}
+                className="border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+              >
+                {uploadingRef ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <ImagePlus className="size-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  上传参考图 ({references.length}/{MAX_STYLE_REFERENCES})
+                </span>
+              </Button>
+            </div>
+          )}
         </div>
+
+        {startMode === 'brainstorm' ? (
+          <div className="space-y-3 rounded-xl border border-slate-800/80 bg-[#0D111A] p-3.5">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="style-brainstorm-prompt"
+                  className="text-xs font-medium text-slate-200"
+                >
+                  用一句话描述你的游戏题材、世界观与想要的感觉
+                </label>
+                <div className="flex flex-wrap items-center gap-1">
+                  {BRAINSTORM_SAMPLE_PROMPTS.map((sample) => (
+                    <button
+                      key={sample.label}
+                      type="button"
+                      onClick={() => setBrainstormPrompt(sample.text)}
+                      className="cursor-pointer rounded border border-slate-800 bg-[#111622] px-2 py-0.5 text-[10px] text-slate-300 transition-colors hover:border-cyan-400/50 hover:text-cyan-200"
+                    >
+                      {sample.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                id="style-brainstorm-prompt"
+                rows={2}
+                value={brainstormPrompt}
+                onChange={(e) => setBrainstormPrompt(e.target.value)}
+                placeholder="例如：中世纪炼金术士经营与地牢探索结合的 2D RPG，想要温暖绘本质感但保留神秘遗迹的深邃氛围…"
+                className="w-full resize-none rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="style-brainstorm-category"
+                  className="block text-[11px] font-medium text-slate-300"
+                >
+                  预览展示品类（4 个方向画同品类方便比对）
+                </label>
+                <select
+                  id="style-brainstorm-category"
+                  value={brainstormCategory}
+                  onChange={(e) => setBrainstormCategory(e.target.value as StyleAssetCategory)}
+                  className="cursor-pointer rounded-md border border-slate-800 bg-[#111622] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus-visible:border-cyan-400"
+                >
+                  {STYLE_ASSET_CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}（{c.desc}）
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="w-full sm:w-auto sm:min-w-[230px]">
+                <GenerateButton
+                  label="AI 发散 4 个风格方向"
+                  icon={<Compass className="size-3.5 shrink-0" aria-hidden="true" />}
+                  estimatedCostUsd={brainstormEstCostUsd}
+                  demoMode={demoMode}
+                  submitting={submittingBrainstorm}
+                  job={brainstormJob}
+                  requestedLocks={[`style:${pack.id}`]}
+                  activeJobs={activeJobs}
+                  disabled={!brainstormPrompt.trim()}
+                  disabledReason={!brainstormPrompt.trim() ? '请先输入一句话游戏描述' : undefined}
+                  onClick={handleSubmitBrainstorm}
+                  onCancel={brainstormJob ? () => onCancelJob(brainstormJob.id) : undefined}
+                  variant="primary"
+                  size="sm"
+                  fullWidth
+                />
+              </div>
+            </div>
+
+            {brainstormProposals.length > 0 && (
+              <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-cyan-200">
+                    已生成 {brainstormProposals.length} 个备选风格方向（点击图片放大查看）
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    选定主方向点「采用」，还想留个方案做并排比稿点「派生对照」
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {brainstormProposals.map((prop, idx) => {
+                    const isPixelPrev = isPixelCategoryRender(
+                      { techSpecs: { ...pack.techSpecs, artRoute: prop.artRoute, portraitRoute: prop.portraitRoute } },
+                      prop.previewCategory
+                    )
+                    return (
+                      <article
+                        key={prop.id}
+                        className="flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111622]"
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-3 py-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                                方向 {idx + 1}
+                              </span>
+                              <h3 className="truncate text-xs font-semibold text-white">
+                                {prop.title}
+                              </h3>
+                            </div>
+                            <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                              {prop.tagline}
+                            </p>
+                          </div>
+                          {prop.imageUrl && (
+                            <button
+                              type="button"
+                              aria-label={`放大查看方向 ${idx + 1}：${prop.title}`}
+                              onClick={() => setLightboxProposal(prop)}
+                              className="shrink-0 cursor-pointer rounded border border-slate-700 bg-[#0D111A] p-1 text-slate-300 hover:border-cyan-400/50 hover:text-white"
+                            >
+                              <Expand className="size-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="relative aspect-[4/3] overflow-hidden pixel-checker-sm">
+                          {prop.imageUrl ? (
+                            <button
+                              type="button"
+                              aria-label={`查看 ${prop.title} 大图`}
+                              onClick={() => setLightboxProposal(prop)}
+                              className="flex size-full cursor-zoom-in items-center justify-center p-2"
+                            >
+                              <img
+                                src={prop.imageUrl}
+                                alt={`${prop.title} 风格预览`}
+                                loading="lazy"
+                                className={cn(
+                                  'max-h-full max-w-full object-contain',
+                                  isPixelPrev && 'pixel-crisp'
+                                )}
+                              />
+                            </button>
+                          ) : (
+                            <div className="flex size-full items-center justify-center text-xs text-slate-500">
+                              预览图未就绪
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-1 flex-col justify-between gap-2.5 border-t border-slate-800/80 p-3">
+                          <div className="space-y-1.5">
+                            <p className="text-[11px] leading-relaxed text-slate-300">
+                              {prop.rationale}
+                            </p>
+                            <div className="flex flex-wrap gap-1">
+                              {prop.tags.slice(0, 6).map((t) => (
+                                <span
+                                  key={t.id}
+                                  className="rounded border border-slate-700/80 bg-[#0D111A] px-1.5 py-0.5 text-[10px] text-slate-300"
+                                >
+                                  <span className="text-slate-500">
+                                    {STYLE_DIMENSION_BY_ID[t.dimension]?.label}:
+                                  </span>{' '}
+                                  {t.label}
+                                </span>
+                              ))}
+                              {prop.tags.length > 6 && (
+                                <span className="px-1 text-[10px] text-slate-500">
+                                  +{prop.tags.length - 6} 标签
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              type="button"
+                              size="xs"
+                              disabled={isJobRunning || applyingProposalId === prop.id}
+                              aria-label={`采用方向 ${idx + 1}：${prop.title}`}
+                              onClick={() => void handleApplyProposal(prop.id)}
+                              className="min-w-[116px] flex-1 bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300"
+                            >
+                              {applyingProposalId === prop.id ? (
+                                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Check className="size-3" aria-hidden="true" />
+                              )}
+                              <span>采用这个方向</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={isJobRunning || derivingProposalId === prop.id}
+                              aria-label={`将方向 ${idx + 1}（${prop.title}）派生为对照风格`}
+                              onClick={() => void handleDeriveProposal(prop.id)}
+                              className="min-w-[116px] flex-1 border-violet-500/40 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20"
+                            >
+                              {derivingProposalId === prop.id ? (
+                                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <GitBranch className="size-3" aria-hidden="true" />
+                              )}
+                              <span>派生为对照方向</span>
+                            </Button>
+                          </div>
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
 
         {/* Reference Upload Dropzone & Cards */}
         <div
@@ -484,6 +828,8 @@ export function StartStep({
             </span>
           </p>
         )}
+          </>
+        )}
       </section>
 
       {/* Step 1B: Open Editable Style Tag Board */}
@@ -523,6 +869,37 @@ export function StartStep({
           )}
         </p>
       )}
+      {/* Lightbox for Brainstorm Direction Preview */}
+      <Dialog
+        open={Boolean(lightboxProposal)}
+        onOpenChange={(open) => {
+          if (!open) setLightboxProposal(null)
+        }}
+      >
+        <DialogContent className="max-w-3xl border-slate-800 bg-[#0D111A] text-slate-100">
+          {lightboxProposal && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="text-sm font-semibold text-white">
+                  {lightboxProposal.title} — {lightboxProposal.tagline}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-slate-400">
+                  {lightboxProposal.rationale}
+                </DialogDescription>
+              </DialogHeader>
+              {lightboxProposal.imageUrl && (
+                <div className="flex max-h-[65vh] items-center justify-center overflow-hidden rounded-lg border border-slate-800 pixel-checker p-3">
+                  <img
+                    src={lightboxProposal.imageUrl}
+                    alt={lightboxProposal.title}
+                    className="max-h-[60vh] max-w-full object-contain"
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

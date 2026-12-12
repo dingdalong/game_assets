@@ -357,6 +357,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
       chromaSource: masterChroma,
       createdAt: now,
     },
+    portraits: [],
     anchors,
     actions: {
       walk: walkActions,
@@ -364,6 +365,7 @@ export function buildDemoCharacterBundle(input: BuildDemoCharacterViewInput): De
     variants: [],
     activeVersions: {
       master: masterVersionId,
+      portraits: {},
       anchorsBatch: anchorsBatchVersionId,
       anchors: activeAnchorVersions,
       actionBatches: Object.keys(walkBatchMembers).length > 0 ? { walk: walkBatchVersionId } : {},

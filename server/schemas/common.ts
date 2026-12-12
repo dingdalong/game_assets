@@ -124,3 +124,15 @@ export const benchmarkSlotSchema = z.enum([
   'icon_item',
   'ui_frame',
 ])
+
+export const stylePitchSlotSchema = z.enum(['mockup_16_9', 'key_visual'])
+
+export const characterPortraitKindSchema = z.enum(['full_body', 'bust', 'expression'])
+
+export const styleAutoLoopConfigSchema = z.object({
+  categories: z.array(styleAssetCategorySchema).min(1).max(6),
+  targetOverallScore: z.number().min(1).max(100),
+  targetCsdScore: z.number().min(1).max(100).nullable().optional(),
+  maxRounds: z.number().int().min(1).max(100).nullable(),
+  maxBudgetUsd: z.number().min(0.05).max(100).nullable(),
+})

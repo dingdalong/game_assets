@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
   Check,
+  Clapperboard,
   Gamepad2,
   KeyRound,
   Loader2,
@@ -29,6 +30,7 @@ import {
   normalizeStyleCapabilities,
   type ActionChoreographySpec,
   type ActionType,
+  type CharacterPortraitKind,
   type CharacterVariantKind,
   type ChromaKeyColor,
   type Direction8,
@@ -51,8 +53,10 @@ import {
   CHARACTER_STEPS,
   getFirstAccessibleStep,
   isValidStepId,
+  MOTION_STEPS,
   resolveSteps,
   type CharacterStepId,
+  type MotionStepId,
 } from '@shared/pipelines'
 import { composeSpriteSheet, type PixelBuffer } from '@shared/pixelCore'
 import { usePrefsStore } from '@/app/prefsStore'
@@ -112,9 +116,15 @@ import { PostProcessTab } from './inspector/PostProcessTab'
 import { RefineParamsTab } from './inspector/RefineParamsTab'
 import { ActionsStep } from './steps/ActionsStep'
 import { AnchorsStep } from './steps/AnchorsStep'
+import { DesignStep } from './steps/DesignStep'
 import { MasterStep } from './steps/MasterStep'
 import { PlaytestStep } from './steps/PlaytestStep'
+import { PortraitStep } from './steps/PortraitStep'
 import { RefineStep } from './steps/RefineStep'
+import {
+  MotionCharacterTree,
+  type MotionTreeCharacterItem,
+} from './components/MotionCharacterTree'
 
 const EMPTY_MOTIONS: MotionClipMeta[] = []
 const EMPTY_ANCHORS: Partial<Record<Direction8, PixelBuffer>> = {}
@@ -137,16 +147,51 @@ function viewToDraftSnapshot(view: CharacterView): CharacterDraftSnapshot {
 }
 
 export interface CharacterWorkshopProps {
-  /** Explicitly force demo mode when mounted on `/demo/character/:step?` */
+  /** Split mode: 'character' = 人物工坊 (设定/立绘/定妆), 'motion' = 动作工坊 (8向/动作/精修/试玩) */
+  mode?: 'character' | 'motion'
+  /** Explicitly force demo mode when mounted on `/demo/character/:step?` or `/demo/motion/:step?` */
   demoMode?: boolean
 }
 
+type CombinedStepId = CharacterStepId | MotionStepId
+
+function formatCharacterVersionSlotLabel(slot: string): string {
+  if (slot === 'master') return '正面定妆'
+  if (slot === 'anchors') return '8 向锚点批次'
+  if (slot.startsWith('anchor:')) return `锚点 · ${slot.slice('anchor:'.length)}`
+  if (slot.startsWith('portrait:')) {
+    const id = slot.slice('portrait:'.length)
+    if (id === 'full_body') return '立绘 · 全身立绘'
+    if (id === 'bust') return '立绘 · 半身立绘'
+    return `立绘 · ${id}`
+  }
+  if (slot.startsWith('actions:')) {
+    const act = slot.slice('actions:'.length)
+    return `动作批次 · ${ACTION_LABELS_ZH[act] || act}`
+  }
+  if (slot.startsWith('action:')) {
+    const rest = slot.slice('action:'.length)
+    const idx = rest.lastIndexOf(':')
+    if (idx > 0) {
+      const act = rest.slice(0, idx)
+      const dir = rest.slice(idx + 1)
+      return `${(ACTION_LABELS_ZH[act] || act).split(' ')[0]} · ${dir}`
+    }
+  }
+  if (slot.startsWith('variant:')) return `差分 · ${slot.slice('variant:'.length)}`
+  return slot
+}
+
 /**
- * Full 5-Step Character Workshop (① 定妆 → ② 8 向锚点 → ③ 动作生成 → ④ 精修校准 → ⑤ 试玩导出).
- * Handles both real game routes (`/g/:gameId/character/...`) and pure-browser demo routes
- * (`/demo/character/:step?`) with identical UI components, pixel derivation, and exports.
+ * Shared Character & Motion Workshop engine sharing one CharacterRecord archive:
+ * - `mode='character'` (人物工坊): ① 设定 → ② 立绘(可选) → ③ 定妆
+ * - `mode='motion'`    (动作工坊): ① 8 向锚点 → ② 动作生成 → ③ 精修校准(可选) → ④ 试玩导出
  */
-export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopProps = {}) {
+export function CharacterWorkshop({
+  mode = 'character',
+  demoMode: demoModeProp,
+}: CharacterWorkshopProps = {}) {
+  const isMotionMode = mode === 'motion'
   const trpcApi = useTRPC()
   const queryClient = useQueryClient()
   const location = useLocation()
@@ -157,7 +202,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const isDemo = Boolean(demoModeProp || location.pathname.startsWith('/demo'))
   const gameId = !isDemo ? (params.gameId ?? null) : null
-  const isNewRoute = !isDemo && /\/character\/new\/?$/.test(location.pathname)
+  const isNewRoute = !isDemo && !isMotionMode && /\/character\/new\/?$/.test(location.pathname)
   const routeAssetId = !isDemo && !isNewRoute ? (params.assetId ?? null) : null
   const routeStepRaw = params.step ?? null
   const compositeParam = searchParams.get('composite')
@@ -399,7 +444,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const rawJobs = useAssetJobs({
     scope: !isDemo && gameId ? { kind: 'game', gameId } : null,
-    workshop: 'character',
+    workshop: isMotionMode ? 'motion' : 'character',
     assetId: routeAssetId,
   })
   const jobsState = useMemo(() => {
@@ -411,6 +456,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
       activeJobs: rawJobs.activeJobs,
       runningJobsByCharId: rawJobs.runningJobsByAssetId,
       masterJob: rawJobs.findActive(['character.master', 'character.editMaster']),
+      portraitJob: rawJobs.findActive('character.portrait'),
       bibleJob: rawJobs.findActive('character.bible'),
       auditJob: rawJobs.findActive('character.auditMaster'),
       anchorsJob: rawJobs.findActive(['character.anchors', 'character.editAnchor']),
@@ -477,14 +523,20 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const motionCatalog = motionsQuery.data ?? EMPTY_MOTIONS
 
-  const currentStep: CharacterStepId = useMemo(() => {
+  const currentStep: CombinedStepId = useMemo(() => {
+    if (isMotionMode) {
+      if (routeStepRaw && isValidStepId(MOTION_STEPS, routeStepRaw)) {
+        return routeStepRaw
+      }
+      return 'anchors'
+    }
     if (routeStepRaw && isValidStepId(CHARACTER_STEPS, routeStepRaw)) {
       return routeStepRaw
     }
-    return 'master'
-  }, [routeStepRaw])
+    return isDemo || activeView?.progress.hasMaster ? 'master' : 'design'
+  }, [isMotionMode, routeStepRaw, isDemo, activeView?.progress.hasMaster])
 
-  const computeAnchorsForStep = currentStep !== 'master' || isExportTabActive
+  const computeAnchorsForStep = isMotionMode || isExportTabActive
   const computeActionsForStep =
     currentStep === 'actions' ||
     currentStep === 'refine' ||
@@ -603,30 +655,52 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   const resolvedSteps = useMemo(() => {
     const progress = activeView?.progress ?? {
+      hasBible: false,
+      hasPortrait: false,
       hasMaster: false,
       hasAnchors: false,
       hasActions: false,
     }
-    return resolveSteps(CHARACTER_STEPS, progress)
-  }, [activeView?.progress])
+    return isMotionMode
+      ? resolveSteps(MOTION_STEPS, progress)
+      : resolveSteps(CHARACTER_STEPS, progress)
+  }, [activeView?.progress, isMotionMode])
 
   const buildStepHref = useCallback(
-    (stepId: CharacterStepId, targetAssetId?: string | null) => {
+    (stepId: CombinedStepId, targetAssetId?: string | null) => {
+      const targetIsMotion = isValidStepId(MOTION_STEPS, stepId)
+      const wsSegment = targetIsMotion ? 'motion' : 'character'
       if (isDemo) {
-        return `/demo/character/${stepId}`
+        return `/demo/${wsSegment}/${stepId}`
       }
       const gid = encodeURIComponent(gameId ?? '')
       const cid = encodeURIComponent(targetAssetId ?? routeAssetId ?? '')
-      return `/g/${gid}/character/${cid}/${stepId}`
+      return `/g/${gid}/${wsSegment}/${cid}/${stepId}`
     },
     [isDemo, gameId, routeAssetId]
   )
 
   const handleSelectStep = useCallback(
-    (stepId: CharacterStepId) => {
+    (stepId: CombinedStepId) => {
       navigate(buildStepHref(stepId))
     },
     [navigate, buildStepHref]
+  )
+
+  const handleEnterMotionWorkshop = useCallback(
+    (stepId: MotionStepId = 'anchors') => {
+      if (isDemo) {
+        navigate(`/demo/motion/${stepId}`)
+        return
+      }
+      if (!gameId || !routeAssetId) return
+      void flushNow().finally(() => {
+        navigate(
+          `/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(routeAssetId)}/${stepId}`
+        )
+      })
+    },
+    [isDemo, gameId, routeAssetId, flushNow, navigate]
   )
 
   // ---------------- Version Entries & Helpers ----------------
@@ -719,7 +793,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         queryKey: trpc.character.list.queryKey({ gameId }),
       })
       navigate(
-        `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(created.id)}/master`
+        `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(created.id)}/design`
       )
     } catch (err) {
       toast.error('新建角色失败', { description: formatErrorMessage(err) })
@@ -750,13 +824,76 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         return
       }
       if (!gameId || nextId === routeAssetId) return
+      const wsSegment = isMotionMode ? 'motion' : 'character'
       void flushNow().finally(() => {
         navigate(
-          `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(nextId)}/${currentStep}`
+          `/g/${encodeURIComponent(gameId)}/${wsSegment}/${encodeURIComponent(nextId)}/${currentStep}`
         )
       })
     },
-    [isDemo, selectDemoPreset, gameId, routeAssetId, flushNow, navigate, currentStep]
+    [isDemo, selectDemoPreset, gameId, routeAssetId, isMotionMode, flushNow, navigate, currentStep]
+  )
+
+  const handleSelectMotionAction = useCallback(
+    (charId: string, actionType: ActionType) => {
+      setActiveAction(actionType)
+      if (isDemo) {
+        selectDemoPreset(charId)
+        navigate('/demo/motion/actions')
+        return
+      }
+      if (!gameId) return
+      void flushNow().finally(() => {
+        navigate(`/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(charId)}/actions`)
+      })
+    },
+    [setActiveAction, isDemo, selectDemoPreset, navigate, gameId, flushNow]
+  )
+
+  const handleGeneratePortrait = useCallback(
+    async (payload: {
+      portraitId?: string
+      kind: CharacterPortraitKind
+      label: string
+      prompt: string
+    }) => {
+      if (isDemo || !gameId || !routeAssetId) return
+      try {
+        await flushNow()
+        await trpcClient.character.generatePortrait.mutate({
+          gameId,
+          characterId: routeAssetId,
+          portraitId: payload.portraitId,
+          kind: payload.kind,
+          label: payload.label,
+          prompt: payload.prompt,
+          referenceUploadId,
+          models: { imageSize: masterImageSize },
+        })
+        toast.info(`已提交角色立绘「${payload.label}」生成任务`)
+      } catch (err) {
+        toast.error('生成角色立绘失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [isDemo, gameId, routeAssetId, flushNow, referenceUploadId, masterImageSize]
+  )
+
+  const handleDeletePortrait = useCallback(
+    async (portraitId: string) => {
+      if (isDemo || !gameId || !routeAssetId) return
+      try {
+        const updated = await trpcClient.character.deletePortrait.mutate({
+          gameId,
+          id: routeAssetId,
+          portraitId,
+        })
+        refreshCharacterView(updated)
+        toast.info('已删除角色立绘')
+      } catch (err) {
+        toast.error('删除立绘失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [isDemo, gameId, routeAssetId, refreshCharacterView]
   )
 
   // Version handlers
@@ -1438,7 +1575,62 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     ]
   )
 
+  const isHdSmooth = processed.effectiveProcessConfig.outputMode === 'hd_smooth'
+
+  const primaryPortrait = useMemo(() => {
+    const list = activeView?.portraits ?? []
+    return (
+      list.find((p) => p.kind === 'full_body') ??
+      list.find((p) => p.kind === 'bust') ??
+      list[0] ??
+      null
+    )
+  }, [activeView?.portraits])
+
+  const motionTreeItems: MotionTreeCharacterItem[] = useMemo(() => {
+    if (isDemo) {
+      return DEMO_PRESETS.map((preset) => ({
+        id: preset.id,
+        name: preset.title,
+        hasMaster: true,
+        directionMode: 'mirror_5' as const,
+        actionCounts: { walk: 5, idle: 0, attack: 0 },
+        progress: {
+          hasBible: true,
+          hasPortrait: false,
+          hasMaster: true,
+          hasAnchors: true,
+          hasActions: true,
+        },
+        pixelated: !isHdSmooth,
+      }))
+    }
+    return (charListQuery.data ?? []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      thumbnailUrl: c.previewUrl || c.masterUrl || c.portraitUrl || null,
+      hasMaster: c.progress.hasMaster,
+      directionMode: c.directionMode,
+      actionCounts: c.actionCounts,
+      progress: c.progress,
+      running: jobsState.runningJobsByCharId[c.id],
+      pixelated: !isHdSmooth,
+    }))
+  }, [isDemo, isHdSmooth, charListQuery.data, jobsState.runningJobsByCharId])
+
   // ---------------- Route Guards & Empty / Loading Redirects ----------------
+
+  // 0. Legacy deep-link redirect: `/character/:id/(anchors|actions|refine|playtest)` -> `/motion/...`
+  if (!isMotionMode && routeStepRaw && isValidStepId(MOTION_STEPS, routeStepRaw)) {
+    const target = isDemo
+      ? `/demo/motion/${routeStepRaw}`
+      : gameId && routeAssetId
+        ? `/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(routeAssetId)}/${routeStepRaw}`
+        : null
+    if (target && location.pathname !== target) {
+      return <Navigate to={target} replace />
+    }
+  }
 
   // 1. `/g/:gameId/character/new` spinner
   if (isNewRoute) {
@@ -1467,7 +1659,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     )
   }
 
-  // 2. `/g/:gameId/character` (no assetId yet) → auto-open lastOpenedCharacterId or first character
+  // 2. `/g/:gameId/character` or `/g/:gameId/motion` (no assetId yet) → auto-open preferred character
   if (!isDemo && gameId && !routeAssetId) {
     if (charListQuery.isLoading || gameQuery.isLoading) {
       return (
@@ -1478,14 +1670,42 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
       )
     }
     const list = charListQuery.data ?? []
+    if (isMotionMode) {
+      const readyList = list.filter((c) => c.progress.hasMaster)
+      if (readyList.length > 0) {
+        const preferred =
+          (gameQuery.data?.game.lastOpenedCharacterId &&
+            readyList.find((c) => c.id === gameQuery.data?.game.lastOpenedCharacterId)) ||
+          readyList[0]
+        return (
+          <Navigate
+            to={`/g/${encodeURIComponent(gameId)}/motion/${encodeURIComponent(preferred.id)}/anchors`}
+            replace
+          />
+        )
+      }
+      return (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <EmptyState
+            icon={<Clapperboard className="h-6 w-6 text-indigo-300" aria-hidden="true" />}
+            title="动作工坊还没有可制作动作的角色"
+            description="请先在「人物工坊」为至少 1 名角色完成正面定妆（定妆完成后即可来这里制作 8 向锚点、动画序列帧与试玩导出）。"
+            actionLabel="前往人物工坊"
+            onAction={() => navigate(`/g/${encodeURIComponent(gameId)}/character`)}
+          />
+        </div>
+      )
+    }
+
     if (list.length > 0) {
       const preferred =
         (gameQuery.data?.game.lastOpenedCharacterId &&
           list.find((c) => c.id === gameQuery.data?.game.lastOpenedCharacterId)) ||
         list[0]
+      const initialStep = preferred.progress.hasMaster ? 'master' : 'design'
       return (
         <Navigate
-          to={`/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(preferred.id)}/master`}
+          to={`/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(preferred.id)}/${initialStep}`}
           replace
         />
       )
@@ -1496,7 +1716,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         <EmptyState
           icon={<UserPlus className="h-6 w-6 text-cyan-300" aria-hidden="true" />}
           title="这个游戏项目还没有角色"
-          description="创建第一个角色，按 ① 定妆 → ② 8 向锚点 → ③ 动作生成 → ④ 精修校准 → ⑤ 试玩导出 五步产出完整 8 向像素/高清精灵。"
+          description="创建第一个角色，按 ① 设定 → ② 立绘(可选) → ③ 定妆 三步完成角色定型，随后即可在动作工坊制作 8 向与动画。"
           actionLabel="新建第一个角色"
           onAction={() => void handleCreateCharacter()}
         />
@@ -1541,11 +1761,19 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
   }
 
   // 4. StepRail gating guard: redirect locked / invalid / missing step URL to first accessible step
-  if (activeView) {
-    const valid = routeStepRaw ? isValidStepId(CHARACTER_STEPS, routeStepRaw) : false
+  const motionNeedsMaster = Boolean(isMotionMode && activeView && !activeView.progress.hasMaster)
+  if (activeView && !motionNeedsMaster) {
+    const valid = routeStepRaw
+      ? isMotionMode
+        ? isValidStepId(MOTION_STEPS, routeStepRaw)
+        : isValidStepId(CHARACTER_STEPS, routeStepRaw)
+      : false
     const matched = valid ? resolvedSteps.find((s) => s.id === routeStepRaw) : null
     if (!valid || !matched || matched.state === 'locked') {
-      const fallback = getFirstAccessibleStep(resolvedSteps)?.id ?? 'master'
+      const fallback = (
+        getFirstAccessibleStep(resolvedSteps)?.id ??
+        (isMotionMode ? 'anchors' : activeView.progress.hasMaster ? 'master' : 'design')
+      ) as CombinedStepId
       const targetHref = buildStepHref(fallback)
       if (location.pathname !== targetHref) {
         return <Navigate to={targetHref} replace />
@@ -1555,7 +1783,6 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   // ---------------- Derived Props for Sub-Components ----------------
 
-  const isHdSmooth = processed.effectiveProcessConfig.outputMode === 'hd_smooth'
   const canonicalDirs: Direction8[] =
     draftConfig.directionMode === 'mirror_5' ? [...CANONICAL_5] : [...DIRECTIONS_8]
 
@@ -1634,12 +1861,14 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
     ? (demoEditsByPreset[demoPresetId]?.masterEntryAudit ?? activeView?.masterEntryAudit ?? null)
     : (activeView?.masterEntryAudit ?? null)
 
-  const canGoRefine =
-    resolvedSteps.find((s) => s.id === 'refine')?.state !== 'locked'
-  const canGoPlaytest =
-    resolvedSteps.find((s) => s.id === 'playtest')?.state !== 'locked'
+  const canGoRefine = isMotionMode
+    ? resolvedSteps.find((s) => s.id === 'refine')?.state !== 'locked'
+    : Boolean(activeView?.progress.hasMaster)
+  const canGoPlaytest = isMotionMode
+    ? resolvedSteps.find((s) => s.id === 'playtest')?.state !== 'locked'
+    : false
 
-  // Left AssetList items
+  // Left AssetList items (for Character Workshop)
   const assetListItems: AssetListItem[] = isDemo
     ? DEMO_PRESETS.map((preset) => ({
         id: preset.id,
@@ -1649,6 +1878,8 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         badgeVariant: 'secondary',
         deletable: false,
         steps: resolveSteps(CHARACTER_STEPS, {
+          hasBible: true,
+          hasPortrait: false,
           hasMaster: true,
           hasAnchors: true,
           hasActions: true,
@@ -1661,7 +1892,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           id: c.id,
           name: c.name,
           subtitle: c.tags.slice(0, 2).join(' · ') || undefined,
-          thumbnailUrl: c.previewUrl || c.masterUrl || null,
+          thumbnailUrl: c.previewUrl || c.masterUrl || c.portraitUrl || null,
           pixelatedThumbnail: !isHdSmooth,
           tags: c.tags,
           steps: resolveSteps(CHARACTER_STEPS, c.progress),
@@ -1726,7 +1957,7 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   // Right Inspector `参数` content switches per active step
   const paramsContent =
-    currentStep === 'master' ? (
+    currentStep === 'design' || currentStep === 'portrait' || currentStep === 'master' ? (
       <MasterParamsTab
         gameId={gameId}
         characterId={activeCharacterId}
@@ -1870,11 +2101,12 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
 
   return (
     <WorkshopShell
-      layoutId="pf-character-workshop-v1"
+      layoutId={isMotionMode ? 'pf-motion-workshop-v1' : 'pf-character-workshop-v1'}
+      leftPanelLabel={isMotionMode ? '人物与动作列表' : '人物列表'}
       stepRailProps={{
         steps: resolvedSteps,
         currentStep,
-        onSelectStep: handleSelectStep,
+        onSelectStep: (step) => handleSelectStep(step as CombinedStepId),
         rightExtra: (
           <div className="flex items-center gap-1.5">
             {isDemo && (
@@ -1887,7 +2119,18 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
                 演示模式 · 配置 Key
               </button>
             )}
-            {(currentStep === 'master' || currentStep === 'anchors') && canGoRefine && (
+            {!isMotionMode && activeView?.progress.hasMaster && (
+              <button
+                type="button"
+                onClick={() => handleEnterMotionWorkshop('anchors')}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-400/45 bg-indigo-500/15 px-2 py-1 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+              >
+                <Clapperboard className="h-3 w-3" aria-hidden="true" />
+                进入动作工坊
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+            )}
+            {isMotionMode && currentStep === 'anchors' && canGoRefine && (
               <button
                 type="button"
                 onClick={() => handleSelectStep('refine')}
@@ -1901,19 +2144,38 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         ),
       }}
       assetList={
-        <AssetList
-          title={isDemo ? '演示角色套件' : '角色列表'}
-          items={assetListItems}
-          selectedId={isDemo ? demoPresetId : routeAssetId}
-          onSelect={handleSelectCharacter}
-          onCreate={isDemo ? undefined : () => void handleCreateCharacter()}
-          createLabel="新建角色"
-          createDisabled={isDemo}
-          createDisabledReason="演示模式请先配置 API Key"
-          onDelete={isDemo ? undefined : handleDeleteCharacter}
-          searchPlaceholder={isDemo ? '筛选演示预设…' : '搜索角色名或标签…'}
-          loading={!isDemo && charListQuery.isLoading}
-        />
+        isMotionMode ? (
+          <MotionCharacterTree
+            items={motionTreeItems}
+            selectedCharId={isDemo ? demoPresetId : routeAssetId}
+            activeAction={activeAction}
+            currentStep={
+              isValidStepId(MOTION_STEPS, currentStep) ? currentStep : 'anchors'
+            }
+            loading={!isDemo && charListQuery.isLoading}
+            demoMode={isDemo}
+            onSelectCharacter={handleSelectCharacter}
+            onSelectCharacterAction={handleSelectMotionAction}
+            onGoToCharacterMaster={(cid) => {
+              if (!gameId) return
+              navigate(`/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(cid)}/master`)
+            }}
+          />
+        ) : (
+          <AssetList
+            title={isDemo ? '演示角色套件' : '人物列表'}
+            items={assetListItems}
+            selectedId={isDemo ? demoPresetId : routeAssetId}
+            onSelect={handleSelectCharacter}
+            onCreate={isDemo ? undefined : () => void handleCreateCharacter()}
+            createLabel="新建人物"
+            createDisabled={isDemo}
+            createDisabledReason="演示模式请先配置 API Key"
+            onDelete={isDemo ? undefined : handleDeleteCharacter}
+            searchPlaceholder={isDemo ? '筛选演示预设…' : '搜索角色名或标签…'}
+            loading={!isDemo && charListQuery.isLoading}
+          />
+        )
       }
       inspector={
         <InspectorTabs
@@ -1941,13 +2203,14 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
           versionsContent={
             <WorkshopVersionsTab
               entries={allVersionEntries}
+              formatSlotLabel={formatCharacterVersionSlotLabel}
               disabled={isDemo}
               disabledReason={
                 isDemo
                   ? '演示模式仅展示内置范例版本，配置 API Key 后支持版本切换与星标保护'
                   : undefined
               }
-              emptyText="生成定妆、8 向锚点或动作后，每个槽位版本与批次都会自动保存于此。"
+              emptyText="生成立绘、定妆、8 向锚点或动作后，每个槽位版本与批次都会自动保存于此。"
               onActivate={(entry) => handleActivateVersion(entry.id)}
               onToggleStar={(entry, starred) => handleToggleStarVersion(entry.id, starred)}
               onDelete={(entry) => handleDeleteVersion(entry.id)}
@@ -1989,45 +2252,105 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
         />
       }
     >
-      {currentStep === 'master' && (
-        <MasterStep
-          characterId={activeCharacterId}
-          characterName={draftName || activeView?.name || '新角色'}
-          rawMasterUrl={activeView?.master?.imageUrl ?? null}
-          rawMasterBuf={rawMasterBuf}
-          processedMaster={processed.processedMaster}
-          processConfig={processed.effectiveProcessConfig}
-          chromaHex={activeView?.chromaHex ?? '#FF00FF'}
-          imageSize={masterImageSize}
-          heightScale={draftConfig.heightScale ?? 1.0}
-          canonicalBodyPx={processed.canonicalBodyPx}
-          standardBodyPx={processed.standardBodyPx}
-          isHdSmooth={isHdSmooth}
-          demoMode={isDemo}
-          boundStylePack={boundStylePack}
-          peerCharacters={peerCharacters}
-          masterEntryAudit={effectiveMasterAudit}
-          isAuditRunning={isDemo ? demoAuditRunning : Boolean(jobsState.auditJob)}
-          onRunAudit={handleRunMasterAudit}
-          editJob={jobsState.masterJob?.kind === 'character.editMaster' ? jobsState.masterJob : null}
-          masterJob={jobsState.masterJob}
-          variantJob={jobsState.variantJob}
-          onEditMaster={handleEditMaster}
-          variants={activeView?.variants ?? []}
-          onGenerateVariant={handleGenerateVariant}
-          onDeleteVariant={handleDeleteVariant}
-          onForkVariant={handleForkVariant}
-          masterVersions={masterVersions}
-          activeMasterVersionId={activeView?.master?.versionId ?? null}
-          onActivateVersion={handleActivateVersion}
-          onToggleStarVersion={handleToggleStarVersion}
-          onDeleteVersion={handleDeleteVersion}
-          onGoToRefine={() => {
-            setRefineSelection({ tool: 'ruler', targetKind: 'master', direction: 'S' })
-            handleSelectStep('refine')
-          }}
-        />
-      )}
+      {motionNeedsMaster && activeView ? (
+        <div className="flex min-h-[360px] items-center justify-center p-6">
+          <EmptyState
+            icon={<Clapperboard className="h-6 w-6 text-indigo-300" aria-hidden="true" />}
+            title={`「${activeView.name}」尚未完成正面定妆`}
+            description="动作工坊的 8 向锚点与序列帧动画需要以正面定妆图为基准。请先在人物工坊完成定妆，完成后即可直接返回这里制作动作。"
+            actionLabel="去人物工坊完成定妆"
+            onAction={() => {
+              if (!gameId) return
+              navigate(
+                `/g/${encodeURIComponent(gameId)}/character/${encodeURIComponent(activeView.id)}/master`
+              )
+            }}
+          />
+        </div>
+      ) : (
+        <>
+          {currentStep === 'design' && (
+            <DesignStep
+              characterId={activeCharacterId}
+              characterName={draftName}
+              onCharacterNameChange={setDraftName}
+              config={draftConfig}
+              onConfigChange={setDraftConfig}
+              bible={draftBible}
+              onBibleChange={setDraftBible}
+              boundStylePack={boundStylePack}
+              hasPortrait={Boolean(activeView?.portraits?.length)}
+              hasMaster={Boolean(activeView?.progress.hasMaster)}
+              demoMode={isDemo}
+              bibleJob={jobsState.bibleJob}
+              activeJobs={jobsState.activeJobs}
+              onRegenerateBible={handleRegenerateBible}
+              onCancelJob={jobsState.cancelJob}
+              onGoToPortrait={() => handleSelectStep('portrait')}
+              onGoToMaster={() => handleSelectStep('master')}
+            />
+          )}
+
+          {currentStep === 'portrait' && (
+            <PortraitStep
+              characterId={activeCharacterId}
+              characterName={draftName || activeView?.name || '新角色'}
+              characterPrompt={draftConfig.prompt}
+              hasMaster={Boolean(activeView?.progress.hasMaster)}
+              portraits={activeView?.portraits ?? []}
+              boundStylePack={boundStylePack}
+              imageSize={masterImageSize}
+              demoMode={isDemo}
+              portraitJob={jobsState.portraitJob}
+              activeJobs={jobsState.activeJobs}
+              onGeneratePortrait={handleGeneratePortrait}
+              onDeletePortrait={handleDeletePortrait}
+              onCancelJob={jobsState.cancelJob}
+              onGoToMaster={() => handleSelectStep('master')}
+            />
+          )}
+
+          {currentStep === 'master' && (
+            <MasterStep
+              characterId={activeCharacterId}
+              characterName={draftName || activeView?.name || '新角色'}
+              rawMasterUrl={activeView?.master?.imageUrl ?? null}
+              rawMasterBuf={rawMasterBuf}
+              processedMaster={processed.processedMaster}
+              processConfig={processed.effectiveProcessConfig}
+              chromaHex={activeView?.chromaHex ?? '#FF00FF'}
+              imageSize={masterImageSize}
+              heightScale={draftConfig.heightScale ?? 1.0}
+              canonicalBodyPx={processed.canonicalBodyPx}
+              standardBodyPx={processed.standardBodyPx}
+              isHdSmooth={isHdSmooth}
+              demoMode={isDemo}
+              boundStylePack={boundStylePack}
+              peerCharacters={peerCharacters}
+              masterEntryAudit={effectiveMasterAudit}
+              isAuditRunning={isDemo ? demoAuditRunning : Boolean(jobsState.auditJob)}
+              onRunAudit={handleRunMasterAudit}
+              editJob={jobsState.masterJob?.kind === 'character.editMaster' ? jobsState.masterJob : null}
+              masterJob={jobsState.masterJob}
+              variantJob={jobsState.variantJob}
+              onEditMaster={handleEditMaster}
+              variants={activeView?.variants ?? []}
+              onGenerateVariant={handleGenerateVariant}
+              onDeleteVariant={handleDeleteVariant}
+              onForkVariant={handleForkVariant}
+              masterVersions={masterVersions}
+              activeMasterVersionId={activeView?.master?.versionId ?? null}
+              primaryPortrait={primaryPortrait}
+              onActivateVersion={handleActivateVersion}
+              onToggleStarVersion={handleToggleStarVersion}
+              onDeleteVersion={handleDeleteVersion}
+              onGoToRefine={() => {
+                setRefineSelection({ tool: 'ruler', targetKind: 'master', direction: 'S' })
+                handleEnterMotionWorkshop('refine')
+              }}
+              onEnterMotionWorkshop={() => handleEnterMotionWorkshop('anchors')}
+            />
+          )}
 
       {currentStep === 'anchors' && (
         <AnchorsStep
@@ -2202,6 +2525,8 @@ export function CharacterWorkshop({ demoMode: demoModeProp }: CharacterWorkshopP
             if (!isDemo) serverBuffers.requestAction(act)
           }}
         />
+      )}
+        </>
       )}
     </WorkshopShell>
   )

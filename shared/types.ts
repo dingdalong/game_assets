@@ -302,7 +302,10 @@ export type Nb3TaskKind =
   | 'vfx_sheet'
   | 'ui_svg_layering'
   | 'style_iterate'
+  | 'style_explore'
   | 'style_benchmark'
+  | 'style_pitch'
+  | 'character_portrait'
   | 'modular_fusion'
   | 'scene_decompose'
   | 'scene_part_seg'
@@ -324,6 +327,7 @@ export function resolveNb3ThinkingLevel(
   if (taskKind === 'ui_svg_layering') return 'medium'
   if (
     taskKind === 'style_benchmark' ||
+    taskKind === 'style_pitch' ||
     taskKind === 'modular_fusion' ||
     taskKind === 'scene_decompose' ||
     taskKind === 'scene_part_seg' ||
@@ -822,6 +826,10 @@ export interface VersionMeta {
   variantKind?: CharacterVariantKind
   variantLabel?: string
   variantPrompt?: string
+  portraitId?: string
+  portraitKind?: CharacterPortraitKind
+  portraitLabel?: string
+  portraitPrompt?: string
   calibration?: SpriteCalibrationAnchor
   /** Single latest baked cache artifact stored inside `v/<versionId>/baked/` */
   baked?: VersionBakedInfo
@@ -892,6 +900,61 @@ export function computeBakedProcessHash(params: {
     `ov:${ovStr}`,
   ].join('|')
 }
+
+export type CharacterPortraitKind = 'full_body' | 'bust' | 'expression'
+
+export interface CharacterPortraitPreset {
+  id: string
+  kind: CharacterPortraitKind
+  label: string
+  desc: string
+  prompt: string
+}
+
+export const CHARACTER_PORTRAIT_PRESETS: readonly CharacterPortraitPreset[] = [
+  {
+    id: 'full_body',
+    kind: 'full_body',
+    label: '全身立绘',
+    desc: '角色完整全身展示立绘，适合剧情立绘、抽卡图鉴与定妆参考',
+    prompt: 'full-body standing character illustration showing entire outfit, silhouette, weapon/accessories and boots in a poised heroic three-quarter stance',
+  },
+  {
+    id: 'bust',
+    kind: 'bust',
+    label: '半身对话立绘',
+    desc: '胸像/腰部以上特写，适合 RPG 对话框与头像卡面',
+    prompt: 'waist-up bust dialogue portrait focusing on crisp facial features, hair framing, collar/shoulder outfit details and expressive gaze',
+  },
+  {
+    id: 'expr_happy',
+    kind: 'expression',
+    label: '微笑表情差分',
+    desc: '同角色半身立绘 · 温暖微笑神态',
+    prompt: 'waist-up expression portrait with a warm joyful smile, bright gentle eyes and relaxed shoulders',
+  },
+  {
+    id: 'expr_serious',
+    kind: 'expression',
+    label: '严肃戒备差分',
+    desc: '同角色半身立绘 · 冷静凝神神态',
+    prompt: 'waist-up expression portrait with calm resolute gaze, composed brow and steady focused stance',
+  },
+  {
+    id: 'expr_angry',
+    kind: 'expression',
+    label: '怒意战吼差分',
+    desc: '同角色半身立绘 · 激昂战斗神态',
+    prompt: 'waist-up expression portrait with fierce determined scowl, furrowed brows and intense battle-ready eyes',
+  },
+  {
+    id: 'expr_shocked',
+    kind: 'expression',
+    label: '震惊错愕差分',
+    desc: '同角色半身立绘 · 吃惊反应神态',
+    prompt: 'waist-up expression portrait with wide startled eyes, raised eyebrows and slightly parted mouth',
+  },
+] as const
 
 export type CharacterVariantKind = 'expression' | 'palette_swap'
 
@@ -1088,6 +1151,108 @@ export interface StyleIterationRound {
   csdStatus?: StyleCsdScoreStatus
   csdError?: string | null
   costUsd: number
+}
+
+export interface StyleDirectionProposal {
+  id: string
+  title: string
+  tagline: string
+  rationale: string
+  artRoute: StyleArtRoute
+  portraitRoute: StylePortraitRoute
+  previewCategory: StyleAssetCategory
+  previewPrompt: string
+  tags: StyleTag[]
+  versionId?: string
+  slot?: string
+  imageUrl?: string
+  createdAt: string
+}
+
+export type StyleExploreVote = 'liked' | 'disliked' | null
+
+export interface StyleExploreTagChange {
+  action: StyleTagSuggestionAction
+  dimension: StyleDimensionId
+  targetTagId?: string
+  proposedTag?: {
+    label: string
+    promptEn: string
+    strength: StyleTagStrength
+    categories?: StyleAssetCategory[]
+  }
+}
+
+export interface StyleExploreVariant {
+  id: string
+  title: string
+  changeSummary: string
+  mutatedDimensions: StyleScoredDimensionId[]
+  tagChanges: StyleExploreTagChange[]
+  versionId?: string
+  slot?: string
+  imageUrl?: string
+  vote: StyleExploreVote
+}
+
+export interface StyleExploreRound {
+  id: string
+  roundNumber: number
+  createdAt: string
+  category: StyleAssetCategory
+  subjectPrompt: string
+  variants: StyleExploreVariant[]
+  costUsd: number
+}
+
+export interface StyleAutoLoopConfig {
+  categories: StyleAssetCategory[]
+  /** Stop when Gemini 8-dim overall score reaches or exceeds this threshold (1-100) */
+  targetOverallScore: number
+  /** Optional local CSD similarity target (1-100); null/undefined = do not gate on CSD */
+  targetCsdScore?: number | null
+  /** Maximum rounds to execute in this auto run; null = unlimited */
+  maxRounds: number | null
+  /** Maximum USD budget for this auto run; null = unlimited */
+  maxBudgetUsd: number | null
+}
+
+export type StyleAutoLoopStopReason =
+  | 'target_reached'
+  | 'max_rounds'
+  | 'max_budget'
+  | 'no_applicable_suggestions'
+  | 'cancelled'
+  | 'error'
+
+export interface StyleAutoLoopSummary {
+  startedAt: string
+  finishedAt: string
+  config: StyleAutoLoopConfig
+  roundsExecuted: number
+  initialScore: number | null
+  finalScore: number | null
+  bestScore: number | null
+  finalCsdScore?: number | null
+  totalCostUsd: number
+  appliedSuggestionCount: number
+  skippedLockedSuggestionCount: number
+  stopReason: StyleAutoLoopStopReason
+  message: string
+}
+
+export type StylePitchSlot = 'mockup_16_9' | 'key_visual'
+
+export interface StylePitchSample {
+  slot: StylePitchSlot
+  labelZh: string
+  prompt: string
+  characterIds?: string[]
+  gameId?: string | null
+  versionId?: string
+  file: string
+  imageUrl?: string
+  updatedAt: string
 }
 
 export type CharacterScaleClass = 'tiny' | 'small' | 'standard' | 'tall' | 'boss'
@@ -1447,6 +1612,14 @@ export interface StylePack {
   categoryRuleOverrides?: Partial<Record<StyleAssetCategory, string>>
   /** Restoration iteration loop history (chronological) */
   iterations?: StyleIterationRound[]
+  /** One-sentence no-reference brainstorm direction proposals */
+  brainstormProposals?: StyleDirectionProposal[]
+  /** Micro-variant exploration rounds (👍/👎 preference voting) */
+  exploreRounds?: StyleExploreRound[]
+  /** Most recent full-auto restoration loop summary */
+  lastAutoLoop?: StyleAutoLoopSummary | null
+  /** Pitch sheet deliverables (16:9 gameplay mockup & key visual) */
+  pitchAssets?: Partial<Record<StylePitchSlot, StylePitchSample>>
   /** Post-processing & output capabilities controlled by this style */
   capabilities?: StyleCapabilities
   benchmarks: Partial<Record<StyleBenchmarkSlot, StyleBenchmarkSample>>
@@ -1479,6 +1652,7 @@ export interface StylePackSummary {
   updatedAt: string
   hasNeutralAnchor: boolean
   benchmarkCount: number
+  pitchCount?: number
   previewUrl?: string
 }
 

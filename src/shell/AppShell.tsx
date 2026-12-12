@@ -19,6 +19,7 @@ export interface AppShellContext {
 
 const GAME_WORKSHOP_MODULES = new Set<Exclude<WorkshopKind, 'style'>>([
   'character',
+  'motion',
   'modular',
   'scene',
   'prop',

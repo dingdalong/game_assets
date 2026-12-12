@@ -1,5 +1,5 @@
 /**
- * Single source of truth for all 7 workshop pipelines, step prerequisites,
+ * Single source of truth for all 8 workshop pipelines, step prerequisites,
  * progress resolution, next-step navigation, and server-side step gating.
  *
  * Consumed by both frontend (StepRail, AssetList progress dots, route guards)
@@ -17,6 +17,8 @@ export interface StepDef<P, Id extends string = string> {
   readonly label: string
   readonly requires?: readonly Id[]
   readonly optional?: boolean
+  /** Optional external prerequisite check (e.g. Motion Workshop requiring Character Master). */
+  readonly lockedReason?: (progress: P) => string | null
   readonly isDone: (progress: P) => boolean
 }
 
@@ -100,14 +102,15 @@ export function resolveSteps<P, Id extends string>(
 
     visiting.delete(step.id)
 
+    const customLockedReason = step.lockedReason?.(progress) ?? null
     let resolved: ResolvedStep<Id>
-    if (missingLabels.length > 0) {
+    if (customLockedReason || missingLabels.length > 0) {
       resolved = {
         id: step.id,
         label: step.label,
         state: 'locked',
         ...(step.optional ? { optional: true } : {}),
-        lockedReason: formatMissingPrerequisites(missingLabels),
+        lockedReason: customLockedReason ?? formatMissingPrerequisites(missingLabels),
       }
     } else {
       resolved = {
@@ -201,12 +204,15 @@ export function isValidStepId<P, Id extends string>(
 }
 
 // ============================================================================
-// 1. 角色工坊 (Character Workshop)
+// 1. 人物工坊 (Character Workshop) & 2. 动作工坊 (Motion Workshop)
 // ============================================================================
 
-export type CharacterStepId = 'master' | 'anchors' | 'actions' | 'refine' | 'playtest'
+export type CharacterStepId = 'design' | 'portrait' | 'master'
+export type MotionStepId = 'anchors' | 'actions' | 'refine' | 'playtest'
 
 export interface CharacterProgress {
+  hasBible?: boolean
+  hasPortrait?: boolean
   hasMaster: boolean
   hasAnchors: boolean
   hasActions: boolean
@@ -216,48 +222,68 @@ export interface CharacterProgress {
 
 export const CHARACTER_STEPS: readonly StepDef<CharacterProgress, CharacterStepId>[] = [
   {
+    id: 'design',
+    label: '设定',
+    isDone: (p) => Boolean(p.hasBible) || p.hasMaster,
+  },
+  {
+    id: 'portrait',
+    label: '立绘',
+    optional: true,
+    isDone: (p) => Boolean(p.hasPortrait),
+  },
+  {
     id: 'master',
     label: '定妆',
     isDone: (p) => p.hasMaster,
   },
+] as const
+
+const requireCharacterMaster = (p: CharacterProgress): string | null =>
+  p.hasMaster ? null : '请先在「人物工坊」完成「定妆」'
+
+export const MOTION_STEPS: readonly StepDef<CharacterProgress, MotionStepId>[] = [
   {
     id: 'anchors',
     label: '8 向锚点',
-    requires: ['master'],
+    lockedReason: requireCharacterMaster,
     isDone: (p) => p.hasAnchors,
   },
   {
     id: 'actions',
     label: '动作生成',
     requires: ['anchors'],
+    lockedReason: requireCharacterMaster,
     isDone: (p) => p.hasActions,
   },
   {
     id: 'refine',
     label: '精修校准',
-    requires: ['master'],
     optional: true,
+    lockedReason: requireCharacterMaster,
     isDone: (p) => Boolean(p.hasRefined),
   },
   {
     id: 'playtest',
     label: '试玩导出',
     requires: ['anchors'],
+    lockedReason: requireCharacterMaster,
     isDone: (p) => Boolean(p.hasExported),
   },
 ] as const
 
 // ============================================================================
-// 2. 风格实验室 (Style Lab)
+// 3. 风格实验室 (Style Lab)
 // ============================================================================
 
-export type StyleStepId = 'start' | 'iterate' | 'benchmark' | 'lock'
+export type StyleStepId = 'start' | 'iterate' | 'benchmark' | 'lock' | 'pitch'
 
 export interface StyleProgress {
   hasStart: boolean
   hasIterated?: boolean
   hasBenchmark: boolean
   isLocked: boolean
+  hasPitch?: boolean
 }
 
 export const STYLE_STEPS: readonly StepDef<StyleProgress, StyleStepId>[] = [
@@ -284,6 +310,13 @@ export const STYLE_STEPS: readonly StepDef<StyleProgress, StyleStepId>[] = [
     label: '锁定',
     requires: ['benchmark'],
     isDone: (p) => p.isLocked,
+  },
+  {
+    id: 'pitch',
+    label: '立项样张',
+    requires: ['benchmark'],
+    optional: true,
+    isDone: (p) => Boolean(p.hasPitch),
   },
 ] as const
 
@@ -450,6 +483,7 @@ export const BUNDLE_STEPS: readonly StepDef<BundleProgress, BundleStepId>[] = [
 
 export const WORKSHOP_PIPELINES = {
   character: CHARACTER_STEPS,
+  motion: MOTION_STEPS,
   style: STYLE_STEPS,
   modular: MODULAR_STEPS,
   scene: SCENE_STEPS,
@@ -460,6 +494,7 @@ export const WORKSHOP_PIPELINES = {
 
 export type AnyStepId =
   | CharacterStepId
+  | MotionStepId
   | StyleStepId
   | ModularStepId
   | SceneStepId

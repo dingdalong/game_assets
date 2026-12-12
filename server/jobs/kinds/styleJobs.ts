@@ -20,13 +20,22 @@ import {
 import type {
   GeminiImageSize,
   ModelSettings,
+  StyleArtRoute,
   StyleAssetCategory,
+  StyleAutoLoopConfig,
+  StyleAutoLoopStopReason,
+  StyleAutoLoopSummary,
   StyleBenchmarkCsdScore,
   StyleBenchmarkSlot,
   StyleCsdScoreStatus,
+  StyleDirectionProposal,
+  StyleExploreRound,
+  StyleExploreVariant,
   StyleIterationRound,
   StyleIterationSample,
   StylePackRefInfo,
+  StylePitchSlot,
+  StylePortraitRoute,
   StyleReferenceCategory,
 } from '../../../shared/types.js'
 import { resolveModelSettings } from '../../config.js'
@@ -35,17 +44,23 @@ import {
   idSchema,
   modelSettingsOverrideSchema,
   styleAssetCategorySchema,
+  styleAutoLoopConfigSchema,
+  stylePitchSlotSchema,
   styleReferenceCategorySchema,
   uploadIdSchema,
 } from '../../schemas/common.js'
 import { formatGeminiError, toDataUrl } from '../../services/geminiClient.js'
 import {
+  applyExploreTagChangesPreservingLocked,
   auditStyleBenchmarks,
+  brainstormStyleDirections,
   evaluateIterationRound,
   extractStyleFromReferences,
   generateIterationSampleImage,
   generateSingleBenchmarkImage,
+  generateStylePitchImage,
   MAX_STYLE_EXTRACT_REFERENCES,
+  proposeExploreVariants,
   refineStyleTagsWithInstruction,
 } from '../../services/styleDirector.js'
 import { scoreImageAgainstReferences } from '../../services/styleSimilarity.js'
@@ -64,6 +79,7 @@ import {
   isStyleBenchmarkSlot,
   STYLE_BENCHMARK_LABELS_ZH,
   STYLE_BENCHMARK_SLOTS,
+  STYLE_PITCH_LABELS_ZH,
   type StylePackStore,
 } from '../../storage/stylePackStore.js'
 import { isAbortError } from '../jobContext.js'
@@ -79,17 +95,32 @@ const stylePackIdSchema = idSchema('风格包 ID')
 export interface StyleJobServices {
   extractStyleFromReferences: typeof extractStyleFromReferences
   refineStyleTagsWithInstruction: typeof refineStyleTagsWithInstruction
+  brainstormStyleDirections: typeof brainstormStyleDirections
+  proposeExploreVariants: typeof proposeExploreVariants
   generateIterationSampleImage: typeof generateIterationSampleImage
   evaluateIterationRound: typeof evaluateIterationRound
   generateSingleBenchmarkImage: typeof generateSingleBenchmarkImage
   auditStyleBenchmarks: typeof auditStyleBenchmarks
+  generateStylePitchImage: typeof generateStylePitchImage
   scoreImageAgainstReferences: typeof scoreImageAgainstReferences
+}
+
+export interface StylePitchCharacterRef {
+  id: string
+  name: string
+  role: 'master' | 'portrait'
+  dataUrl: string
 }
 
 export interface StyleJobsDeps {
   styleStore?: StylePackStore
   findGamesReferencingStylePack?: (stylePackId: string) => StylePackRefInfo[]
   readCharacterMasterDataUrl?: (gameId: string, characterId: string) => string | null
+  readCharacterPitchRef?: (
+    gameId: string,
+    characterId: string,
+    preferPortrait: boolean
+  ) => StylePitchCharacterRef | null
   uploadOptions?: UploadStorageOptions
   services?: Partial<StyleJobServices>
 }
@@ -97,10 +128,13 @@ export interface StyleJobsDeps {
 const DEFAULT_STYLE_JOB_SERVICES: StyleJobServices = {
   extractStyleFromReferences,
   refineStyleTagsWithInstruction,
+  brainstormStyleDirections,
+  proposeExploreVariants,
   generateIterationSampleImage,
   evaluateIterationRound,
   generateSingleBenchmarkImage,
   auditStyleBenchmarks,
+  generateStylePitchImage,
   scoreImageAgainstReferences,
 }
 
@@ -110,6 +144,48 @@ function defaultReadCharacterMasterDataUrl(gameId: string, characterId: string):
   if (!master || !fs.existsSync(master.absPath)) return null
   const buf = fs.readFileSync(master.absPath)
   return toDataUrl(buf.toString('base64'), master.mimeType || 'image/png')
+}
+
+function defaultReadCharacterPitchRef(
+  gameId: string,
+  characterId: string,
+  preferPortrait: boolean
+): StylePitchCharacterRef | null {
+  if (!loadGameProject(gameId)) return null
+  const charStore = getGameScopedStores(gameId).characters
+  const view = charStore.getView(characterId)
+  if (!view) return null
+
+  const readPortrait = (): StylePitchCharacterRef | null => {
+    const preferred =
+      view.portraits?.find((p) => p.kind === 'full_body') ||
+      view.portraits?.find((p) => p.kind === 'bust') ||
+      view.portraits?.[0]
+    if (!preferred) return null
+    const resolved = charStore.resolveActiveFile(characterId, `portrait:${preferred.id}`)
+    if (!resolved || !fs.existsSync(resolved.absPath)) return null
+    const buf = fs.readFileSync(resolved.absPath)
+    return {
+      id: view.id,
+      name: view.name,
+      role: 'portrait',
+      dataUrl: toDataUrl(buf.toString('base64'), resolved.mimeType || 'image/png'),
+    }
+  }
+
+  const readMaster = (): StylePitchCharacterRef | null => {
+    const master = charStore.resolveActiveFile(characterId, 'master')
+    if (!master || !fs.existsSync(master.absPath)) return null
+    const buf = fs.readFileSync(master.absPath)
+    return {
+      id: view.id,
+      name: view.name,
+      role: 'master',
+      dataUrl: toDataUrl(buf.toString('base64'), master.mimeType || 'image/png'),
+    }
+  }
+
+  return preferPortrait ? readPortrait() || readMaster() : readMaster() || readPortrait()
 }
 
 function requireStylesScope(scope: JobScope): void {
@@ -200,14 +276,97 @@ export const styleBenchmarkInputSchema = z.object({
   models: modelSettingsOverrideSchema,
 })
 
+export const styleBrainstormInputSchema = z.object({
+  stylePackId: stylePackIdSchema,
+  prompt: z.string().trim().min(1, '请输入一句话游戏描述。').max(1000),
+  artRoute: z.enum(['hd_2d', 'pixel']).optional(),
+  portraitRoute: z.enum(['match_game', 'hd_illustration']).optional(),
+  previewCategory: styleAssetCategorySchema.optional(),
+  imageSize: z.enum(['1K', '2K', '4K']).optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const styleExploreInputSchema = z.object({
+  stylePackId: stylePackIdSchema,
+  category: styleAssetCategorySchema,
+  subjectPrompt: z.string().trim().max(1000).optional(),
+  instruction: z.string().trim().max(1000).optional(),
+  count: z.number().int().min(2).max(4).optional(),
+  imageSize: z.enum(['1K', '2K', '4K']).optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const styleAutoIterateInputSchema = z.object({
+  stylePackId: stylePackIdSchema,
+  config: styleAutoLoopConfigSchema,
+  customSubjects: z.record(z.string(), z.string().max(1000)).optional(),
+  imageSize: z.enum(['1K', '2K', '4K']).optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+export const stylePitchInputSchema = z.object({
+  stylePackId: stylePackIdSchema,
+  slot: stylePitchSlotSchema,
+  gameId: z.string().trim().min(1).max(64).nullable().optional(),
+  characterIds: z.array(z.string().trim().min(1).max(64)).max(4).optional(),
+  customPrompt: z.string().trim().max(1200).optional(),
+  imageSize: z.enum(['1K', '2K', '4K']).optional(),
+  models: modelSettingsOverrideSchema,
+})
+
+interface PlannedIterationSample {
+  key: string
+  category: StyleAssetCategory
+  labelZh: string
+  subjectPrompt: string
+}
+
+function buildPlannedIterationSamples(
+  categories: readonly StyleAssetCategory[],
+  customSubjects?: Record<string, string>
+): PlannedIterationSample[] {
+  const uniqueCats = Array.from(new Set(categories))
+  const out: PlannedIterationSample[] = []
+  if (uniqueCats.length === 1) {
+    const cat = uniqueCats[0]
+    const [subjA, subjB] = DEFAULT_ITERATION_SUBJECTS[cat]
+    out.push(
+      {
+        key: subjA.key,
+        category: cat,
+        labelZh: subjA.labelZh,
+        subjectPrompt: customSubjects?.[subjA.key]?.trim() || subjA.promptEn,
+      },
+      {
+        key: subjB.key,
+        category: cat,
+        labelZh: subjB.labelZh,
+        subjectPrompt: customSubjects?.[subjB.key]?.trim() || subjB.promptEn,
+      }
+    )
+  } else {
+    for (const cat of uniqueCats) {
+      const [subjA] = DEFAULT_ITERATION_SUBJECTS[cat]
+      out.push({
+        key: subjA.key,
+        category: cat,
+        labelZh: subjA.labelZh,
+        subjectPrompt: customSubjects?.[subjA.key]?.trim() || subjA.promptEn,
+      })
+    }
+  }
+  return out
+}
+
 // ============================================================================
-// Factory for All 4 Style Lab Job Kinds
+// Factory for All 8 Style Lab Job Kinds
 // ============================================================================
 
 export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
   const styleStore = deps.styleStore ?? defaultStyleStore
   const findReferencingGames = deps.findGamesReferencingStylePack ?? findGamesReferencingStylePack
   const readCharacterMaster = deps.readCharacterMasterDataUrl ?? defaultReadCharacterMasterDataUrl
+  const readCharacterPitchRef = deps.readCharacterPitchRef ?? defaultReadCharacterPitchRef
   const uploadOptions = deps.uploadOptions
   const svc: StyleJobServices = { ...DEFAULT_STYLE_JOB_SERVICES, ...(deps.services || {}) }
 
@@ -539,13 +698,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
   // --------------------------------------------------------------------------
   // 3. style.iterate (Tag-only restoration round: single focus = 2 subjects, mixed = 1/category)
   // --------------------------------------------------------------------------
-  interface PlannedIterationSample {
-    key: string
-    category: StyleAssetCategory
-    labelZh: string
-    subjectPrompt: string
-  }
-
   interface StyleIteratePrepared {
     stylePackId: string
     roundId: string
@@ -574,35 +726,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
         throw new Error('请至少选择一个要打磨的品类。')
       }
 
-      const plannedSamples: PlannedIterationSample[] = []
-      if (categories.length === 1) {
-        const cat = categories[0]
-        const [subjA, subjB] = DEFAULT_ITERATION_SUBJECTS[cat]
-        plannedSamples.push(
-          {
-            key: subjA.key,
-            category: cat,
-            labelZh: subjA.labelZh,
-            subjectPrompt: input.customSubjects?.[subjA.key]?.trim() || subjA.promptEn,
-          },
-          {
-            key: subjB.key,
-            category: cat,
-            labelZh: subjB.labelZh,
-            subjectPrompt: input.customSubjects?.[subjB.key]?.trim() || subjB.promptEn,
-          }
-        )
-      } else {
-        for (const cat of categories) {
-          const [subjA] = DEFAULT_ITERATION_SUBJECTS[cat]
-          plannedSamples.push({
-            key: subjA.key,
-            category: cat,
-            labelZh: subjA.labelZh,
-            subjectPrompt: input.customSubjects?.[subjA.key]?.trim() || subjA.promptEn,
-          })
-        }
-      }
+      const plannedSamples = buildPlannedIterationSamples(categories, input.customSubjects)
 
       const roundNumber = (view.iterations?.length ?? 0) + 1
       const roundId = `r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
@@ -1113,11 +1237,833 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
     },
   })
 
+  // --------------------------------------------------------------------------
+  // 5. style.brainstorm (No-ref 1-sentence start -> 4 distinct style directions + previews)
+  // --------------------------------------------------------------------------
+  interface StyleBrainstormPrepared {
+    stylePackId: string
+    prompt: string
+    artRoute: StyleArtRoute
+    portraitRoute: StylePortraitRoute
+    previewCategory: StyleAssetCategory
+    imageSize: GeminiImageSize
+    models?: z.infer<typeof modelSettingsOverrideSchema>
+  }
+
+  const brainstormJob = defineJobKind<
+    z.infer<typeof styleBrainstormInputSchema>,
+    StyleBrainstormPrepared
+  >({
+    kind: 'style.brainstorm',
+    step: 'start',
+    input: styleBrainstormInputSchema,
+    locks: (input) => [`style:${input.stylePackId}`],
+    prepare: (input, scope) => {
+      requireStylesScope(scope)
+      const view = styleStore.getView(input.stylePackId, findReferencingGames)
+      if (!view) {
+        throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      }
+      assertStepReady(STYLE_STEPS, view.progress, 'start')
+
+      const artRoute: StyleArtRoute = view.isChassisLocked
+        ? view.techSpecs.artRoute
+        : input.artRoute ?? view.techSpecs.artRoute
+      const portraitRoute: StylePortraitRoute =
+        input.portraitRoute ?? view.techSpecs.portraitRoute ?? 'match_game'
+      const previewCategory: StyleAssetCategory = input.previewCategory ?? 'character'
+      const imageSize: GeminiImageSize = input.imageSize ?? '1K'
+
+      return {
+        title: `无图起手发散 4 个风格方向：${view.name}`,
+        target: { workshop: 'style', assetId: view.id, step: 'start' },
+        input: {
+          stylePackId: view.id,
+          prompt: input.prompt.trim(),
+          artRoute,
+          portraitRoute,
+          previewCategory,
+          imageSize,
+          ...(input.models ? { models: input.models } : {}),
+        },
+        items: [
+          { key: 'propose', label: 'Gemini 构思 4 个差异风格方向' },
+          { key: 'dir_0', label: '渲染方向 1 预览图' },
+          { key: 'dir_1', label: '渲染方向 2 预览图' },
+          { key: 'dir_2', label: '渲染方向 3 预览图' },
+          { key: 'dir_3', label: '渲染方向 4 预览图' },
+        ],
+      }
+    },
+    run: async (input, helpers) => {
+      requireStylesScope(helpers.scope)
+      const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+      if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
+
+      let proposals: StyleDirectionProposal[] = []
+      await helpers.runItem('propose', async (itemCtx) => {
+        itemCtx.setProgress('正在从一句话描述构思 4 个视觉差异明显的风格方向…')
+        const res = await svc.brainstormStyleDirections({
+          prompt: input.prompt,
+          artRoute: input.artRoute,
+          portraitRoute: input.portraitRoute,
+          previewCategory: input.previewCategory,
+          settings,
+          signal: itemCtx.signal,
+          callLabel: 'style-brainstorm',
+        })
+        itemCtx.addCost(res.estimatedCostUsd)
+        proposals = res.proposals
+      })
+
+      if (helpers.isCancelled() || proposals.length === 0) return
+
+      const rendered: StyleDirectionProposal[] = proposals.map((p) => ({ ...p }))
+      await Promise.all(
+        [0, 1, 2, 3].map(async (idx) => {
+          const itemKey = `dir_${idx}`
+          if (!helpers.getItem(itemKey)) return
+          const prop = rendered[idx]
+          if (!prop) {
+            helpers.updateItem(itemKey, {
+              state: 'succeeded',
+              cancellable: false,
+              progressMessage: '无额外候选方向',
+            })
+            return
+          }
+          await helpers.runItem(itemKey, async (itemCtx) => {
+            itemCtx.setProgress(`正在渲染方向「${prop.title}」…`)
+            const syntheticPack = {
+              ...pack,
+              techSpecs: {
+                ...pack.techSpecs,
+                artRoute: prop.artRoute,
+                portraitRoute: prop.portraitRoute,
+                sourceRenderMode:
+                  prop.artRoute === 'pixel' ? ('native_pixel' as const) : ('hd_2d_art' as const),
+              },
+              tags: prop.tags,
+            }
+            const res = await svc.generateIterationSampleImage({
+              pack: syntheticPack,
+              category: prop.previewCategory,
+              subjectPrompt: prop.previewPrompt,
+              imageSize: input.imageSize,
+              taskKind: 'style_explore',
+              signal: itemCtx.signal,
+              callLabel: `brainstorm-${idx}`,
+            })
+            itemCtx.addCost(res.costUsd)
+            if (helpers.isCancelled()) return
+
+            const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+            const saved = styleStore.saveBrainstormPreviewImage(pack.id, {
+              proposalId: prop.id,
+              title: prop.title,
+              category: prop.previewCategory,
+              pngBuffer,
+              jobId: helpers.job.id,
+              interactionId: res.interactionId || undefined,
+            })
+            itemCtx.setVersionId(saved.version.id)
+            rendered[idx] = {
+              ...prop,
+              versionId: saved.version.id,
+              slot: saved.slot,
+              imageUrl: saved.imageUrl,
+            }
+          })
+        })
+      )
+
+      if (!helpers.isCancelled()) {
+        styleStore.saveBrainstormProposals(pack.id, rendered, findReferencingGames)
+      }
+    },
+  })
+
+  // --------------------------------------------------------------------------
+  // 6. style.explore (Controlled 1-2 unlocked dimension micro-variants on fixed subject)
+  // --------------------------------------------------------------------------
+  interface StyleExplorePrepared {
+    stylePackId: string
+    roundId: string
+    roundNumber: number
+    category: StyleAssetCategory
+    subjectPrompt: string
+    instruction?: string
+    count: number
+    imageSize: GeminiImageSize
+    models?: z.infer<typeof modelSettingsOverrideSchema>
+  }
+
+  const exploreJob = defineJobKind<z.infer<typeof styleExploreInputSchema>, StyleExplorePrepared>({
+    kind: 'style.explore',
+    step: 'iterate',
+    input: styleExploreInputSchema,
+    locks: (input) => [`style:${input.stylePackId}/iterate`],
+    prepare: (input, scope) => {
+      requireStylesScope(scope)
+      const view = styleStore.getView(input.stylePackId, findReferencingGames)
+      if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      assertStepReady(STYLE_STEPS, view.progress, 'iterate')
+
+      const count = Math.max(2, Math.min(4, input.count ?? 4))
+      const [defaultSubj] = DEFAULT_ITERATION_SUBJECTS[input.category]
+      const subjectPrompt = input.subjectPrompt?.trim() || defaultSubj.promptEn
+      const roundNumber = (view.exploreRounds?.length ?? 0) + 1
+      const roundId = `ex${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
+      const imageSize: GeminiImageSize = input.imageSize ?? '1K'
+
+      return {
+        title: `微变体探索 #${roundNumber}（${STYLE_CATEGORY_BY_ID[input.category].shortLabel}）：${view.name}`,
+        target: { workshop: 'style', assetId: view.id, step: 'iterate' },
+        input: {
+          stylePackId: view.id,
+          roundId,
+          roundNumber,
+          category: input.category,
+          subjectPrompt,
+          ...(input.instruction?.trim() ? { instruction: input.instruction.trim() } : {}),
+          count,
+          imageSize,
+          ...(input.models ? { models: input.models } : {}),
+        },
+        items: [
+          { key: 'propose', label: `规划 ${count} 组受控微变体` },
+          ...Array.from({ length: count }, (_, idx) => ({
+            key: `var_${idx}`,
+            label: `渲染微变体 ${idx + 1}`,
+          })),
+        ],
+      }
+    },
+    run: async (input, helpers) => {
+      requireStylesScope(helpers.scope)
+      const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+      if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
+
+      let proposed: StyleExploreVariant[] = []
+      let roundCost = 0
+
+      await helpers.runItem('propose', async (itemCtx) => {
+        itemCtx.setProgress('正在规划仅改动 1~2 项未锁定维度的微变体…')
+        const res = await svc.proposeExploreVariants({
+          pack,
+          category: input.category,
+          count: input.count,
+          instruction: input.instruction,
+          previousRounds: pack.exploreRounds || [],
+          settings,
+          signal: itemCtx.signal,
+          callLabel: 'style-explore-propose',
+        })
+        itemCtx.addCost(res.estimatedCostUsd)
+        roundCost += res.estimatedCostUsd
+        proposed = res.variants
+      })
+
+      if (helpers.isCancelled() || proposed.length === 0) return
+
+      const rendered: StyleExploreVariant[] = proposed.map((v) => ({ ...v }))
+      await Promise.all(
+        Array.from({ length: input.count }, (_, idx) => idx).map(async (idx) => {
+          const itemKey = `var_${idx}`
+          if (!helpers.getItem(itemKey)) return
+          const variant = rendered[idx]
+          if (!variant) {
+            helpers.updateItem(itemKey, {
+              state: 'succeeded',
+              cancellable: false,
+              progressMessage: '无额外变体',
+            })
+            return
+          }
+          await helpers.runItem(itemKey, async (itemCtx) => {
+            itemCtx.setProgress(`正在同一主图上渲染「${variant.title}」…`)
+            const variantTags = applyExploreTagChangesPreservingLocked(
+              pack.tags,
+              variant.tagChanges
+            )
+            const res = await svc.generateIterationSampleImage({
+              pack: { ...pack, tags: variantTags },
+              category: input.category,
+              subjectPrompt: input.subjectPrompt,
+              imageSize: input.imageSize,
+              taskKind: 'style_explore',
+              signal: itemCtx.signal,
+              callLabel: `explore-${idx}`,
+            })
+            itemCtx.addCost(res.costUsd)
+            roundCost += res.costUsd
+            if (helpers.isCancelled()) return
+
+            const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+            const saved = styleStore.saveExploreVariantImage(pack.id, {
+              roundId: input.roundId,
+              variantId: variant.id,
+              title: variant.title,
+              category: input.category,
+              pngBuffer,
+              jobId: helpers.job.id,
+              interactionId: res.interactionId || undefined,
+            })
+            itemCtx.setVersionId(saved.version.id)
+            rendered[idx] = {
+              ...variant,
+              versionId: saved.version.id,
+              slot: saved.slot,
+              imageUrl: saved.imageUrl,
+            }
+          })
+        })
+      )
+
+      if (!helpers.isCancelled()) {
+        const round: StyleExploreRound = {
+          id: input.roundId,
+          roundNumber: input.roundNumber,
+          createdAt: new Date().toISOString(),
+          category: input.category,
+          subjectPrompt: input.subjectPrompt,
+          variants: rendered,
+          costUsd: Number(roundCost.toFixed(4)),
+        }
+        styleStore.appendExploreRound(pack.id, round, findReferencingGames)
+      }
+    },
+  })
+
+  // --------------------------------------------------------------------------
+  // 7. style.autoIterate (Full-auto configurable restoration loop: score / rounds / budget)
+  // --------------------------------------------------------------------------
+  interface StyleAutoIteratePrepared {
+    stylePackId: string
+    config: StyleAutoLoopConfig
+    customSubjects?: Record<string, string>
+    imageSize: GeminiImageSize
+    models?: z.infer<typeof modelSettingsOverrideSchema>
+  }
+
+  const autoIterateJob = defineJobKind<
+    z.infer<typeof styleAutoIterateInputSchema>,
+    StyleAutoIteratePrepared
+  >({
+    kind: 'style.autoIterate',
+    step: 'iterate',
+    input: styleAutoIterateInputSchema,
+    locks: (input) => [`style:${input.stylePackId}`],
+    prepare: (input, scope) => {
+      requireStylesScope(scope)
+      const view = styleStore.getView(input.stylePackId, findReferencingGames)
+      if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      assertStepReady(STYLE_STEPS, view.progress, 'iterate')
+
+      const categories = Array.from(new Set(input.config.categories))
+      if (categories.length === 0) {
+        throw new Error('请至少选择一个要自动打磨的品类。')
+      }
+
+      const config: StyleAutoLoopConfig = {
+        categories,
+        targetOverallScore: Math.max(1, Math.min(100, Math.round(input.config.targetOverallScore))),
+        targetCsdScore:
+          input.config.targetCsdScore != null
+            ? Math.max(1, Math.min(100, Math.round(input.config.targetCsdScore)))
+            : null,
+        maxRounds: input.config.maxRounds == null ? null : Math.max(1, Math.round(input.config.maxRounds)),
+        maxBudgetUsd:
+          input.config.maxBudgetUsd == null
+            ? null
+            : Number(Math.max(0.05, input.config.maxBudgetUsd).toFixed(2)),
+      }
+
+      const roundsTag = config.maxRounds == null ? '轮次不限' : `≤${config.maxRounds} 轮`
+      const budgetTag = config.maxBudgetUsd == null ? '预算不限' : `≤$${config.maxBudgetUsd.toFixed(2)}`
+      const imageSize: GeminiImageSize = input.imageSize ?? '1K'
+
+      return {
+        title: `全自动打磨（目标 ≥${config.targetOverallScore} 分 · ${roundsTag} · ${budgetTag}）：${view.name}`,
+        target: { workshop: 'style', assetId: view.id, step: 'iterate' },
+        input: {
+          stylePackId: view.id,
+          config,
+          ...(input.customSubjects ? { customSubjects: input.customSubjects } : {}),
+          imageSize,
+          ...(input.models ? { models: input.models } : {}),
+        },
+        items: [{ key: 'auto_loop', label: '全自动循环打磨直到达标或触及上限' }],
+      }
+    },
+    run: async (input, helpers) => {
+      requireStylesScope(helpers.scope)
+      const settings = resolveModelSettings(input.models as Partial<ModelSettings> | undefined)
+      const plannedSamples = buildPlannedIterationSamples(
+        input.config.categories,
+        input.customSubjects
+      )
+      const startedAt = new Date().toISOString()
+
+      let roundsExecuted = 0
+      let initialScore: number | null = null
+      let finalScore: number | null = null
+      let bestScore: number | null = null
+      let finalCsdScore: number | null = null
+      let totalCostUsd = 0
+      let appliedSuggestionCount = 0
+      let skippedLockedSuggestionCount = 0
+      let stopReason: StyleAutoLoopStopReason = 'target_reached'
+      let stopMessage = ''
+
+      const persistSummary = (reason: StyleAutoLoopStopReason, message: string) => {
+        const summary: StyleAutoLoopSummary = {
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          config: input.config,
+          roundsExecuted,
+          initialScore,
+          finalScore,
+          bestScore,
+          finalCsdScore,
+          totalCostUsd: Number(totalCostUsd.toFixed(4)),
+          appliedSuggestionCount,
+          skippedLockedSuggestionCount,
+          stopReason: reason,
+          message,
+        }
+        try {
+          styleStore.updateStylePack(
+            input.stylePackId,
+            { lastAutoLoop: summary },
+            { referencedGames: findReferencingGames(input.stylePackId) },
+            findReferencingGames
+          )
+        } catch {
+          // non-fatal summary write
+        }
+      }
+
+      await helpers.runItem('auto_loop', async (itemCtx) => {
+        try {
+          while (true) {
+            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+              stopReason = 'cancelled'
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+              break
+            }
+
+            if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
+              stopReason = 'max_rounds'
+              stopMessage = `已达最大轮次上限（${input.config.maxRounds} 轮），最新 ${finalScore ?? '-'} 分（最高 ${bestScore ?? '-'} 分）。`
+              break
+            }
+
+            if (
+              input.config.maxBudgetUsd !== null &&
+              roundsExecuted > 0 &&
+              totalCostUsd >= input.config.maxBudgetUsd
+            ) {
+              stopReason = 'max_budget'
+              stopMessage = `已达预算上限（$${totalCostUsd.toFixed(2)} / $${input.config.maxBudgetUsd.toFixed(2)}），共完成 ${roundsExecuted} 轮，最新 ${finalScore ?? '-'} 分。`
+              break
+            }
+
+            const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+            if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+
+            const roundNumber = (pack.iterations?.length ?? 0) + 1
+            const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
+            const stepPrefix = `自动第 ${roundsExecuted + 1} 轮（累计 #${roundNumber}）`
+
+            itemCtx.setProgress(`${stepPrefix}：正在仅用标签生成 ${plannedSamples.length} 张样本…`)
+
+            const generatedList: Array<{
+              plan: PlannedIterationSample
+              imageDataUrl: string
+              pngBuffer: Buffer
+              versionId: string
+              slot: string
+              imageUrl: string
+              costUsd: number
+            }> = []
+
+            const genResults = await Promise.all(
+              plannedSamples.map(async (plan) => {
+                const res = await svc.generateIterationSampleImage({
+                  pack,
+                  category: plan.category,
+                  subjectPrompt: plan.subjectPrompt,
+                  imageSize: input.imageSize,
+                  signal: itemCtx.signal,
+                  callLabel: `auto-r${roundNumber}-${plan.key}`,
+                })
+                itemCtx.addCost(res.costUsd)
+                const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+                const saved = styleStore.saveIterationSampleImage(pack.id, {
+                  roundId,
+                  sampleKey: plan.key,
+                  category: plan.category,
+                  labelZh: plan.labelZh,
+                  subjectPrompt: plan.subjectPrompt,
+                  pngBuffer,
+                  jobId: helpers.job.id,
+                  interactionId: res.interactionId || undefined,
+                })
+                return {
+                  plan,
+                  imageDataUrl: res.imageDataUrl,
+                  pngBuffer,
+                  versionId: saved.version.id,
+                  slot: saved.slot,
+                  imageUrl: saved.imageUrl,
+                  costUsd: res.costUsd,
+                }
+              })
+            )
+            generatedList.push(...genResults)
+
+            if (helpers.isCancelled() || itemCtx.signal.aborted) {
+              stopReason = 'cancelled'
+              stopMessage = `已手动停止，共完成 ${roundsExecuted} 轮。`
+              break
+            }
+
+            itemCtx.setProgress(`${stepPrefix}：正在进行 8 维度打分与 CSD 相似度校验…`)
+            const allRefs = styleStore.readReferenceBuffers(pack.id)
+            const previousRounds = pack.iterations || []
+
+            const evalRes = await svc.evaluateIterationRound({
+              pack,
+              categories: input.config.categories,
+              references: allRefs.map((r) => ({
+                label: r.label,
+                category: r.category,
+                dataUrl: r.dataUrl,
+              })),
+              samples: generatedList.map((g) => ({
+                key: g.plan.key,
+                category: g.plan.category,
+                labelZh: g.plan.labelZh,
+                imageDataUrl: g.imageDataUrl,
+              })),
+              previousRounds,
+              settings,
+              signal: itemCtx.signal,
+              callLabel: `auto-r${roundNumber}-eval`,
+            })
+            itemCtx.addCost(evalRes.estimatedCostUsd)
+
+            const lastCsdByCategory = new Map<StyleAssetCategory, number>()
+            for (const prev of previousRounds) {
+              for (const s of prev.samples) {
+                if (typeof s.csdScore === 'number') {
+                  lastCsdByCategory.set(s.category, s.csdScore)
+                }
+              }
+            }
+            const prevOverallCsd = [...previousRounds]
+              .reverse()
+              .find((r) => typeof r.csdAvgScore === 'number')?.csdAvgScore
+
+            const samples: StyleIterationSample[] = []
+            const scoredValues: number[] = []
+            let firstCsdError: string | null = null
+            let sawDisabled = false
+            let sawNoRefs = false
+
+            for (const g of generatedList) {
+              const sameCatRefs = allRefs.filter((r) => r.category === g.plan.category)
+              const csdRes = await svc.scoreImageAgainstReferences({
+                candidateBuffer: g.pngBuffer,
+                referenceBuffers: sameCatRefs.map((r) => ({
+                  buffer: r.buffer,
+                  hintExt: r.extension,
+                })),
+                isPixel: isPixelCategorySample(
+                  pack.techSpecs.artRoute,
+                  pack.techSpecs.portraitRoute,
+                  g.plan.category
+                ),
+                signal: itemCtx.signal,
+              })
+              let delta: number | null = null
+              if (csdRes.status === 'scored' && typeof csdRes.score === 'number') {
+                scoredValues.push(csdRes.score)
+                const prevCat = lastCsdByCategory.get(g.plan.category)
+                if (typeof prevCat === 'number') delta = csdRes.score - prevCat
+              } else if (csdRes.status === 'failed' && csdRes.error) {
+                firstCsdError = firstCsdError ?? csdRes.error
+              } else if (csdRes.status === 'disabled') {
+                sawDisabled = true
+              } else if (csdRes.status === 'no_category_refs') {
+                sawNoRefs = true
+              }
+
+              samples.push({
+                key: g.plan.key,
+                category: g.plan.category,
+                labelZh: g.plan.labelZh,
+                subjectPrompt: g.plan.subjectPrompt,
+                versionId: g.versionId,
+                slot: g.slot,
+                imageUrl: g.imageUrl,
+                csdScore: csdRes.score,
+                csdDelta: delta,
+                csdRefCount: csdRes.refCount,
+                csdStatus: csdRes.status,
+                csdError: csdRes.error ?? null,
+              })
+            }
+
+            const csdAvgScore =
+              scoredValues.length > 0
+                ? Math.round(scoredValues.reduce((a, b) => a + b, 0) / scoredValues.length)
+                : null
+            const csdDelta =
+              csdAvgScore !== null && typeof prevOverallCsd === 'number'
+                ? csdAvgScore - prevOverallCsd
+                : null
+            const csdStatus: StyleCsdScoreStatus =
+              scoredValues.length > 0
+                ? 'scored'
+                : firstCsdError
+                  ? 'failed'
+                  : sawDisabled
+                    ? 'disabled'
+                    : sawNoRefs
+                      ? 'no_category_refs'
+                      : 'no_category_refs'
+
+            const roundCost =
+              generatedList.reduce((sum, g) => sum + g.costUsd, 0) + evalRes.estimatedCostUsd
+            totalCostUsd += roundCost
+            roundsExecuted += 1
+            if (initialScore === null) initialScore = evalRes.overallScore
+            finalScore = evalRes.overallScore
+            bestScore = bestScore === null ? evalRes.overallScore : Math.max(bestScore, evalRes.overallScore)
+            finalCsdScore = csdAvgScore
+
+            const round: StyleIterationRound = {
+              id: roundId,
+              roundNumber,
+              createdAt: new Date().toISOString(),
+              categories: input.config.categories,
+              tagsSnapshot: pack.tags.map((t) => ({
+                ...t,
+                ...(t.categories ? { categories: [...t.categories] } : {}),
+              })),
+              excludedContentSnapshot: [...pack.excludedContentTags],
+              samples,
+              overallScore: evalRes.overallScore,
+              dimensionScores: evalRes.dimensionScores,
+              summary: evalRes.summary,
+              suggestions: evalRes.suggestions,
+              csdAvgScore,
+              csdDelta,
+              csdStatus,
+              csdError: firstCsdError,
+              costUsd: Number(roundCost.toFixed(4)),
+            }
+
+            // Persist EVERY completed round immediately so zero work is ever lost
+            styleStore.appendIterationRound(pack.id, round, findReferencingGames)
+
+            // Check stop criteria
+            const geminiMet = evalRes.overallScore >= input.config.targetOverallScore
+            const csdMet =
+              input.config.targetCsdScore == null ||
+              (typeof csdAvgScore === 'number' && csdAvgScore >= input.config.targetCsdScore)
+
+            if (geminiMet && csdMet) {
+              stopReason = 'target_reached'
+              stopMessage = `已达到目标分数（Gemini ${evalRes.overallScore}/${input.config.targetOverallScore}${
+                input.config.targetCsdScore != null ? ` · CSD ${csdAvgScore}/${input.config.targetCsdScore}` : ''
+              }），共跑 ${roundsExecuted} 轮，花费 $${totalCostUsd.toFixed(2)}。`
+              break
+            }
+
+            if (input.config.maxRounds !== null && roundsExecuted >= input.config.maxRounds) {
+              stopReason = 'max_rounds'
+              stopMessage = `已跑满 ${input.config.maxRounds} 轮上限，最新 ${finalScore} 分（最高 ${bestScore} 分），花费 $${totalCostUsd.toFixed(2)}。`
+              break
+            }
+
+            if (input.config.maxBudgetUsd !== null && totalCostUsd >= input.config.maxBudgetUsd) {
+              stopReason = 'max_budget'
+              stopMessage = `已达预算上限（$${totalCostUsd.toFixed(2)} / $${input.config.maxBudgetUsd.toFixed(2)}），共跑 ${roundsExecuted} 轮，最新 ${finalScore} 分。`
+              break
+            }
+
+            // Apply all unlocked suggestions to prepare next round
+            const applied = styleStore.autoAcceptUnlockedSuggestions(
+              pack.id,
+              roundId,
+              findReferencingGames
+            )
+            appliedSuggestionCount += applied.appliedCount
+            skippedLockedSuggestionCount += applied.skippedLockedCount
+
+            if (applied.appliedCount === 0) {
+              stopReason = 'no_applicable_suggestions'
+              stopMessage = `第 ${roundsExecuted} 轮（${finalScore} 分）没有可自动应用的未锁定标签建议，已自动停止。`
+              break
+            }
+
+            itemCtx.setProgress(
+              `${stepPrefix}得分 ${evalRes.overallScore}${
+                typeof csdAvgScore === 'number' ? ` / CSD ${csdAvgScore}` : ''
+              }，已自动采纳 ${applied.appliedCount} 条建议，继续下一轮…`
+            )
+          }
+
+          persistSummary(stopReason, stopMessage)
+        } catch (err) {
+          if (isAbortError(err) || helpers.isCancelled()) {
+            persistSummary(
+              'cancelled',
+              `已手动停止，共完成 ${roundsExecuted} 轮（最新 ${finalScore ?? '-'} 分）。`
+            )
+            return
+          }
+          persistSummary(
+            'error',
+            `自动打磨在第 ${roundsExecuted + 1} 轮中断：${formatGeminiError(err)}`
+          )
+          throw err
+        }
+      })
+    },
+  })
+
+  // --------------------------------------------------------------------------
+  // 8. style.pitch (16:9 Gameplay Mockup & Key Visual KV)
+  // --------------------------------------------------------------------------
+  interface StylePitchPrepared {
+    stylePackId: string
+    slot: StylePitchSlot
+    gameId?: string | null
+    characterIds: string[]
+    customPrompt?: string
+    imageSize: GeminiImageSize
+    models?: z.infer<typeof modelSettingsOverrideSchema>
+  }
+
+  const pitchJob = defineJobKind<z.infer<typeof stylePitchInputSchema>, StylePitchPrepared>({
+    kind: 'style.pitch',
+    step: 'pitch',
+    input: stylePitchInputSchema,
+    locks: (input) => [`style:${input.stylePackId}/pitch/${input.slot}`],
+    prepare: (input, scope) => {
+      requireStylesScope(scope)
+      const view = styleStore.getView(input.stylePackId, findReferencingGames)
+      if (!view) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+      assertStepReady(STYLE_STEPS, view.progress, 'pitch')
+
+      const characterIds = Array.from(new Set(input.characterIds || [])).slice(0, 4)
+      const imageSize: GeminiImageSize = input.imageSize ?? input.models?.imageSize ?? '2K'
+      const slotLabel = STYLE_PITCH_LABELS_ZH[input.slot]
+
+      return {
+        title: `生成立项样张（${slotLabel}）：${view.name}`,
+        target: { workshop: 'style', assetId: view.id, step: 'pitch', slot: input.slot },
+        input: {
+          stylePackId: view.id,
+          slot: input.slot,
+          gameId: input.gameId ?? null,
+          characterIds,
+          ...(input.customPrompt?.trim() ? { customPrompt: input.customPrompt.trim() } : {}),
+          imageSize,
+          ...(input.models ? { models: input.models } : {}),
+        },
+        items: [{ key: input.slot, label: slotLabel }],
+      }
+    },
+    run: async (input, helpers) => {
+      requireStylesScope(helpers.scope)
+      const pack = styleStore.loadStylePack(input.stylePackId, findReferencingGames)
+      if (!pack) throw new Error(`风格包 "${input.stylePackId}" 不存在。`)
+
+      await helpers.runItem(input.slot, async (itemCtx) => {
+        const slotLabel = STYLE_PITCH_LABELS_ZH[input.slot]
+        itemCtx.setProgress(`正在汇集品类锚点与角色定妆，生成${slotLabel}…`)
+
+        const anchorPriority: StyleBenchmarkSlot[] =
+          input.slot === 'mockup_16_9'
+            ? ['scene_tile', 'ui_frame', 'prop_item', 'neutral_char']
+            : ['portrait', 'scene_tile', 'neutral_char', 'prop_item']
+
+        const categoryAnchors: Array<{ slot: StyleBenchmarkSlot; labelZh: string; dataUrl: string }> =
+          []
+        for (const aSlot of anchorPriority) {
+          if (categoryAnchors.length >= 3) break
+          const dataUrl = styleStore.readStyleAnchorDataUrl(pack.id, aSlot)
+          if (dataUrl) {
+            categoryAnchors.push({
+              slot: aSlot,
+              labelZh: STYLE_BENCHMARK_LABELS_ZH[aSlot],
+              dataUrl,
+            })
+          }
+        }
+
+        const characterRefs: StylePitchCharacterRef[] = []
+        if (input.gameId && input.characterIds.length > 0) {
+          const preferPortrait = input.slot === 'key_visual'
+          for (const charId of input.characterIds) {
+            const ref = readCharacterPitchRef(input.gameId, charId, preferPortrait)
+            if (ref) characterRefs.push(ref)
+          }
+        }
+
+        const prevId = itemCtx.getRecordedInteraction(`pitch-${input.slot}`)
+        const res = await svc.generateStylePitchImage({
+          pack,
+          slot: input.slot,
+          customPrompt: input.customPrompt,
+          categoryAnchors,
+          characterRefs,
+          imageSize: input.imageSize,
+          signal: itemCtx.signal,
+          callLabel: `pitch-${input.slot}`,
+        })
+
+        if (!isResumedInteraction(prevId, res.interactionId)) {
+          itemCtx.addCost(res.costUsd)
+        }
+        if (helpers.isCancelled()) return
+
+        const pngBuffer = dataUrlToBuffer(res.imageDataUrl)
+        const saved = styleStore.savePitchVersion(
+          pack.id,
+          {
+            slot: input.slot,
+            pngBuffer,
+            labelZh: slotLabel,
+            prompt: input.customPrompt || '',
+            characterIds: characterRefs.map((c) => c.id),
+            gameId: input.gameId ?? null,
+            jobId: helpers.job.id,
+            interactionId: res.interactionId || undefined,
+          },
+          findReferencingGames
+        )
+        itemCtx.setVersionId(saved.version.id)
+      })
+    },
+  })
+
   return {
     extract: extractJob,
     refine: refineJob,
     iterate: iterateJob,
     benchmark: benchmarkJob,
+    brainstorm: brainstormJob,
+    explore: exploreJob,
+    autoIterate: autoIterateJob,
+    pitch: pitchJob,
   }
 }
 
@@ -1132,6 +2078,10 @@ export function registerStyleJobKinds(
   engine.register(kinds.refine)
   engine.register(kinds.iterate)
   engine.register(kinds.benchmark)
+  engine.register(kinds.brainstorm)
+  engine.register(kinds.explore)
+  engine.register(kinds.autoIterate)
+  engine.register(kinds.pitch)
   return kinds
 }
 

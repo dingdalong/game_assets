@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
+  Clapperboard,
   Frame,
   Gem,
   Map as MapIcon,
@@ -45,12 +46,21 @@ interface WorkshopNavItem {
 const PROJECT_NAV_ITEMS: readonly WorkshopNavItem[] = [
   {
     id: 'character',
-    label: '角色工坊',
-    subtitle: '定妆 · 8向 · 动画',
+    label: '人物工坊',
+    subtitle: '设定 · 立绘 · 定妆',
     icon: User,
     activeClass: 'bg-cyan-500/14 text-cyan-100',
     indicatorClass: 'before:border-cyan-400',
     iconClass: 'text-cyan-300',
+  },
+  {
+    id: 'motion',
+    label: '动作工坊',
+    subtitle: '8向 · 动画 · 试玩',
+    icon: Clapperboard,
+    activeClass: 'bg-indigo-500/15 text-indigo-100',
+    indicatorClass: 'before:border-indigo-400',
+    iconClass: 'text-indigo-300',
   },
   {
     id: 'modular',
@@ -142,6 +152,7 @@ export function AppNav({
     const c = activeGameSummary.counts
     switch (id) {
       case 'character':
+      case 'motion':
         return c.characters
       case 'modular':
         return c.modularBodies + c.modularParts
@@ -168,7 +179,9 @@ export function AppNav({
       activeModule && activeModule !== 'style'
         ? activeModule
         : params.workshop &&
-            ['character', 'modular', 'scene', 'prop', 'ui', 'bundle'].includes(params.workshop)
+            ['character', 'motion', 'modular', 'scene', 'prop', 'ui', 'bundle'].includes(
+              params.workshop
+            )
           ? params.workshop
           : 'character'
     navigate(`/g/${encodeURIComponent(gameId)}/${currentWorkshop}`)
@@ -178,6 +191,8 @@ export function AppNav({
     if (demoMode) {
       if (workshop === 'character') {
         navigate('/demo/character/master')
+      } else if (workshop === 'motion') {
+        navigate('/demo/motion/anchors')
       } else {
         navigate(`/demo/${workshop}`)
       }
@@ -189,7 +204,13 @@ export function AppNav({
       return
     }
     if (!status?.configured) {
-      navigate(workshop === 'character' ? '/demo/character/master' : `/demo/${workshop}`)
+      if (workshop === 'character') {
+        navigate('/demo/character/master')
+      } else if (workshop === 'motion') {
+        navigate('/demo/motion/anchors')
+      } else {
+        navigate(`/demo/${workshop}`)
+      }
       return
     }
     navigate('/games/new')

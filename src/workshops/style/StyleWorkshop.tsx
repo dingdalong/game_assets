@@ -21,9 +21,12 @@ import {
   PERSPECTIVE_LABELS_ZH,
   type StyleArtRoute,
   type StyleAssetCategory,
+  type StyleAutoLoopConfig,
   type StyleBenchmarkMode,
   type StyleBenchmarkSlot,
+  type StyleExploreVote,
   type StylePack,
+  type StylePitchSlot,
   type StyleReferenceCategory,
 } from '@shared/types'
 import {
@@ -56,6 +59,7 @@ import { StyleParamsTab } from './inspector/StyleParamsTab'
 import { BenchmarkStep, type BenchmarkSlotJobStatus } from './steps/BenchmarkStep'
 import { IterateStep } from './steps/IterateStep'
 import { LockStep, type LineupCharacterOption } from './steps/LockStep'
+import { PitchStep } from './steps/PitchStep'
 import {
   MAX_STYLE_REFERENCES,
   StartStep,
@@ -199,17 +203,28 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
         }
       }
     }
+    const pitchJobs = rawJobs.activeJobs.filter(
+      (j) => j.kind === 'style.pitch' && j.target?.assetId === routeStyleId
+    )
+    const mockupJob = pitchJobs.find((j) => j.target?.slot === 'mockup_16_9') ?? null
+    const kvJob = pitchJobs.find((j) => j.target?.slot === 'key_visual') ?? null
+
     return {
       activeJobs: rawJobs.activeJobs,
       runningJobsByStyleId: rawJobs.runningJobsByAssetId,
       extractJob: rawJobs.findActive('style.extract'),
+      brainstormJob: rawJobs.findActive('style.brainstorm'),
       refineJob: rawJobs.findActive('style.refine'),
       iterateJob: rawJobs.findActive('style.iterate'),
+      exploreJob: rawJobs.findActive('style.explore'),
+      autoIterateJob: rawJobs.findActive('style.autoIterate'),
       benchmarkJob,
+      mockupJob,
+      kvJob,
       slotJobStates,
       cancelJob: rawJobs.cancelJob,
     }
-  }, [rawJobs])
+  }, [rawJobs, routeStyleId])
 
   // ---------------- `/styles/new` Auto-Create Handler ----------------
 
@@ -310,6 +325,10 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
       ...dirty,
       status: server.status,
       iterations: server.iterations,
+      brainstormProposals: server.brainstormProposals,
+      exploreRounds: server.exploreRounds,
+      lastAutoLoop: server.lastAutoLoop,
+      pitchAssets: server.pitchAssets,
       benchmarks: server.benchmarks,
       lastAudit: server.lastAudit,
       referencedGames: server.referencedGames,
@@ -320,9 +339,14 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     }),
   })
 
-  // When an extract, refine, or iterate job finishes, accept fresh server tags/iterations cleanly
+  // When a tag-mutating AI job finishes, accept fresh server tags/iterations/proposals cleanly
   const hasActiveTagMutatingJob = Boolean(
-    jobsState.extractJob || jobsState.refineJob || jobsState.iterateJob
+    jobsState.extractJob ||
+      jobsState.brainstormJob ||
+      jobsState.refineJob ||
+      jobsState.iterateJob ||
+      jobsState.exploreJob ||
+      jobsState.autoIterateJob
   )
   useEffect(() => {
     if (prevAiJobActiveRef.current && !hasActiveTagMutatingJob) {
@@ -343,12 +367,17 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     () =>
       serverView?.progress ?? {
         hasStart: Boolean(activePack?.name.trim() && (activePack?.tags?.length ?? 0) > 0),
-        hasIterated: (activePack?.iterations?.length ?? 0) > 0,
+        hasIterated:
+          (activePack?.iterations?.length ?? 0) > 0 || (activePack?.exploreRounds?.length ?? 0) > 0,
         hasBenchmark: Boolean(
           activePack &&
             Object.values(activePack.benchmarks || {}).some((s) => Boolean(s?.imageUrl))
         ),
         isLocked: activePack?.status === 'locked',
+        hasPitch: Boolean(
+          activePack &&
+            Object.values(activePack.pitchAssets || {}).some((s) => Boolean(s?.imageUrl))
+        ),
       },
     [serverView?.progress, activePack]
   )
@@ -776,6 +805,186 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
     [activePack, flushDraftNow]
   )
 
+  const handleBrainstormDirections = useCallback(
+    async (payload: {
+      prompt: string
+      previewCategory: StyleAssetCategory
+      artRoute?: StyleArtRoute
+    }) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      try {
+        await trpcClient.styles.brainstorm.mutate({
+          stylePackId: activePack.id,
+          prompt: payload.prompt,
+          previewCategory: payload.previewCategory,
+          artRoute: payload.artRoute,
+          portraitRoute: activePack.techSpecs.portraitRoute,
+          imageSize: '1K',
+        })
+        toast.info('已提交无图起手发散任务', {
+          description: 'AI 将构思 4 个差异风格方向并渲染预览图。',
+        })
+      } catch (err) {
+        toast.error('启动无图风格发散失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [activePack, flushDraftNow]
+  )
+
+  const handleApplyBrainstormProposal = useCallback(
+    async (proposalId: string) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      setMutatingAction(true)
+      try {
+        const updated = await trpcClient.styles.applyBrainstormProposal.mutate({
+          id: activePack.id,
+          proposalId,
+        })
+        resetFromServer(updated)
+        syncServerViewToCaches(updated)
+        toast.success('已采用该风格方向并写入标签板（已保留锁定标签）')
+      } catch (err) {
+        toast.error('采用风格方向失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches]
+  )
+
+  const handleDeriveBrainstormProposal = useCallback(
+    async (proposalId: string) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      setMutatingAction(true)
+      try {
+        const derived = await trpcClient.styles.deriveFromBrainstormProposal.mutate({
+          id: activePack.id,
+          proposalId,
+        })
+        syncServerViewToCaches(derived)
+        toast.success(`已派生对照风格「${derived.name}」`, {
+          description: '可在列表或第 5 步立项样张中与主方向并排比稿。',
+        })
+      } catch (err) {
+        toast.error('派生对照方向失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, flushDraftNow, syncServerViewToCaches]
+  )
+
+  const handleRunExplore = useCallback(
+    async (payload: {
+      category: StyleAssetCategory
+      subjectPrompt?: string
+      instruction?: string
+      count: number
+    }) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      try {
+        await trpcClient.styles.explore.mutate({
+          stylePackId: activePack.id,
+          category: payload.category,
+          subjectPrompt: payload.subjectPrompt,
+          instruction: payload.instruction,
+          count: payload.count,
+          imageSize: '1K',
+        })
+        toast.info(`已提交微变体探索任务（${payload.count} 组对照）`)
+      } catch (err) {
+        toast.error('启动微变体探索失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [activePack, flushDraftNow]
+  )
+
+  const handleVoteExploreVariant = useCallback(
+    async (roundId: string, variantId: string, vote: StyleExploreVote) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      setMutatingAction(true)
+      try {
+        const updated = await trpcClient.styles.voteExploreVariant.mutate({
+          id: activePack.id,
+          roundId,
+          variantId,
+          vote,
+        })
+        resetFromServer(updated)
+        syncServerViewToCaches(updated)
+        if (vote === 'liked') {
+          toast.success('已将喜欢的变体差异合并到标签板（已保护锁定标签）')
+        } else if (vote === 'disliked') {
+          toast.info('已标记不喜欢，下一轮微变体探索会自动避开此方向')
+        }
+      } catch (err) {
+        toast.error('记录探索偏好失败', { description: formatErrorMessage(err) })
+      } finally {
+        setMutatingAction(false)
+      }
+    },
+    [activePack, flushDraftNow, resetFromServer, syncServerViewToCaches]
+  )
+
+  const handleRunAutoIterate = useCallback(
+    async (payload: {
+      config: StyleAutoLoopConfig
+      customSubjects?: Record<string, string>
+    }) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      try {
+        await trpcClient.styles.autoIterate.mutate({
+          stylePackId: activePack.id,
+          config: payload.config,
+          customSubjects: payload.customSubjects,
+          imageSize: '1K',
+        })
+        toast.info(`已启动全自动连跑打磨（目标 ≥${payload.config.targetOverallScore} 分）`, {
+          description: '每轮自动落盘，可在进度栏或底部任务托盘随时取消。',
+        })
+      } catch (err) {
+        toast.error('启动全自动打磨失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [activePack, flushDraftNow]
+  )
+
+  const handleGeneratePitch = useCallback(
+    async (payload: {
+      slot: StylePitchSlot
+      gameId?: string | null
+      characterIds?: string[]
+      customPrompt?: string
+    }) => {
+      if (!activePack) return
+      await flushDraftNow({ silent: true })
+      try {
+        await trpcClient.styles.generatePitch.mutate({
+          stylePackId: activePack.id,
+          slot: payload.slot,
+          gameId: payload.gameId ?? null,
+          characterIds: payload.characterIds,
+          customPrompt: payload.customPrompt,
+          imageSize: '2K',
+        })
+        toast.info(
+          payload.slot === 'mockup_16_9'
+            ? '已提交 16:9 游戏效果图生成任务'
+            : '已提交 16:9 主视觉 KV 生成任务'
+        )
+      } catch (err) {
+        toast.error('启动立项样张生成失败', { description: formatErrorMessage(err) })
+      }
+    },
+    [activePack, flushDraftNow]
+  )
+
   // ---------------- Version Store Operations ----------------
 
   const { handleActivateVersion, handleToggleStarVersion, handleDeleteVersion } =
@@ -1043,7 +1252,15 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
   const totalVersionsCount = serverView?.versions.length ?? 0
   const boundGamesCount = activePack.referencedGames?.length ?? 0
   const hasRunningPackJob = Boolean(
-    jobsState.extractJob || jobsState.refineJob || jobsState.iterateJob || jobsState.benchmarkJob
+    jobsState.extractJob ||
+      jobsState.brainstormJob ||
+      jobsState.refineJob ||
+      jobsState.iterateJob ||
+      jobsState.exploreJob ||
+      jobsState.autoIterateJob ||
+      jobsState.benchmarkJob ||
+      jobsState.mockupJob ||
+      jobsState.kvJob
   )
 
   const assetListNode = (
@@ -1356,6 +1573,7 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
           uploadingRef={uploadingRef}
           extractJob={jobsState.extractJob}
+          brainstormJob={jobsState.brainstormJob}
           activeJobs={jobsState.activeJobs}
           onNameChange={(name) => updateDraftLocal((prev) => ({ ...prev, name }))}
           {...tagHandlers}
@@ -1365,6 +1583,9 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           onUpdateReferenceCategory={handleUpdateReferenceCategory}
           onRemoveReference={handleRemoveReference}
           onExtractStyle={handleExtractStyle}
+          onBrainstormDirections={handleBrainstormDirections}
+          onApplyBrainstormProposal={handleApplyBrainstormProposal}
+          onDeriveBrainstormProposal={handleDeriveBrainstormProposal}
           onCancelJob={jobsState.cancelJob}
           onJumpToStep={(step) => void handleSelectStep(step)}
         />
@@ -1378,9 +1599,14 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           isJobRunning={mutatingAction || hasRunningPackJob}
           isTagMutatingJobRunning={hasActiveTagMutatingJob}
           iterateJob={jobsState.iterateJob}
+          exploreJob={jobsState.exploreJob}
+          autoIterateJob={jobsState.autoIterateJob}
           activeJobs={jobsState.activeJobs}
           csdEnabled={csdEnabled}
           onRunIterate={handleRunIterate}
+          onRunAutoIterate={handleRunAutoIterate}
+          onRunExplore={handleRunExplore}
+          onVoteExploreVariant={handleVoteExploreVariant}
           onDecideSuggestion={handleDecideSuggestion}
           {...tagHandlers}
           onRevertOverrideSection={handleRevertOverrideSection}
@@ -1427,6 +1653,28 @@ export function StyleWorkshop({ demoMode: demoModeProp = false }: StyleWorkshopP
           onOpenGame={(gid) => navigate(`/g/${encodeURIComponent(gid)}/character`)}
           onSelectStylePack={(sid) => void handleSelectStylePack(sid)}
           onJumpToStep={(step) => void handleSelectStep(step)}
+        />
+      )}
+
+      {currentStep === 'pitch' && (
+        <PitchStep
+          pack={activePack}
+          allStylePacks={stylesListQuery.data ?? []}
+          characters={lineupCharacters}
+          versionsBySlot={versionsBySlot}
+          activeVersionIdBySlot={serverView?.activeVersions ?? {}}
+          demoMode={aiDisabled}
+          isJobRunning={mutatingAction || hasRunningPackJob}
+          mockupJob={jobsState.mockupJob}
+          kvJob={jobsState.kvJob}
+          activeJobs={jobsState.activeJobs}
+          onGeneratePitch={handleGeneratePitch}
+          onDerivePack={handleDerivePack}
+          onSelectStylePack={(sid) => void handleSelectStylePack(sid)}
+          onActivateVersion={handleActivateVersion}
+          onToggleStarVersion={handleToggleStarVersion}
+          onDeleteVersion={handleDeleteVersion}
+          onCancelJob={jobsState.cancelJob}
         />
       )}
     </WorkshopShell>

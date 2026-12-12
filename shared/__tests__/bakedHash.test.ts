@@ -12,7 +12,13 @@ import {
   variantSlot,
   type CharacterRecord,
 } from '../character.js'
-import { assertStepReady, CHARACTER_STEPS, resolveSteps, StepNotReadyError } from '../pipelines.js'
+import {
+  assertStepReady,
+  CHARACTER_STEPS,
+  MOTION_STEPS,
+  resolveSteps,
+  StepNotReadyError,
+} from '../pipelines.js'
 import { createPixelBuffer, processSpriteBatch, type PixelBuffer } from '../pixelCore.js'
 import {
   computeBakedProcessHash,
@@ -265,28 +271,31 @@ describe('Shared character slot helpers, immutable URLs & progress gating', () =
       calibrations: createEmptyCalibrationMap(),
     }
 
-    // 1. Empty record: only `master` is ready; `anchors` and `refine` are locked
+    // 1. Empty record (with prompt): CHARACTER_STEPS has design done, portrait & master ready;
+    //    MOTION_STEPS are all locked until master is completed.
     const emptyProgress = summarizeCharacterProgress(baseRecord, { activeSlots: {} })
     expect(emptyProgress).toEqual({
+      hasBible: true,
+      hasPortrait: false,
       hasMaster: false,
       hasAnchors: false,
       hasActions: false,
       hasRefined: false,
       hasExported: false,
     })
-    expect(() => assertStepReady(CHARACTER_STEPS, emptyProgress, 'anchors')).toThrow(StepNotReadyError)
-    expect(() => assertStepReady(CHARACTER_STEPS, emptyProgress, 'refine')).toThrow(StepNotReadyError)
+    expect(() => assertStepReady(MOTION_STEPS, emptyProgress, 'anchors')).toThrow(StepNotReadyError)
+    expect(() => assertStepReady(MOTION_STEPS, emptyProgress, 'refine')).toThrow(StepNotReadyError)
 
-    // 2. Master only (even with anchor:S): `refine` and `anchors` unlock, `actions` stays locked
+    // 2. Master only (even with anchor:S): MOTION_STEPS `refine` and `anchors` unlock, `actions` stays locked
     const masterOnly = summarizeCharacterProgress(baseRecord, {
       activeSlots: { master: 'v_m1', 'anchor:S': 'v_s1' },
     })
     expect(masterOnly.hasMaster).toBe(true)
     expect(masterOnly.hasAnchors).toBe(false)
-    expect(resolveSteps(CHARACTER_STEPS, masterOnly).find((s) => s.id === 'refine')?.state).toBe('ready')
-    expect(() => assertStepReady(CHARACTER_STEPS, masterOnly, 'actions')).toThrow(StepNotReadyError)
+    expect(resolveSteps(MOTION_STEPS, masterOnly).find((s) => s.id === 'refine')?.state).toBe('ready')
+    expect(() => assertStepReady(MOTION_STEPS, masterOnly, 'actions')).toThrow(StepNotReadyError)
 
-    // 3. With directional anchors + actions + calibration + export
+    // 3. With portrait + directional anchors + actions + calibration + export
     const fullProgress = summarizeCharacterProgress(
       {
         ...baseRecord,
@@ -304,6 +313,7 @@ describe('Shared character slot helpers, immutable URLs & progress gating', () =
       },
       {
         activeSlots: {
+          'portrait:full_body': 'v_p1',
           master: 'v_m1',
           'anchor:N': 'v_n1',
           'action:walk:E': 'v_w1',
@@ -311,6 +321,8 @@ describe('Shared character slot helpers, immutable URLs & progress gating', () =
       }
     )
     expect(fullProgress).toEqual({
+      hasBible: true,
+      hasPortrait: true,
       hasMaster: true,
       hasAnchors: true,
       hasActions: true,
@@ -318,5 +330,6 @@ describe('Shared character slot helpers, immutable URLs & progress gating', () =
       hasExported: true,
     })
     expect(resolveSteps(CHARACTER_STEPS, fullProgress).every((s) => s.state === 'done')).toBe(true)
+    expect(resolveSteps(MOTION_STEPS, fullProgress).every((s) => s.state === 'done')).toBe(true)
   })
 })

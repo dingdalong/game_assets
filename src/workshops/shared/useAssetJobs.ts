@@ -19,6 +19,7 @@ import { trpcClient, useTRPC } from '@/app/trpc'
 
 export type AssetJobWorkshop =
   | 'character'
+  | 'motion'
   | 'scene'
   | 'prop'
   | 'ui'
@@ -68,12 +69,28 @@ export interface UseAssetJobsResult {
 
 const INPUT_ID_KEYS: Record<AssetJobWorkshop, readonly string[]> = {
   character: ['characterId', 'id'],
+  motion: ['characterId', 'id'],
   scene: ['sceneId', 'id'],
   prop: ['propId', 'id'],
   ui: ['uiId', 'id'],
   style: ['stylePackId', 'id'],
   modular: ['bodyId', 'partId', 'compositeId', 'baseBodyId'],
   bundle: [],
+}
+
+function isSameWorkshopFamily(
+  jobTargetWs: string | undefined,
+  workshop: AssetJobWorkshop
+): boolean {
+  if (!jobTargetWs) return false
+  if (jobTargetWs === workshop) return true
+  if (
+    (workshop === 'character' || workshop === 'motion') &&
+    (jobTargetWs === 'character' || jobTargetWs === 'motion')
+  ) {
+    return true
+  }
+  return false
 }
 
 export function extractJobAssetKey(job: JobRecord, workshop: AssetJobWorkshop): string | null {
@@ -86,7 +103,7 @@ export function extractJobAssetKey(job: JobRecord, workshop: AssetJobWorkshop): 
     }
     return null
   }
-  if (job.target?.workshop === workshop && job.target.assetId) {
+  if (isSameWorkshopFamily(job.target?.workshop, workshop) && job.target?.assetId) {
     return job.target.assetId
   }
   const input = job.input as Record<string, unknown> | undefined
@@ -154,7 +171,9 @@ export function useAssetJobs({
   const workshopJobs = useMemo<JobRecord[]>(
     () =>
       allJobs.filter(
-        (j) => j.kind.startsWith(`${workshop}.`) || j.target?.workshop === workshop
+        (j) =>
+          j.kind.startsWith(`${workshop === 'motion' ? 'character' : workshop}.`) ||
+          isSameWorkshopFamily(j.target?.workshop, workshop)
       ),
     [allJobs, workshop]
   )

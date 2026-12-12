@@ -16,6 +16,7 @@ import {
   type CharacterBible,
   type CharacterCalibrationMap,
   type CharacterConfig,
+  type CharacterPortraitKind,
   type CharacterVariantKind,
   type ChromaKeyColor,
   type Direction8,
@@ -39,8 +40,10 @@ import type { CharacterProgress } from './pipelines.js'
 export type CharacterAnchorSlot = `anchor:${Direction8}`
 export type CharacterActionDirSlot = `action:${string}:${Direction8}`
 export type CharacterVariantSlot = `variant:${string}`
+export type CharacterPortraitSlot = `portrait:${string}`
 export type CharacterSingleSlot =
   | 'master'
+  | CharacterPortraitSlot
   | CharacterAnchorSlot
   | CharacterActionDirSlot
   | CharacterVariantSlot
@@ -80,12 +83,17 @@ export function variantSlot(variantId: string): CharacterVariantSlot {
   return `variant:${variantId}`
 }
 
+export function portraitSlot(portraitId: string): CharacterPortraitSlot {
+  return `portrait:${portraitId}`
+}
+
 export function isCharacterBatchSlot(slot: string): slot is CharacterBatchSlot {
   return slot === 'anchors' || slot.startsWith('actions:')
 }
 
 export type ParsedCharacterSlot =
   | { kind: 'master' }
+  | { kind: 'portrait'; portraitId: string }
   | { kind: 'anchors' }
   | { kind: 'anchor'; direction: Direction8 }
   | { kind: 'action_batch'; actionType: ActionType }
@@ -94,6 +102,10 @@ export type ParsedCharacterSlot =
 
 export function parseCharacterSlot(slot: string): ParsedCharacterSlot | null {
   if (slot === 'master') return { kind: 'master' }
+  if (slot.startsWith('portrait:')) {
+    const portraitId = slot.slice('portrait:'.length)
+    return portraitId ? { kind: 'portrait', portraitId } : null
+  }
   if (slot === 'anchors') return { kind: 'anchors' }
   if (slot.startsWith('anchor:')) {
     const dir = slot.slice('anchor:'.length)
@@ -264,6 +276,18 @@ export interface CharacterActionDirAssetView {
   createdAt: string
 }
 
+export interface CharacterPortraitView {
+  id: string
+  versionId: string
+  kind: CharacterPortraitKind
+  label: string
+  prompt: string
+  imageUrl: string
+  previewUrl: string
+  chromaSource: AssetChromaSource
+  createdAt: string
+}
+
 export interface CharacterVariantView {
   id: string
   versionId: string
@@ -277,6 +301,7 @@ export interface CharacterVariantView {
 
 export interface CharacterActiveVersionMap {
   master?: string
+  portraits?: Record<string, string>
   anchorsBatch?: string
   anchors: Partial<Record<Direction8, string>>
   actionBatches: Record<ActionType, string>
@@ -315,6 +340,10 @@ export interface CharacterVersionInfo {
   variantId?: string
   variantKind?: CharacterVariantKind
   variantPrompt?: string
+  /** Present on `portrait:<id>` versions */
+  portraitId?: string
+  portraitKind?: CharacterPortraitKind
+  portraitPrompt?: string
 }
 
 export interface CharacterView {
@@ -342,8 +371,10 @@ export interface CharacterView {
   lastSyncedDir?: string
   /** Resolved pipeline progress matching `shared/pipelines.ts` */
   progress: CharacterProgress
-  /** Active master portrait asset (null before Step 1 completes) */
+  /** Active master portrait asset (null before Step 3 completes) */
   master: CharacterMasterAssetView | null
+  /** Optional high-resolution character portraits (full-body / bust / dialogue expressions) */
+  portraits: CharacterPortraitView[]
   /** Active per-direction anchor assets */
   anchors: Partial<Record<Direction8, CharacterAnchorAssetView>>
   /** Active per-action, per-direction strip assets */
@@ -371,6 +402,7 @@ export interface CharacterSummary {
   versionCount: number
   previewUrl?: string
   masterUrl?: string
+  portraitUrl?: string
   lastSyncedAt?: string
   lastSyncedDir?: string
 }
@@ -456,12 +488,15 @@ export function summarizeCharacterProgress(
   extras?: CharacterProgressExtras
 ): CharacterProgress {
   let hasMaster = false
+  let hasPortrait = false
   let hasAnchors = false
   let hasActions = false
   let hasOverrides = Boolean(extras?.hasOverrides)
+  const hasBible = Boolean(source.bible || source.config?.prompt?.trim())
 
   if (isCharacterView(source)) {
     hasMaster = Boolean(source.master)
+    hasPortrait = Array.isArray(source.portraits) && source.portraits.length > 0
     hasAnchors =
       Boolean(source.activeVersions?.anchorsBatch) ||
       DIRECTIONS_8.some((d) => d !== 'S' && Boolean(source.anchors?.[d]))
@@ -482,6 +517,9 @@ export function summarizeCharacterProgress(
   } else if (extras?.activeSlots) {
     const slots = extras.activeSlots
     hasMaster = Boolean(slots.master)
+    hasPortrait = Object.entries(slots).some(
+      ([slot, verId]) => Boolean(verId) && slot.startsWith('portrait:')
+    )
     hasAnchors =
       Boolean(slots.anchors) ||
       DIRECTIONS_8.some((d) => d !== 'S' && Boolean(slots[anchorSlot(d)]))
@@ -499,6 +537,8 @@ export function summarizeCharacterProgress(
   const hasExported = Boolean(source.lastSyncedAt)
 
   return {
+    hasBible,
+    hasPortrait,
     hasMaster,
     hasAnchors,
     hasActions,

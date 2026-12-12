@@ -3,7 +3,9 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Clapperboard,
   Download,
+  Link2,
   Loader2,
   MessageSquarePlus,
   Palette,
@@ -26,7 +28,11 @@ import {
   type PixelProcessConfig,
   type StylePack,
 } from '@shared/types'
-import type { CharacterSummary, CharacterVariantView } from '@shared/character'
+import type {
+  CharacterPortraitView,
+  CharacterSummary,
+  CharacterVariantView,
+} from '@shared/character'
 import type { JobRecord } from '@shared/jobs'
 import { hasNativeTransparentBorder, type PixelBuffer } from '@shared/pixelCore'
 import { PixelCanvas } from '@/components/PixelCanvas'
@@ -73,10 +79,12 @@ export interface MasterStepProps {
   onForkVariant: (variantId: string) => void | Promise<void>
   masterVersions: readonly VersionPanelEntry[]
   activeMasterVersionId?: string | null
+  primaryPortrait?: CharacterPortraitView | null
   onActivateVersion: (versionId: string) => void | Promise<void>
   onToggleStarVersion: (versionId: string, starred: boolean) => void | Promise<void>
   onDeleteVersion: (versionId: string) => void | Promise<void>
   onGoToRefine: () => void
+  onEnterMotionWorkshop?: () => void
 }
 
 export function MasterStep({
@@ -108,10 +116,12 @@ export function MasterStep({
   onForkVariant,
   masterVersions,
   activeMasterVersionId,
+  primaryPortrait,
   onActivateVersion,
   onToggleStarVersion,
   onDeleteVersion,
   onGoToRefine,
+  onEnterMotionWorkshop,
 }: MasterStepProps) {
   const [viewMode, setViewMode] = useState<'post' | 'raw'>('post')
   const [layoutMode, setLayoutMode] = useState<'single' | 'lineup'>('single')
@@ -249,11 +259,41 @@ export function MasterStep({
               >
                 <Ruler className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>去精修</span>
+              </button>
+            )}
+
+            {hasMaster && onEnterMotionWorkshop && (
+              <button
+                type="button"
+                onClick={onEnterMotionWorkshop}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-indigo-400 px-2.5 py-1 text-xs font-semibold text-slate-950 transition-colors hover:bg-indigo-300"
+              >
+                <Clapperboard className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>进入动作工坊</span>
                 <ArrowRight className="h-3 w-3" aria-hidden="true" />
               </button>
             )}
           </div>
         </div>
+
+        {!hasMaster && primaryPortrait && (
+          <div className="mb-3 flex items-center gap-2.5 rounded-lg border border-emerald-500/35 bg-emerald-950/20 px-3 py-2 text-xs text-emerald-100">
+            <img
+              src={primaryPortrait.imageUrl}
+              alt={primaryPortrait.label}
+              className="size-9 shrink-0 rounded border border-emerald-500/40 object-contain pixel-checker-sm"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-emerald-200">
+                <Link2 className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>双向身份锚点就绪：将自动参考立绘「{primaryPortrait.label}」</span>
+              </div>
+              <p className="text-[11px] text-emerald-200/80">
+                点击右侧「生成正面定妆图」时会自动把立绘喂给 AI，保证定妆小人与立绘是同一个角色！
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Canvas Viewport */}
         <div className="relative flex min-h-[320px] items-center justify-center rounded-lg border border-slate-800 pixel-checker p-5">
