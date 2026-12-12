@@ -721,9 +721,11 @@ export class JobEngine {
         const scopeCache = this.ensureScopeCache(active.job.scope)
         const isStillTracked = scopeCache.has(active.job.id)
 
-        // If a real API call settled right after cancellation emitted `job.finished`,
-        // persist (only if not evicted by scope pruning) and broadcast authoritative `costSummary`.
-        if (active.cancelled && active.finishedEmitted) {
+        // If a real API call settled after the job already emitted `job.finished` (via cancellation,
+        // failure, or lingering sibling completion), persist (only if not evicted by scope pruning)
+        // and broadcast authoritative `costSummary` via `job.updated` — never `job.item.updated`,
+        // which the client reducer drops for terminal jobs.
+        if (active.finishedEmitted) {
           if (isStillTracked) {
             this.persistJob(active.job, 'finish')
           }

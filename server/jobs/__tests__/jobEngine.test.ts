@@ -1134,5 +1134,51 @@ describe('JobEngine, SSE, Uploads & tRPC Jobs', () => {
     unsubLive()
     expect(liveDone.state).toBe('succeeded')
     expect(liveDone.costUsd).toBeCloseTo(0.0366, 4)
+
+    // 4. Non-cancelled terminal job (state === 'failed') receiving late recordCost AFTER job.finished
+    // MUST emit `job.updated` with authoritative `costSummary` (not `job.item.updated`, which clients drop for terminal jobs).
+    let capturedRecordCost: ((usd: number) => void) | null = null
+    const failLateCostKind = defineJobKind({
+      kind: 'test.failedLateCost',
+      input: z.object({}),
+      locks: () => ['prop:failed_late_cost'],
+      prepare: () => ({
+        title: '失败后迟到扣费验证',
+        items: [{ key: 'slot_fail', label: '失败项' }],
+      }),
+      run: async (_input, helpers) => {
+        await helpers.runItem('slot_fail', async () => {
+          const ctx = getJobContext()
+          capturedRecordCost = ctx ? (usd) => ctx.recordCost(usd) : null
+          throw new Error('item failed before sibling finished billing')
+        })
+      },
+    })
+
+    const failEvents: JobEvent[] = []
+    const unsubFail = engine.subscribeScope(scope, (ev) => failEvents.push(ev))
+    const failedJob = await engine.start(failLateCostKind, scope, {})
+    const failedDone = await engine.waitForJob(scope, failedJob.id)
+    expect(failedDone.state).toBe('failed')
+    expect(failedDone.costUsd).toBe(0)
+
+    // Clear prior events and simulate sibling API call settling AFTER job.finished
+    failEvents.length = 0
+    expect(capturedRecordCost).not.toBeNull()
+    capturedRecordCost!(0.048)
+    unsubFail()
+
+    expect(failEvents.some((ev) => ev.type === 'job.item.updated')).toBe(false)
+    const updatedEv = failEvents.find(
+      (ev) => ev.type === 'job.updated' && ev.job.id === failedJob.id
+    )
+    expect(updatedEv).toBeDefined()
+    if (updatedEv && updatedEv.type === 'job.updated') {
+      expect(updatedEv.job.state).toBe('failed')
+      expect(updatedEv.job.costUsd).toBeCloseTo(0.048, 4)
+      expect(updatedEv.costSummary?.totalCostUsd).toBeGreaterThanOrEqual(0.048)
+    }
+    const reloadedFailed = createJobEngine({ gamesRootDir, stylesRootDir }).get(scope, failedJob.id)!
+    expect(reloadedFailed.costUsd).toBeCloseTo(0.048, 4)
   })
 })

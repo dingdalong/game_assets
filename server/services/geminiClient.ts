@@ -51,6 +51,9 @@ export {
 }
 
 const REMOTE_CANCEL_TIMEOUT_MS = 10_000
+const REMOTE_PROBE_TIMEOUT_MS = 5_000
+/** Internal symbol exposing an unbound `interactions.get` that never merges the job's AbortSignal. */
+const RAW_PROBE_GET = Symbol('pixelforge.rawProbeGet')
 
 // Carries the original caller AbortSignal across @google/genai's internal `Request.clone()`,
 // avoiding Node 26 Undici WeakRef GC silently dropping cloned Request.signal abort events.
@@ -220,6 +223,25 @@ export function createGeminiClient(
       origGet(id, params as never, mergedOpts)
     )
   }) as typeof ai.interactions.get
+
+  // Attach an unbound probe helper so post-cancel / post-timeout billing probes can still query
+  // `interactions.get` even after the job's own AbortSignal has already been aborted.
+  Object.defineProperty(ai.interactions, RAW_PROBE_GET, {
+    value: (
+      id: Parameters<typeof origGet>[0],
+      params?: Parameters<typeof origGet>[1],
+      reqOpts?: Parameters<typeof origGet>[2]
+    ) => {
+      const reqRecord = reqOpts as Record<string, unknown> | undefined
+      const probeSignal = reqOpts?.signal ?? undefined
+      const mergedOpts = buildSanitizedRequestOptions(defaultPollRetries, reqRecord, probeSignal)
+      return activeFetchSignalStorage.run(probeSignal, () =>
+        origGet(id, params as never, mergedOpts)
+      )
+    },
+    enumerable: false,
+    configurable: true,
+  })
 
   const origCancel = ai.interactions.cancel.bind(ai.interactions)
   ai.interactions.cancel = ((
@@ -851,7 +873,7 @@ function recordInteractionBilling(params: {
   const scopeKey = ctx ? jobScopeKey(ctx.scope) : 'system'
   const store = params.storeOverride ?? billingStore
 
-  const { recorded, entry } = store.record({
+  const { recorded, deltaCostUsd, entry } = store.record({
     interactionId,
     model,
     lane: params.lane,
@@ -866,8 +888,8 @@ function recordInteractionBilling(params: {
     tokens,
   })
 
-  if (recorded && entry.costUsd > 0 && ctx) {
-    ctx.recordCost(entry.costUsd, { allowAfterCancel: true })
+  if (recorded && deltaCostUsd > 0 && ctx) {
+    ctx.recordCost(deltaCostUsd, { allowAfterCancel: true })
   }
 
   return entry.costUsd
@@ -956,6 +978,25 @@ function formatInteractionTerminalError(interaction: unknown, label?: string): s
   return `${label ? `[${label}] ` : ''}Gemini 后台任务终止（status=${status}）${detail}`
 }
 
+async function probeInteractionUnbound(
+  ai: BackgroundInteractionClient,
+  interactionId: string,
+  timeoutMs = REMOTE_PROBE_TIMEOUT_MS
+): Promise<unknown> {
+  const probeSignal = AbortSignal.timeout(timeoutMs)
+  const rawProbe = (ai.interactions as unknown as Record<symbol, unknown>)[RAW_PROBE_GET]
+  if (typeof rawProbe === 'function') {
+    return (
+      rawProbe as (
+        id: string,
+        params: null,
+        opts: { signal: AbortSignal }
+      ) => Promise<unknown>
+    )(interactionId, null, { signal: probeSignal })
+  }
+  return ai.interactions.get(interactionId, null, { signal: probeSignal })
+}
+
 async function cancelRemoteInteraction(
   ai: BackgroundInteractionClient,
   interactionId: string,
@@ -971,6 +1012,14 @@ async function cancelRemoteInteraction(
     const cancelSignal = AbortSignal.timeout(REMOTE_CANCEL_TIMEOUT_MS)
     const res = await ai.interactions.cancel(interactionId, null, { signal: cancelSignal })
     const status = getInteractionStatus(res) || 'cancelled'
+    if (isPendingStatus(status)) {
+      // Remote interaction has NOT reached a terminal state yet; never write a partial
+      // record that could misrepresent final spend or mask full completion usage later.
+      console.log(
+        `[GeminiAsync] Remote cancel requested for ${interactionId}${label ? ` (${label})` : ''}, still ${status}; deferring billing until terminal`
+      )
+      return
+    }
     if (billingMeta) {
       const normalizedOverride: BillingEntryStatus =
         status === 'completed'
@@ -996,14 +1045,14 @@ async function cancelRemoteInteraction(
     console.warn(
       `[GeminiAsync] Failed to cancel remote interaction ${interactionId}${label ? ` (${label})` : ''}: ${formatGeminiError(cancelErr)}`
     )
-    // Best-effort probe: if remote cancel timed out or failed transiently because the interaction
-    // already finished on Google's side, read its terminal usage so real spend is not lost.
+    // Best-effort probe using an unbound GET (never inheriting the aborted JobContext signal):
+    // if remote cancel timed out or failed transiently because the interaction already finished
+    // on Google's side, read its terminal usage so real spend is not lost.
     if (billingMeta && typeof ai.interactions.get === 'function') {
       try {
-        const probeSignal = AbortSignal.timeout(5_000)
-        const probed = await ai.interactions.get(interactionId, null, { signal: probeSignal })
+        const probed = await probeInteractionUnbound(ai, interactionId, REMOTE_PROBE_TIMEOUT_MS)
         const probedStatus = getInteractionStatus(probed)
-        if (probedStatus === 'completed' || probedStatus === 'failed' || probedStatus === 'incomplete') {
+        if (probedStatus === 'completed' || isTerminalFailureStatus(probedStatus)) {
           recordInteractionBilling({
             interaction: probed,
             createParams: billingMeta.createParams,
@@ -1132,7 +1181,7 @@ export async function runBackgroundInteraction(
   const label = options?.label ?? options?.callLabel
   const effectiveCallLabel = options?.callLabel ?? options?.label
   const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000)
-  const maxWaitMs = Math.max(1000, options?.maxWaitMs ?? 600_000)
+  const maxWaitMs = Math.max(50, options?.maxWaitMs ?? 600_000)
   const maxPollErrors = Math.max(1, options?.maxPollErrors ?? 8)
   const submitRetries = Math.max(0, Math.floor(options?.maxRetries ?? 0))
   const billingMeta = {
@@ -1335,6 +1384,49 @@ export async function runBackgroundInteraction(
             }
             consecutivePollErrors++
             if (consecutivePollErrors >= maxPollErrors) {
+              // Final best-effort probe before abandoning: if Google already settled, capture
+              // real usage (and return result if completed); if still pending, cancel remotely
+              // so abandoning polling never leaves an unbilled background charge.
+              try {
+                const probed = await probeInteractionUnbound(
+                  ai,
+                  interactionId,
+                  REMOTE_PROBE_TIMEOUT_MS
+                )
+                const probedStatus = getInteractionStatus(probed)
+                if (probedStatus === 'completed') {
+                  recordInteractionBilling({
+                    interaction: probed,
+                    createParams,
+                    lane,
+                    label,
+                    storeOverride: options?.billingStore,
+                  })
+                  return probed
+                }
+                if (isTerminalFailureStatus(probedStatus)) {
+                  recordInteractionBilling({
+                    interaction: probed,
+                    createParams,
+                    lane,
+                    label,
+                    storeOverride: options?.billingStore,
+                  })
+                  throw new Error(formatInteractionTerminalError(probed, label))
+                }
+                if (isPendingStatus(probedStatus)) {
+                  await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+                }
+              } catch (probeErr) {
+                if (
+                  probeErr instanceof Error &&
+                  probeErr.message.includes('Gemini 后台任务终止')
+                ) {
+                  throw probeErr
+                }
+                // Best-effort cancel even if probe failed transiently
+                await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+              }
               throw pollErr
             }
             continue
@@ -1394,8 +1486,57 @@ export async function runBackgroundInteraction(
           )
         }
 
+        // Option A on poll timeout: probe once independently; if already completed/failed,
+        // settle billing (and return completed output); if still running or unreachable, cancel
+        // remotely so Google doesn't keep running & charging silently in the background.
+        let timeoutTerminalError: Error | null = null
+        try {
+          const finalProbe = await probeInteractionUnbound(
+            ai,
+            interactionId,
+            REMOTE_PROBE_TIMEOUT_MS
+          )
+          const finalStatus = getInteractionStatus(finalProbe)
+          if (finalStatus === 'completed') {
+            recordInteractionBilling({
+              interaction: finalProbe,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
+            return finalProbe
+          }
+          if (isTerminalFailureStatus(finalStatus)) {
+            recordInteractionBilling({
+              interaction: finalProbe,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
+            timeoutTerminalError = new Error(formatInteractionTerminalError(finalProbe, label))
+          } else if (finalStatus && !isPendingStatus(finalStatus)) {
+            recordInteractionBilling({
+              interaction: finalProbe,
+              createParams,
+              lane,
+              label,
+              storeOverride: options?.billingStore,
+            })
+            return finalProbe
+          } else {
+            await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+          }
+        } catch {
+          await cancelRemoteInteraction(ai, interactionId, label, billingMeta)
+        }
+        if (timeoutTerminalError) {
+          throw timeoutTerminalError
+        }
+
         throw new Error(
-          `${label ? `[${label}] ` : ''}Gemini 后台任务轮询超时（interaction=${interactionId}，可稍后重试以 $0 续传结果）`
+          `${label ? `[${label}] ` : ''}Gemini 后台任务轮询超时（interaction=${interactionId}），已尝试取消远端任务以防继续扣费`
         )
       } finally {
         if (cancellableMarked) {

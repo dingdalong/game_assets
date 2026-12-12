@@ -1056,4 +1056,246 @@ describe('runBackgroundInteraction, cancel, $0 JobContext resume & lossless WebP
     ).rejects.toThrow(/503/)
     expect(bgCreateAttempts).toBe(1)
   })
+
+  it('probes interactions.get cleanly through real createGeminiClient even when JobContext signal is already aborted', async () => {
+    let probeGetHits = 0
+    let cancelHits = 0
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && (req.url?.includes(':cancel') || req.url?.includes('/cancel'))) {
+        cancelHits++
+        res.writeHead(504, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'Gateway Timeout' } }))
+        return
+      }
+      if (req.method === 'POST') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ id: 'int_real_probe_1', status: 'in_progress' }))
+        return
+      }
+      if (req.method === 'GET' && req.url?.includes('int_real_probe_1')) {
+        probeGetHits++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'int_real_probe_1',
+            model: 'gemini-nano-banana-3',
+            status: 'completed',
+            usage: {
+              total_input_tokens: 2000,
+              total_output_tokens: 1120,
+              output_tokens_by_modality: [{ modality: 'image', tokens: 1120 }],
+            },
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    const { port } = server.address() as AddressInfo
+    const baseUrl = `http://127.0.0.1:${port}`
+    setDefaultBaseUrls({ geminiUrl: baseUrl })
+
+    try {
+      const scheduler = createGeminiScheduler()
+      const billing = createBillingStore({ ledgerPath: null })
+      const jobCosts: number[] = []
+      const ac = new AbortController()
+      const ai = createGeminiClient('test-api-key', {
+        proxyUrl: 'direct',
+        maxRetries: 0,
+        scheduler,
+      })
+
+      const pending = runWithJobContext(
+        {
+          jobId: 'job_real_probe',
+          scope: { kind: 'styles' },
+          signal: ac.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            ai as unknown as BackgroundInteractionClient,
+            { model: 'gemini-nano-banana-3', input: 'real-client-cancel-probe' },
+            {
+              pollIntervalMs: 5_000, // abort while sleeping before first regular poll
+              scheduler,
+              billingStore: billing,
+              callLabel: 'real-probe',
+            }
+          )
+      )
+
+      await new Promise((r) => setTimeout(r, 40))
+      ac.abort('user cancelled')
+
+      await expect(pending).rejects.toSatisfy(isAbortError)
+      expect(cancelHits).toBeGreaterThanOrEqual(1)
+      expect(probeGetHits).toBe(1)
+      expect(billing.hasInteraction('int_real_probe_1')).toBe(true)
+      // 2k * $1.50/M ($0.003) + 1120 * $30/M ($0.0336) = $0.0366
+      expect(jobCosts[0]).toBeCloseTo(0.0366, 4)
+      expect(billing.getEntryByInteractionId('int_real_probe_1')?.status).toBe('completed')
+    } finally {
+      setDefaultBaseUrls({ geminiUrl: undefined })
+      server.closeAllConnections?.()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  it('defers billing when cancel() returns in_progress and settles timeout/poll-error exits via probe-or-cancel (Option A)', async () => {
+    const scheduler = createGeminiScheduler()
+    const billing = createBillingStore({ ledgerPath: null })
+    const jobCosts: number[] = []
+
+    // 1. cancel() returning status='in_progress' MUST NOT block later full completed bill
+    const ac1 = new AbortController()
+    const inProgressCancelClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          queueMicrotask(() => ac1.abort('cancel while still running'))
+          return { id: 'int_cancel_still_running', status: 'in_progress' }
+        },
+        get: async () => ({ id: 'int_cancel_still_running', status: 'in_progress' }),
+        cancel: async () => ({
+          id: 'int_cancel_still_running',
+          status: 'in_progress',
+          usage: { total_input_tokens: 1000, total_output_tokens: 0 },
+        }),
+      },
+    }
+    await expect(
+      runWithJobContext(
+        {
+          jobId: 'job_defer_billing',
+          scope: { kind: 'styles' },
+          signal: ac1.signal,
+          recordCost: (usd) => jobCosts.push(usd),
+        },
+        () =>
+          runBackgroundInteraction(
+            inProgressCancelClient,
+            { model: 'gemini-nano-banana-3', input: 'defer-partial' },
+            { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'defer-cancel' }
+          )
+      )
+    ).rejects.toSatisfy(isAbortError)
+    expect(billing.hasInteraction('int_cancel_still_running')).toBe(false)
+    expect(jobCosts).toHaveLength(0)
+
+    // Subsequent resume gets the full completed interaction -> records full $0.0351 cleanly!
+    const fullResumeClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => {
+          throw new Error('should resume, not create')
+        },
+        get: async () => ({
+          id: 'int_cancel_still_running',
+          status: 'completed',
+          output_text: 'DONE',
+          usage: {
+            total_input_tokens: 1000,
+            total_output_tokens: 1120,
+            output_tokens_by_modality: [{ modality: 'image', tokens: 1120 }],
+          },
+        }),
+      },
+    }
+    const ac2 = new AbortController()
+    await runWithJobContext(
+      {
+        jobId: 'job_defer_billing_resume',
+        scope: { kind: 'styles' },
+        signal: ac2.signal,
+        getRecordedInteraction: () => 'int_cancel_still_running',
+        recordCost: (usd) => jobCosts.push(usd),
+      },
+      () =>
+        runBackgroundInteraction(
+          fullResumeClient,
+          { model: 'gemini-nano-banana-3', input: 'defer-partial' },
+          { pollIntervalMs: 50, scheduler, billingStore: billing, callLabel: 'defer-cancel' }
+        )
+    )
+    expect(billing.hasInteraction('int_cancel_still_running')).toBe(true)
+    // 1k * $1.50/M ($0.0015) + 1120 * $30/M ($0.0336) = $0.0351
+    expect(jobCosts[0]).toBeCloseTo(0.0351, 4)
+    expect(billing.getEntryByInteractionId('int_cancel_still_running')?.status).toBe('completed')
+
+    // 2. Option A on poll timeout: still in_progress -> cancels remotely & bills cancel usage
+    const timeoutCancelSpy = vi.fn(async (id: string) => ({
+      id,
+      status: 'cancelled',
+      usage: { total_input_tokens: 1000, total_thought_tokens: 1000, total_output_tokens: 0 },
+    }))
+    const timeoutClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_timeout_cancel', status: 'in_progress' }),
+        get: async (id) => ({ id, status: 'in_progress' }),
+        cancel: timeoutCancelSpy,
+      },
+    }
+    await expect(
+      runBackgroundInteraction(
+        timeoutClient,
+        { model: 'gemini-nano-banana-3', input: 'slow-timeout' },
+        {
+          pollIntervalMs: 30,
+          maxWaitMs: 70,
+          scheduler,
+          billingStore: billing,
+          callLabel: 'timeout-a',
+        }
+      )
+    ).rejects.toThrow(/已尝试取消远端任务以防继续扣费/)
+    expect(timeoutCancelSpy).toHaveBeenCalledWith('int_timeout_cancel', null, expect.anything())
+    expect(billing.hasInteraction('int_timeout_cancel')).toBe(true)
+    // 1k * $1.50/M ($0.0015) + 1k * $7.50/M ($0.0075) = $0.009
+    expect(billing.getEntryByInteractionId('int_timeout_cancel')?.costUsd).toBeCloseTo(0.009, 4)
+
+    // 3. Option A on maxPollErrors: final probe succeeds as completed -> returns result & bills accurately
+    let errPolls = 0
+    const maxErrClient: BackgroundInteractionClient = {
+      interactions: {
+        create: async () => ({ id: 'int_max_err_probe', status: 'in_progress' }),
+        get: async (id) => {
+          errPolls++
+          if (errPolls <= 2) throw new Error('ECONNRESET glitch')
+          return {
+            id,
+            status: 'completed',
+            output_text: 'RECOVERED_ON_FINAL_PROBE',
+            usage: {
+              total_input_tokens: 1000,
+              total_output_tokens: 500,
+              total_thought_tokens: 0,
+            },
+          }
+        },
+        cancel: vi.fn(),
+      },
+    }
+    const recoveredOut = (await runBackgroundInteraction(
+      maxErrClient,
+      { model: 'gemini-4-hydrogen', input: 'flaky-poll' },
+      {
+        pollIntervalMs: 20,
+        maxPollErrors: 2,
+        scheduler,
+        billingStore: billing,
+        callLabel: 'max-err-probe',
+      }
+    )) as { output_text: string }
+    expect(recoveredOut.output_text).toBe('RECOVERED_ON_FINAL_PROBE')
+    expect(billing.hasInteraction('int_max_err_probe')).toBe(true)
+  })
 })

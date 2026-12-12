@@ -158,6 +158,48 @@ function normalizeLoadedEntry(raw: BillingLedgerEntry): BillingLedgerEntry {
   }
 }
 
+function shouldUpgradeBillingEntry(
+  existing: BillingLedgerEntry,
+  incoming: BillingLedgerEntry
+): boolean {
+  // Never downgrade verified usage to a heuristic estimate
+  if (existing.costSource === 'usage' && incoming.costSource === 'estimate') {
+    return false
+  }
+  // Always upgrade a fallback estimate once verified Google usage arrives
+  if (existing.costSource === 'estimate' && incoming.costSource === 'usage') {
+    return true
+  }
+  const hasMoreSpendOrTokens =
+    incoming.costUsd > existing.costUsd + 1e-6 || incoming.tokens.total > existing.tokens.total
+  // Upgrade a partial/cancelled record when a later terminal status brings more complete usage
+  if (existing.status === 'cancelled' && incoming.status !== 'cancelled' && hasMoreSpendOrTokens) {
+    return true
+  }
+  // Upgrade verified usage if a subsequent poll returns strictly fuller usage for the same interaction
+  if (incoming.costSource === 'usage' && hasMoreSpendOrTokens) {
+    return true
+  }
+  return false
+}
+
+function mergeUpgradedEntry(
+  existing: BillingLedgerEntry,
+  incoming: BillingLedgerEntry
+): BillingLedgerEntry {
+  return {
+    ...existing,
+    ts: incoming.ts || existing.ts,
+    status: incoming.status,
+    costSource: incoming.costSource,
+    costUsd: incoming.costUsd,
+    breakdown: incoming.breakdown,
+    tokens: incoming.tokens,
+    ...(incoming.jobId ? { jobId: incoming.jobId } : {}),
+    ...(incoming.itemKey ? { itemKey: incoming.itemKey } : {}),
+  }
+}
+
 export class BillingStore {
   private readonly ledgerPath: string | null
   private readonly tombstonePath: string | null
@@ -242,8 +284,15 @@ export class BillingStore {
           }
           const entry = normalizeLoadedEntry(parsed)
           if (entry.interactionId) {
-            if (this.billedByInteractionId.has(entry.interactionId)) {
+            const prev = this.billedByInteractionId.get(entry.interactionId)
+            if (prev) {
               needsRepair = true
+              if (shouldUpgradeBillingEntry(prev, entry)) {
+                const merged = mergeUpgradedEntry(prev, entry)
+                const prevIdx = this.entries.indexOf(prev)
+                if (prevIdx >= 0) this.entries[prevIdx] = merged
+                this.billedByInteractionId.set(entry.interactionId, merged)
+              }
               continue
             }
             this.billedByInteractionId.set(entry.interactionId, entry)
@@ -306,32 +355,61 @@ export class BillingStore {
     return roundMicroUsd(sum)
   }
 
-  record(input: RecordBillingInput): { recorded: boolean; entry: BillingLedgerEntry } {
+  record(
+    input: RecordBillingInput
+  ): { recorded: boolean; updated?: boolean; deltaCostUsd: number; entry: BillingLedgerEntry } {
     this.ensureLoaded()
     const interactionId = input.interactionId?.trim() || undefined
+    const safeTs =
+      input.ts && Number.isFinite(Date.parse(input.ts))
+        ? input.ts
+        : new Date(this.now()).toISOString()
+
     if (interactionId) {
       const existing = this.billedByInteractionId.get(interactionId)
       if (existing) {
-        return { recorded: false, entry: existing }
+        const candidate = normalizeLoadedEntry({
+          ...input,
+          id: existing.id,
+          ts: safeTs,
+          interactionId,
+        })
+        if (shouldUpgradeBillingEntry(existing, candidate)) {
+          const upgraded = mergeUpgradedEntry(existing, candidate)
+          const deltaCostUsd = Math.max(0, roundMicroUsd(upgraded.costUsd - existing.costUsd))
+          const prevIdx = this.entries.indexOf(existing)
+          if (prevIdx >= 0) {
+            this.entries[prevIdx] = upgraded
+          } else {
+            this.entries.push(upgraded)
+          }
+          this.billedByInteractionId.set(interactionId, upgraded)
+
+          if (this.ledgerPath) {
+            try {
+              fs.mkdirSync(path.dirname(this.ledgerPath), { recursive: true })
+              fs.appendFileSync(this.ledgerPath, `${JSON.stringify(upgraded)}\n`, 'utf8')
+            } catch (err) {
+              console.error(`[BillingStore] Failed to append upgraded entry to ${this.ledgerPath}:`, err)
+            }
+          }
+          return { recorded: true, updated: true, deltaCostUsd, entry: upgraded }
+        }
+        return { recorded: false, deltaCostUsd: 0, entry: existing }
       }
       if (this.tombstoneInteractionIds.has(interactionId)) {
         // Historical interaction settled before a user ledger reset: never re-bill into clean ledger
         const synthetic = normalizeLoadedEntry({
           ...input,
           id: input.id || generateEntryId(),
-          ts: input.ts || new Date(this.now()).toISOString(),
+          ts: safeTs,
           interactionId,
           costUsd: 0,
           breakdown: { inputUsd: 0, outputMediaUsd: 0, outputTextUsd: 0, thoughtUsd: 0 },
         })
-        return { recorded: false, entry: synthetic }
+        return { recorded: false, deltaCostUsd: 0, entry: synthetic }
       }
     }
-
-    const safeTs =
-      input.ts && Number.isFinite(Date.parse(input.ts))
-        ? input.ts
-        : new Date(this.now()).toISOString()
 
     const entry = normalizeLoadedEntry({
       ...input,
@@ -354,7 +432,7 @@ export class BillingStore {
       }
     }
 
-    return { recorded: true, entry }
+    return { recorded: true, deltaCostUsd: entry.costUsd, entry }
   }
 
   private resolveScopeLabel(scopeKey: string): string {

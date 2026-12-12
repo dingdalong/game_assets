@@ -1379,4 +1379,211 @@ describe('Phase 2 Style Lab jobs: brainstorm, explore, autoIterate, pitch & art 
     expect(restoredView.tags.some((t) => t.label === '薄雾清晨')).toBe(false)
     expect(restoredView.tags.map((t) => t.id)).toEqual(BASE_TAGS.map((t) => t.id))
   })
+
+  it('skips regenerating already disk-recovered variants in style.explore when crashed before item succeeded', async () => {
+    const pack = store.createStylePack({ name: '防重复扣费微变体包', tags: BASE_TAGS })
+    const genSpy = vi.fn(async (params: { callLabel?: string }) => {
+      const isSecond = params.callLabel === 'explore-1'
+      getJobContext()?.recordCost(0.036)
+      return {
+        interactionId: isSecond ? 'int_exp_skip_b' : 'int_exp_skip_a',
+        imageDataUrl: makeTestPngDataUrl(isSecond ? 30 : 210, 120, 90),
+        costUsd: 0.036,
+      }
+    })
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        proposeExploreVariants: vi.fn<typeof proposeExploreVariants>(async () => ({
+          variants: [
+            {
+              id: 'var_a',
+              title: '高对比暖光',
+              changeSummary: '暖光强化',
+              mutatedDimensions: ['lighting'],
+              tagChanges: [],
+              vote: null,
+            },
+            {
+              id: 'var_b',
+              title: '冷青月光',
+              changeSummary: '冷调月光',
+              mutatedDimensions: ['mood'],
+              tagChanges: [],
+              vote: null,
+            },
+          ],
+          estimatedCostUsd: 0.01,
+        })),
+        generateIterationSampleImage: genSpy,
+      },
+    })
+
+    // Run 1 finishes both variants, then we simulate a crash right after var_0 wrote PNG to vStore
+    // BEFORE var_0 was marked succeeded in the job file (and var_1 hadn't run yet).
+    let failSecond = true
+    genSpy.mockImplementation(async (params) => {
+      const isSecond = params.callLabel === 'explore-1'
+      if (isSecond && failSecond) {
+        throw new Error('transient error on var_1')
+      }
+      getJobContext()?.recordCost(0.036)
+      return {
+        interactionId: isSecond ? 'int_exp_skip_b' : 'int_exp_skip_a',
+        imageDataUrl: makeTestPngDataUrl(isSecond ? 30 : 210, 120, 90),
+        costUsd: 0.036,
+      }
+    })
+    const job1 = await engine.start(kinds.explore, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      count: 2,
+      category: 'character',
+    })
+    const done1 = await waitForJobTerminal(engine, STYLES_SCOPE, job1.id)
+    expect(done1.state).toBe('partial')
+    expect(genSpy).toHaveBeenCalledTimes(2)
+
+    // Mutate persisted job JSON so var_0 looks `interrupted` (not `succeeded`), simulating crash
+    // right between `saveExploreVariantImage()` and `runItem()` marking var_0 succeeded.
+    const jobPath = path.join(tmpRoot, 'styles', '_jobs', `${job1.id}.json`)
+    const rawJob = JSON.parse(fs.readFileSync(jobPath, 'utf8'))
+    rawJob.state = 'interrupted'
+    const var0Item = rawJob.items.find((i: { key: string }) => i.key === 'var_0')
+    var0Item.state = 'interrupted'
+    delete var0Item.versionId
+    fs.writeFileSync(jobPath, JSON.stringify(rawJob, null, 2))
+
+    // Also strip imageUrl/versionId from exploreRounds[0].variants[0] so recovery MUST come from vStore
+    const curPack = store.loadStylePack(pack.id)!
+    const strippedRounds = (curPack.exploreRounds || []).map((r) => ({
+      ...r,
+      variants: r.variants.map((v) =>
+        v.id === 'var_a' ? { ...v, imageUrl: undefined, versionId: undefined } : v
+      ),
+    }))
+    store.updateStylePack(pack.id, { exploreRounds: strippedRounds })
+
+    // Reload engine & retry: var_0 MUST be recovered from vStore WITHOUT calling generateIterationSampleImage!
+    const engine2 = createJobEngine({
+      gamesRootDir: path.join(tmpRoot, 'games'),
+      stylesRootDir: path.join(tmpRoot, 'styles'),
+    })
+    registerStyleJobKinds(engine2, {
+      styleStore: store,
+      services: {
+        proposeExploreVariants: vi.fn<typeof proposeExploreVariants>(),
+        generateIterationSampleImage: genSpy,
+      },
+    })
+    genSpy.mockClear()
+    failSecond = false
+
+    const job2 = await engine2.retry(STYLES_SCOPE, job1.id)
+    const done2 = await waitForJobTerminal(engine2, STYLES_SCOPE, job2.id)
+    expect(done2.state).toBe('succeeded')
+    // ONLY var_1 should have invoked image generation; var_0 reused its disk PNG at $0!
+    expect(genSpy).toHaveBeenCalledTimes(1)
+    expect(genSpy.mock.calls[0][0].callLabel).toBe('explore-1')
+    expect(done2.items.find((i) => i.key === 'var_0')?.state).toBe('succeeded')
+    expect(done2.items.find((i) => i.key === 'var_0')?.versionId).toBeTruthy()
+  })
+
+  it('reconciles unaccounted billingStore spend across error retries in autoIterate so maxBudgetUsd cannot be exceeded', async () => {
+    const pack = store.createStylePack({ name: '错误重试预算防超包', tags: BASE_TAGS })
+    let failEvalOnce = true
+    const intIds: string[] = []
+
+    const kinds = registerStyleJobKinds(engine, {
+      styleStore: store,
+      services: {
+        generateIterationSampleImage: vi.fn(async (params) => {
+          const callLabel = params.callLabel ?? 'sample'
+          const existing = getJobContext()?.getRecordedInteraction(callLabel)
+          const intId = existing ?? `int_err_retry_${intIds.length + 1}`
+          if (!existing) {
+            intIds.push(intId)
+            await getJobContext()?.recordInteraction(callLabel, intId)
+          }
+          return {
+            interactionId: intId,
+            imageDataUrl: makeTestPngDataUrl(70, 110, 190),
+            costUsd: 0,
+          }
+        }),
+        evaluateIterationRound: vi.fn<typeof evaluateIterationRound>(async () => {
+          if (failEvalOnce) {
+            failEvalOnce = false
+            throw new Error('simulated eval failure before sibling billing settled')
+          }
+          getJobContext()?.recordCost(0.02)
+          return {
+            overallScore: 71,
+            dimensionScores: [{ dimension: 'medium', score: 71, gap: 'low' }],
+            summary: '未达标',
+            suggestions: [
+              {
+                id: `sug_er_${Math.random().toString(36).slice(2, 6)}`,
+                action: 'add',
+                dimension: 'texture',
+                reason: '补强',
+                proposedTag: {
+                  label: `质感_${Math.random().toString(36).slice(2, 5)}`,
+                  promptEn: 'rich texture',
+                  strength: 'subtle',
+                },
+                status: 'pending',
+              },
+            ],
+            estimatedCostUsd: 0.02,
+          }
+        }),
+        scoreImageAgainstReferences: vi.fn(async () => ({
+          score: null,
+          refCount: 0,
+          status: 'no_category_refs' as const,
+        })),
+      },
+    })
+
+    // Attempt 1 fails -> persists lastAutoLoop with stopReason: 'error' & totalCostUsd: 0
+    const first = await engine.start(kinds.autoIterate, STYLES_SCOPE, {
+      stylePackId: pack.id,
+      config: {
+        categories: ['character'],
+        targetOverallScore: 95,
+        maxRounds: 5,
+        maxBudgetUsd: 0.18,
+      },
+    })
+    const firstDone = await waitForJobTerminal(engine, STYLES_SCOPE, first.id)
+    expect(firstDone.state).toBe('failed')
+    expect(store.getView(pack.id)?.lastAutoLoop?.stopReason).toBe('error')
+    expect(store.getView(pack.id)?.lastAutoLoop?.totalCostUsd).toBe(0)
+
+    // Simulate late settlement of Attempt 1's two interactions into billingStore AFTER error summary was persisted ($0.14 total)
+    for (const id of intIds) {
+      billingStore.record({
+        interactionId: id,
+        model: 'gemini-nano-banana-3',
+        lane: 'image',
+        label: 'late-settled-sample',
+        scopeKey: 'styles',
+        costUsd: 0.07,
+        costSource: 'usage',
+        status: 'completed',
+        breakdown: { inputUsd: 0.004, outputMediaUsd: 0.0504, outputTextUsd: 0, thoughtUsd: 0.0156 },
+        tokens: { input: 2667, cached: 0, outputImage: 1680, outputVideo: 0, outputText: 0, thought: 2080, total: 6427 },
+      })
+    }
+
+    // Retry despite stopReason === 'error': MUST count the $0.14 unaccounted spend + $0.02 eval = $0.16 and stop at max_budget after Round 1!
+    const retried = await engine.retry(STYLES_SCOPE, first.id)
+    const done = await waitForJobTerminal(engine, STYLES_SCOPE, retried.id)
+    expect(done.state).toBe('succeeded')
+    const view = store.getView(pack.id)!
+    expect(view.lastAutoLoop?.stopReason).toBe('max_budget')
+    expect(view.lastAutoLoop?.roundsExecuted).toBe(1)
+    expect(view.lastAutoLoop?.totalCostUsd).toBeCloseTo(0.16, 4)
+  })
 })

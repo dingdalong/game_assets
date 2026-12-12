@@ -1205,6 +1205,8 @@ export interface StyleAutoLoopSummary {
   bestCsdScore?: number | null
   staleRounds?: number
   totalCostUsd: number
+  /** Interaction IDs whose billed spend is already folded into `totalCostUsd` (prevents missed or double-counted budget across retries) */
+  accountedInteractionIds?: string[]
   appliedSuggestionCount: number
   skippedLockedSuggestionCount: number
   stopReason: StyleAutoLoopStopReason

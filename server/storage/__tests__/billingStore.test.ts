@@ -273,4 +273,70 @@ describe('server/storage/billingStore — global persistent JSONL ledger', () =>
     expect(reloaded.getOverview('all').allTimeUsd).toBeCloseTo(0.000044, 6)
     expect(reloaded.getOverview('all').rangeCalls).toBe(1)
   })
+
+  it('upgrades a partial/estimate ledger entry when fuller verified usage arrives and compacts on reload', () => {
+    const ledgerPath = makeTmpLedgerPath()
+    const store = createBillingStore({ ledgerPath })
+
+    // 1. Initial partial cancelled record ($0.003 input only)
+    const first = store.record({
+      interactionId: 'int_upgrade_me',
+      model: 'gemini-nano-banana-3',
+      lane: 'image',
+      label: 'cancel-partial',
+      scopeKey: 'styles',
+      status: 'cancelled',
+      costSource: 'usage',
+      costUsd: 0.003,
+      breakdown: { inputUsd: 0.003, outputMediaUsd: 0, outputTextUsd: 0, thoughtUsd: 0 },
+      tokens: { input: 2000, cached: 0, outputImage: 0, outputVideo: 0, outputText: 0, thought: 0, total: 2000 },
+    })
+    expect(first.recorded).toBe(true)
+    expect(first.deltaCostUsd).toBeCloseTo(0.003, 6)
+
+    // 2. Later full completed verified usage arrives ($0.0366) -> upgrades in-place & returns exact delta ($0.0336)
+    const upgraded = store.record({
+      interactionId: 'int_upgrade_me',
+      model: 'gemini-nano-banana-3',
+      lane: 'image',
+      label: 'completed-full',
+      scopeKey: 'styles',
+      status: 'completed',
+      costSource: 'usage',
+      costUsd: 0.0366,
+      breakdown: { inputUsd: 0.003, outputMediaUsd: 0.0336, outputTextUsd: 0, thoughtUsd: 0 },
+      tokens: { input: 2000, cached: 0, outputImage: 1120, outputVideo: 0, outputText: 0, thought: 0, total: 3120 },
+    })
+    expect(upgraded.recorded).toBe(true)
+    expect(upgraded.updated).toBe(true)
+    expect(upgraded.deltaCostUsd).toBeCloseTo(0.0336, 6)
+    expect(store.getOverview('all').allTimeUsd).toBeCloseTo(0.0366, 6)
+    expect(store.getOverview('all').rangeCalls).toBe(1)
+    expect(store.getEntryByInteractionId('int_upgrade_me')?.status).toBe('completed')
+
+    // 3. Verified usage is NEVER downgraded by a later estimate
+    const downgrade = store.record({
+      interactionId: 'int_upgrade_me',
+      model: 'gemini-nano-banana-3',
+      lane: 'image',
+      label: 'late-estimate',
+      scopeKey: 'styles',
+      status: 'completed',
+      costSource: 'estimate',
+      costUsd: 0.05,
+      breakdown: { inputUsd: 0, outputMediaUsd: 0.05, outputTextUsd: 0, thoughtUsd: 0 },
+      tokens: { input: 0, cached: 0, outputImage: 0, outputVideo: 0, outputText: 0, thought: 0, total: 0 },
+    })
+    expect(downgrade.recorded).toBe(false)
+    expect(downgrade.deltaCostUsd).toBe(0)
+    expect(store.getOverview('all').allTimeUsd).toBeCloseTo(0.0366, 6)
+
+    // 4. Reload from disk replays upgraded entry and compacts duplicate lines cleanly
+    const reloaded = createBillingStore({ ledgerPath })
+    expect(reloaded.getOverview('all').rangeCalls).toBe(1)
+    expect(reloaded.getOverview('all').allTimeUsd).toBeCloseTo(0.0366, 6)
+    expect(reloaded.getEntryByInteractionId('int_upgrade_me')?.status).toBe('completed')
+    const diskLines = fs.readFileSync(ledgerPath, 'utf8').trim().split('\n')
+    expect(diskLines).toHaveLength(1)
+  })
 })

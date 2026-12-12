@@ -1839,6 +1839,15 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
             })
             return
           }
+          if (prop.imageUrl && prop.versionId) {
+            helpers.updateItem(itemKey, {
+              state: 'succeeded',
+              versionId: prop.versionId,
+              cancellable: false,
+              progressMessage: '已从本地恢复',
+            })
+            return
+          }
           await helpers.runItem(itemKey, async (itemCtx) => {
             itemCtx.setProgress(`正在渲染方向「${prop.title}」…`)
             const syntheticPack = {
@@ -2054,6 +2063,17 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               state: 'succeeded',
               cancellable: false,
               progressMessage: '无额外变体',
+            })
+            return
+          }
+          // Skip variants already recovered from disk (`vStore` or prior `exploreRound`) so a
+          // crash/cancel between image persistence and item completion never regenerates & double-bills.
+          if (variant.imageUrl && variant.versionId) {
+            helpers.updateItem(itemKey, {
+              state: 'succeeded',
+              versionId: variant.versionId,
+              cancellable: false,
+              progressMessage: '已从本地恢复',
             })
             return
           }
@@ -2355,15 +2375,42 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
 
       const priorTotalCostUsd = priorBatch?.totalCostUsd ?? 0
       const jobCostAtRunStart = helpers.job.costUsd
-      // Recover `$0`-resumed sample/benchmark interaction spend after an abrupt mid-step crash so
-      // `maxBudgetUsd` can never be bypassed across retries.
+      // Reconcile billed interactions across retries regardless of prior `stopReason`
+      // (`interrupted`, `error`, `cancelled`, or crash before first checkpoint): any interaction
+      // billed in `billingStore` that was not yet included in `priorBatch.accountedInteractionIds`
+      // is added back so `maxBudgetUsd` can never be bypassed, while already-accounted IDs are
+      // never double-counted.
+      const accountedPriorIds = new Set<string>(priorBatch?.accountedInteractionIds ?? [])
+      const hasExplicitAccountedList = Array.isArray(priorBatch?.accountedInteractionIds)
+      const canRecoverLegacyPrior =
+        !priorBatch ||
+        hasExplicitAccountedList ||
+        priorBatch.stopReason === 'interrupted' ||
+        priorBatch.totalCostUsd === 0
       const recoveredCrashedRoundIds = new Set<string>()
-      const shouldAccountResumedIntoBatch = !priorBatch || priorBatch.stopReason === 'interrupted'
+      const existingAutoItem = helpers.getItem('auto_loop')
+      if (canRecoverLegacyPrior && existingAutoItem?.interactions) {
+        for (const recordedId of Object.values(existingAutoItem.interactions)) {
+          if (
+            recordedId &&
+            !accountedPriorIds.has(recordedId) &&
+            billingStore.hasInteraction(recordedId)
+          ) {
+            recoveredCrashedRoundIds.add(recordedId)
+          }
+        }
+      }
       const getCurrentTotalCostUsd = () => {
+        const unaccountedIds: string[] = []
+        if (canRecoverLegacyPrior) {
+          for (const id of recoveredCrashedRoundIds) {
+            if (!accountedPriorIds.has(id)) {
+              unaccountedIds.push(id)
+            }
+          }
+        }
         const resumedCrashCost =
-          shouldAccountResumedIntoBatch && recoveredCrashedRoundIds.size > 0
-            ? billingStore.sumByInteractionIds(recoveredCrashedRoundIds)
-            : 0
+          unaccountedIds.length > 0 ? billingStore.sumByInteractionIds(unaccountedIds) : 0
         return Number(
           (
             priorTotalCostUsd +
@@ -2378,6 +2425,18 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
       let stopMessage = loopStopMessage ?? ''
 
       const persistSummary = (reason: StyleAutoLoopStopReason, message: string) => {
+        const accountedNow = new Set<string>(accountedPriorIds)
+        for (const id of recoveredCrashedRoundIds) {
+          if (billingStore.hasInteraction(id)) accountedNow.add(id)
+        }
+        const liveInteractions = helpers.getItem('auto_loop')?.interactions
+        if (liveInteractions && helpers.job.costUsd > jobCostAtRunStart) {
+          for (const recordedId of Object.values(liveInteractions)) {
+            if (recordedId && billingStore.hasInteraction(recordedId)) {
+              accountedNow.add(recordedId)
+            }
+          }
+        }
         const summary: StyleAutoLoopSummary = {
           batchId: input.batchId,
           startedAt,
@@ -2404,6 +2463,7 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
           bestCsdScore,
           staleRounds,
           totalCostUsd: Number(getCurrentTotalCostUsd().toFixed(4)),
+          accountedInteractionIds: Array.from(accountedNow),
           appliedSuggestionCount,
           skippedLockedSuggestionCount,
           stopReason: reason,
@@ -2541,12 +2601,29 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               assertStylePackEditable(pack, '继续执行 Auto 模式打磨')
 
               const packView = styleStore.getView(input.stylePackId, findReferencingGames)
-              const estimatedRoundCostUsd = getEstimatedRoundCostUsd(packView?.references.length ?? 0)
+              const refCount = packView?.references.length ?? 0
+              const estimatedRoundCostUsd = getEstimatedRoundCostUsd(refCount)
+              const batchRoundIdx = roundsExecuted + 1
+              const preBilledSamplesForRound = plannedSamples.filter((plan) => {
+                const recId = itemCtx.getRecordedInteraction(
+                  `auto-${input.batchId}-r${batchRoundIdx}-${plan.key}`
+                )
+                return Boolean(recId && billingStore.hasInteraction(recId))
+              }).length
+              const estimatedRemainingThisRoundUsd =
+                preBilledSamplesForRound > 0
+                  ? estimateIterationRoundCostUsd({
+                      sampleCount: Math.max(0, plannedSamples.length - preBilledSamplesForRound),
+                      referenceCount: refCount,
+                      imageSize: input.imageSize,
+                      model: settings.textModel,
+                    })
+                  : estimatedRoundCostUsd
               const spentBeforeRoundUsd = getCurrentTotalCostUsd()
               if (
                 input.config.maxBudgetUsd !== null &&
                 (roundsExecuted > 0 || spentBeforeRoundUsd > 0) &&
-                spentBeforeRoundUsd + estimatedRoundCostUsd > input.config.maxBudgetUsd + 1e-6
+                spentBeforeRoundUsd + estimatedRemainingThisRoundUsd > input.config.maxBudgetUsd + 1e-6
               ) {
                 stopReason = 'max_budget'
                 stopMessage = `下一轮预估将超过预算上限（已花 $${spentBeforeRoundUsd.toFixed(2)} / 上限 $${input.config.maxBudgetUsd.toFixed(2)}），已在第 ${roundsExecuted} 轮安全停止，最新 ${finalScore ?? '-'} 分。`
@@ -2554,7 +2631,6 @@ export function createStyleJobKinds(deps: StyleJobsDeps = {}) {
               }
 
               const roundStartJobCostUsd = helpers.job.costUsd
-              const batchRoundIdx = roundsExecuted + 1
               const roundNumber = (pack.iterations?.length ?? 0) + 1
               const roundId = `auto_r${roundNumber}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`
               const stepPrefix = `Auto 第 ${batchRoundIdx} 轮（累计 #${roundNumber}）`
